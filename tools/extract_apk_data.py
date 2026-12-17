@@ -1921,7 +1921,7 @@ def main() -> int:
     ap.add_argument(
         "--hotfix-dir",
         default="",
-        help="Optional path to an updated client hotfix directory (files/ag_game) to overlay post-launch tables",
+        help="Path to client hotfix data pack directory (files/ag_game). Auto-detected under <out>/cdn/... if present",
     )
     ap.add_argument(
         "--lua-dir",
@@ -1929,6 +1929,11 @@ def main() -> int:
         help="Optional directory of already-decrypted *_Xls.lua tables (advanced / testing)",
     )
     ap.add_argument("--out", default=".", help="Target server root directory (default: current directory)")
+    ap.add_argument(
+        "--generated-only",
+        action="store_true",
+        help="Only generate the 10 external derived tables under data/config/generated/ (preserve existing data/config/*.json)",
+    )
     ap.add_argument("--extract-icons", action="store_true", help="Also extract GM web console icons (requires UnityPy + Pillow)")
     args = ap.parse_args()
 
@@ -1955,6 +1960,13 @@ def main() -> int:
         if not hotfix_dir.is_dir():
             print(f"ERROR: --hotfix-dir not found: {hotfix_dir}", file=sys.stderr)
             return 1
+    else:
+        auto_hf = out_root / "cdn" / "go.OtakuGames.ArteryGear.bilibili" / "files" / "ag_game"
+        if (auto_hf / "Data").is_dir():
+            hotfix_dir = auto_hf
+            print(f"      Auto-detected hotfix data pack under --out: {hotfix_dir}")
+
+    if hotfix_dir is not None:
         n_hf = store.load_from_hotfix_dir(hotfix_dir)
         print(f"      Overlaid {n_hf} *_Xls Lua tables from hotfix dir: {hotfix_dir}")
 
@@ -1963,36 +1975,39 @@ def main() -> int:
         n_ld = store.load_from_plain_lua_dir(lua_dir)
         print(f"      Overlaid {n_ld} *_Xls Lua tables from lua dir: {lua_dir}")
 
-    print(f"[2/4] Converting required Lua Excel tables -> {cfg_dir}")
-    json_written = 0
-    for tbl_name in sorted(SERVER_JSON_TABLES):
-        if tbl_name not in store.raw_texts:
-            continue
-        parsed = store.get(tbl_name)
-        if tbl_name == "GoodsData_Xls":
-            # Normalize comma-separated string stagId (e.g. "1501,1501,...") to its first int;
-            # full multi-tier list is enriched from GoodsData_Xls.lua at runtime.
-            for row in parsed.values():
-                if isinstance(row, dict) and isinstance(row.get("stagId"), str):
-                    parts = [p.strip() for p in row["stagId"].split(",") if p.strip()]
-                    row["stagId"] = as_int(parts[0]) if parts else 0
-        write_json(cfg_dir / f"{tbl_name}.json", parsed)
-        json_written += 1
+    if args.generated_only:
+        print(f"[2/4] --generated-only set: preserving existing JSON/Lua files under {cfg_dir}")
+    else:
+        print(f"[2/4] Converting required Lua Excel tables -> {cfg_dir}")
+        json_written = 0
+        for tbl_name in sorted(SERVER_JSON_TABLES):
+            if tbl_name not in store.raw_texts:
+                continue
+            parsed = store.get(tbl_name)
+            if tbl_name == "GoodsData_Xls":
+                # Normalize comma-separated string stagId (e.g. "1501,1501,...") to its first int;
+                # full multi-tier list is enriched from GoodsData_Xls.lua at runtime.
+                for row in parsed.values():
+                    if isinstance(row, dict) and isinstance(row.get("stagId"), str):
+                        parts = [p.strip() for p in row["stagId"].split(",") if p.strip()]
+                        row["stagId"] = as_int(parts[0]) if parts else 0
+            write_json(cfg_dir / f"{tbl_name}.json", parsed)
+            json_written += 1
 
-    lua_written = 0
-    for tbl_name in sorted(RUNTIME_LUA_TABLES):
-        raw_txt = store.raw_texts.get(tbl_name)
-        if raw_txt is None:
-            continue
-        (cfg_dir / f"{tbl_name}.lua").write_text(raw_txt, encoding="utf-8")
-        lua_written += 1
+        lua_written = 0
+        for tbl_name in sorted(RUNTIME_LUA_TABLES):
+            raw_txt = store.raw_texts.get(tbl_name)
+            if raw_txt is None:
+                continue
+            (cfg_dir / f"{tbl_name}.lua").write_text(raw_txt, encoding="utf-8")
+            lua_written += 1
 
-    # Write derived helper JSONs in data/config/
-    write_json(cfg_dir / "ChapterData_chapterChest.json", build_chapter_chest_index(store))
-    hb_groups, sup_groups = build_handbook_unlock_groups(store)
-    write_json(cfg_dir / "HandbookUnlockGroup_Xls.json", hb_groups)
-    write_json(cfg_dir / "SupportHandbookGroup_Xls.json", sup_groups)
-    print(f"      Wrote {json_written} JSON tables + {lua_written} runtime Lua tables + 3 derived index JSONs.")
+        # Write derived helper JSONs in data/config/
+        write_json(cfg_dir / "ChapterData_chapterChest.json", build_chapter_chest_index(store))
+        hb_groups, sup_groups = build_handbook_unlock_groups(store)
+        write_json(cfg_dir / "HandbookUnlockGroup_Xls.json", hb_groups)
+        write_json(cfg_dir / "SupportHandbookGroup_Xls.json", sup_groups)
+        print(f"      Wrote {json_written} JSON tables + {lua_written} runtime Lua tables + 3 derived index JSONs.")
 
     print(f"[3/4] Generating all 10 external derived tables -> {gen_dir}")
     generated_payloads = {
