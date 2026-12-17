@@ -205,13 +205,13 @@ func fillAutoSkillIndexGaps(plans []combat.AutoSkillPlan) []combat.AutoSkillPlan
 
 // autoSkillPreferForBattle 返回进图时「编队槽位所选方案」映射（tableID→planID）。
 //
-// WorldBoss（battleType=14）的 BattleSquad.Id 是 teamIdx+1（1..3，见
-// game/worldboss_score.go:322），与普通编队同号：直接
-// SelectedAutoSkillPlanIDs(uid, squadID) 会错读普通编队 1..3 的槽位选择。
-// 该玩法不绑定普通编队，返回 nil 让 storage.effectivePlanLocked 走 Use==1 兜底
+// WorldBoss（battleType=14，BattleSquad.Id 是 teamIdx+1 1..3，见
+// game/worldboss_score.go:322，与普通编队同号）、猫球难题（battleType=19，
+// 使用玩法专属选人阵容）以及所有不绑定普通编队的战斗（squadID<=0，如 GVG/猫球难题）
+// 均不应读取普通编队槽位选择：返回 nil 让 storage.effectivePlanLocked 走 Use==1 兜底
 // （1007 handler 已按 autoSkillIndex 回填 use=1）。
 func autoSkillPreferForBattle(store *storage.Store, uid, battleType, squadID int32) map[int32]int32 {
-	if store == nil || battleType == battleTypeWorldBoss {
+	if store == nil || battleType == battleTypeWorldBoss || battleType == battleTypeCatball || squadID <= 0 {
 		return nil
 	}
 	return store.SelectedAutoSkillPlanIDs(uid, squadID)

@@ -13,6 +13,7 @@ package handler
 import (
 	"fmt"
 	"log"
+	"sort"
 	"time"
 
 	"server/combat"
@@ -184,11 +185,48 @@ func rtaTargetPos(e *combat.CombatEngine) int32 {
 	return 1
 }
 
-// rtaDemageInfo 把引擎真实伤害遥测换算成 300015 的 demageInfo；无遥测时返回 nil。
-func rtaDemageInfo(e *combat.CombatEngine) []*pb.DemageInfo {
-	if e == nil || e.DamageTel == nil {
+// rtaCollectDamageRecords 线程安全地导出引擎全员（含未出手/未受击单位及最终阵亡标记）伤害遥测。
+func rtaCollectDamageRecords(e *combat.CombatEngine) []combat.FighterDamageRecord {
+	if e == nil {
 		return nil
 	}
-	recs := e.DamageTel.Collect()
-	return settleDemageInfo(recs...)
+	return e.CollectDamageRecords()
+}
+
+// rtaProjectDemageInfo 把引擎伤害遥测按收包方视角投射为 300015 RTASettlePush.demageInfo：
+//   - 引擎内 Players(sides[0]) 的 Type=1、Enemies(sides[1]) 的 Type=2；
+//   - 客户端 UIBattleDataInfoCtrl.lua:63-73,159-173 固定将 type==1 渲染为「我方」、type!=1 渲染为「敌方」；
+//   - flipSide=false 用于 sides[0]（先手/Players），保持 Type 不变；
+//   - flipSide=true  用于 sides[1]（后手/Enemies），翻转 Type 1<->2 并按 (Type, Pos, ID) 稳定排序。
+func rtaProjectDemageInfo(recs []combat.FighterDamageRecord, flipSide bool) []*pb.DemageInfo {
+	if len(recs) == 0 {
+		return nil
+	}
+	projected := make([]combat.FighterDamageRecord, len(recs))
+	copy(projected, recs)
+	if flipSide {
+		for i := range projected {
+			switch projected[i].Type {
+			case 1:
+				projected[i].Type = 2
+			case 2:
+				projected[i].Type = 1
+			}
+		}
+	}
+	sort.Slice(projected, func(i, j int) bool {
+		if projected[i].Type != projected[j].Type {
+			return projected[i].Type < projected[j].Type
+		}
+		if projected[i].Pos != projected[j].Pos {
+			return projected[i].Pos < projected[j].Pos
+		}
+		return projected[i].ID < projected[j].ID
+	})
+	return settleDemageInfo(projected...)
+}
+
+// rtaDemageInfo 把引擎真实伤害遥测换算成 300015 的 demageInfo（Players=我方/Type=1 视角）；无遥测时返回 nil。
+func rtaDemageInfo(e *combat.CombatEngine) []*pb.DemageInfo {
+	return rtaProjectDemageInfo(rtaCollectDamageRecords(e), false)
 }

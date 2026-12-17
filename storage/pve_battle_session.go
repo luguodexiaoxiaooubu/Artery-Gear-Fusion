@@ -72,6 +72,27 @@ func (s *Store) mintBattleSessionLocked(uid int32, sectionID, squadID, battleTyp
 // UpdateBattleSessionState 就地改写）。若把 store 内部指针直接交给调用方，
 // 调用方一次无意的赋值就会静默改坏存档里的游玩实例 —— 而本实例正是
 // 2003 幂等判定的唯一键，改坏它等于让幂等失效。
+func cloneMapCarryoverState(src *model.MapCarryoverState) *model.MapCarryoverState {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if len(src.Units) > 0 {
+		cp.Units = make(map[int32]*model.MapUnitCarryover, len(src.Units))
+		for pos, u := range src.Units {
+			if u == nil {
+				continue
+			}
+			uc := *u
+			if len(u.SkillCDs) > 0 {
+				uc.SkillCDs = append([]model.MapSkillCDCarryover(nil), u.SkillCDs...)
+			}
+			cp.Units[pos] = &uc
+		}
+	}
+	return &cp
+}
+
 func cloneBattleSession(b *model.BattleSession) *model.BattleSession {
 	if b == nil {
 		return nil
@@ -79,6 +100,9 @@ func cloneBattleSession(b *model.BattleSession) *model.BattleSession {
 	cp := *b
 	if len(b.TrialCustomIDs) > 0 {
 		cp.TrialCustomIDs = append([]int32(nil), b.TrialCustomIDs...)
+	}
+	if b.MapCarryover != nil {
+		cp.MapCarryover = cloneMapCarryoverState(b.MapCarryover)
 	}
 	return &cp
 }
@@ -187,15 +211,34 @@ func (s *Store) ensurePlayInstanceLocked(uid int32, sectionID, battleType int32)
 	// 铸造。BattleHost/BattlePort 无任何生产读者（网关自行下发常量），
 	// 直进图也没有「战斗服地址」可填，故留空而不是编造一个伪造地址。
 	squadID := int32(0)
-	if cur := pve.ActiveSession; cur != nil && cur.SectionID == sectionID && cur.SquadID > 0 {
+	var type1, type2, type3 int32
+	if cur := pve.ActiveSession; cur != nil && cur.SectionID == sectionID {
 		// t6：同关结算后再开新一轮（代理作战连刷，每轮 6003 BattleStart 都铸新
 		// 实例）。旧行为铸 squad=0，结算经验受领会退化到 pickFormationLocked（默认
 		// 编队）：用户换非默认编队出战时受领战姬与 MOH 快照编队不符，经验被
 		// mohFilterAgExpToSquad 滤光，客户端 SetReport（MultipleOnHookDataManager.lua:452）
-		// 按 id 匹配 agExp=nil 崩溃，结束战报全 0。同关继承上一场 2002 的真实编队号。
-		squadID = cur.SquadID
+		// 按 id 匹配 agExp=nil 崩溃，结束战报全 0。同关继承上一场 2002 的真实编队号，
+		// 并同步继承活动路由 Type1/Type2/Type3，确保 MOH 第 2+ 轮的 eventCoin 与
+		// isResident 掉落池解析与第 1 轮一致。
+		if cur.SquadID > 0 {
+			squadID = cur.SquadID
+		}
+		type1, type2, type3 = cur.Type1, cur.Type2, cur.Type3
+	}
+	if type1 == 0 && pve.MOHSession != nil &&
+		pve.MOHSession.SealedAt == 0 && !pve.MOHSession.LegacyPendingStop &&
+		pve.MOHSession.SectionID == sectionID && pve.MOHSession.Type1 > 0 {
+		type1, type2, type3 = pve.MOHSession.Type1, pve.MOHSession.Type2, pve.MOHSession.Type3
+	}
+	usePowerItem := false
+	if pve.MOHSession != nil &&
+		pve.MOHSession.SealedAt == 0 && !pve.MOHSession.LegacyPendingStop &&
+		pve.MOHSession.SectionID == sectionID {
+		usePowerItem = pve.MOHSession.UsePowerItem
 	}
 	fresh := s.mintBattleSessionLocked(uid, sectionID, squadID, battleType, "", 0)
+	fresh.Type1, fresh.Type2, fresh.Type3 = type1, type2, type3
+	fresh.UsePowerItem = usePowerItem
 	pve.ActiveSession = fresh
 	return fresh, true, nil
 }
@@ -225,11 +268,82 @@ func (s *Store) UpdateBattleSessionState(sessionID string, state model.BattleSes
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if sess, ok := s.battleSessions[sessionID]; ok {
+	if sess, ok := s.battleSessions[sessionID]; ok && sess != nil {
 		sess.State = state
 		if state == model.BattleSessionInBattle && sess.EnterTime == 0 {
 			sess.EnterTime = time.Now().Unix()
 		}
+		if state == model.BattleSessionSettled {
+			sess.MapCarryover = nil
+		}
+		if pve := s.playerPveStates[sess.UID]; pve != nil && pve.ActiveSession != nil && pve.ActiveSession.SessionID == sessionID {
+			pve.ActiveSession.State = state
+			if state == model.BattleSessionInBattle && pve.ActiveSession.EnterTime == 0 {
+				pve.ActiveSession.EnterTime = sess.EnterTime
+			}
+			if state == model.BattleSessionSettled {
+				pve.ActiveSession.MapCarryover = nil
+			}
+		}
+	}
+}
+
+// SaveBattleSessionMapCarryover persists a walk-map squad carryover snapshot onto the player's
+// active BattleSession so disconnect/reconnect/5001 relogin mid-map cannot revive dead units or reset HP/CD.
+func (s *Store) SaveBattleSessionMapCarryover(uid int32, sessionID string, carryover *model.MapCarryoverState) {
+	if s == nil || uid <= 0 || carryover == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	updated := false
+	if sessionID != "" {
+		if sess, ok := s.battleSessions[sessionID]; ok && sess != nil && sess.UID == uid && sess.State != model.BattleSessionSettled {
+			sess.MapCarryover = cloneMapCarryoverState(carryover)
+			updated = true
+		}
+	}
+	if pve := s.playerPveStates[uid]; pve != nil && pve.ActiveSession != nil && pve.ActiveSession.State != model.BattleSessionSettled {
+		active := pve.ActiveSession
+		if (sessionID != "" && active.SessionID == sessionID) || (sessionID == "" && active.SectionID == carryover.SectionID) {
+			active.MapCarryover = cloneMapCarryoverState(carryover)
+			if active.State == model.BattleSessionCreated {
+				active.State = model.BattleSessionInBattle
+			}
+			updated = true
+		}
+	}
+	if updated {
+		s.savePlayerLocked(uid)
+	}
+}
+
+// ClearBattleSessionMapCarryover clears any persisted walk-map squad carryover on the player's
+// active BattleSession (called on final battle win, defeat, quit, revive, or fresh explicit 6001).
+func (s *Store) ClearBattleSessionMapCarryover(uid int32, sessionID string) {
+	if s == nil || uid <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	changed := false
+	if sessionID != "" {
+		if sess, ok := s.battleSessions[sessionID]; ok && sess != nil && sess.UID == uid && sess.MapCarryover != nil {
+			sess.MapCarryover = nil
+			changed = true
+		}
+	}
+	if pve := s.playerPveStates[uid]; pve != nil && pve.ActiveSession != nil {
+		active := pve.ActiveSession
+		if (sessionID == "" || active.SessionID == sessionID) && active.MapCarryover != nil {
+			active.MapCarryover = nil
+			changed = true
+		}
+	}
+	if changed {
+		s.savePlayerLocked(uid)
 	}
 }
 
@@ -248,6 +362,11 @@ func (s *Store) ClaimActiveBattleSessionForSettle(uid int32) (sectionID int32, s
 		return sess.SectionID, sess.SessionID, true, true
 	}
 	sess.State = model.BattleSessionSettled
+	sess.MapCarryover = nil
+	if mem, ok := s.battleSessions[sess.SessionID]; ok && mem != nil {
+		mem.State = model.BattleSessionSettled
+		mem.MapCarryover = nil
+	}
 	return sess.SectionID, sess.SessionID, true, false
 }
 
@@ -271,4 +390,89 @@ func (s *Store) SetBattleSessionTrial(uid int32, sessionID string, isTrial bool,
 		pve.ActiveSession.IsTrial = isTrial
 		pve.ActiveSession.TrialCustomIDs = append([]int32(nil), copied...)
 	}
+}
+
+// SetBattleSessionUsePowerItem 将 2002 校验通过的定向减能凭证开关持久化到当前游玩实例。
+func (s *Store) SetBattleSessionUsePowerItem(uid int32, sessionID string, usePowerItem bool) {
+	if s == nil || uid <= 0 || sessionID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	changed := false
+	if sess, ok := s.battleSessions[sessionID]; ok && sess != nil && sess.UID == uid {
+		if sess.UsePowerItem != usePowerItem {
+			sess.UsePowerItem = usePowerItem
+			changed = true
+		}
+	}
+	if pve := s.playerPveStates[uid]; pve != nil && pve.ActiveSession != nil && pve.ActiveSession.SessionID == sessionID {
+		if pve.ActiveSession.UsePowerItem != usePowerItem {
+			pve.ActiveSession.UsePowerItem = usePowerItem
+			changed = true
+		}
+	}
+	if changed {
+		s.savePlayerLocked(uid)
+	}
+}
+
+// ClearActiveBattleSession 原子清理玩家当前所有在途战斗状态（2009 QuitButtle 重连放弃出口）：
+//  1. 清空 pve.ActiveSession（含持久化 MapCarryover）及内存 s.battleSessions 索引；
+//  2. 取消/清理残留 MOHSession、MOHFinalReport 并复位 Options[3008]="0"；
+//  3. 清空持久化 SectionClearedEvents（地图已清事件）与未消费的 lastWonBattle 凭证；
+//  4. 任一状态变更均立即落盘，确保重登或重启后无残留脏战局。
+func (s *Store) ClearActiveBattleSession(uid int32) bool {
+	if s == nil || uid <= 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	changed := false
+	clearedSectionID := int32(0)
+
+	pve := s.playerPveStates[uid]
+	if pve != nil && pve.ActiveSession != nil {
+		clearedSectionID = pve.ActiveSession.SectionID
+		pve.ActiveSession.MapCarryover = nil
+		if pve.ActiveSession.SessionID != "" {
+			delete(s.battleSessions, pve.ActiveSession.SessionID)
+		}
+		pve.ActiveSession = nil
+		changed = true
+	}
+	for sid, sess := range s.battleSessions {
+		if sess != nil && sess.UID == uid {
+			sess.MapCarryover = nil
+			delete(s.battleSessions, sid)
+			changed = true
+		}
+	}
+	if _, hasWin := s.lastWonBattle[uid]; hasWin {
+		delete(s.lastWonBattle, uid)
+		changed = true
+	}
+
+	p := s.players[uid]
+	if pve != nil && (pve.MOHSession != nil || pve.MOHFinalReport != nil) ||
+		(p != nil && p.Options != nil && p.Options[optKeyOnHooking] == "1") {
+		if clearedSectionID == 0 && pve != nil && pve.MOHSession != nil {
+			clearedSectionID = pve.MOHSession.SectionID
+		}
+		s.clearMOHStateLocked(uid, pve, "2009_quit_battle")
+		changed = true
+	}
+
+	if p != nil && len(p.SectionClearedEvents) > 0 {
+		p.SectionClearedEvents = nil
+		changed = true
+	}
+
+	if changed {
+		s.savePlayerLocked(uid)
+		log.Printf("[PVE] 2009 QuitButtle cleared battle state uid=%d section=%d", uid, clearedSectionID)
+	}
+	return changed
 }

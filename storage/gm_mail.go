@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +37,7 @@ type GMMailSendRequest struct {
 type GMMailSendResult struct {
 	Recipients int    `json:"recipients"`
 	MailID     int32  `json:"mailId"`
+	CampaignID string `json:"campaignId,omitempty"`
 	BackupDir  string `json:"-"`
 }
 
@@ -79,9 +81,21 @@ func (s *Store) IsGMMailAttachmentID(defID int32, cfg *config.ConfigManager) boo
 }
 
 // SendGMMail 在一个 Store 写锁事务中投递单人或全服邮件。
-// all=true 时，beforeCommit 必须在任何邮件写入前完成全库热备份。
+// all=true 时，beforeCommit 必须在任何邮件写入前完成全库热备份，并自动创建默认
+// 30 天（上限不超过邮件有效期）的持久群发活动，供新注册玩家自动追溯领取。
 func (s *Store) SendGMMail(
 	req GMMailSendRequest,
+	cfg *config.ConfigManager,
+	beforeCommit func() (string, error),
+) (GMMailSendResult, bool, error) {
+	return s.SendGMMailWithOptions(req, BroadcastMailOptions{}, cfg, beforeCommit)
+}
+
+// SendGMMailWithOptions 投递单人或全服邮件，并允许配置全服邮件的新玩家追溯补发窗口。
+// all=true 时，beforeCommit 必须在任何邮件写入前完成全库热备份。
+func (s *Store) SendGMMailWithOptions(
+	req GMMailSendRequest,
+	opts BroadcastMailOptions,
 	cfg *config.ConfigManager,
 	beforeCommit func() (string, error),
 ) (GMMailSendResult, bool, error) {
@@ -97,8 +111,34 @@ func (s *Store) SendGMMail(
 	}
 	req.Reason = strings.TrimSpace(req.Reason)
 	req.RequestID = strings.TrimSpace(req.RequestID)
+	opts.Note = strings.TrimSpace(opts.Note)
 	if req.Title == "" || req.Content == "" || req.Reason == "" || req.RequestID == "" {
 		return empty, false, fmt.Errorf("%w：title、content、reason 和 requestId 不能为空", ErrGMInvalidMutation)
+	}
+	if len(opts.Note) > maxBroadcastNoteBytes {
+		return empty, false, fmt.Errorf("%w：note 不得超过 %d 字节", ErrGMInvalidMutation, maxBroadcastNoteBytes)
+	}
+	if opts.MailTemplateID < 0 {
+		return empty, false, fmt.Errorf("%w：mailTemplateId 不能为负数", ErrGMInvalidMutation)
+	}
+	if opts.MailTemplateID > 0 {
+		checkCfg := cfg
+		if checkCfg == nil {
+			checkCfg = config.GetConfigManager()
+		}
+		if checkCfg != nil && checkCfg.IsLoaded() {
+			if _, ok := checkCfg.GetMail(opts.MailTemplateID); !ok {
+				return empty, false, fmt.Errorf("%w：mailTemplateId %d 不存在于 MailData_Xls", ErrGMInvalidMutation, opts.MailTemplateID)
+			}
+		}
+	}
+	if !opts.DisableRetroactive {
+		if opts.RetroactiveWindowSec < 0 {
+			return empty, false, fmt.Errorf("%w：retroactiveWindowSec 不能为负数", ErrGMInvalidMutation)
+		}
+		if opts.RetroactiveWindowSec > int64(MaxBroadcastRetroactiveDays)*86400 {
+			return empty, false, fmt.Errorf("%w：retroactiveWindowSec 超过最大允许范围", ErrGMInvalidMutation)
+		}
 	}
 	if req.All {
 		if req.UID != 0 {
@@ -129,6 +169,10 @@ func (s *Store) SendGMMail(
 		req.RequestID,
 		strconv.Itoa(int(req.ExpiresDays)),
 		gmItemsFingerprint(items),
+		strconv.FormatInt(opts.RetroactiveWindowSec, 10),
+		strconv.FormatBool(opts.DisableRetroactive),
+		opts.Note,
+		strconv.Itoa(int(opts.MailTemplateID)),
 	)
 
 	s.gmMu.Lock()
@@ -140,33 +184,41 @@ func (s *Store) SendGMMail(
 		return receipt.Mail, true, nil
 	}
 
-	recipients := s.gmMailRecipients(req.All, req.UID)
+	expiryDelta := int64(req.ExpiresDays) * 86400
+
+	if !req.All {
+		return s.sendSingleGMMailLocked(req, opts, items, expiryDelta, key, fingerprint)
+	}
+	return s.sendBroadcastGMMailLocked(req, opts, items, expiryDelta, key, fingerprint, beforeCommit)
+}
+
+func (s *Store) sendSingleGMMailLocked(
+	req GMMailSendRequest,
+	opts BroadcastMailOptions,
+	items []GMReward,
+	expiryDelta int64,
+	receiptKey, fingerprint string,
+) (GMMailSendResult, bool, error) {
+	var empty GMMailSendResult
+	recipients := s.gmMailRecipients(false, req.UID)
 	if len(recipients) == 0 {
 		return empty, false, ErrGMPlayerNotFound
 	}
-
-	backupDir := ""
-	if req.All {
-		if beforeCommit == nil {
-			return empty, false, fmt.Errorf("%w：全服发信缺少备份入口", ErrGMInvalidMutation)
-		}
-		backupDir, err = beforeCommit()
-		if err != nil {
-			return empty, false, fmt.Errorf("全服发信热备份失败：%w", err)
-		}
-		if strings.TrimSpace(backupDir) == "" {
-			return empty, false, errors.New("全服发信热备份未返回目录")
-		}
-	}
-
-	now := time.Now().Unix()
-	expiryDelta := int64(req.ExpiresDays) * 86400
+	now := s.mailBroadcastNow()
 	if now > maxInt32Value-expiryDelta {
 		return empty, false, fmt.Errorf("%w：邮件过期时间溢出", ErrGMInvalidMutation)
 	}
+	var minFloor int32
+	if st := s.broadcastState(); st != nil {
+		st.mu.Lock()
+		if err := st.ensureLoadedLocked(dbPathFor(snapshotFile())); err == nil {
+			minFloor = st.maxSharedMailIDLocked()
+		}
+		st.mu.Unlock()
+	}
 	mail := &model.PlayerMail{
 		Type:    model.PlayerMailTypeGM,
-		MailID:  0,
+		MailID:  opts.MailTemplateID,
 		Time:    int32(now + expiryDelta),
 		Status:  0,
 		Start:   int32(now),
@@ -178,16 +230,184 @@ func (s *Store) SendGMMail(
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	mail.ID, err = s.nextGMSharedMailIDLocked(now)
+	if s.players[req.UID] == nil {
+		s.mu.Unlock()
+		return empty, false, ErrGMPlayerNotFound
+	}
+	var err error
+	mail.ID, err = s.nextGMSharedMailIDWithFloorLocked(now, minFloor)
 	if err != nil {
+		s.mu.Unlock()
 		return empty, false, err
 	}
 	if s.playerMails == nil {
 		s.playerMails = make(map[int32][]*model.PlayerMail)
 	}
+	s.playerMails[req.UID] = append(s.playerMails[req.UID], clonePlayerMail(mail))
+	s.enforceMailboxGovernanceLocked(req.UID, now)
+	s.markPlayerDirtyLocked(req.UID)
+	s.saveDirtyLocked()
+	s.mu.Unlock()
+
+	result := GMMailSendResult{
+		Recipients: 1,
+		MailID:     mail.ID,
+	}
+	s.rememberGMReceiptLocked(receiptKey, gmReceipt{
+		Kind: "mail", Fingerprint: fingerprint, Mail: result, CreatedAt: time.Now(),
+	})
+	log.Printf("[MAIL] [GM-MAIL] [ECONOMY] action=send_single uid=%d mailId=%d title=%q items=%s expireAt=%d reason=%q result=ok",
+		req.UID, mail.ID, req.Title, formatGMRewardsLogSummary(items), mail.Time, req.Reason)
+	return result, false, nil
+}
+
+func (s *Store) sendBroadcastGMMailLocked(
+	req GMMailSendRequest,
+	opts BroadcastMailOptions,
+	items []GMReward,
+	expiryDelta int64,
+	receiptKey, fingerprint string,
+	beforeCommit func() (string, error),
+) (GMMailSendResult, bool, error) {
+	var empty GMMailSendResult
+	dbPath := dbPathFor(snapshotFile())
+	st := s.broadcastState()
+
+	// Check cross-restart persisted campaign idempotency before running hot backup.
+	st.mu.Lock()
+	if err := st.ensureLoadedLocked(dbPath); err != nil {
+		st.mu.Unlock()
+		return empty, false, fmt.Errorf("加载群发邮件活动失败：%w", err)
+	}
+	if existing := st.findCampaignByRequestIDLocked(req.RequestID); existing != nil {
+		if !broadcastCampaignMatchesRequest(existing, req, opts, items, expiryDelta) {
+			st.mu.Unlock()
+			return empty, false, ErrGMRequestConflict
+		}
+		result := GMMailSendResult{
+			Recipients: existing.DeliveredCount,
+			MailID:     existing.SharedMailID,
+			CampaignID: existing.CampaignID,
+		}
+		st.mu.Unlock()
+		s.rememberGMReceiptLocked(receiptKey, gmReceipt{
+			Kind: "mail", Fingerprint: fingerprint, Mail: result, CreatedAt: time.Now(),
+		})
+		return result, true, nil
+	}
+	st.mu.Unlock()
+
+	initialRecipients := s.gmMailRecipients(true, 0)
+	if len(initialRecipients) == 0 && opts.DisableRetroactive {
+		return empty, false, ErrGMPlayerNotFound
+	}
+
+	if beforeCommit == nil {
+		return empty, false, fmt.Errorf("%w：全服发信缺少备份入口", ErrGMInvalidMutation)
+	}
+	backupDir, err := beforeCommit()
+	if err != nil {
+		return empty, false, fmt.Errorf("全服发信热备份失败：%w", err)
+	}
+	if strings.TrimSpace(backupDir) == "" {
+		return empty, false, errors.New("全服发信热备份未返回目录")
+	}
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if err := st.ensureLoadedLocked(dbPath); err != nil {
+		return empty, false, fmt.Errorf("加载群发邮件活动失败：%w", err)
+	}
+	now := st.nowLocked()
+	if now > maxInt32Value-expiryDelta {
+		return empty, false, fmt.Errorf("%w：邮件过期时间溢出", ErrGMInvalidMutation)
+	}
+	minFloor := st.maxSharedMailIDLocked()
+
+	s.mu.Lock()
+	liveRecipients := make([]int32, 0, len(s.players))
+	for uid, player := range s.players {
+		if player != nil {
+			liveRecipients = append(liveRecipients, uid)
+		}
+	}
+	sort.Slice(liveRecipients, func(i, j int) bool { return liveRecipients[i] < liveRecipients[j] })
+	if len(liveRecipients) == 0 && opts.DisableRetroactive {
+		s.mu.Unlock()
+		return empty, false, ErrGMPlayerNotFound
+	}
+	sharedMailID, err := s.nextGMSharedMailIDWithFloorLocked(now, minFloor)
+	s.mu.Unlock()
+	if err != nil {
+		return empty, false, err
+	}
+
+	expireAt := now + expiryDelta
+	windowSec := computeRetroactiveWindowSec(expiryDelta, opts)
+	retroactiveUntil := int64(0)
+	retroactiveDays := int32(0)
+	if !opts.DisableRetroactive && windowSec > 0 {
+		retroactiveUntil = now + windowSec
+		retroactiveDays = int32((windowSec + 86399) / 86400)
+	}
+
+	campaignItems := make([]GMReward, len(items))
+	copy(campaignItems, items)
+	campaign := &BroadcastMailCampaign{
+		CampaignID:           generateBroadcastCampaignID(now, sharedMailID),
+		RequestID:            req.RequestID,
+		SharedMailID:         sharedMailID,
+		MailTemplateID:       opts.MailTemplateID,
+		Title:                req.Title,
+		Content:              req.Content,
+		Sender:               req.From,
+		Reason:               req.Reason,
+		Note:                 opts.Note,
+		Items:                campaignItems,
+		CreatedAt:            now,
+		ExpireAt:             expireAt,
+		RetroactiveUntil:     retroactiveUntil,
+		MaxDeliverableAgeSec: windowSec,
+		RetroactiveDays:      retroactiveDays,
+		DisableRetroactive:   opts.DisableRetroactive,
+		DeliveredCount:       len(liveRecipients),
+	}
+
+	deliveries := make([]broadcastDeliveryRecord, 0, len(liveRecipients))
+	for _, uid := range liveRecipients {
+		deliveries = append(deliveries, broadcastDeliveryRecord{
+			uid:         uid,
+			campaignID:  campaign.CampaignID,
+			mailID:      sharedMailID,
+			deliveredAt: now,
+		})
+	}
+	if err := persistBroadcastCampaignAndDeliveries(dbPath, []*BroadcastMailCampaign{campaign}, deliveries); err != nil {
+		log.Printf("[ERROR] [MAIL] [GM-MAIL] action=send_broadcast_persist campaign=%s mailId=%d err=%v",
+			campaign.CampaignID, sharedMailID, err)
+		return empty, false, fmt.Errorf("持久化全服邮件活动失败：%w", err)
+	}
+
+	mail := &model.PlayerMail{
+		ID:      sharedMailID,
+		Type:    model.PlayerMailTypeGM,
+		MailID:  opts.MailTemplateID,
+		Time:    int32(expireAt),
+		Status:  0,
+		Start:   int32(now),
+		Receive: 0,
+		Rewards: gmMailItemsAsPlayerItems(items),
+		Title:   req.Title,
+		Content: req.Content,
+		From:    req.From,
+	}
+
+	s.mu.Lock()
+	if s.playerMails == nil {
+		s.playerMails = make(map[int32][]*model.PlayerMail)
+	}
 	delivered := 0
-	for _, uid := range recipients {
+	for _, uid := range liveRecipients {
 		if s.players[uid] == nil {
 			continue
 		}
@@ -196,19 +416,29 @@ func (s *Store) SendGMMail(
 		s.markPlayerDirtyLocked(uid)
 		delivered++
 	}
-	if delivered == 0 {
-		return empty, false, ErrGMPlayerNotFound
+	if delivered > 0 {
+		s.saveDirtyLocked()
 	}
-	s.saveDirtyLocked()
+	s.mu.Unlock()
+
+	campaign.DeliveredCount = delivered
+	st.campaigns[campaign.CampaignID] = campaign
+	for _, uid := range liveRecipients {
+		st.markDeliveredLocked(uid, campaign.CampaignID, sharedMailID)
+	}
 
 	result := GMMailSendResult{
 		Recipients: delivered,
-		MailID:     mail.ID,
+		MailID:     sharedMailID,
+		CampaignID: campaign.CampaignID,
 		BackupDir:  backupDir,
 	}
-	s.rememberGMReceiptLocked(key, gmReceipt{
+	s.rememberGMReceiptLocked(receiptKey, gmReceipt{
 		Kind: "mail", Fingerprint: fingerprint, Mail: result, CreatedAt: time.Now(),
 	})
+	log.Printf("[MAIL] [GM-MAIL] [ECONOMY] action=send_broadcast campaign=%s mailId=%d recipients=%d title=%q items=%s retroactiveUntil=%d expireAt=%d disableRetroactive=%v reason=%q result=ok",
+		campaign.CampaignID, sharedMailID, delivered, req.Title, formatGMRewardsLogSummary(items),
+		campaign.RetroactiveUntil, campaign.ExpireAt, campaign.DisableRetroactive, req.Reason)
 	return result, false, nil
 }
 
@@ -231,8 +461,11 @@ func (s *Store) gmMailRecipients(all bool, uid int32) []int32 {
 	return recipients
 }
 
-func (s *Store) nextGMSharedMailIDLocked(now int64) (int32, error) {
+func (s *Store) nextGMSharedMailIDWithFloorLocked(now int64, minFloor int32) (int32, error) {
 	candidate := int64(s.nextGMMailID)
+	if int64(minFloor) > candidate {
+		candidate = int64(minFloor)
+	}
 	for _, mails := range s.playerMails {
 		for _, mail := range mails {
 			if mail != nil && int64(mail.ID) > candidate {

@@ -23,6 +23,7 @@ import (
 	"log"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 
 	"server/config"
@@ -34,6 +35,45 @@ var reB03L05PerDebuff = regexp.MustCompile("目标每附带\\s*([0-9]+)\\s*个�
 
 // reB03L05ResetCD 原文「重置「最终黎明」的冷却时间」。
 var reB03L05ResetCD = regexp.MustCompile(`重置「([^」]{1,16})」的冷却时间`)
+
+// b03L05PassiveSectionMarkers 主动段内联被动分隔词：用于截断同一段中后置的被动能力描述
+// （例如 15000419/15019120「…额外获得被动能力，…重置…」、15007784「…；被动：…」、
+// 15402413/14「…获得被动能力，…」），避免被动段内的具名 CD 重置子句被当作主动施放效果。
+var b03L05PassiveSectionMarkers = []string{
+	"获得被动",
+	"被动能力",
+	"被动：",
+	"被动:",
+}
+
+// b03L05ResetCondMarkers 同句位于「重置「X」的冷却时间」之前的条件/触发事件/概率前提词。
+// 命中任意一项即视为条件或事件触发重置（由各自专用消费者接管），不得走本文件无条件主动重置：
+//   - 条件攻击重置：15014702/04（攻击后若…）、15016103（攻击后若目标生命值大于0）、
+//     15019310/20（攻击后若存在处于宕机状态的目标…）；
+//   - 击杀/致死/回合开始/队友死亡等事件重置：15000409/10/19、15000502、15001682、
+//     15006014、15006692、15007502、15017203、15019110/20。
+var b03L05ResetCondMarkers = []string{
+	"若",
+	"如果",
+	"当",
+	"只要",
+	"除非",
+	"时",
+	"概率",
+	"几率",
+	"击杀",
+	"死亡",
+	"阵亡",
+	"受到",
+	"致命",
+	"致死",
+	"回合开始",
+	"回合结束",
+	"攻击后",
+	"攻击敌方目标后",
+	"使用「",
+	"被动",
+}
 
 // b03L05PerDebuffPct 返回「每 N 个减益效果 +M%」折算的每层百分点（M/N）。
 func b03L05PerDebuffPct(ovID, level int32) (float64, bool) {
@@ -74,15 +114,63 @@ func b03L05PerDebuffAmp(sk *CombatSkill, target *CombatFighter) float64 {
 	return 1.0 + pct/100.0*float64(n)
 }
 
-// b03L05ResetCDName 返回 15007702 该等级原文里「重置「X」的冷却时间」的 X。
+// b03L05HasConditionalOrEventPrefix 判定同句在「重置「X」的冷却时间」之前是否带有条件、
+// 事件触发或概率前提。
+func b03L05HasConditionalOrEventPrefix(prefix string) bool {
+	for _, m := range b03L05ResetCondMarkers {
+		if strings.Contains(prefix, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// b03L05UnconditionalActiveResetName 仅从主动段（截断 \n/\r 后的被动段与内联被动标记）
+// 提取无条件主动施放即触发的「重置「X」的冷却时间」目标名。
+// 任何被动段、条件句（若/如果/当/时/攻击后等）或事件触发句（致死/击杀/回合开始等）一律拒绝。
+func b03L05UnconditionalActiveResetName(text string) (string, bool) {
+	active := text
+	if idx := strings.IndexAny(active, "\r\n"); idx >= 0 {
+		active = active[:idx]
+	}
+	for _, marker := range b03L05PassiveSectionMarkers {
+		if idx := strings.Index(active, marker); idx >= 0 {
+			active = active[:idx]
+		}
+	}
+	matches := reB03L05ResetCD.FindAllStringSubmatchIndex(active, -1)
+	for _, loc := range matches {
+		mStart := loc[0]
+		sentStart := 0
+		if prevPeriod := strings.LastIndex(active[:mStart], "。"); prevPeriod >= 0 {
+			sentStart = prevPeriod + len("。")
+		}
+		prefix := active[sentStart:mStart]
+		if b03L05HasConditionalOrEventPrefix(prefix) {
+			continue
+		}
+		return active[loc[2]:loc[3]], true
+	}
+	return "", false
+}
+
+// b03L05ResetCDName 返回无条件主动施放类技能在该等级主动段原文里「重置「X」的冷却时间」的 X。
+// 全库合法命中仅覆盖无条件主动重置族（妮娜破晓形态 15007702/04/11..14/82/84 →「最终黎明」、
+// 换色苏利尔驱逐 15022002/04/11..14 →「怒放与凋亡」、茉汀莉安秘密花园 15402402/04/11..14/92 →「深拥之吻」）；
+// 所有被动技（isPassive!=0）、\n 后被动能力段（如 SP 北斗 15019110、15017203、15000409/10、15006014）
+// 与条件句（如 15014702/04、15016103、15019310/20）一律 fail-closed 返回 ("", false)。
 func b03L05ResetCDName(ovID, level int32) (string, bool) {
-	// t14：不钉 id —— 妮娜专武替换行 15007711..15007714 原文同句（「重置「最终黎明」的冷却时间」）。
 	if ovID <= 0 || level <= 0 {
 		return "", false
 	}
+	if mgr := config.GetConfigManager(); mgr != nil {
+		if ov, ok := mgr.GetSkillOverview(ovID); ok && ov != nil && ov.IsPassive != 0 {
+			return "", false
+		}
+	}
 	for _, text := range t144ExactTexts(ovID, level) {
-		if m := reB03L05ResetCD.FindStringSubmatch(text); m != nil {
-			return m[1], true
+		if name, ok := b03L05UnconditionalActiveResetName(text); ok {
+			return name, true
 		}
 	}
 	return "", false

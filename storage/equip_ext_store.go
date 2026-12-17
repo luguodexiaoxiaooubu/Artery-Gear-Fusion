@@ -65,6 +65,7 @@ func (s *Store) CommitEquipLock(uid int32, changes []EquipLockChange) ([]*model.
 			cp := *cur
 			cp.IsLock = c.Lock
 			cp.UpdateTime = s.NextEquipUpdateTime()
+			syncPendingRemouldUpdateTimeLocked(s.players[uid], cp.ID, cp.UpdateTime)
 			equips[i] = &cp
 			val := cp
 			out = append(out, &val)
@@ -110,6 +111,7 @@ func (s *Store) CommitEquipMark(uid int32, changes []EquipMarkChange) ([]*model.
 			cp := *cur
 			cp.Mark = c.Mark
 			cp.UpdateTime = s.NextEquipUpdateTime()
+			syncPendingRemouldUpdateTimeLocked(s.players[uid], cp.ID, cp.UpdateTime)
 			equips[i] = &cp
 			val := cp
 			out = append(out, &val)
@@ -134,6 +136,8 @@ const (
 	SaleWornEquip
 	// SaleLockedEquip 某件装备已锁定（同上，客户端禁选）。
 	SaleLockedEquip
+	// SalePendingRemould 某件装备正处于未决重塑（PendingRemouldEquip）状态。
+	SalePendingRemould
 )
 
 // CommitEquipSale 原子地「删除一批装备 + 发放回收奖励」（CmdID 4010）。
@@ -167,7 +171,8 @@ func (s *Store) commitEquipSaleLocked(uid int32, removeIDs []int32, rewards []*p
 	if len(removeIDs) == 0 {
 		return SaleMissingEquip, nil, nil
 	}
-	if s.players[uid] == nil {
+	player := s.players[uid]
+	if player == nil {
 		return SaleMissingEquip, nil, nil
 	}
 	equips := s.playerEquips[uid]
@@ -181,6 +186,9 @@ func (s *Store) commitEquipSaleLocked(uid int32, removeIDs []int32, rewards []*p
 		}
 		if hit == nil {
 			return SaleMissingEquip, nil, nil
+		}
+		if isPendingRemouldEquipLocked(player, hit.ID) {
+			return SalePendingRemould, nil, nil
 		}
 		if hit.AgID != 0 {
 			return SaleWornEquip, nil, nil
@@ -227,6 +235,8 @@ const (
 	RecastLockedEquip
 	// RecastNoCost 消耗不足。
 	RecastNoCost
+	// RecastPendingRemould 目标装备正处于未决重塑（PendingRemouldEquip）状态。
+	RecastPendingRemould
 )
 
 // CommitEquipRecast 原子地「扣重铸消耗 + 写回重掷后的词条」（CmdID 4009）。
@@ -255,6 +265,9 @@ func (s *Store) CommitEquipRecast(uid int32, d RecastDebit) (EquipRecastFailure,
 	if cur == nil {
 		return RecastMissingEquip, nil
 	}
+	if isPendingRemouldEquipLocked(s.players[uid], cur.ID) {
+		return RecastPendingRemould, nil
+	}
 	// 阶段A：逐笔复核余额，任一不足即零改动。
 	for _, c := range d.Costs {
 		if c.Count <= 0 {
@@ -274,6 +287,7 @@ func (s *Store) CommitEquipRecast(uid int32, d RecastDebit) (EquipRecastFailure,
 	recastEquip := cloneWorkshopEquip(d.Equip)
 	recastEquip.IsLock = cur.IsLock
 	recastEquip.AgID = cur.AgID
+	recastEquip.Mark = cur.Mark
 	next, ok := replaceEquipLocked(equips, recastEquip)
 	if !ok {
 		// 复核与写回之间装备被并发删除：本次视为失败。

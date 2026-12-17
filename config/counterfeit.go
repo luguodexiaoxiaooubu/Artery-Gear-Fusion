@@ -1,6 +1,19 @@
 package config
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
+
+const (
+	// SystemConfigHalfEnergySwitchID 对应 SystemconfigData_Xls[99900225]
+	// （「战斗界面是否显示体力减半卷开关」，客户端 UICrusadeCtrl.lua:206 / UIMultipleOnHookSettingCtrl.lua:963）。
+	SystemConfigHalfEnergySwitchID int32 = 99900225
+
+	// PromotionTemplatePowerDiscount 对应 PromotionconfigData_Xls.template == 13
+	// （体力消耗减少活动，客户端 PromotionInfoManager.lua:74-91 GetAllActivePowerDatas）。
+	PromotionTemplatePowerDiscount int32 = 13
+)
 
 // 目标歼灭（counterfeit，battleType=4）配表真源（t65）：
 //   CounterfeitcopiesData_Xls      81 行，每关：组归属/敌人 boss+scene+battleId/解锁链/奖励池
@@ -18,6 +31,7 @@ type CounterfeitCopyConfig struct {
 	Scene             int32   `json:"scene"`
 	BattleID          int32   `json:"battleId"`
 	UnlockID          int32   `json:"unlockId"`
+	UnlockLevel       int32   `json:"unlockLevel"`
 	RecommendStrength int32   `json:"recommendstrength"`
 	RewardID          []int32 `json:"rewardId"`
 	ServerRewardID    []int32 `json:"serverRewardid"`
@@ -36,6 +50,12 @@ type CounterfeitCopyConfig struct {
 	SkipConsume           []int32 `json:"SkipConsume"`
 	SkipRewardID          []int32 `json:"SkipRewardid"`
 	CounterfeitCopiesCost []int32 `json:"counterfeitCopiesCost"`
+	// ---- 定向减能凭证（1060）三列，真源 CounterfeitcopiesData_Xls 81/81 行 ----
+	// HalfEnergy==1 表示开启；HalfEnergyID=[道具/货币ID, 单次消耗数]（全表 [1060, 1]）；
+	// HalfEnergyNum 为万分比折扣系数（全表 5000 = 50%），折后公式 floor(base * num / 10000) 保底 1。
+	HalfEnergy    int32   `json:"halfenergy"`
+	HalfEnergyID  []int32 `json:"halfenergyid"`
+	HalfEnergyNum int32   `json:"halfenergynum"`
 }
 
 // CounterfeitGroupConfig 对应 CounterfeitcopiesgroupData_Xls 单行。
@@ -91,6 +111,67 @@ func (m *ConfigManager) CounterfeitGroupBySection(sectionID int32) int32 {
 		return c.Group
 	}
 	return 0
+}
+
+// IsHalfEnergyVoucherEnabledAt 返回在 now 时刻「定向减能凭证」全局开关是否开放：
+//   - SystemconfigData_Xls[99900225].data1 必须为 1（UICrusadeCtrl.lua:206）；
+//   - 当前时间窗内不存在生效中的体力减免活动（PromotionconfigData_Xls template==13，
+//     UICrusadeCtrl.lua:206 / PromotionInfoManager.lua:74-91 / Utility.lua:9523-9537 互斥规则）。
+func (m *ConfigManager) IsHalfEnergyVoucherEnabledAt(now time.Time) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if sc, ok := m.systemConfigs[SystemConfigHalfEnergySwitchID]; ok && sc != nil && sc.Data1Int() != 1 {
+		return false
+	}
+	nowUnix := now.Unix()
+	for _, row := range m.promotionConfigs {
+		if row == nil || row.Open != 1 || row.Template != PromotionTemplatePowerDiscount {
+			continue
+		}
+		if int64(row.StartTime) <= nowUnix && int64(row.EndTime) >= nowUnix {
+			return false
+		}
+	}
+	return true
+}
+
+// CounterfeitHalfEnergySpec 返回目标歼灭关卡的减能凭证配置（货币ID、单次消耗数、万分比系数）。
+func (m *ConfigManager) CounterfeitHalfEnergySpec(sectionID int32) (itemID, itemCount, rateBps int32, ok bool) {
+	if m == nil || sectionID <= 0 {
+		return 0, 0, 0, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	cf, exists := m.counterfeitCopies[sectionID]
+	if !exists || cf == nil || cf.HalfEnergy != 1 {
+		return 0, 0, 0, false
+	}
+	if len(cf.HalfEnergyID) < 2 || cf.HalfEnergyID[0] <= 0 || cf.HalfEnergyID[1] <= 0 {
+		return 0, 0, 0, false
+	}
+	if cf.HalfEnergyNum <= 0 || cf.HalfEnergyNum >= 10000 {
+		return 0, 0, 0, false
+	}
+	return cf.HalfEnergyID[0], cf.HalfEnergyID[1], cf.HalfEnergyNum, true
+}
+
+// ApplyHalfEnergyDiscount 按原版客户端 Utility.SectionCost / ReduceSectionCost 公式折算减能后体力：
+// baseCost > 0 时 floor(baseCost * rateBps / 10000)，结果为 0 则保底 1（Utility.lua:9539-9549）。
+func ApplyHalfEnergyDiscount(baseCost, rateBps int32) int32 {
+	if baseCost <= 0 {
+		return 0
+	}
+	if rateBps <= 0 || rateBps >= 10000 {
+		return baseCost
+	}
+	reduced := int32(int64(baseCost) * int64(rateBps) / 10000)
+	if reduced <= 0 {
+		reduced = 1
+	}
+	return reduced
 }
 
 // validateCounterfeitTables 校验目标歼灭两表不变式（t65 验收1）：

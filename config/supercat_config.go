@@ -2,8 +2,10 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"sync"
 )
@@ -54,7 +56,7 @@ type SuperCatBallMainPropConfig struct {
 	ID      int32     `json:"id"`
 	Prop    string    `json:"prop"`
 	PropVal int32     `json:"propVal"`
-	Values  [31]int32 // 0=propVal, 1..30=propValPlus1..30
+	Values  [31]int32 `json:"-"` // 0=propVal, 1..30=propValPlus1..30
 }
 
 func (c *SuperCatBallMainPropConfig) UnmarshalJSON(data []byte) error {
@@ -137,12 +139,16 @@ func loadSuperCatTablesStaged(dir string) (*stagedSuperCatTables, error) {
 		catMainProps: make(map[int32]*SuperCatBallMainPropConfig),
 	}
 
-	// 1. SupercatballlistData_Xls.json
+	// 1. SupercatballlistData_Xls.json（后期热更表；缺失时基础 APK 模式跳过）
 	listPath := filepath.Join(dir, "SupercatballlistData_Xls.json")
 	if err := streamJSONValues(listPath, func(_ string, item *SuperCatBallConfig) error {
 		st.catBalls[item.ID] = item
 		return nil
 	}); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			log.Printf("[CONFIG] Supercatball*Data_Xls 未找到：跳过超级猫球表（基础 APK 模式）")
+			return st, nil
+		}
 		return nil, fmt.Errorf("failed to load %s: %w", listPath, err)
 	}
 	log.Printf("[Config] Loaded %d SuperCatBall entries from %s", len(st.catBalls), listPath)
@@ -152,7 +158,7 @@ func loadSuperCatTablesStaged(dir string) (*stagedSuperCatTables, error) {
 	if err := streamJSONValues(levelPath, func(_ string, item *SuperCatBallLevelConfig) error {
 		st.catLevels[item.ID] = item
 		return nil
-	}); err != nil {
+	}); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("failed to load %s: %w", levelPath, err)
 	}
 	log.Printf("[Config] Loaded %d SuperCatBallLevel entries from %s", len(st.catLevels), levelPath)
@@ -162,7 +168,7 @@ func loadSuperCatTablesStaged(dir string) (*stagedSuperCatTables, error) {
 	if err := streamJSONValues(starPath, func(_ string, item *SuperCatBallStarConfig) error {
 		st.catStars[item.ID] = item
 		return nil
-	}); err != nil {
+	}); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("failed to load %s: %w", starPath, err)
 	}
 	log.Printf("[Config] Loaded %d SuperCatBallStar entries from %s", len(st.catStars), starPath)
@@ -172,7 +178,7 @@ func loadSuperCatTablesStaged(dir string) (*stagedSuperCatTables, error) {
 	if err := streamJSONValues(propPath, func(_ string, item *SuperCatBallMainPropConfig) error {
 		st.catMainProps[item.ID] = item
 		return nil
-	}); err != nil {
+	}); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("failed to load %s: %w", propPath, err)
 	}
 	log.Printf("[Config] Loaded %d SuperCatBallMainProp entries from %s", len(st.catMainProps), propPath)
@@ -198,17 +204,6 @@ func (m *SuperCatManager) GetSuperCatBallConfig(id int32) (*SuperCatBallConfig, 
 	defer m.mu.RUnlock()
 	cfg, ok := m.catBalls[id]
 	return cfg, ok
-}
-
-// GetSkillLevel 查询或计算猫球技能等级。
-func (m *SuperCatManager) GetSkillLevel(quality, enhanced int32) int32 {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	key := quality*1000 + enhanced
-	if cfg, ok := m.catLevels[key]; ok && cfg.SkillLevel > 0 {
-		return cfg.SkillLevel
-	}
-	return CalcSuperCatSkillLevel(enhanced)
 }
 
 // GetLevelCap 查询星级上限。

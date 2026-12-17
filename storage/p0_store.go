@@ -12,6 +12,7 @@ package storage
 import (
 	"math"
 	"sort"
+	"strconv"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -21,20 +22,31 @@ import (
 	"server/pb"
 )
 
+// itemUpdateTimeWatermark returns the current atomic item updateTime watermark.
+func (s *Store) itemUpdateTimeWatermark() int64 {
+	return s.lastItemUpdateTime.Load()
+}
+
+// raiseItemUpdateTimeWatermark atomically raises the item updateTime watermark.
+func (s *Store) raiseItemUpdateTimeWatermark(watermark int64) bool {
+	return raiseAtomicWatermark(&s.lastItemUpdateTime, watermark)
+}
+
 // nextItemUpdateTimeLocked 返回严格递增的毫秒时间戳字符串。
 //
 // 客户端 ItemDataManager.SetItemFromPushData 的判定是
 // "tonumber(new.updateTime) > tonumber(last.updateTime)" 才更新数量，
 // 相等或更小会被静默丢弃 —— 所以同一件道具连续两次增量必须时间递增。
-// 这里复用 pb.NextSyncUpdateTimeMS()（全局原子计数器），与货币增量的
-// updateTime 共用一条时间线，避免两条线各自递增却撞值。
+// 这里取 pb.NextSyncUpdateTimeMS() 与持久化水位 s.lastItemUpdateTime 的单调较大值，
+// 既与货币增量共用时间线，又确保重启后绝不倒退。
 func (s *Store) nextItemUpdateTimeLocked() string {
+	var floor int64
 	if ts := pb.NextSyncUpdateTimeMS(); ts != "" {
-		s.lastItemUpdateTime = time.Now().UnixMilli()
-		return ts
+		if parsed, err := strconv.ParseInt(ts, 10, 64); err == nil && parsed > 0 {
+			floor = parsed
+		}
 	}
-	s.lastItemUpdateTime = time.Now().UnixMilli()
-	return "0"
+	return strconv.FormatInt(nextAtomicWatermark(&s.lastItemUpdateTime, floor), 10)
 }
 
 // PlayerItemSnapshot 返回玩家背包的值拷贝（按 id 升序），ok=false 表示无该玩家。

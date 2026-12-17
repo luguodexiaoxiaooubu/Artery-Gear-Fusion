@@ -35,9 +35,7 @@ import (
 type DamageIntent int8
 
 const (
-	// DamageIntentUnspecified = 未标定：手工构造的 CombatSkill / engine 兜底技能表。
-	// 零值必须保持旧行为（按伤害处理），否则全部既有夹具与兜底路径会被静默改写。
-	DamageIntentUnspecified DamageIntent = 0
+	// 零值 (0) 表示未标定：手工构造的 CombatSkill / engine 兜底技能表，保持旧行为（按伤害处理）。
 	// DamageIntentDamage = 原证表明该技能造成伤害（原文伤害句，或原段表非空）。
 	DamageIntentDamage DamageIntent = 1
 	// DamageIntentNoDamage = 有原文且原文没有伤害/攻击句（纯状态/治疗/护盾/增益）。
@@ -323,17 +321,6 @@ func SkillTextFor(ov, level int32) string {
 		return StripMarkup(raw)
 	}
 	return ""
-}
-
-// ClassifyDamageIntent 是全局唯一的伤害意图判定（config.ResolveSkill 调用一次，
-// 结果随 ResolvedSkill → CombatSkill 一路共享）。
-//
-// hasOverview=false：SkilloverviewData 缺行 ⇒ Unknown(no-overview)。
-// text：已合并的「可用原文」（I18n 优先，缺则配表 lvNDesc；调用方负责），已 StripMarkup。
-// tableSegsEmpty：SkillbranchData.SkillsSeg **原始载荷**是否为空（必须是配表原值，
-// 不能是引擎兜底后的 Rates —— 兜底单段 1.0 是缺陷来源本身）。
-func ClassifyDamageIntent(hasOverview bool, text string, tableSegsEmpty bool) (DamageIntent, string) {
-	return ClassifyDamageIntentTexts(hasOverview, text, "", tableSegsEmpty)
 }
 
 // UsableSkillText 报告该原文能不能当「伤害证据」（非空、不是占位名、不是无标点短纯名字）。

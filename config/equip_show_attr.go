@@ -1,7 +1,10 @@
 package config
 
 import (
+	"errors"
+	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 )
 
@@ -69,7 +72,7 @@ type EquipMainAttrPoolConfig struct {
 // maxEquipStarForPool 兜底池的星级上界（配表实测 star 1..8）。
 const maxEquipStarForPool = 9
 
-// loadEquipShowAttrTables 加载两张装备主属性表（可选表：失败只告警，不阻断启动）。
+// loadEquipShowAttrTables 加载两张装备主属性表（缺文件降级，损坏 JSON / 非 NotExist 错误显式返回）。
 func loadEquipShowAttrTables(dir string, m *ConfigManager) error {
 	if err := loadJSONMap(filepath.Join(dir, "ItemshowEquipAttr_Xls.json"), &m.equipShowAttrs); err != nil {
 		m.equipShowAttrs = nil
@@ -78,10 +81,13 @@ func loadEquipShowAttrTables(dir string, m *ConfigManager) error {
 	log.Printf("[CONFIG] ItemshowEquipAttr_Xls loaded: %d rows", len(m.equipShowAttrs))
 
 	if err := loadJSONMap(filepath.Join(dir, "ItemshowEquipAttrFallback_Xls.json"), &m.equipMainAttrPool); err != nil {
-		// 单件真值表已经加载成功，兜底池缺失只降级到「没有 (槽位,星级) 兜底」。
 		m.equipMainAttrPool = nil
-		log.Printf("[CONFIG] ItemshowEquipAttrFallback_Xls 未加载（%v）：槽位1~3 (槽位,星级) 主属性兜底已禁用", err)
-		return nil
+		if errors.Is(err, os.ErrNotExist) {
+			// 单件真值表已经加载成功，兜底池缺失只降级到「没有 (槽位,星级) 兜底」。
+			log.Printf("[CONFIG] ItemshowEquipAttrFallback_Xls 未加载（%v）：槽位1~3 (槽位,星级) 主属性兜底已禁用", err)
+			return nil
+		}
+		return fmt.Errorf("failed to load ItemshowEquipAttrFallback: %w", err)
 	}
 	log.Printf("[CONFIG] ItemshowEquipAttrFallback_Xls loaded: %d pools", len(m.equipMainAttrPool))
 	return nil
@@ -95,16 +101,6 @@ func (m *ConfigManager) GetEquipShowAttr(tableID int32) *EquipShowAttrConfig {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.equipShowAttrs[tableID]
-}
-
-// EquipMainAttrPoolLoaded 兜底池是否可用（测试/日志用）。
-func (m *ConfigManager) EquipMainAttrPoolLoaded() bool {
-	if m == nil {
-		return false
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return len(m.equipMainAttrPool) > 0
 }
 
 // lookupMainAttrPool 取 (槽位,星级) 的主属性池；缺该键时按最近星级回退。

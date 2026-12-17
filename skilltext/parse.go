@@ -1,17 +1,14 @@
-// Package skilltext 是只读的技能文案（lvNDesc/lvNDesc2）数值抽取器。
+// Package skilltext 是无状态的技能文案（lvNDesc/lvNDesc2）结构化数值抽取器。
 //
-// 目的（B12，见 docs/analysis/skill_implementation_audit_20261108/NEXT_BATCH_PLAN.md 第 4 节）：
-// 把技能描述里明确写出来的数字（伤害百分比、能量阈值/消耗、强化后百分比）
-// 抽成结构化条目，并保留原文与来源，供后续取证与裁决使用。
+// 目的：把客户端 I18n / Skilloverview 配表中明确写出来的数值（伤害百分比、能量阈值/消耗、
+// 推条/击退、冷却增减、治疗/护罩/属性缩放等）按严格锚点抽成结构化条目，保留原文与来源，
+// 供 config/combat 规则层与离线审计统一消费。
 //
-// 三条硬纪律（写死在包内，任何使用方都不得绕过）：
-//  1. 只读：本包不 import combat/config/network，不参与任何战斗结算；
-//     抽取结果不得用于修改技能伤害、扣 CP、判断能否施放。
-//  2. 不升格：文案百分比与 CombatSkill.TotalRate 的等价关系未证实
-//     （NEXT_BATCH_PLAN.md 第 2.1 节）。本包只做「文本里写了什么」的记录，
-//     不做「原版怎么算」的推断。
-//  3. 不猜：解析不到的字段保持零值并在 Entry.Notes 里留下原因，
-//     禁止用默认值/提案值填充。
+// 约束纪律：
+//  1. 无环依赖：本包不 import combat/config/network，只做纯文本与配表静态解析；
+//  2. 不猜测：解析不到或存在条件/歧义的字段保持零值/ok=false 并在 Entry.Notes 记录原因，
+//     禁止用默认值或估算值填补；
+//  3. 线程安全：所有共享表与测试覆盖钩子均受同步原语保护。
 package skilltext
 
 import (
@@ -98,7 +95,7 @@ func (e Entry) HasValues() bool {
 }
 
 var (
-	colorTagRe        = regexp.MustCompile("(?is)(?:<color=[^<>]*>|<color=#[0-9a-f]{6}|</color>)")
+	colorTagRe        = regexp.MustCompile("(?is)(?:<color=[^<>]*>|<color=#[0-9a-f]{6}|</color>|</?(?:b|i|size(?:=[^<>]*)?)>)")
 	percentRe         = regexp.MustCompile("([0-9]+(?:\\.[0-9]+)?)\\s*%")
 	energyThresholdRe = regexp.MustCompile("能量(?:值)?\\s*达到\\s*([0-9]+)")
 	energyCostRe      = regexp.MustCompile("消耗\\s*([0-9]+)\\s*(?:点)?\\s*能量")
@@ -123,7 +120,7 @@ var (
 // 因为「每1点能量，伤害提高0.2%」这类条件必须与主句一起看。
 const sentenceSep = "。；;\n"
 
-// StripMarkup 去掉 color 与 /color 标记，只保留可见文本。
+// StripMarkup 统一剥离 Unity 富文本标记（含未闭合 <color=#xxxxxx 及 <b>/<i>/<size>），只保留可见文本。
 func StripMarkup(s string) string {
 	return colorTagRe.ReplaceAllString(s, "")
 }

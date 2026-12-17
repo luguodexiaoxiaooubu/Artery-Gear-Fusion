@@ -33,25 +33,11 @@ func buildSettleChapters(cfg *config.ConfigManager, pve *model.PlayerPveState, c
 	if cfg != nil && ch != nil {
 		if _, ok := cfg.GetChapter(ch.ChapterID); ok {
 			out := []*pb.ChapterInfo{buildChapterInfo(cfg, pve, ch.ChapterID)}
-			// t3：1-10 通关当刻把新开的第二章一并带回（2003/2010 回包 + trailing
-			// 2008 同体下发）：客户端 UpdateChapterInfo 增量合并后 30010002 即
-			// open=true，章节卡片当即解锁，无需等下次登录全量 2008。
-			if settledSectionID == 16100110 && ch.ChapterID == 30010001 && chapterSaveHasPlayable(pve, 30010002) {
-				out = append(out, buildChapterInfo(cfg, pve, 30010002))
-			}
-			// t57：2-10 通关当刻把新开的第三章一并带回（与 t3 第二章镜像）：
-			// 客户端 UpdateChapterInfo 增量合并后 30010003 即 open=true。与 t3
-			// 分支同为 playable-only fail-closed：无可玩关时不追加、不硬造解锁。
-			if settledSectionID == 16110210 && ch.ChapterID == 30010002 && chapterSaveHasPlayable(pve, 30010003) {
-				out = append(out, buildChapterInfo(cfg, pve, 30010003))
-			}
-			// 第四章解锁：3-10(16100210) 或 3-故事9(16900209) 通关当刻把新开的第四章一并带回
-			// （与第二/三章镜像）：客户端 UpdateChapterInfo 增量合并后 30010004 即 open=true，
-			// 章节卡片当即解锁，无需等下次登录。无可玩关时不追加、不硬造解锁。
-			if (settledSectionID == 16100210 || settledSectionID == 16900209) && ch.ChapterID == 30010003 && chapterSaveHasPlayable(pve, 30010004) {
-				out = append(out, buildChapterInfo(cfg, pve, 30010004))
-			}
-			if nextChapterID, entranceID, ok := storage.MainStoryChapterSuccessor(ch.ChapterID, settledSectionID); ok && nextChapterID >= 30010005 && nextChapterID <= 30010017 && chapterSaveHasPlayable(pve, nextChapterID) {
+			// 普通主线 1->2..16->17：本次结算命中权威跨章触发点（MapeventData_Xls / I18n，含
+			// Ch3->4 仅由 3-故事9 触发、Ch8..16 由末战立即解锁下章）时，在同一个 2003/2010
+			// chapters 与 trailing 2008 中一并下发刚开启的新章节（只追加真实存在 Unlock/Pass
+			// 的章，不硬造解锁）。
+			if nextChapterID, entranceID, ok := storage.MainStoryChapterSuccessor(ch.ChapterID, settledSectionID); ok && nextChapterID >= 30010002 && nextChapterID <= 30010017 && chapterSaveHasPlayable(pve, nextChapterID) && !chapterInfoPresent(out, nextChapterID) {
 				if next := pve.Chapters[nextChapterID]; next != nil {
 					if entrance := next.Sections[entranceID]; entrance != nil && entrance.State != model.SectionStateLock {
 						out = append(out, buildChapterInfo(cfg, pve, nextChapterID))
@@ -192,7 +178,7 @@ func (h *PveHandler) HandleSettleSpecialSection(uid int32, req *pb.SpecialSectio
 	if req.GetType1() == 0 {
 		ch, rewards, achievedTasks, _, err = h.store.SettleStorySection(uid, sectionID)
 	} else {
-		ch, rewards, achievedTasks, _, err = h.store.SettleSpecialSection(uid, sectionID)
+		ch, rewards, achievedTasks, _, err = h.store.SettleSpecialSectionWithEvent(uid, sectionID, req.GetType1())
 	}
 	if err != nil {
 		if errors.Is(err, storage.ErrHardChapterSectionLocked) || errors.Is(err, storage.ErrSpecialSectionLocked) {
@@ -204,7 +190,7 @@ func (h *PveHandler) HandleSettleSpecialSection(uid int32, req *pb.SpecialSectio
 		return nil, nil, err
 	}
 	cfg := config.GetConfigManager()
-	pbChapters := buildSettleChapters(cfg, h.store.GetPlayerPveState(uid), ch, sectionID)
+	pbChapters := buildSettleChapters(cfg, h.store.PeekPlayerPveState(uid), ch, sectionID)
 	resp := &pb.SpecialSectionSettle_S2C{
 		ErrorCode:        proto.Int32(int32(pb.Err_Success)), // 9
 		Chapters:         pbChapters,

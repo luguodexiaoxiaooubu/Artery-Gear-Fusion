@@ -26,13 +26,14 @@ import (
 
 // 4001 使用的 ErrorDefine 错误码（引用枚举名，非魔法数）。
 const (
-	errAGNull         = int32(pb.ErrorEnum_ErrorEnum_ArmorGirlIsNull)         // 4001 战姬不存在
-	errAGLevelMax     = int32(pb.ErrorEnum_ErrorEnum_ArmorGirlLevelMax)       // 4002 已达等级上限
-	errAGLackMaterial = int32(pb.ErrorEnum_ErrorEnum_ArmorGirlLackOfMaterial) // 4004 材料不合法
-	errAGLocked       = int32(pb.ErrorEnum_ErrorEnum_ArmorGirlIsLocked)       // 4005 材料已锁定
-	errAGInRoom       = int32(pb.ErrorEnum_ErrorEnum_InRoom)                  // 12005 战姬在母舰房间中
-	errAGNoGold       = int32(pb.ErrorEnum_ErrorEnum_NoGold)                  // 7005 金币不足
-	errAGSys          = int32(pb.ErrorEnum_ErrorEnum_SysError)                // 1001 服务端异常
+	errAGNull         = int32(pb.ErrorEnum_ErrorEnum_ArmorGirlIsNull)          // 4001 战姬不存在
+	errAGLevelMax     = int32(pb.ErrorEnum_ErrorEnum_ArmorGirlLevelMax)        // 4002 已达等级上限
+	errAGLackMaterial = int32(pb.ErrorEnum_ErrorEnum_ArmorGirlLackOfMaterial)  // 4004 材料不合法
+	errAGLocked       = int32(pb.ErrorEnum_ErrorEnum_ArmorGirlIsLocked)        // 4005 材料已锁定
+	errAGInRoom       = int32(pb.ErrorEnum_ErrorEnum_InRoom)                   // 12005 战姬在母舰房间中
+	errAGInExpedition = int32(pb.ErrorEnum_ErrorEnum_ARMOR_GIRL_IN_EXPEDITION) // 18002 战姬在远征派遣中
+	errAGNoGold       = int32(pb.ErrorEnum_ErrorEnum_NoGold)                   // 7005 金币不足
+	errAGSys          = int32(pb.ErrorEnum_ErrorEnum_SysError)                 // 1001 服务端异常
 )
 
 // ArmorGirlHandler 处理战姬养成（CmdID 4001）。
@@ -99,6 +100,9 @@ func (h *ArmorGirlHandler) HandleArmorGirlUpLevel(uid int32, req *pb.ArmorGirlUp
 			return &pb.ArmorGirlUpLevelRsp{ErrorCode: errAGLackMaterial}
 		}
 		if h.store.ArmorGirlHomeRoomID(uid, id) > 0 {
+			return &pb.ArmorGirlUpLevelRsp{ErrorCode: errAGLackMaterial}
+		}
+		if h.store.IsArmorGirlInPVPDefend(uid, id) {
 			return &pb.ArmorGirlUpLevelRsp{ErrorCode: errAGLackMaterial}
 		}
 		seen[id] = true
@@ -243,12 +247,22 @@ func (h *ArmorGirlHandler) HandleArmorGirlSale(uid int32, req *pb.ArmorGirlSaleR
 		if !ok || ag == nil {
 			return &pb.ArmorGirlSaleRsp{ErrorCode: errAGNull}, nil
 		}
-		// 锁定或驻留母舰房间中的战姬不可退役（与客户端 UIAGSaleCtrl/CheckStrongMaterialAvailable 同口径）。
+		// 锁定、穿戴装备、驻留母舰房间或处于远征派遣中的战姬不可退役
+		// （与客户端 UIAGSaleCtrl / AGDataManager.CheckStrongMaterialAvailable 及 4001/4015/4036/4029 同口径）。
 		if ag.IsLock {
 			return &pb.ArmorGirlSaleRsp{ErrorCode: errAGLocked}, nil
 		}
+		if len(h.store.WornEquipIDs(uid, id)) > 0 {
+			return &pb.ArmorGirlSaleRsp{ErrorCode: errAGLackMaterial}, nil
+		}
 		if h.store.ArmorGirlHomeRoomID(uid, id) > 0 {
 			return &pb.ArmorGirlSaleRsp{ErrorCode: errAGInRoom}, nil
+		}
+		if h.store.IsArmorGirlInActiveExpedition(uid, id) {
+			return &pb.ArmorGirlSaleRsp{ErrorCode: errAGInExpedition}, nil
+		}
+		if h.store.IsArmorGirlInPVPDefend(uid, id) {
+			return &pb.ArmorGirlSaleRsp{ErrorCode: errAGLackMaterial}, nil
 		}
 		meta, ok := growth.Meta(ag.TableID)
 		if !ok || meta == nil || meta.Rewards <= 0 {
@@ -289,9 +303,21 @@ func (h *ArmorGirlHandler) HandleArmorGirlSale(uid int32, req *pb.ArmorGirlSaleR
 	case storage.ArmorGirlSaleMissing, storage.ArmorGirlSaleInvalid:
 		log.Printf("[4016] commit failed uid=%d ags=%v failure=%d", uid, req.AGIDs, failure)
 		return &pb.ArmorGirlSaleRsp{ErrorCode: errAGNull}, nil
+	case storage.ArmorGirlSaleLocked:
+		log.Printf("[4016] blocked locked sale uid=%d ags=%v", uid, req.AGIDs)
+		return &pb.ArmorGirlSaleRsp{ErrorCode: errAGLocked}, nil
+	case storage.ArmorGirlSaleHasEquip:
+		log.Printf("[4016] blocked equipped sale uid=%d ags=%v", uid, req.AGIDs)
+		return &pb.ArmorGirlSaleRsp{ErrorCode: errAGLackMaterial}, nil
 	case storage.ArmorGirlSaleInHome:
 		log.Printf("[4016] blocked in-home sale uid=%d ags=%v", uid, req.AGIDs)
 		return &pb.ArmorGirlSaleRsp{ErrorCode: errAGInRoom}, nil
+	case storage.ArmorGirlSaleInExpedition:
+		log.Printf("[4016] blocked in-expedition sale uid=%d ags=%v", uid, req.AGIDs)
+		return &pb.ArmorGirlSaleRsp{ErrorCode: errAGInExpedition}, nil
+	case storage.ArmorGirlSaleInPVP:
+		log.Printf("[4016] blocked in-pvp-defend sale uid=%d ags=%v", uid, req.AGIDs)
+		return &pb.ArmorGirlSaleRsp{ErrorCode: errAGLackMaterial}, nil
 	}
 	return &pb.ArmorGirlSaleRsp{
 		ErrorCode: int32(pb.ErrorEnum_ErrorEnum_Success),
@@ -546,6 +572,9 @@ func (h *ArmorGirlHandler) handleArmorGirlReturn(uid int32, req *pb.ArmorGirlRet
 		return &pb.ArmorGirlReturnRsp{ErrorCode: errAGLackMaterial}, nil
 	}
 	if h.store.AGInFormation(uid, target.GUID) {
+		return &pb.ArmorGirlReturnRsp{ErrorCode: errAGLackMaterial}, nil
+	}
+	if h.store.IsArmorGirlInPVPDefend(uid, target.GUID) {
 		return &pb.ArmorGirlReturnRsp{ErrorCode: errAGLackMaterial}, nil
 	}
 

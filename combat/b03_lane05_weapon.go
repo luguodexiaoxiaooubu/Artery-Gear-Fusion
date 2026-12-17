@@ -80,6 +80,9 @@ func b03W05Num(s string) (float64, bool) {
 
 // b03W05HPCostPct 「消耗 N% 自身当前生命值」（15007511-14 全等级 30%）。
 func b03W05HPCostPct(ovID, level int32) (float64, bool) {
+	if !b03W05OwnedSkills[ovID] {
+		return 0, false
+	}
 	for _, text := range b03W05Texts(ovID, level) {
 		if m := reB03W05HPCost.FindStringSubmatch(text); m != nil {
 			if v, ok := b03W05Num(m[1]); ok && v > 0 && v <= 100 {
@@ -615,7 +618,8 @@ func b03W05OverloadKitForFighter(f *CombatFighter) (b03W05OverloadSpec, bool) {
 	if f == nil {
 		return b03W05OverloadSpec{}, false
 	}
-	for _, sk := range f.Skills {
+	for _, slot := range skillFWLiveFighterSlots(f) {
+		sk := f.Skills[slot]
 		if sk == nil {
 			continue
 		}
@@ -639,23 +643,16 @@ func (e *CombatEngine) b03W05BattleStartLocked() {
 		return
 	}
 	for _, team := range []map[int32]*CombatFighter{e.Players, e.Enemies} {
-		for _, f := range team {
+		for _, pos := range combatPositions() {
+			f := team[pos]
 			if f == nil || f.IsDead {
 				continue
 			}
 			// 过载充能++：由持有技能原文「战斗开始时获得〈过载充能++〉」驱动。
 			if kit, ok := b03W05OverloadKitForFighter(f); ok && kit.BattleStart {
-				kept := f.Buffs[:0]
-				for _, b := range f.Buffs {
-					if b == nil {
-						continue
-					}
-					if b.StateID == b03W05OverloadPP || b.StateID == b03W05OverloadP || b.StateID == b03W05Overload {
-						continue
-					}
-					kept = append(kept, b)
-				}
-				f.Buffs = kept
+				e.removeFighterBuffsLocked(f, "b03w05_overload_reset", func(b *CombatBuff) bool {
+					return b.StateID == b03W05OverloadPP || b.StateID == b03W05OverloadP || b.StateID == b03W05Overload
+				})
 				if f.T114Stamps == nil {
 					f.T114Stamps = map[int32]int32{}
 				}
@@ -668,7 +665,8 @@ func (e *CombatEngine) b03W05BattleStartLocked() {
 			// 苍晶角色速度：敌方每存在 1 名苍晶角色，自身速度 +M%，仅到自身首回合行动结束。
 			f.B03CrystalSpdPct = 0
 			f.B03CrystalSpdActive = false
-			for _, sk := range f.Skills {
+			for _, slot := range skillFWLiveFighterSlots(f) {
+				sk := f.Skills[slot]
 				if sk == nil || sk.IsPassive {
 					continue
 				}
@@ -681,8 +679,8 @@ func (e *CombatEngine) b03W05BattleStartLocked() {
 				if f.Side != SideEnemy {
 					foes = e.Enemies
 				}
-				for _, foe := range foes {
-					if foe != nil && !foe.IsDead && foe.Element == b03W05CrystalElement {
+				for _, foePos := range combatPositions() {
+					if foe := foes[foePos]; foe != nil && !foe.IsDead && foe.Element == b03W05CrystalElement {
 						count++
 					}
 				}
@@ -711,17 +709,9 @@ func (e *CombatEngine) b03W05OnPostCastLocked(actor *CombatFighter, sk *CombatSk
 	}
 	// 2) 过载充能：释放后重置为 ++（15007713/14）。
 	if kit, ok := b03W05OverloadKit(sk.OverviewID, sk.SkillLevel); ok && kit.ResetOnCast {
-		kept := actor.Buffs[:0]
-		for _, b := range actor.Buffs {
-			if b == nil {
-				continue
-			}
-			if b.StateID == b03W05OverloadPP || b.StateID == b03W05OverloadP || b.StateID == b03W05Overload {
-				continue
-			}
-			kept = append(kept, b)
-		}
-		actor.Buffs = kept
+		e.removeFighterBuffsLocked(actor, "b03w05_overload_cast_reset", func(b *CombatBuff) bool {
+			return b.StateID == b03W05OverloadPP || b.StateID == b03W05OverloadP || b.StateID == b03W05Overload
+		})
 		if actor.T114Stamps == nil {
 			actor.T114Stamps = map[int32]int32{}
 		}

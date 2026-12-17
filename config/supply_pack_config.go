@@ -93,8 +93,9 @@ type PromotionConfig struct {
 	RawBannerImage json.RawMessage `json:"bannerImage"`
 	// UiParams 由 RawUiParams 在加载后解析而来（见 loadSupplyPackConfigs），
 	// 只供服务端判定用，不参与 JSON 编解码，避免与 RawUiParams 争同一 tag。
-	UiParams   *PromotionUiParams `json:"-"`
-	activityID int32
+	UiParams             *PromotionUiParams `json:"-"`
+	activityID           int32
+	rewardTreeOriginNode int32
 }
 
 // SupplyPackItemID 返回「签到页补给礼包」的礼包道具 id；不是补给礼包的行返回 false。
@@ -158,9 +159,15 @@ func (m *ConfigManager) loadSupplyPackConfigs(actualDir string) error {
 		}
 		var params struct {
 			TimeEventID int32 `json:"timeEventId"`
+			RewardTree  *struct {
+				OriginNode int32 `json:"originNode"`
+			} `json:"rewardTree"`
 		}
 		if len(row.Params) > 0 && json.Unmarshal(row.Params, &params) == nil {
 			row.activityID = params.TimeEventID
+			if params.RewardTree != nil {
+				row.rewardTreeOriginNode = params.RewardTree.OriginNode
+			}
 		}
 		if len(row.RawUiParams) == 0 {
 			continue
@@ -194,6 +201,22 @@ func (m *ConfigManager) GetPromotion(id int32) (*PromotionConfig, bool) {
 	defer m.mu.RUnlock()
 	cfg, ok := m.promotionConfigs[id]
 	return cfg, ok
+}
+
+// RewardTreeID 解析 template==51 积分树活动 params.rewardTree.originNode 对应的 TreeID。
+// 若活动不存在、非 template==51、未配置 rewardTree.originNode 或根节点缺失，返回 (0, false)。
+func (m *ConfigManager) RewardTreeID(promotionID int32) (int32, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	promo := m.promotionConfigs[promotionID]
+	if promo == nil || promo.Template != 51 || promo.rewardTreeOriginNode <= 0 {
+		return 0, false
+	}
+	origin, ok := m.rewardTreeNodes[promo.rewardTreeOriginNode]
+	if !ok || origin == nil || origin.TreeID <= 0 {
+		return 0, false
+	}
+	return origin.TreeID, true
 }
 
 // PromotionActivityLinks returns the promotion-to-activity relationships loaded from the tables.

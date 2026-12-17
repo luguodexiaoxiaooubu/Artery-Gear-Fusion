@@ -193,6 +193,23 @@ func (h *SuperCatHandler) BuildAllSuperCatBallPush(uid int32) ([]byte, error) {
 // 同 id 跨实例聚合；usedId 精确；内存删除 + saveLocked 落盘（Save/Load 一致）；
 // 空单/重复/不存在/锁定/穿戴/无池/非法池行整单拒绝，零副作用、零增量，且不返回
 // transport error（错误只走回包 errorCode）。
+// superCatDecomposeSelfNum 按 SupercatballstarData_Xls 计算已突破猫球分解应返还的同名猫球数量
+// （Q3: 0/1/3/6/10/15，Q4: 0/1/3/6/10，Q5: 0/1/3/6；与 0..star-1 级 breachSelfNum 之和逐行一致）。
+func superCatDecomposeSelfNum(scm *config.SuperCatManager, quality, star int32) int32 {
+	if scm == nil || quality <= 0 || star <= 0 {
+		return 0
+	}
+	var total int32
+	for s := int32(0); s < star; s++ {
+		_, breachSelf := scm.GetBreachConfig(quality, s)
+		if breachSelf <= 0 {
+			break
+		}
+		total += breachSelf
+	}
+	return total
+}
+
 func (h *SuperCatHandler) HandleDecompose(uid int32, reqData []byte) ([]byte, *pb.PlayerChangeInfo, error) {
 	fail := func() ([]byte, *pb.PlayerChangeInfo, error) {
 		rsp, _ := pb.MarshalSuperCatBallDecomposeRsp(int32(pb.ErrorEnum_ErrorEnum_SysError), nil, nil)
@@ -203,15 +220,22 @@ func (h *SuperCatHandler) HandleDecompose(uid int32, reqData []byte) ([]byte, *p
 		log.Printf("[SuperCat] Decompose decode/empty uid=%d err=%v", uid, err)
 		return fail()
 	}
-	// 现算返还（fail-closed：任一实例无池/池空/非法行即整单拒绝，存储层未动）。
+	// 现算返还（fail-closed：任一实例重复/无池/池空/非法行即整单拒绝，存储层未动）。
+	scm := config.GetSuperCatManager()
+	seenID := make(map[int32]bool, len(ids))
 	totals := make(map[int32]int32, len(ids))
 	for _, id := range ids {
+		if id <= 0 || seenID[id] {
+			log.Printf("[SuperCat] Decompose uid=%d bad/dup id=%d", uid, id)
+			return fail()
+		}
+		seenID[id] = true
 		scb, ok := h.store.GetPlayerSuperCatBall(uid, id)
 		if !ok || scb == nil {
 			log.Printf("[SuperCat] Decompose uid=%d id=%d not found", uid, id)
 			return fail()
 		}
-		catCfg, ok := config.GetSuperCatManager().GetSuperCatBallConfig(scb.TableID)
+		catCfg, ok := scm.GetSuperCatBallConfig(scb.TableID)
 		if !ok || catCfg == nil || catCfg.Decompose <= 0 {
 			log.Printf("[SuperCat] Decompose uid=%d id=%d tableId=%d no pool", uid, id, scb.TableID)
 			return fail()
@@ -227,6 +251,11 @@ func (h *SuperCatHandler) HandleDecompose(uid int32, reqData []byte) ([]byte, *p
 				return fail()
 			}
 			totals[row.RewardID] += row.RewardValue
+		}
+		if scb.Star > 0 {
+			if dupeCount := superCatDecomposeSelfNum(scm, catCfg.Quality, scb.Star); dupeCount > 0 {
+				totals[scb.TableID] += dupeCount
+			}
 		}
 	}
 	defIDs := make([]int32, 0, len(totals))
@@ -259,7 +288,7 @@ func (h *SuperCatHandler) HandleDecompose(uid int32, reqData []byte) ([]byte, *p
 		}
 		rewards = append(rewards, rw)
 	}
-	_, coins, granted, err := h.store.DecomposeSuperCatBallsFull(uid, ids, rewards)
+	_, coins, granted, minted, err := h.store.DecomposeSuperCatBallsWithMinted(uid, ids, rewards)
 	if err != nil {
 		log.Printf("[SuperCat] Decompose uid=%d ids=%v err=%v", uid, ids, err)
 		return fail()
@@ -270,12 +299,23 @@ func (h *SuperCatHandler) HandleDecompose(uid int32, reqData []byte) ([]byte, *p
 		return fail()
 	}
 	delta := &pb.PlayerChangeInfo{}
+	seenCurr := make(map[int32]bool, len(coins))
 	for _, c := range coins {
-		if c != nil {
-			delta.Currency = append(delta.Currency, *c)
+		if c == nil || c.DefID <= 0 || seenCurr[c.DefID] || !pb.AllowedCurrencyID(c.DefID) {
+			continue
+		}
+		seenCurr[c.DefID] = true
+		delta.Currency = append(delta.Currency, *c)
+		if c.DefID == pb.CoinStrength && delta.Power == nil {
+			if _, pt, ok := h.store.PowerSnapshot(uid); ok {
+				delta.Power = game.BuildPowerInfo(c.Count, pt)
+			}
 		}
 	}
 	appendSuperCatDeltaItems(delta, granted)
+	if len(minted) > 0 {
+		delta.SuperCatBalls = append(delta.SuperCatBalls, game.SuperCatBallsToWire(minted)...)
+	}
 	return rsp, delta, nil
 }
 

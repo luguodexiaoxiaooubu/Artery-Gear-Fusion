@@ -20,10 +20,15 @@ type MainlineBranchRule struct {
 //     without cdn/ modifications. They stay fail-closed (RenderedInChapterData=false).
 //   - Chapter 5 plotlocks (16900452/16900481/16900483) have SectionType=2 and
 //     are unlocked via ensureMainlinePlotLockUnlocked instead of this table.
+//   - Chapter 6 (16100521): authoritative MapeventData_Xls exit 20050505 (6-5 =
+//     16100505) unlocks 16100521 (SectionData.sectionRoad=[16100502] is stale).
 //   - Chapter 9 (16100821): raw sectionRoad is [] in SectionData_Xls while
-//     sectionUnlock is "完成9-3后开启" -> prerequisite 16100803.
-//   - Chapter 11 (16101111): raw sectionRoad is [] in SectionData_Xls while
-//     plotlock is 16901007 ("11-故事7-结束") -> prerequisite 16901007.
+//     MapeventData_Xls exit 20080305 (9-3 = 16100803) unlocks 16100821.
+//   - Chapter 10 (16100921): authoritative MapeventData_Xls exit 20090305 (10-3 =
+//     16100903) unlocks 16100921 (SectionData.sectionRoad=[16100902] is stale).
+//   - Chapter 11 (16101111): authoritative MapeventData_Xls exit 20100128 (11-6 =
+//     16101106) unlocks [16901007, 16101107, 16101111] simultaneously; 16101111
+//     appears padlocked with plotlock=16901007 enforced by plotlock entry gate.
 var mainlineBranchRules = [...]MainlineBranchRule{
 	// Chapter 1 (unrendered in ChapterData_Xls[30010001].sections, fail-closed boundary)
 	{ChapterID: 30010001, SectionID: 16100121, Prerequisites: []int32{16900108}, RenderedInChapterData: false},
@@ -52,8 +57,8 @@ var mainlineBranchRules = [...]MainlineBranchRule{
 	{ChapterID: 30010005, SectionID: 16100423, Prerequisites: []int32{16100409}, RenderedInChapterData: true},
 	{ChapterID: 30010005, SectionID: 16100424, Prerequisites: []int32{16100423}, RenderedInChapterData: true},
 
-	// Chapter 6
-	{ChapterID: 30010006, SectionID: 16100521, Prerequisites: []int32{16100502}, RenderedInChapterData: true},
+	// Chapter 6 (MapeventData 6-5 -> 16100521)
+	{ChapterID: 30010006, SectionID: 16100521, Prerequisites: []int32{16100505}, RenderedInChapterData: true},
 	{ChapterID: 30010006, SectionID: 16100522, Prerequisites: []int32{16100521}, RenderedInChapterData: true},
 	{ChapterID: 30010006, SectionID: 16100523, Prerequisites: []int32{16100522}, RenderedInChapterData: true},
 	{ChapterID: 30010006, SectionID: 16100524, Prerequisites: []int32{16100507}, RenderedInChapterData: true},
@@ -84,16 +89,16 @@ var mainlineBranchRules = [...]MainlineBranchRule{
 	{ChapterID: 30010009, SectionID: 16100825, Prerequisites: []int32{16100824}, RenderedInChapterData: true},
 	{ChapterID: 30010009, SectionID: 16100826, Prerequisites: []int32{16100825}, RenderedInChapterData: true},
 
-	// Chapter 10
-	{ChapterID: 30010010, SectionID: 16100921, Prerequisites: []int32{16100902}, RenderedInChapterData: true},
+	// Chapter 10 (MapeventData 10-3 -> 16100921)
+	{ChapterID: 30010010, SectionID: 16100921, Prerequisites: []int32{16100903}, RenderedInChapterData: true},
 	{ChapterID: 30010010, SectionID: 16100922, Prerequisites: []int32{16100921}, RenderedInChapterData: true},
 	{ChapterID: 30010010, SectionID: 16100923, Prerequisites: []int32{16100922}, RenderedInChapterData: true},
 	{ChapterID: 30010010, SectionID: 16100924, Prerequisites: []int32{16100923}, RenderedInChapterData: true},
 	{ChapterID: 30010010, SectionID: 16100925, Prerequisites: []int32{16100924}, RenderedInChapterData: true},
 	{ChapterID: 30010010, SectionID: 16100926, Prerequisites: []int32{16100925}, RenderedInChapterData: true},
 
-	// Chapter 11
-	{ChapterID: 30010011, SectionID: 16101111, Prerequisites: []int32{16901007}, RenderedInChapterData: true},
+	// Chapter 11 (MapeventData 11-6 -> 16101111, plotlock=16901007 enforced at entry/settle)
+	{ChapterID: 30010011, SectionID: 16101111, Prerequisites: []int32{16101106}, RenderedInChapterData: true},
 }
 
 func cloneMainlineBranchRule(rule MainlineBranchRule) MainlineBranchRule {

@@ -36,7 +36,10 @@ package config
 // ============================================================================
 
 import (
+	"errors"
 	"fmt"
+	"log"
+	"os"
 	"path/filepath"
 	"sort"
 )
@@ -120,6 +123,10 @@ type CatballGroupConfig struct {
 func (m *ConfigManager) loadCatballTablesLocked(dir string) error {
 	problems := map[int32]*CatballProblemConfig{}
 	if err := loadJSONMap(filepath.Join(dir, "CatballproblemData_Xls.json"), &problems); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			log.Printf("[CONFIG] CatballproblemData_Xls 未找到：跳过猫球难题表（基础 APK 模式）")
+			return nil
+		}
 		return fmt.Errorf("failed to load CatballproblemData: %w", err)
 	}
 	if len(problems) == 0 {
@@ -127,6 +134,10 @@ func (m *ConfigManager) loadCatballTablesLocked(dir string) error {
 	}
 	groups := map[int32]*CatballGroupConfig{}
 	if err := loadJSONMap(filepath.Join(dir, "CatballproblemgroupData_Xls.json"), &groups); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			log.Printf("[CONFIG] CatballproblemgroupData_Xls 未找到：跳过猫球难题组表（基础 APK 模式）")
+			return nil
+		}
 		return fmt.Errorf("failed to load CatballproblemgroupData: %w", err)
 	}
 	if len(groups) == 0 {
@@ -188,13 +199,6 @@ func (m *ConfigManager) GetCatballGroup(id int32) (*CatballGroupConfig, bool) {
 	defer m.mu.RUnlock()
 	cfg, ok := m.catballGroups[id]
 	return cfg, ok
-}
-
-// CatballGroupIDs 返回猫球难题玩法组 id（升序副本）。
-func (m *ConfigManager) CatballGroupIDs() []int32 {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return append([]int32(nil), m.catballGroupIDs...)
 }
 
 // CatballProblems 返回某组的三关序列（配表 leves 顺序）。
@@ -292,6 +296,10 @@ type CatballAGConfig struct {
 func (m *ConfigManager) loadCatballAGTablesLocked(dir string) error {
 	strengths := map[int32]*CatballStrengthConfig{}
 	if err := loadJSONMap(filepath.Join(dir, "CatballproblemstrengthData_Xls.json"), &strengths); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			log.Printf("[CONFIG] CatballproblemstrengthData_Xls 未找到：跳过猫球战姬池（基础 APK 模式）")
+			return nil
+		}
 		return fmt.Errorf("failed to load CatballproblemstrengthData: %w", err)
 	}
 	if len(strengths) == 0 {
@@ -346,14 +354,6 @@ func (m *ConfigManager) GetCatballEquip(id int32) (*CatballEquipConfig, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	cfg, ok := m.catballEquips[id]
-	return cfg, ok
-}
-
-// GetCatballAG 返回猫球战姬池配表行。
-func (m *ConfigManager) GetCatballAG(id int32) (*CatballAGConfig, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	cfg, ok := m.catballAGs[id]
 	return cfg, ok
 }
 

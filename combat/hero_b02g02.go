@@ -185,10 +185,11 @@ func b02ShuraBattleStartLocked(f *CombatFighter) {
 // b02ShuraAllyTurnStartLocked 任意己方单位回合开始 +10（修罗存活时）。
 // HOOK（总控接入）：个体回合开始事件，turnF 为本回合行动者。
 func b02ShuraAllyTurnStartLocked(e *CombatEngine, turnF *CombatFighter) {
-	if e == nil || turnF == nil || turnF.IsDead {
+	if e == nil || e.passivesDisabled || turnF == nil || turnF.IsDead {
 		return
 	}
-	if b02ShuraHolder(e, turnF.Side) == nil {
+	holder := b02ShuraHolder(e, turnF.Side)
+	if holder == nil || e.fighterHasPassiveLockLocked(holder) {
 		return
 	}
 	b02ShuraAddCP(turnF, 10)
@@ -500,16 +501,32 @@ func (e *CombatEngine) b02ShuraTargetMultiplierLocked(actor *CombatFighter, sk *
 			mult *= b02ShuraS3Multiplier(base, actor.CP, assists, target.CP <= 0) / base
 		}
 	}
-	if b02ShuraHolderHasRank2(e, actor.Side) {
-		if amp := b02ShuraRank2AllyAmpPct(actor.CP, target.CP <= 0); amp > 0 {
-			mult *= 1.0 + float64(amp)/100.0
+	if !e.passivesDisabled && b02ShuraHolderHasRank2(e, actor.Side) {
+		if holder := b02ShuraHolder(e, actor.Side); holder != nil && !e.fighterHasPassiveLockLocked(holder) {
+			if amp := b02ShuraRank2AllyAmpPct(actor.CP, target.CP <= 0); amp > 0 {
+				mult *= 1.0 + float64(amp)/100.0
+			}
 		}
 	}
 	return mult
 }
 
-// b02ShuraReduceIncomingLocked 受击减伤：修罗持有者按自身能量档减免（t299 之后独立乘区）。
-// 持有 15000907/15000909 时走 t299 的 16/24/32% 档位，此处让位避免双算。
+// b02ShuraDRPctForT299Locked 返回 SP 修罗能量减伤百分比（10/15/20%）供 t299 取最大池统一合并。
+// 持有 15000907/15000909 时走 t299 自身的 16/24/32% 档位，此处返回 0 避免重复。
+func (e *CombatEngine) b02ShuraDRPctForT299Locked(target *CombatFighter) int32 {
+	if e == nil || e.passivesDisabled || target == nil || target.IsDead || target.ID != 10000009 {
+		return 0
+	}
+	if e.fighterHasPassiveLockLocked(target) {
+		return 0
+	}
+	if b02FighterHasOV(target, 15000907) || b02FighterHasOV(target, 15000909) {
+		return 0
+	}
+	return b02ShuraDRPct(target.CP)
+}
+
+// b02ShuraReduceIncomingLocked 受击减伤（兼容旧单测直接调用；实战已统一由 t299ReductionPctLocked 取最大结算）。
 func b02ShuraReduceIncomingLocked(dmg int32, target *CombatFighter) int32 {
 	if dmg <= 0 || target == nil || target.IsDead || target.ID != 10000009 {
 		return dmg
@@ -578,35 +595,17 @@ func (e *CombatEngine) b02BruluAssistS1DebuffLocked(helper, target *CombatFighte
 	if prob > 100 {
 		prob = 100
 	}
-	boosted := *deb
-	boosted.Probability = prob
-	if prob < 100 && !probabilityRoller(prob) {
+	if prob < 100 && !e.rollActiveBuffProbabilityLocked(target, prob, "b02:brulu:assist:prob", uint16(target.Position)) {
 		return
 	}
-	if e.t68FixedResistBlocks(helper, target) {
-		e.queueBuffEffectLocked(buffEffectWire{
-			Side:     string(target.Side),
-			Pos:      target.Position,
-			EffectID: PseudoBuffEffectResist,
-		})
-		return
-	}
-	if debuffResisted(helper, target, boosted) {
-		e.queueBuffEffectLocked(buffEffectWire{
-			Side:     string(target.Side),
-			Pos:      target.Position,
-			EffectID: PseudoBuffEffectResist,
-		})
-		return
-	}
-	spec := BuffSpecFromConfig(boosted.StateID, boosted.Duration)
-	if spec == nil {
-		return
-	}
-	spec.Label = "b02:brulu:assist"
-	spec.SourceSide = helper.Side
-	spec.SourcePos = helper.Position
-	e.applyBuffLocked(target.Side, target.Position, spec)
+	e.applyStateWithResistGateLocked(helper, target, deb.StateID, prob, deb.Duration, stateApplyOptions{
+		ItemShowID:       deb.ItemShowID,
+		Cause:            "b02:brulu:assist:resist",
+		Ordinal:          uint16(target.Position),
+		Label:            "b02:brulu:assist",
+		LegacyHostile:    true,
+		QueueResistFloat: true,
+	})
 }
 
 // b02OnianBigSpdItem 大幅速度上升 itemshow（Desc2 派生）。
@@ -680,7 +679,8 @@ func (e *CombatEngine) b02OnianPostAttackLocked(actor *CombatFighter, sk *Combat
 	}
 	var pov int32
 	var plevel int32
-	for _, s := range actor.Skills {
+	for _, slot := range skillFWLiveFighterSlots(actor) {
+		s := actor.Skills[slot]
 		if s == nil {
 			continue
 		}
@@ -697,10 +697,10 @@ func (e *CombatEngine) b02OnianPostAttackLocked(actor *CombatFighter, sk *Combat
 	if !ok {
 		return
 	}
-	if probabilityRoller(prob) {
+	if e.rollActiveBuffProbabilityLocked(actor, prob, "b02:onion:front", 0) {
 		e.b02OnianMountLocked(actor, b02OnianSpdItem, b02OnianS2Dur(), "b02:onion:front")
 	}
-	if pov == 15001704 && b02OnianHasSpdUp(actor) && probabilityRoller(prob) {
+	if pov == 15001704 && b02OnianHasSpdUp(actor) && e.rollActiveBuffProbabilityLocked(actor, prob, "b02:onion:after", 1) {
 		e.b02OnianMountLocked(actor, b02OnianBigSpdItem, b02OnianBigSpdDur(pov, plevel), "b02:onion:after")
 	}
 }

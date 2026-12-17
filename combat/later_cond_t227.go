@@ -117,7 +117,13 @@ func (e *CombatEngine) t227HoldersLocked(ov int32, side UnitSide) []*CombatFight
 // t227OtherSide 翻转阵营（玩家侧由 UID 派生，无全局常量）。
 func (e *CombatEngine) t227OtherSide(s UnitSide) UnitSide {
 	if s == SideEnemy {
-		return SidePlayerFor(e.UID)
+		if e != nil && e.playerSide != "" {
+			return e.playerSide
+		}
+		if e != nil {
+			return SidePlayerFor(e.UID)
+		}
+		return ""
 	}
 	return SideEnemy
 }
@@ -253,7 +259,7 @@ func (e *CombatEngine) t227GrantDebuffsLocked(caster *CombatFighter, targets []*
 			if sp.Probability <= 0 {
 				continue
 			}
-			if !probabilityRoller(sp.Probability) {
+			if !e.rollActiveBuffProbabilityLocked(nil, sp.Probability, label+":"+itoa32(sp.StateID)+":prob", 0) {
 				continue
 			}
 		}
@@ -269,10 +275,10 @@ func (e *CombatEngine) t227GrantDebuffsLocked(caster *CombatFighter, targets []*
 			if rc == nil || rc.IsDead {
 				continue
 			}
-			if e.t68FixedResistBlocks(caster, rc) {
+			switch e.stateResistBlockLocked(caster, rc, resistGateSpecFromActive(sp, true), label+":"+itoa32(sp.StateID)+":resist", uint16(rc.Position)) {
+			case resistBlockedFixed:
 				continue
-			}
-			if debuffResisted(caster, rc, sp) {
+			case resistBlockedEffectHit:
 				e.queueBuffEffectLocked(buffEffectWire{
 					Side:     string(rc.Side),
 					Pos:      rc.Position,
@@ -341,30 +347,23 @@ func (e *CombatEngine) t227StealLocked(holder, victim *CombatFighter, count int3
 		dur     int32
 	}
 	var picks []stolen
-	kept := make([]*CombatBuff, 0, len(victim.Buffs))
-	for _, b := range victim.Buffs {
-		if b == nil {
-			continue
-		}
+	e.removeFighterBuffsLocked(victim, "t227_steal", func(b *CombatBuff) bool {
 		if int32(len(picks)) >= count {
-			kept = append(kept, b)
-			continue
+			return false
 		}
 		if b.Duration <= 0 || isUnchangingBuffState(b.StateID) || isShieldBuffState(b.StateID) {
-			kept = append(kept, b)
-			continue
+			return false
 		}
 		st, ok := mgr.GetBuffState(b.StateID)
 		if !ok || st == nil || st.Type != 1 {
-			kept = append(kept, b)
-			continue
+			return false
 		}
 		picks = append(picks, stolen{stateID: b.StateID, dur: b.Duration})
-	}
+		return true
+	})
 	if len(picks) == 0 {
 		return 0
 	}
-	victim.Buffs = kept
 	moved := 0
 	for _, p := range picks {
 		spec := BuffSpecFromConfig(p.stateID, p.dur)
@@ -384,7 +383,7 @@ func (e *CombatEngine) t227StealLocked(holder, victim *CombatFighter, count int3
 
 // t227PushAlliesLocked 推进全体存活己方（外层行动者份额除外，调用方累进 postAction）。
 func (e *CombatEngine) t227PushAlliesLocked(holder, outer *CombatFighter, pct float64, postAction *float32) {
-	for _, f := range e.teamForSideLocked(holder.Side) {
+	for _, f := range skillFullSortedFightersLocked(e.teamForSideLocked(holder.Side)) {
 		if f == nil || f.IsDead {
 			continue
 		}
@@ -583,7 +582,7 @@ func (e *CombatEngine) t227FireDelayedLocked(holder *CombatFighter, ov int32) {
 		t227ProbMap(specs, sp.IrresistProb), "t227:"+itoa32(ov))
 	knockProb := t124DelayedKnockProb(holder, ov, ph.SkillLevel, sp.KnockProb)
 	for _, f := range e.t47LivingFoesLocked(holder) {
-		if probabilityRoller(knockProb) {
+		if e.rollActiveBuffProbabilityLocked(f, knockProb, "t227:delayed:"+itoa32(ov)+":knock", uint16(f.Position)) {
 			e.addProceedingLocked(f, -float32(sp.KnockPct))
 		}
 	}

@@ -1,10 +1,7 @@
 package storage
 
 import (
-	"runtime"
 	"sort"
-	"sync"
-	"weak"
 
 	"server/model"
 )
@@ -17,31 +14,11 @@ type wbGlobalState struct {
 	LinkView *model.WorldBossLinkViewRecord
 }
 
-var wbGlobalRegistry = struct {
-	mu sync.Mutex
-	m  map[weak.Pointer[Store]]*wbGlobalState
-}{
-	m: make(map[weak.Pointer[Store]]*wbGlobalState),
-}
-
 func (s *Store) wbGlobalStateLocked() *wbGlobalState {
 	if s == nil {
 		return nil
 	}
-	wp := weak.Make(s)
-	wbGlobalRegistry.mu.Lock()
-	st := wbGlobalRegistry.m[wp]
-	if st == nil {
-		st = &wbGlobalState{}
-		wbGlobalRegistry.m[wp] = st
-		runtime.AddCleanup(s, func(key weak.Pointer[Store]) {
-			wbGlobalRegistry.mu.Lock()
-			delete(wbGlobalRegistry.m, key)
-			wbGlobalRegistry.mu.Unlock()
-		}, wp)
-	}
-	wbGlobalRegistry.mu.Unlock()
-	return st
+	return &s.wbGlobal
 }
 
 func worldBossPlayerCardOf(p *model.Player) model.WorldBossPlayerCard {

@@ -69,8 +69,16 @@ func taskCounterKeysForFunType(funType int32) []string {
 		return []string{TaskCounterAgCollect}
 	case 37:
 		return []string{TaskCounterLoginDays}
-	case 84, 88:
+	case 84:
 		return []string{TaskCounterEquipMelt}
+	case 88:
+		// funType=88（101312..101325 等价交换 / 点铁成金 / 黄金屋）按熔铸后金词条档位 1/2/3 分键计数，
+		// 不与 funType=84（任意熔铸次数 equip_melt）共用键；三键全部登记，避免快照/重算与槽位物化漏刷。
+		return []string{
+			TaskCounterEquipMeltGold,
+			TaskCounterEquipMeltGold2,
+			TaskCounterEquipMeltGold3,
+		}
 	case 46:
 		return []string{TaskCounterExercise}
 	case 98:
@@ -116,8 +124,10 @@ func taskCounterKeysForFunType(funType int32) []string {
 		return []string{TaskCounterGoldEquipStock}
 	case 100:
 		return []string{TaskCounterSuperCatUpStar}
-	case 102, 103:
-		return []string{TaskCounterMazeStep}
+	case 102:
+		return []string{TaskCounterRogueClear}
+	case 103:
+		return []string{TaskCounterRogueEnemyKill}
 	}
 	return nil
 }

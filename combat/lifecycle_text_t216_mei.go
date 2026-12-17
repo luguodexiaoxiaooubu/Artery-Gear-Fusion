@@ -211,7 +211,7 @@ func (e *CombatEngine) t216MeiBonusHitLocked(actor *CombatFighter, sk *CombatSki
 		}
 		dmgType = DmgTypeDodge
 	}
-	if _, inv := e.buffStateInfluenceLocked(target, IsInvincibleInfluence); inv || e.supportDamageImmuneLocked(target) {
+	if e.damageNullifiedLocked(target) || e.supportDamageImmuneLocked(target) {
 		dmg = 0
 	} else {
 		if effMax := target.EffectiveMaxHP(); target.SuperCatBallID == 51300004 && effMax > 0 && float64(target.HP)/float64(effMax) < 0.6 {
@@ -233,18 +233,8 @@ func (e *CombatEngine) t216MeiBonusHitLocked(actor *CombatFighter, sk *CombatSki
 			dmg = capped
 		}
 	}
-	shieldAbsorb := int32(0)
 	hpBefore := target.HP
-	if dmg > 0 && target.Shield > 0 {
-		absorb := dmg
-		if absorb > target.Shield {
-			absorb = target.Shield
-		}
-		target.Shield -= absorb
-		shieldAbsorb = absorb
-		dmg -= absorb
-		e.clipShieldBuffsLocked(target)
-	}
+	shieldAbsorb, dmg := e.absorbShieldLocked(target, dmg, "mei_extra")
 	target.HP -= dmg
 	if target.HP <= 0 {
 		target.HP = 0
@@ -327,18 +317,9 @@ func (e *CombatEngine) t216MeiCounterHealLocked(actor *CombatFighter) {
 		if ally == nil || ally.IsDead {
 			continue
 		}
-		// 禁疗（5106）拦截：与被拦截时点的既有回血口径一致（heal.go / special_skills.go）。
-		if _, banned := e.buffStateInfluenceLocked(ally, IsBanHealInfluence); banned {
-			continue
+		// 禁疗（5106）拦截与 EffectiveMaxHP 钳制统一经 applyFighterHealLocked 结算。
+		if actual, _ := e.applyFighterHealLocked(actor, ally, nil, heal, "t216mei:counterheal"); actual > 0 {
+			e.ensureDamageTelLocked().RecordHeal(actor, ally, int64(actual))
 		}
-		before := ally.HP
-		ally.HP += e.applyHealReceivedModifiersLocked(ally, heal)
-		if ally.MaxHP > 0 && ally.HP > ally.MaxHP {
-			ally.HP = ally.MaxHP
-		}
-		damageTrace{
-			Engine: e, Source: "t216mei:counterheal", Actor: actor, Target: ally, DmgType: 5,
-			Heal: true, HpBefore: before, HpAfter: ally.HP,
-		}.emit()
 	}
 }

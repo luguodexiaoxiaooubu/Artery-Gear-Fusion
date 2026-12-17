@@ -155,7 +155,8 @@ func (rt *SkillFWLiveRuntime) skillAllOwnsAliceRandomPushLocked(actor *CombatFig
 		if e == nil || e.Replaces != "alice-random-ally-push" {
 			continue
 		}
-		if e.Source.State != SkillFWEvVerified || (e.Source.Kind != SkillFWSrcI18nExact && e.Source.Kind != SkillFWSrcOriginalConfig) || (!combatSlimMeta && e.Source.Path == "") || e.Action != SkillFWOpGauge || e.Phase != "after-action" || e.Event != "" || e.Audience != "random-allies" || e.TargetCount != 1 || e.Candidate.Kind != "" || e.Condition != (SkillAllCondition{Subject: "self", Kind: "normal-action"}) || e.Chance != 1000 || e.Value != (SkillAllValue{Basis: "flat", Numerator: 150, Denominator: 1}) {
+		condOK := e.Condition == (SkillAllCondition{Subject: "self", Kind: "normal-action"}) || e.Condition == (SkillAllCondition{Subject: "self", Kind: "always"})
+		if e.Source.State != SkillFWEvVerified || (e.Source.Kind != SkillFWSrcI18nExact && e.Source.Kind != SkillFWSrcOriginalConfig) || (!combatSlimMeta && e.Source.Path == "") || e.Action != SkillFWOpGauge || e.Phase != "after-action" || e.Event != "" || e.Audience != "random-allies" || e.TargetCount != 1 || e.Candidate.Kind != "" || !condOK || e.Chance != 1000 || e.Value != (SkillAllValue{Basis: "flat", Numerator: 150, Denominator: 1}) {
 			return false
 		}
 		matched++
@@ -329,7 +330,10 @@ func (rt *SkillFWLiveRuntime) SkillAllOwnsSelfGaugeLocked(skill SkillFWSkillKey,
 			e.Value.Numerator/e.Value.Denominator+e.Value.Offset != amount {
 			continue
 		}
-		selfPush := (e.Replaces == "cast-self-push" || e.Replaces == "cast-gauge") && e.Audience == "self"
+		selfPush := (e.Replaces == "cast-self-push" || e.Replaces == "cast-gauge" ||
+			(e.Replaces == "" && (skill.Space == SkillFWSpaceEnemy || skill.ID == 15400203) &&
+				(e.Condition.Kind == "" || e.Condition.Kind == "always") && e.Chance == 1000)) &&
+			e.Audience == "self"
 		randomAllyPush := e.Replaces == "cast-random-ally-push" && e.Audience == "random-allies" &&
 			e.TargetCount == 1 && e.Chance == 1000 &&
 			e.Condition == (SkillAllCondition{Subject: "self", Kind: "always"})
@@ -427,6 +431,110 @@ func (rt *SkillFWLiveRuntime) SkillAllOwnsActiveHealLocked(skill SkillFWSkillKey
 			e.Source.State == SkillFWEvVerified &&
 			e.Phase != "event" &&
 			e.Action == SkillFWOpHeal {
+			return true
+		}
+	}
+	return false
+}
+
+// SkillAllOwnsCastCDLocked reports whether this committed cast already holds a
+// verified active-phase cooldown-reduction rule for the matching audience and
+// reduction delta (e.g. 15111003 all-ally CD -1), so legacy t156 yields.
+func (rt *SkillFWLiveRuntime) SkillAllOwnsCastCDLocked(skill SkillFWSkillKey, delta int32, audience string) bool {
+	if rt == nil || rt.currentResult == nil || rt.currentResult.Plan.Definition.Key != skill || delta <= 0 {
+		return false
+	}
+	want := -int64(delta)
+	for _, spec := range rt.currentResult.Plan.Definition.Effects {
+		e := spec.Payload.All
+		if spec.Key.Skill == skill && e != nil &&
+			e.Source.State == SkillFWEvVerified &&
+			e.Phase != "event" && e.Action == SkillFWOpCD &&
+			e.Audience == audience &&
+			e.Value.Basis == "flat" && e.Value.Denominator > 0 &&
+			e.Value.Numerator/e.Value.Denominator+e.Value.Offset == want {
+			return true
+		}
+	}
+	return false
+}
+
+// SkillAllOwnsInstalledEventActionLocked reports whether actor's exact held skill
+// is installed in SkillFWLive with a verified event rule matching (eventName, action).
+// Legacy t216/t296/t311 consumers yield only when SkillFWLive actually owns that
+// installed program, keeping isolated bare-engine unit tests intact while eliminating
+// double-fire in every live battle.
+func (rt *SkillFWLiveRuntime) SkillAllOwnsInstalledEventActionLocked(actor *CombatFighter, sk *CombatSkill, eventName string, actions ...SkillFWOpKind) bool {
+	if rt == nil || rt.Definitions == nil || actor == nil || sk == nil || sk.OverviewID <= 0 || sk.SkillLevel <= 0 || len(rt.programs) == 0 || len(actions) == 0 {
+		return false
+	}
+	bit := skillAllEventBit(eventName)
+	rt.ensureEventMasksLocked()
+	if rt.eventMaskAll&bit == 0 {
+		return false
+	}
+	var slotBuf [8]int32
+	for _, slot := range skillFWLiveFighterSlotsInto(actor, slotBuf[:0]) {
+		if actor.Skills[slot] != sk {
+			continue
+		}
+		program, ok := rt.programs[skillFWLiveProgramKey{actor.skillFWActor, slot}]
+		if !ok || program.Source != sk || program.EventMask&bit == 0 {
+			continue
+		}
+		key := program.SkillKey
+		if key.ID <= 0 {
+			key = SkillFWLiveSkillKey(actor.usesEnemySkillDefinitions(), program.Skill.OverviewID, program.Skill.SkillLevel)
+		}
+		def, ok := rt.lookupSkillReadOnlyLocked(key)
+		if !ok {
+			continue
+		}
+		for _, spec := range def.Effects {
+			e := spec.Payload.All
+			if e == nil || e.Source.State != SkillFWEvVerified || e.Phase != "event" || e.Event != eventName {
+				continue
+			}
+			for _, want := range actions {
+				if e.Action == want {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// SkillAllHasEmittedStartActionLocked reports whether SkillFWLive has already emitted
+// a battle-start/wave-start event effect of the given action for (actor, sk, scopeWave).
+// Pairs symmetrically with skillall_events.go's t216BSDone check so t216 and SkillAll
+// never double-grant start CP regardless of call order.
+func (rt *SkillFWLiveRuntime) SkillAllHasEmittedStartActionLocked(actor *CombatFighter, sk *CombatSkill, eventName string, scopeWave int32, actions ...SkillFWOpKind) bool {
+	if rt == nil || rt.Definitions == nil || actor == nil || sk == nil || len(rt.allStartEmitted) == 0 || len(actions) == 0 {
+		return false
+	}
+	key := SkillFWLiveSkillKey(actor.usesEnemySkillDefinitions(), sk.OverviewID, sk.SkillLevel)
+	def, ok := rt.lookupSkillReadOnlyLocked(key)
+	if !ok {
+		return false
+	}
+	for _, spec := range def.Effects {
+		e := spec.Payload.All
+		if e == nil || e.Source.State != SkillFWEvVerified || e.Phase != "event" || e.Event != eventName {
+			continue
+		}
+		matched := false
+		for _, want := range actions {
+			if e.Action == want {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		skey := skillAllStartKey{Owner: actor.skillFWActor, Key: spec.Key, Wave: scopeWave}
+		if rt.allStartEmitted[skey] {
 			return true
 		}
 	}

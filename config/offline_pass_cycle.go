@@ -370,8 +370,3 @@ func (m *ConfigManager) OfflinePassCycleForGroup(groupID int32) (*OfflinePassCyc
 	cyc := *g.OfflineCycle
 	return &cyc, true
 }
-
-// OfflinePassCyclePathFor 便于运维/测试按当前配置目录取路径。
-func (m *ConfigManager) OfflinePassCyclePathFor(configDir string) string {
-	return OfflinePassCyclePath(configDir)
-}

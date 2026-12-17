@@ -86,6 +86,30 @@ func (s *Store) EquipRemouldEnergy(uid int32) int32 {
 	return 0
 }
 
+// PendingRemouldSnapshot 返回玩家当前未决重塑装备的深拷贝快照；无未决重塑或目标装备已不存在时返回 nil。
+func (s *Store) PendingRemouldSnapshot(uid int32) *model.PlayerEquip {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	player := s.players[uid]
+	if player == nil || player.PendingRemouldEquip == nil {
+		return nil
+	}
+	if !equipExistsLocked(s.playerEquips[uid], player.PendingRemouldEquip.ID) {
+		return nil
+	}
+	return cloneWorkshopEquip(player.PendingRemouldEquip)
+}
+
+func isPendingRemouldEquipLocked(player *model.Player, equipID int32) bool {
+	return player != nil && player.PendingRemouldEquip != nil && equipID > 0 && player.PendingRemouldEquip.ID == equipID
+}
+
+func syncPendingRemouldUpdateTimeLocked(player *model.Player, equipID int32, updateTime string) {
+	if isPendingRemouldEquipLocked(player, equipID) {
+		player.PendingRemouldEquip.UpdateTime = updateTime
+	}
+}
+
 func (s *Store) equipBagSizeLocked(uid int32) int32 {
 	if p := s.players[uid]; p != nil && p.EquipBagSize > 0 {
 		return p.EquipBagSize
@@ -155,6 +179,14 @@ func nextWorkshopUpdateTime(previous string) string {
 		now = old + 1
 	}
 	return strconv.FormatInt(now, 10)
+}
+
+func (s *Store) nextWorkshopEquipUpdateTime(previous string) string {
+	next := nextWorkshopUpdateTime(previous)
+	if v, err := strconv.ParseInt(next, 10, 64); err == nil {
+		s.raiseEquipUpdateTimeWatermark(v)
+	}
+	return next
 }
 
 func (s *Store) CommitEquipRemould(uid, equipID int32, expectedUpdateTime string, pending *model.PlayerEquip, costs []WorkshopCost, energyDelta int32) (WorkshopFailure, *model.PlayerEquip, int32) {
@@ -234,26 +266,33 @@ func (s *Store) CommitEquipFullEnergy(uid, equipID int32, expectedUpdateTime str
 	updated := cloneWorkshopEquip(pending)
 	updated.IsLock = current.IsLock
 	updated.AgID = current.AgID
-	updated.UpdateTime = nextWorkshopUpdateTime(current.UpdateTime)
+	updated.Mark = current.Mark
+	updated.UpdateTime = s.nextWorkshopEquipUpdateTime(current.UpdateTime)
 	nextEquips, replaced := replaceEquipLocked(append([]*model.PlayerEquip(nil), s.playerEquips[uid]...), updated)
 	if !replaced {
 		return WorkshopEquipMissing, nil, player.EquipRemouldEnergy
 	}
-	normalized, ok := normalizeWorkshopCosts(costs)
-	if !ok {
-		return WorkshopInvalid, nil, player.EquipRemouldEnergy
-	}
-	for _, cost := range normalized {
-		if s.currencyBalanceLocked(uid, cost.ItemID) < cost.Count {
+	if len(costs) > 0 {
+		normalized, ok := normalizeWorkshopCosts(costs)
+		if !ok {
+			return WorkshopInvalid, nil, player.EquipRemouldEnergy
+		}
+		for _, cost := range normalized {
+			if s.currencyBalanceLocked(uid, cost.ItemID) < cost.Count {
+				return WorkshopResourcesMissing, nil, player.EquipRemouldEnergy
+			}
+		}
+		if !s.deductWorkshopCostsLocked(uid, normalized) {
 			return WorkshopResourcesMissing, nil, player.EquipRemouldEnergy
 		}
-	}
-	if !s.deductWorkshopCostsLocked(uid, normalized) {
-		return WorkshopResourcesMissing, nil, player.EquipRemouldEnergy
 	}
 	player.EquipRemouldEnergy -= 100
 	s.playerEquips[uid] = nextEquips
 	player.PendingRemouldEquip = nil
+	if updated.AgID != 0 {
+		s.bumpArmorGirlUpdateTimeLocked(uid, updated.AgID)
+		s.refreshArmorGirlCombatLocked(uid, updated.AgID)
+	}
 	s.savePlayerLocked(uid)
 	return WorkshopOK, cloneWorkshopEquip(updated), player.EquipRemouldEnergy
 }
@@ -283,17 +322,27 @@ func (s *Store) CommitEquipRemouldChoice(uid, equipID int32, apply bool) (Worksh
 	if apply && current.UpdateTime != pending.UpdateTime {
 		return WorkshopStaleEquip, nil
 	}
-	result := cloneWorkshopEquip(current)
+	var result *model.PlayerEquip
 	if apply {
 		result = cloneWorkshopEquip(pending)
 		result.IsLock = current.IsLock
 		result.AgID = current.AgID
-		result.UpdateTime = nextWorkshopUpdateTime(current.UpdateTime)
-		s.playerEquips[uid][index] = result
+		result.Mark = current.Mark
+		result.UpdateTime = s.nextWorkshopEquipUpdateTime(current.UpdateTime)
+	} else {
+		// 保留旧属性时也必须递增 UpdateTime 并写回：
+		// 客户端 UIEquipRemouldResultNormalCtrl 浅拷贝覆盖了本地缓存 extraAttrs，
+		// 4049 回包后 SetItemFromPushData 仅在 updateTime 严格大于旧值时才覆盖还原。
+		result = cloneWorkshopEquip(current)
+		result.UpdateTime = s.nextWorkshopEquipUpdateTime(current.UpdateTime)
 	}
+	s.playerEquips[uid][index] = result
 	player.PendingRemouldEquip = nil
 	// 改造生效换掉了主/副词条 ⇒ 穿戴中的战姬战力同源刷新。
-	s.refreshArmorGirlCombatLocked(uid, result.AgID)
+	if apply && result.AgID != 0 {
+		s.bumpArmorGirlUpdateTimeLocked(uid, result.AgID)
+		s.refreshArmorGirlCombatLocked(uid, result.AgID)
+	}
 	s.savePlayerLocked(uid)
 	return WorkshopOK, cloneWorkshopEquip(result)
 }
@@ -334,14 +383,14 @@ func (s *Store) CommitEquipBagExpansion(uid, times, step, maximum int32, costs [
 }
 
 // CommitEquipCasting 4046 装备熔铸/淬炼局部单锁提交：
-// 1. 同锁复核玩家存在、装备归属及实例存在；
-// 2. 复核装备未穿戴（AgID == 0）；允许已锁定未穿戴装备熔铸并保持 IsLock；
+// 1. 同锁复核玩家存在、装备归属及实例存在、未处于待决重塑态；
+// 2. 允许已穿戴及已锁定装备就地熔铸并完整保持 AgID / IsLock / Mark；
 // 3. 复核期望的更新版本（expectedUpdateTime，若提供）；
 // 4. 全量费用复核（currency/items 充足），任一不足在写入前返回 WorkshopResourcesMissing，零改动；
-// 5. 一次性扣除全量费用，更新装备副词条与 UpdateTime 并写回；
+// 5. 一次性扣除全量费用，更新装备副词条与 UpdateTime 并写回、穿戴中刷新战姬战力；
 // 6. 沿既有 saveLocked() 落盘，返回 (WorkshopOK, updatedEquip)。
 func (s *Store) CommitEquipCasting(uid, equipID int32, expectedUpdateTime string, updatedEquip *model.PlayerEquip, costs []WorkshopCost) (WorkshopFailure, *model.PlayerEquip) {
-	return s.commitEquipUpdate(uid, equipID, expectedUpdateTime, updatedEquip, costs, false)
+	return s.commitEquipUpdate(uid, equipID, expectedUpdateTime, updatedEquip, costs, true)
 }
 
 // CommitEquipAwake 是 4051 装备觉醒升级的提交入口：允许穿戴中及已锁定装备就地觉醒；
@@ -375,6 +424,9 @@ func (s *Store) commitEquipUpdate(uid, equipID int32, expectedUpdateTime string,
 	if index < 0 || current == nil {
 		return WorkshopEquipMissing, nil
 	}
+	if isPendingRemouldEquipLocked(player, equipID) {
+		return WorkshopPendingChoice, nil
+	}
 	if !allowWorn && current.AgID != 0 {
 		return WorkshopInvalid, nil
 	}
@@ -399,9 +451,11 @@ func (s *Store) commitEquipUpdate(uid, equipID int32, expectedUpdateTime string,
 	newEquip := cloneWorkshopEquip(updatedEquip)
 	newEquip.IsLock = current.IsLock
 	newEquip.AgID = current.AgID
-	newEquip.UpdateTime = nextWorkshopUpdateTime(current.UpdateTime)
+	newEquip.Mark = current.Mark
+	newEquip.UpdateTime = s.nextWorkshopEquipUpdateTime(current.UpdateTime)
 	s.playerEquips[uid][index] = newEquip
 	if newEquip.AgID != 0 {
+		s.bumpArmorGirlUpdateTimeLocked(uid, newEquip.AgID)
 		s.refreshArmorGirlCombatLocked(uid, newEquip.AgID)
 	}
 	s.savePlayerLocked(uid)
@@ -409,12 +463,13 @@ func (s *Store) commitEquipUpdate(uid, equipID int32, expectedUpdateTime string,
 }
 
 // CommitEquipCompose 是 4023 装备合成（副词条融合与可选经验转移）的原子提交入口：
-// 同锁复核主/副装备存在性、副装备未锁定、副装备未穿戴、乐观版本与消耗品/金币充足，
+// 同锁复核主/副装备存在性、未处于待决重塑态、副装备未锁定、副装备未穿戴、乐观版本与消耗品/金币充足，
 // 允许主装备已锁定并完整保留 IsLock；扣除全量费用并删除副装备、写回主装备、刷新穿戴战姬战力后一次落盘。
 func (s *Store) CommitEquipCompose(uid, masterID, slaveID int32, expectedUpdateTime string, updatedMaster *model.PlayerEquip, costs []WorkshopCost) (WorkshopFailure, *model.PlayerEquip) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.players[uid] == nil {
+	player := s.players[uid]
+	if player == nil {
 		return WorkshopPlayerMissing, nil
 	}
 	if masterID <= 0 || slaveID <= 0 || masterID == slaveID {
@@ -425,6 +480,9 @@ func (s *Store) CommitEquipCompose(uid, masterID, slaveID int32, expectedUpdateT
 	slave := findEquipLocked(equips, slaveID)
 	if master == nil || slave == nil {
 		return WorkshopEquipMissing, nil
+	}
+	if isPendingRemouldEquipLocked(player, masterID) || isPendingRemouldEquipLocked(player, slaveID) {
+		return WorkshopPendingChoice, nil
 	}
 	if slave.IsLock {
 		return WorkshopLocked, nil
@@ -451,7 +509,8 @@ func (s *Store) CommitEquipCompose(uid, masterID, slaveID int32, expectedUpdateT
 	newMaster := cloneWorkshopEquip(updatedMaster)
 	newMaster.IsLock = master.IsLock
 	newMaster.AgID = master.AgID
-	newMaster.UpdateTime = nextWorkshopUpdateTime(master.UpdateTime)
+	newMaster.Mark = master.Mark
+	newMaster.UpdateTime = s.nextWorkshopEquipUpdateTime(master.UpdateTime)
 	var replaced bool
 	nextEquips, replaced = replaceEquipLocked(nextEquips, newMaster)
 	if !replaced {
@@ -462,6 +521,7 @@ func (s *Store) CommitEquipCompose(uid, masterID, slaveID int32, expectedUpdateT
 	}
 	s.playerEquips[uid] = nextEquips
 	if newMaster.AgID != 0 {
+		s.bumpArmorGirlUpdateTimeLocked(uid, newMaster.AgID)
 		s.refreshArmorGirlCombatLocked(uid, newMaster.AgID)
 	}
 	s.savePlayerLocked(uid)

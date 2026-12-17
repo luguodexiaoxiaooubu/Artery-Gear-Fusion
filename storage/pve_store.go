@@ -216,30 +216,315 @@ func (s *Store) GetPlayerPveState(uid int32) *model.PlayerPveState {
 	return state
 }
 
-// GetPlayerChapter returns chapter progress
-func (s *Store) GetPlayerChapter(uid, chapterID int32) (*model.PlayerChapter, bool) {
-	pve := s.GetPlayerPveState(uid)
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	ch, ok := pve.Chapters[chapterID]
-	return ch, ok
+// clonePlayerSectionDeep returns a deep copy of a single section record.
+func clonePlayerSectionDeep(src *model.PlayerSection) *model.PlayerSection {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Stars != nil {
+		cp.Stars = make([]*model.SectionStarInfo, len(src.Stars))
+		for i, st := range src.Stars {
+			if st == nil {
+				continue
+			}
+			scp := *st
+			cp.Stars[i] = &scp
+		}
+	}
+	return &cp
 }
 
-// GetPlayerSection returns section progress
-func (s *Store) GetPlayerSection(uid, sectionID int32) (*model.PlayerSection, bool) {
-	pve := s.GetPlayerPveState(uid)
+// clonePlayerChapterDeep returns a deep copy of a chapter record including chests and sections.
+func clonePlayerChapterDeep(src *model.PlayerChapter) *model.PlayerChapter {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Chests != nil {
+		cp.Chests = make(map[int32]*model.ChapterChestStatus, len(src.Chests))
+		for k, v := range src.Chests {
+			if v == nil {
+				cp.Chests[k] = nil
+				continue
+			}
+			vcp := *v
+			cp.Chests[k] = &vcp
+		}
+	}
+	if src.Sections != nil {
+		cp.Sections = make(map[int32]*model.PlayerSection, len(src.Sections))
+		for k, v := range src.Sections {
+			cp.Sections[k] = clonePlayerSectionDeep(v)
+		}
+	}
+	return &cp
+}
+
+// clonePlayerPveStateDeep returns a complete deep copy of PlayerPveState so callers
+// holding the result after s.mu.RUnlock() cannot race with concurrent Store writers.
+func clonePlayerPveStateDeep(src *model.PlayerPveState) *model.PlayerPveState {
+	if src == nil {
+		return nil
+	}
+	cp := &model.PlayerPveState{
+		UID: src.UID,
+	}
+	if src.Chapters != nil {
+		cp.Chapters = make(map[int32]*model.PlayerChapter, len(src.Chapters))
+		for k, ch := range src.Chapters {
+			cp.Chapters[k] = clonePlayerChapterDeep(ch)
+		}
+	}
+	if src.Spire != nil {
+		sp := *src.Spire
+		sp.ClearFloors = cloneInt32Slice(src.Spire.ClearFloors)
+		sp.RewardedFloors = cloneInt32Slice(src.Spire.RewardedFloors)
+		cp.Spire = &sp
+	}
+	if src.Counterfeits != nil {
+		cp.Counterfeits = make(map[int32]*model.PlayerCounterfeit, len(src.Counterfeits))
+		for k, v := range src.Counterfeits {
+			if v == nil {
+				cp.Counterfeits[k] = nil
+				continue
+			}
+			vcp := *v
+			cp.Counterfeits[k] = &vcp
+		}
+	}
+	if src.ThreeColorTowers != nil {
+		cp.ThreeColorTowers = make(map[int32]*model.PlayerThreeColorTower, len(src.ThreeColorTowers))
+		for k, v := range src.ThreeColorTowers {
+			if v == nil {
+				cp.ThreeColorTowers[k] = nil
+				continue
+			}
+			vcp := *v
+			vcp.ClearFloors = cloneInt32Slice(v.ClearFloors)
+			cp.ThreeColorTowers[k] = &vcp
+		}
+	}
+	if src.CatBall != nil {
+		cb := *src.CatBall
+		if src.CatBall.Levels != nil {
+			cb.Levels = make(map[int32]*model.PlayerCatBallLevelAG, len(src.CatBall.Levels))
+			for k, lv := range src.CatBall.Levels {
+				if lv == nil {
+					cb.Levels[k] = nil
+					continue
+				}
+				lcp := *lv
+				lcp.AGIDs = cloneInt32Slice(lv.AGIDs)
+				cb.Levels[k] = &lcp
+			}
+		}
+		cb.SelectedAGs = cloneInt32Slice(src.CatBall.SelectedAGs)
+		cb.UsedAGs = cloneInt32Slice(src.CatBall.UsedAGs)
+		cp.CatBall = &cb
+	}
+	if src.DarkAreas != nil {
+		cp.DarkAreas = make(map[int32]*model.PlayerDarkArea, len(src.DarkAreas))
+		for k, v := range src.DarkAreas {
+			if v == nil {
+				cp.DarkAreas[k] = nil
+				continue
+			}
+			vcp := *v
+			vcp.ClearFloors = cloneInt32Slice(v.ClearFloors)
+			cp.DarkAreas[k] = &vcp
+		}
+	}
+	if src.EventQuests != nil {
+		cp.EventQuests = make(map[int32]*model.PlayerEventQuest, len(src.EventQuests))
+		for k, v := range src.EventQuests {
+			if v == nil {
+				cp.EventQuests[k] = nil
+				continue
+			}
+			vcp := *v
+			vcp.ClearedSections = cloneInt32Slice(v.ClearedSections)
+			cp.EventQuests[k] = &vcp
+		}
+	}
+	if src.ActiveSession != nil {
+		sess := *src.ActiveSession
+		sess.TrialCustomIDs = cloneInt32Slice(src.ActiveSession.TrialCustomIDs)
+		cp.ActiveSession = &sess
+	}
+	if src.Materials != nil {
+		cp.Materials = make(map[int32]*model.PlayerMaterial, len(src.Materials))
+		for k, v := range src.Materials {
+			if v == nil {
+				cp.Materials[k] = nil
+				continue
+			}
+			vcp := *v
+			cp.Materials[k] = &vcp
+		}
+	}
+	if src.ActivitySections != nil {
+		cp.ActivitySections = make(map[int32]*model.PlayerSection, len(src.ActivitySections))
+		for k, v := range src.ActivitySections {
+			cp.ActivitySections[k] = clonePlayerSectionDeep(v)
+		}
+	}
+	if src.SettledReceipts != nil {
+		cp.SettledReceipts = make(map[int32]*model.SettleReceipt, len(src.SettledReceipts))
+		for k, r := range src.SettledReceipts {
+			if r == nil {
+				cp.SettledReceipts[k] = nil
+				continue
+			}
+			rcp := *r
+			rcp.Section = clonePlayerSectionDeep(r.Section)
+			if r.Rewards != nil {
+				rcp.Rewards = append([]model.SettleReceiptReward(nil), r.Rewards...)
+			}
+			rcp.AchievedTasks = cloneInt32Slice(r.AchievedTasks)
+			if r.AgExp != nil {
+				rcp.AgExp = append([]model.SettleReceiptAgExp(nil), r.AgExp...)
+			}
+			cp.SettledReceipts[k] = &rcp
+		}
+	}
+	if src.MOHSession != nil {
+		moh := *src.MOHSession
+		if src.MOHSession.AgStart != nil {
+			moh.AgStart = make(map[int32]model.MOHAgStart, len(src.MOHSession.AgStart))
+			for k, v := range src.MOHSession.AgStart {
+				moh.AgStart[k] = v
+			}
+		}
+		if src.MOHSession.SupStart != nil {
+			moh.SupStart = make(map[int32]int32, len(src.MOHSession.SupStart))
+			for k, v := range src.MOHSession.SupStart {
+				moh.SupStart[k] = v
+			}
+		}
+		if src.MOHSession.Settings != nil {
+			setCp := *src.MOHSession.Settings
+			moh.Settings = &setCp
+		}
+		if src.MOHSession.Rounds != nil {
+			moh.Rounds = make([]*model.MOHSessionRound, len(src.MOHSession.Rounds))
+			for i, rd := range src.MOHSession.Rounds {
+				if rd == nil {
+					continue
+				}
+				rdCp := *rd
+				if rd.Cost != nil {
+					rdCp.Cost = append([]model.MOHRewardDelta(nil), rd.Cost...)
+				}
+				if rd.Reward != nil {
+					rdCp.Reward = append([]model.MOHRewardDelta(nil), rd.Reward...)
+				}
+				if rd.AgExp != nil {
+					rdCp.AgExp = append([]model.MOHAgExpDelta(nil), rd.AgExp...)
+				}
+				rdCp.Support = cloneInt32Slice(rd.Support)
+				moh.Rounds[i] = &rdCp
+			}
+		}
+		cp.MOHSession = &moh
+	}
+	if src.MOHFinalReport != nil {
+		rep := *src.MOHFinalReport
+		if src.MOHFinalReport.RspBytes != nil {
+			rep.RspBytes = append([]byte(nil), src.MOHFinalReport.RspBytes...)
+		}
+		cp.MOHFinalReport = &rep
+	}
+	if src.MOHLastStop != nil {
+		stop := *src.MOHLastStop
+		cp.MOHLastStop = &stop
+	}
+	if src.WeeklyBoss != nil {
+		wb := *src.WeeklyBoss
+		wb.ClearLevels = cloneInt32Slice(src.WeeklyBoss.ClearLevels)
+		if src.WeeklyBoss.ClearedAt != nil {
+			wb.ClearedAt = make(map[int32]int64, len(src.WeeklyBoss.ClearedAt))
+			for k, v := range src.WeeklyBoss.ClearedAt {
+				wb.ClearedAt[k] = v
+			}
+		}
+		wb.MopupClaimed = cloneInt32Slice(src.WeeklyBoss.MopupClaimed)
+		cp.WeeklyBoss = &wb
+	}
+	if src.Mazes != nil {
+		cp.Mazes = make(map[int32]*model.PlayerMaze, len(src.Mazes))
+		for k, v := range src.Mazes {
+			if v == nil {
+				cp.Mazes[k] = nil
+				continue
+			}
+			vcp := *v
+			cp.Mazes[k] = &vcp
+		}
+	}
+	return cp
+}
+
+// PeekPlayerPveState returns a read-only deep copy of the player's existing PVE state
+// under s.mu.RLock(). If the player has no PVE state yet, it returns nil without
+// acquiring a write lock, creating state, running migrations, or scheduling persistence.
+func (s *Store) PeekPlayerPveState(uid int32) *model.PlayerPveState {
+	if s == nil || uid <= 0 {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	state := s.playerPveStates[uid]
+	if state == nil {
+		return nil
+	}
+	return clonePlayerPveStateDeep(state)
+}
+
+// GetPlayerChapter returns a read-only deep copy of chapter progress under RLock
+// without initializing state or running migrations.
+func (s *Store) GetPlayerChapter(uid, chapterID int32) (*model.PlayerChapter, bool) {
+	if s == nil || uid <= 0 {
+		return nil, false
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	pve := s.playerPveStates[uid]
+	if pve == nil || pve.Chapters == nil {
+		return nil, false
+	}
+	ch, ok := pve.Chapters[chapterID]
+	if !ok || ch == nil {
+		return nil, false
+	}
+	return clonePlayerChapterDeep(ch), true
+}
+
+// GetPlayerSection returns a read-only deep copy of section progress under RLock
+// without initializing state or running migrations.
+func (s *Store) GetPlayerSection(uid, sectionID int32) (*model.PlayerSection, bool) {
+	if s == nil || uid <= 0 {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	pve := s.playerPveStates[uid]
+	if pve == nil {
+		return nil, false
+	}
 	for _, ch := range pve.Chapters {
-		if sec, ok := ch.Sections[sectionID]; ok {
-			return sec, true
+		if ch == nil {
+			continue
+		}
+		if sec, ok := ch.Sections[sectionID]; ok && sec != nil {
+			return clonePlayerSectionDeep(sec), true
 		}
 	}
 	// t54：活动关进度在独立容器里（不属于任何主线章节）。
 	if sec, ok := pve.ActivitySections[sectionID]; ok && sec != nil {
-		return sec, true
+		return clonePlayerSectionDeep(sec), true
 	}
 	return nil, false
 }
@@ -247,18 +532,20 @@ func (s *Store) GetPlayerSection(uid, sectionID int32) (*model.PlayerSection, bo
 // PassedSections 返回该玩家已通关关卡的 id -> 首次通关时间（秒）快照。
 //
 // t9 图鉴门控用：图鉴解锁组的 id 与关卡 sectionId 同一编号体系（组 id == 关卡 id），
-// 只有 State==Pass 的组才允许下发给客户端。这里一次性返回快照，避免登录组装里对
-// 759 个解锁组逐一加锁（GetPlayerSection 每次都会走 GetPlayerPveState 的写锁与
-// 存档迁移检查，759 次代价过高）。
+// 只有 State==Pass 的组才允许下发给客户端。直接持 RLock 只读扫描 s.playerPveStates[uid]，
+// 零写锁、零建档、零全量深拷贝。
 //
 // 只收 State==Pass：State==Unlock（已开放未通关）绝不能算解锁图鉴，
 // 否则第一次进 1-1 就会把 1-1 的剧情图鉴标成已完成。
 func (s *Store) PassedSections(uid int32) map[int32]int64 {
-	pve := s.GetPlayerPveState(uid)
+	out := make(map[int32]int64, len(Chapter1SectionOrder))
+	if s == nil || uid <= 0 {
+		return out
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	out := make(map[int32]int64, len(Chapter1SectionOrder))
+	pve := s.playerPveStates[uid]
 	if pve == nil {
 		return out
 	}

@@ -106,6 +106,19 @@ func HasSkillFullModifier(ovID int32) bool {
 	return ok
 }
 
+// skillFullOwnsDefPierce reports whether ovID registers an explicit DefPierce hook
+// in skills_full_modifiers; when true, generic t115/t126 base pierce automatically
+// yields so the skill never double-pierces defense.
+func skillFullOwnsDefPierce(ovID int32) bool {
+	if r, ok := builtInSkillFullModifiers[ovID]; ok && r.DefPierce != nil {
+		return true
+	}
+	if r, ok := registeredSkillFullModifiers[ovID]; ok && r.DefPierce != nil {
+		return true
+	}
+	return false
+}
+
 // SkillFullModifierRegisteredIDs returns a copy of all overview IDs handled by skills_full_modifiers.
 func SkillFullModifierRegisteredIDs() map[int32]bool {
 	out := make(map[int32]bool, len(builtInSkillFullModifierIDs)+len(registeredSkillFullModifiers))
@@ -200,19 +213,22 @@ func skillFullSacrificeSelfHPLocked(actor *CombatFighter, amount int32) int32 {
 }
 
 // skillFullHealFighterLocked heals target with ban-heal (5106) and heal-down guards, returning actual healed HP.
-func skillFullHealFighterLocked(e *CombatEngine, actor, target *CombatFighter, rawHeal int32, res *SkillExecutionResult) int32 {
+// applyFighterHealLocked 统一单目标治疗落血原语：校验存活与禁疗（5106 / IsBanHeal）、
+// 应用受疗修正（applyHealReceivedModifiersLocked）、按 EffectiveMaxHP 封顶（回退 MaxHP）、
+// 写出 damageTrace 并返回实际恢复量与禁疗标记。
+func (e *CombatEngine) applyFighterHealLocked(actor, target *CombatFighter, sk *CombatSkill, rawHeal int32, source string) (actual int32, banned bool) {
 	if e == nil || target == nil || target.IsDead || rawHeal <= 0 {
-		return 0
+		return 0, false
 	}
-	if _, banned := e.buffStateInfluenceLocked(target, IsBanHealInfluence); banned {
-		if res != nil {
-			res.TargetHits = append(res.TargetHits, e.healHit(target, 0))
-		}
-		return 0
+	if target.IsBanHeal() {
+		return 0, true
+	}
+	if _, b := e.buffStateInfluenceLocked(target, IsBanHealInfluence); b {
+		return 0, true
 	}
 	heal := e.applyHealReceivedModifiersLocked(target, rawHeal)
 	if heal <= 0 {
-		return 0
+		return 0, false
 	}
 	maxHP := target.EffectiveMaxHP()
 	if maxHP <= 0 {
@@ -223,11 +239,30 @@ func skillFullHealFighterLocked(e *CombatEngine, actor, target *CombatFighter, r
 	if maxHP > 0 && target.HP > maxHP {
 		target.HP = maxHP
 	}
-	healed := target.HP - before
-	damageTrace{
-		Engine: e, Source: "heal", Actor: actor, Target: target, DmgType: 5,
-		Heal: true, HpBefore: before, HpAfter: target.HP,
-	}.emit()
+	actual = target.HP - before
+	if actual > 0 {
+		if source == "" {
+			source = "heal"
+		}
+		damageTrace{
+			Engine: e, Source: source, Actor: actor, Target: target, Skill: sk, DmgType: 5,
+			Heal: true, HpBefore: before, HpAfter: target.HP,
+		}.emit()
+	}
+	return actual, false
+}
+
+func skillFullHealFighterLocked(e *CombatEngine, actor, target *CombatFighter, rawHeal int32, res *SkillExecutionResult) int32 {
+	if e == nil || target == nil || target.IsDead || rawHeal <= 0 {
+		return 0
+	}
+	healed, banned := e.applyFighterHealLocked(actor, target, nil, rawHeal, "heal")
+	if banned {
+		if res != nil {
+			res.TargetHits = append(res.TargetHits, e.healHit(target, 0))
+		}
+		return 0
+	}
 	if res != nil && healed > 0 {
 		res.TargetHits = append(res.TargetHits, e.healHit(target, healed))
 	}
@@ -246,26 +281,35 @@ func skillFullAppendDeadUnitLocked(res *SkillExecutionResult, target *CombatFigh
 	res.DeadUnits = append(res.DeadUnits, DeadUnit{Side: target.Side, Pos: target.Position})
 }
 
-// skillFullDealBonusDamageLocked applies bonus/splash/detonation damage (invincibility + shield + HP + kill).
+// skillFullDealBonusDamageLocked applies non-crit fixed/splash/detonation bonus damage (invincibility + shield + HP + kill).
 func skillFullDealBonusDamageLocked(e *CombatEngine, actor, target *CombatFighter, rawDmg int32, res *SkillExecutionResult) int32 {
+	return skillFullDealBonusDamageWithTypeLocked(e, actor, target, rawDmg, DmgTypeOrdinary, res)
+}
+
+// skillFullDealBonusDamageOutcomeLocked applies a singleHitOutcome (preserving crit DmgType) via the bonus damage channel.
+func skillFullDealBonusDamageOutcomeLocked(e *CombatEngine, actor, target *CombatFighter, out singleHitOutcome, res *SkillExecutionResult) int32 {
+	return skillFullDealBonusDamageWithTypeLocked(e, actor, target, out.Dmg, out.DmgType, res)
+}
+
+func skillFullDealBonusDamageWithTypeLocked(e *CombatEngine, actor, target *CombatFighter, rawDmg, dmgType int32, res *SkillExecutionResult) int32 {
 	if e == nil || target == nil || target.IsDead || rawDmg <= 0 {
 		return 0
+	}
+	if dmgType <= 0 {
+		panic(fmt.Sprintf("combat: skillFullDealBonusDamageWithTypeLocked missing explicit DmgType (rawDmg=%d target=%s:%d)", rawDmg, target.Side, target.Position))
 	}
 	if _, inv := e.buffStateInfluenceLocked(target, IsInvincibleInfluence); inv || e.supportDamageImmuneLocked(target) || e.consumeLimitedInvincibleLocked(target) {
 		return 0
 	}
 	totalDealt := rawDmg
 	dmg := rawDmg
-	beforeHP := target.HP
-	if target.Shield > 0 {
-		absorb := dmg
-		if absorb > target.Shield {
-			absorb = target.Shield
-		}
-		target.Shield -= absorb
-		dmg -= absorb
-		e.clipShieldBuffsLocked(target)
+	if capped, applied := e.t54CapIncomingHitLocked(target, dmg); applied {
+		dmg = capped
+		totalDealt = capped
 	}
+	beforeHP := target.HP
+	lifeBefore := target.Life
+	shieldAbsorb, dmg := e.absorbShieldLocked(target, dmg, "bonus")
 	if dmg > 0 {
 		wasAlive := !target.IsDead
 		target.HP -= dmg
@@ -279,17 +323,29 @@ func skillFullDealBonusDamageLocked(e *CombatEngine, actor, target *CombatFighte
 			}
 		}
 	}
+	wireHP := target.HP
+	wireShield := target.Shield
+	hpLoss := beforeHP - target.HP
+	if !target.IsDead && target.Life != lifeBefore {
+		// B16: changeTarget 转阶段：旧血条归零，新形态满血由 Patchlist 承接，不泄露新血条 HP 到 TargetHit.FinalHp。
+		wireHP = 0
+		wireShield = 0
+		hpLoss = beforeHP
+	}
+	if hpLoss > 0 {
+		e.ensureDamageTelLocked().RecordDamage(actor, target, int64(hpLoss))
+	}
 	damageTrace{
-		Engine: e, Source: "bonus", Actor: actor, Target: target, DmgType: 1,
-		HpBefore: beforeHP, HpAfter: target.HP,
+		Engine: e, Source: "bonus", Actor: actor, Target: target, DmgType: dmgType,
+		ShieldAbsorb: shieldAbsorb, HpBefore: beforeHP, HpAfter: wireHP,
 	}.emit()
 	if res != nil {
 		res.TargetHits = append(res.TargetHits, TargetHit{
 			PosIndex:    target.Position,
-			DmgType:     1,
+			DmgType:     dmgType,
 			DamageValue: totalDealt,
-			FinalHp:     target.HP,
-			FinalShield: target.Shield,
+			FinalHp:     wireHP,
+			FinalShield: wireShield,
 			SegCount:    1,
 			SegValues:   []int32{totalDealt},
 			MainTarget:  false,
@@ -307,24 +363,19 @@ func skillFullDetonateDOTLocked(e *CombatEngine, actor, target *CombatFighter, m
 	}
 	var totalRaw float64
 	removed := 0
-	kept := make([]*CombatBuff, 0, len(target.Buffs))
-	for _, b := range target.Buffs {
-		if b == nil {
-			continue
-		}
+	e.removeFighterBuffsLocked(target, "detonate_dot", func(b *CombatBuff) bool {
 		if (maxCount <= 0 || removed < maxCount) && b.Duration > 0 && isDOTBuffState(b.StateID) && (matchState == nil || matchState(b.StateID)) {
 			if perTick, ok := automaticStatusDOTDamage(target, b); ok && perTick > 0 {
 				totalRaw += float64(perTick) * float64(b.Duration) * dmgFactor
 				removed++
-				continue
+				return true
 			}
 		}
-		kept = append(kept, b)
-	}
+		return false
+	})
 	if removed == 0 || totalRaw <= 0 {
 		return 0
 	}
-	target.Buffs = kept
 	rawDmg := int32(math.Round(totalRaw))
 	if rawDmg < 1 {
 		rawDmg = 1
@@ -459,6 +510,9 @@ func (e *CombatEngine) skillFullDamageAmpLocked(actor, target *CombatFighter, sk
 			if m := rule.CastDamageAmp(e, actor, target, sk, isGroup); m > 0 {
 				amp *= m
 			}
+		}
+		if m := e.holdBossExtraDamageAmpLocked(actor, target, sk); m > 0 {
+			amp *= m
 		}
 	}
 	if !e.passivesDisabled {

@@ -3,9 +3,13 @@ package network
 import (
 	"log"
 	"net"
+	"sort"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"server/combat"
+	"server/game"
 	"server/handler"
 	"server/model"
 	"server/pb"
@@ -68,7 +72,7 @@ func (s *TCPServer) handleDirectedChatMessage(conn net.Conn, pkt *TCPPacket, sta
 				code = int32(pb.Err_ParamError)
 				break
 			}
-			if _, ok := s.store.GetPlayer(req.UID); !ok {
+			if !s.store.HasPlayer(req.UID) {
 				code = int32(pb.ErrorEnum_ErrorEnum_NoPlayer)
 				break
 			}
@@ -104,17 +108,21 @@ func (s *TCPServer) handleDirectedChatMessage(conn net.Conn, pkt *TCPPacket, sta
 			code = int32(pb.Err_ParamError)
 		}
 	}
+	var push []byte
+	if code == int32(pb.Err_Success) && len(targets) > 0 {
+		var ok bool
+		push, ok = s.buildTypedPlayerChatPush(state.uid, req.Type, req.Message, req.MessageType, time.Now().Unix())
+		if !ok {
+			log.Printf("[TCP] ChatMessage (5002) sender profile missing: uid=%d type=%d", state.uid, req.Type)
+			code = int32(pb.ErrorEnum_ErrorEnum_NoPlayer)
+		}
+	}
 	writeTCPPacket(conn, state, pkt.MsgID, s.chatHandler.EncodeChatMessageS2C(code))
 	if code != int32(pb.Err_Success) {
 		log.Printf("[TCP] ChatMessage (5002) directed rejected: uid=%d type=%d target=%d code=%d", state.uid, req.Type, req.UID, code)
 		return
 	}
-	if len(targets) == 0 {
-		return
-	}
-	push, ok := s.buildTypedPlayerChatPush(state.uid, req.Type, req.Message, req.MessageType, time.Now().Unix())
-	if !ok {
-		log.Printf("[TCP] ChatMessage (5002) sender profile missing: uid=%d type=%d", state.uid, req.Type)
+	if len(targets) == 0 || len(push) == 0 {
 		return
 	}
 	delivered := s.pushChatToOnlineUIDs(targets, push)
@@ -147,13 +155,12 @@ func (s *TCPServer) pushChatToOnlineUIDs(targets map[int32]bool, body []byte) in
 		}
 	}
 	s.chatMu.Unlock()
-	delivered := 0
-	for _, t := range conns {
-		if _, err := writeTCPPacket(t.conn, t.state, int32(pb.CmdEnum_CmdEnum_ChatMessagePush), body); err == nil {
-			delivered++
+	return fanoutTCPTargets(conns, func(t chatBroadcastTarget) int {
+		if _, err := writeTCPPacketWithTimeout(t.conn, t.state, int32(pb.CmdEnum_CmdEnum_ChatMessagePush), body, tcpBroadcastWriteTimeout); err == nil {
+			return 1
 		}
-	}
-	return delivered
+		return 0
+	})
 }
 
 func (s *TCPServer) handleSyncData(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
@@ -178,6 +185,7 @@ func (s *TCPServer) handleRTASession(conn net.Conn, pkt *TCPPacket, state *tcpCo
 	rtaReply, rtaHandled := s.combat.RTA.HandleSession(state.uid, pb.CmdEnum(pkt.MsgID), pkt.BodyBytes)
 	if !rtaHandled {
 		log.Printf("[TCP] RTA unhandled cmd %d", pkt.MsgID)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	if len(rtaReply.Rsp) > 0 {
@@ -189,25 +197,43 @@ func (s *TCPServer) handleRTASession(conn net.Conn, pkt *TCPPacket, state *tcpCo
 }
 
 func (s *TCPServer) handleCombatDomainCmd(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
-	isWorldBossProgressCmd := pb.CmdEnum(pkt.MsgID) == pb.CmdEnum_CmdEnum_WorldBossSettleAccounts ||
-		pb.CmdEnum(pkt.MsgID) == pb.CmdEnum_CmdEnum_WorldBossSweep
+	isTaskProgressCmd := pb.CmdEnum(pkt.MsgID) == pb.CmdEnum_CmdEnum_WorldBossSettleAccounts ||
+		pb.CmdEnum(pkt.MsgID) == pb.CmdEnum_CmdEnum_WorldBossSweep ||
+		pb.CmdEnum(pkt.MsgID) == pb.CmdEnum_CmdEnum_PvPSettleAccounts ||
+		pb.CmdEnum(pkt.MsgID) == pb.CmdEnum_CmdEnum_PvPRefresh ||
+		pb.CmdEnum(pkt.MsgID) == pb.CmdEnum_CmdEnum_PvPChallengeTimesBuy ||
+		pb.CmdEnum(pkt.MsgID) == pb.CmdEnum_CmdEnum_ConfirmEvent ||
+		pb.CmdEnum(pkt.MsgID) == pb.CmdEnum_CmdEnum_RogueBattleSettle ||
+		pb.CmdEnum(pkt.MsgID) == pb.CmdEnum_CmdEnum_QuitChapterSettle
 	var beforeTasks []*model.PlayerTaskProgress
-	if isWorldBossProgressCmd && s.store != nil && s.taskHandler != nil && state != nil && state.uid > 0 {
+	if isTaskProgressCmd && s.store != nil && s.taskHandler != nil && state != nil && state.uid > 0 {
 		beforeTasks, _ = s.store.TaskSnapshot(state.uid)
 	}
 	combatReply, combatHandled := s.combat.Handle(state.uid, pb.CmdEnum(pkt.MsgID), pkt.BodyBytes)
 	if !combatHandled {
 		log.Printf("[TCP] combat unhandled cmd %d", pkt.MsgID)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
-	for _, ps := range combatReply.Pushes {
+	// 对齐 HTTP serveGroup39PvPMain 推包顺序：220010 WorldBossSeasonSettlePush 先于主回包，
+	// 其余推送与 10011 Sync 紧随主回包之后下发。
+	var postPushIdx []int
+	for i, ps := range combatReply.Pushes {
+		if ps.CmdID == int32(pb.CmdEnum_CmdEnum_WorldBossSeasonSettlePush) {
+			writeTCPPacket(conn, state, ps.CmdID, ps.Body)
+			continue
+		}
+		postPushIdx = append(postPushIdx, i)
+	}
+	writeTCPPacket(conn, state, pkt.MsgID, combatReply.Rsp)
+	for _, idx := range postPushIdx {
+		ps := combatReply.Pushes[idx]
 		writeTCPPacket(conn, state, ps.CmdID, ps.Body)
 	}
 	if combatReply.Sync != nil {
 		s.pushHandlerSync(conn, state, state.uid, combatReply.Sync)
 	}
-	writeTCPPacket(conn, state, pkt.MsgID, combatReply.Rsp)
-	if isWorldBossProgressCmd && s.store != nil && s.taskHandler != nil && state != nil && state.uid > 0 {
+	if isTaskProgressCmd && s.store != nil && s.taskHandler != nil && state != nil && state.uid > 0 {
 		afterTasks, _ := s.store.TaskSnapshot(state.uid)
 		newly := s.store.ConsumeNewlyFinishedTaskIDs(state.uid)
 		if len(newly) > 0 || taskProgressListChanged(beforeTasks, afterTasks) {
@@ -244,53 +270,136 @@ func taskProgressListChanged(before, after []*model.PlayerTaskProgress) bool {
 }
 
 func (s *TCPServer) handleGuildCmd(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
+	cmd := pb.CmdEnum(pkt.MsgID)
 	var needDelta bool
-	switch pb.CmdEnum(pkt.MsgID) {
+	switch cmd {
 	case pb.Cmd_GuildCreate, pb.Cmd_GuildChange, pb.Cmd_GuildPassInviteMe, pb.Cmd_GetGuildInfo,
 		pb.Cmd_GuildSign, pb.Cmd_GuildBuild, pb.Cmd_GuildSupport, pb.Cmd_GuildGetTaskReward,
 		pb.Cmd_BuyChallengeCount, pb.Cmd_GuildBossTaskReward, pb.Cmd_GuildBossTaskAllRewards,
-		pb.Cmd_GuildBossSettleAccounts:
+		pb.Cmd_GuildBossSettleAccounts, pb.Cmd_GuildGvgSettleAccounts:
 		needDelta = true
 	}
 	beforeGuild := s.mGuild.SnapshotGuildPlayer(state.uid)
+	beforeGuildBuffs := s.store.GuildBuffMapSnapshot(state.uid)
 	var beforeItems map[int32]pb.PlayerChangeItem
+	var beforeCurr CurrencyState
+	var hasBeforeCurr bool
+	var beforeAGs map[int32]storage.ArmorGirlSignature
+	var beforeEquipIDs map[int32]bool
+	var beforeLevel, beforeCurExp int32
 	if needDelta {
 		beforeItems = s.playerItems(state.uid)
+		beforeCurr, hasBeforeCurr = snapshotFullCurrency(s.store, state.uid)
+		beforeAGs = s.armorGirlSignatures(state.uid)
+		beforeEquipIDs = s.store.PlayerEquipIDSet(state.uid)
+		beforeLevel, beforeCurExp, _, _ = s.store.PlayerLevelExpSnapshot(state.uid)
 	}
-	guildRsp, guildPushes, peerUIDs, guildHandled, guildErr := s.mGuild.HandleGuildWithPeers(state.uid, pb.CmdEnum(pkt.MsgID), pkt.BodyBytes)
+	guildRsp, guildPushes, peerUIDs, guildHandled, guildErr := s.mGuild.HandleGuildWithPeers(state.uid, cmd, pkt.BodyBytes)
 	if guildErr != nil {
 		log.Printf("[TCP] HandleGuild error: %v", guildErr)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	if !guildHandled {
 		log.Printf("[TCP] guild unhandled cmd %d", pkt.MsgID)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
-	for _, gp := range guildPushes {
+	// Mirror HTTP ordering strictly: 230000 -> main -> 10011 -> 17000 -> 17035.
+	preMain, postDelta := splitGuildCallerPushes(cmd, guildPushes)
+	for _, gp := range preMain {
 		writeTCPPacket(conn, state, int32(gp.Cmd), gp.Body)
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, guildRsp)
-	var itemSync *handler.HandlerSync
+	pc := &pb.PlayerChangeInfo{}
 	if needDelta {
-		itemSync = s.itemSyncSince(state.uid, beforeItems)
-	}
-	var guildDelta []byte
-	if afterGuild := s.mGuild.SnapshotGuildPlayer(state.uid); !beforeGuild.Equal(afterGuild) {
-		guildDelta = s.mGuild.MarshalGuildPlayerChangeInfoFromSnapshot(afterGuild)
-	}
-	s.pushHandlerSyncAndGuild(conn, state, state.uid, itemSync, guildDelta)
-	if len(peerUIDs) > 0 {
-		pushGuildPlayerChangeToStorePeers(s.store, s.mGuild, peerUIDs)
-		if pb.CmdEnum(pkt.MsgID) == pb.Cmd_GuildPassJoinApply {
-			pushGuildGvgToStorePeers(s.store, s.mGuild, peerUIDs)
+		if itemSync := s.itemSyncSince(state.uid, beforeItems); itemSync != nil {
+			pc.Items = append(pc.Items, itemSync.Items...)
+		}
+		if hasBeforeCurr {
+			if afterCurr, ok := snapshotFullCurrency(s.store, state.uid); ok {
+				if currs := CurrencyDelta(beforeCurr, afterCurr); len(currs) > 0 {
+					pc.Currency = append(pc.Currency, currs...)
+					for _, r := range currs {
+						if r.DefID == pb.CoinStrength {
+							pc.Power = game.BuildPowerInfo(r.Count, s.powerTimeOf(state.uid))
+							break
+						}
+					}
+				}
+			}
+		}
+		if newEquipIDs := diffAddedIDSet(beforeEquipIDs, s.store.PlayerEquipIDSet(state.uid), nil); len(newEquipIDs) > 0 {
+			pc.Equips = append(pc.Equips, s.store.PlayerEquipsByIDs(state.uid, newEquipIDs)...)
+		}
+		if changedAGs := s.changedArmorGirlsSince(state.uid, beforeAGs, nil); len(changedAGs) > 0 {
+			pc.ArmorGirls = append(pc.ArmorGirls, changedAGs...)
+		}
+		if afterLevel, afterCurExp, afterMaxExp, ok := s.store.PlayerLevelExpSnapshot(state.uid); ok &&
+			(afterLevel != beforeLevel || afterCurExp != beforeCurExp) {
+			pc.LevelInfo = &pb.LevelExp{
+				Level:  proto.Int32(afterLevel),
+				CurExp: proto.Int32(afterCurExp),
+				MaxExp: proto.Int32(afterMaxExp),
+			}
+			if pc.Power == nil {
+				if pwCur, pt, ok2 := s.store.PowerSnapshot(state.uid); ok2 {
+					pc.Power = game.BuildPowerInfo(pwCur, pt)
+				}
+			}
 		}
 	}
+	afterGuildBuffs := s.store.GuildBuffMapSnapshot(state.uid)
+	if len(afterGuildBuffs) > 0 || len(beforeGuildBuffs) > 0 {
+		gbIDs := make([]int32, 0, len(afterGuildBuffs)+len(beforeGuildBuffs))
+		seenGB := make(map[int32]bool, len(afterGuildBuffs)+len(beforeGuildBuffs))
+		for id := range afterGuildBuffs {
+			seenGB[id] = true
+			gbIDs = append(gbIDs, id)
+		}
+		for id := range beforeGuildBuffs {
+			if !seenGB[id] {
+				gbIDs = append(gbIDs, id)
+			}
+		}
+		sort.Slice(gbIDs, func(i, j int) bool { return gbIDs[i] < gbIDs[j] })
+		for _, id := range gbIDs {
+			if afterGuildBuffs[id] != beforeGuildBuffs[id] {
+				pc.GuildBuff = append(pc.GuildBuff, &pb.GuildBuff{
+					BuffId:  proto.Int32(id),
+					BuffNum: proto.Int32(afterGuildBuffs[id]),
+				})
+			}
+		}
+	}
+	var pcBytes []byte
+	if pb.HasPlayerChangeDelta(pc) {
+		if payload, merr := pb.MarshalPlayerChangeInfo(pc); merr == nil {
+			pcBytes = payload
+		} else {
+			log.Printf("[TCP] skip 10011 guild delta uid=%d: %v", state.uid, merr)
+		}
+	}
+	if afterGuild := s.mGuild.SnapshotGuildPlayer(state.uid); !beforeGuild.Equal(afterGuild) {
+		if guildDelta := s.mGuild.MarshalGuildPlayerChangeInfoFromSnapshot(afterGuild); len(guildDelta) > 0 {
+			pcBytes = append(pcBytes, guildDelta...)
+		}
+	}
+	if len(pcBytes) > 0 {
+		writeTCPPacket(conn, state, pb.CmdPlayerChangeInfo, pcBytes)
+		state.notePushedCurrency(pc.Currency)
+	}
+	for _, gp := range postDelta {
+		writeTCPPacket(conn, state, int32(gp.Cmd), gp.Body)
+	}
+	pushGuildMutationToStorePeers(s.store, s.mGuild, state.uid, cmd, guildRsp, beforeGuild.GuildID, peerUIDs)
 }
 
 func (s *TCPServer) handleSetOption(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
 	optReq, err := pb.UnmarshalSetOptionReq(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal SetOptionReq: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	optRsp, err := s.playerHandler.HandleSetOptionForClient(state.uid, optReq, handler.SetOptionClientContext{
@@ -300,11 +409,13 @@ func (s *TCPServer) handleSetOption(conn net.Conn, pkt *TCPPacket, state *tcpCon
 	})
 	if err != nil {
 		log.Printf("[TCP] HandleSetOption error: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	rspBytes, err := pb.MarshalSetOptionRsp(optRsp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal SetOptionRsp: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, rspBytes)
@@ -314,16 +425,19 @@ func (s *TCPServer) handleSetSupportAuto(conn net.Conn, pkt *TCPPacket, state *t
 	saReq, err := pb.UnmarshalSetSupportAutoReq(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal SetSupportAutoReq: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	saRsp, err := s.playerHandler.HandleSetSupportAuto(state.uid, saReq)
 	if err != nil {
 		log.Printf("[TCP] HandleSetSupportAuto error: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	rspBytes, err := pb.MarshalSetSupportAutoRsp(saRsp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal SetSupportAutoRsp: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, rspBytes)
@@ -333,16 +447,19 @@ func (s *TCPServer) handleFormationDefault(conn net.Conn, pkt *TCPPacket, state 
 	formReq, err := pb.UnmarshalFormationDefaultReq(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal FormationDefaultReq: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	formRsp, err := s.playerHandler.HandleFormationDefault(state.uid, formReq)
 	if err != nil {
 		log.Printf("[TCP] HandleFormationDefault error: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	rspBytes, err := pb.MarshalFormationDefaultRsp(formRsp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal FormationDefaultRsp: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, rspBytes)
@@ -352,11 +469,13 @@ func (s *TCPServer) handleFormationName(conn net.Conn, pkt *TCPPacket, state *tc
 	fnReq, err := pb.UnmarshalFormationNameReq(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal FormationNameReq: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	fnRspBytes, err := s.playerHandler.HandleFormationName(state.uid, fnReq)
 	if err != nil {
 		log.Printf("[TCP] HandleFormationName error: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, fnRspBytes)
@@ -366,11 +485,13 @@ func (s *TCPServer) handleFormationReplace(conn net.Conn, pkt *TCPPacket, state 
 	frReq, err := pb.UnmarshalFormationReplaceReq(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal FormationReplaceReq: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	frRspBytes, err := s.playerHandler.HandleFormationReplace(state.uid, frReq)
 	if err != nil {
 		log.Printf("[TCP] HandleFormationReplace error: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, frRspBytes)
@@ -380,11 +501,13 @@ func (s *TCPServer) handleGetAgAutoSkill(conn net.Conn, pkt *TCPPacket, state *t
 	gaReq, err := pb.UnmarshalGetAgAutoSkillReq(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal GetAgAutoSkillReq: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	gaRspBytes, err := s.playerHandler.HandleGetAgAutoSkill(state.uid, gaReq)
 	if err != nil {
 		log.Printf("[TCP] HandleGetAgAutoSkill error: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, gaRspBytes)
@@ -394,11 +517,13 @@ func (s *TCPServer) handleSetAgAutoSkillIndexName(conn net.Conn, pkt *TCPPacket,
 	snReq, err := pb.UnmarshalSetAgAutoSkillIndexNameReq(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal SetAgAutoSkillIndexNameReq: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	snRspBytes, err := s.playerHandler.HandleSetAgAutoSkillIndexName(state.uid, snReq)
 	if err != nil {
 		log.Printf("[TCP] HandleSetAgAutoSkillIndexName error: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, snRspBytes)
@@ -408,11 +533,13 @@ func (s *TCPServer) handleSetAgAutoSkill(conn net.Conn, pkt *TCPPacket, state *t
 	asReq, err := combat.ParseSetAgAutoSkillC2S(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal SetAgAutoSkillC2S: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	asRspBytes, err := s.playerHandler.HandleSetAgAutoSkill(state.uid, asReq)
 	if err != nil {
 		log.Printf("[TCP] HandleSetAgAutoSkill error: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, asRspBytes)
@@ -422,6 +549,7 @@ func (s *TCPServer) handleStartRecharge(conn net.Conn, pkt *TCPPacket, state *tc
 	rechargeRsp, err := s.rechargeHandler.Handle(state.uid, pb.CmdEnum(pkt.MsgID), pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] HandleStartRecharge error: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, rechargeRsp)
@@ -431,6 +559,7 @@ func (s *TCPServer) handleGoogleExchange(conn net.Conn, pkt *TCPPacket, state *t
 	googleRsp, err := s.rechargeHandler.Handle(state.uid, pb.CmdEnum(pkt.MsgID), pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] HandleGoogleExchange error: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, googleRsp)
@@ -446,6 +575,7 @@ func (s *TCPServer) handleEndRecharge(conn net.Conn, pkt *TCPPacket, state *tcpC
 	endRsp, pushes, err := s.rechargeHandler.HandleEndRechargeWithPushes(state.uid, pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] HandleEndRecharge error: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	for _, ps := range pushes {
@@ -458,6 +588,7 @@ func (s *TCPServer) handleApplyRecommendTeam(conn net.Conn, pkt *TCPPacket, stat
 	artRsp, err := s.spireHandler.Handle(state.uid, pb.CmdEnum(pkt.MsgID), pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] HandleApplyRecommendTeam error: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, artRsp)
@@ -467,6 +598,7 @@ func (s *TCPServer) handleSpireRanking(conn net.Conn, pkt *TCPPacket, state *tcp
 	srRsp, err := s.spireHandler.Handle(state.uid, pb.CmdEnum(pkt.MsgID), pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] HandleSpireRanking error: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, srRsp)
@@ -476,6 +608,7 @@ func (s *TCPServer) handleSpireFastRanking(conn net.Conn, pkt *TCPPacket, state 
 	sfrRsp, err := s.spireHandler.Handle(state.uid, pb.CmdEnum(pkt.MsgID), pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] HandleSpireFastRanking error: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, sfrRsp)
@@ -485,6 +618,7 @@ func (s *TCPServer) handleM03Cmd(conn net.Conn, pkt *TCPPacket, state *tcpConnSt
 	m03Reply, m03Handled := s.m03.Handle(state.uid, pb.CmdEnum(pkt.MsgID), pkt.BodyBytes)
 	if !m03Handled {
 		log.Printf("[TCP] M03 unhandled cmd %d", pkt.MsgID)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	for _, ps := range m03Reply.Pushes {
@@ -500,6 +634,7 @@ func (s *TCPServer) handleM04Cmd(conn net.Conn, pkt *TCPPacket, state *tcpConnSt
 	m04Reply, m04Handled := s.m04.Handle(state.uid, pb.CmdEnum(pkt.MsgID), pkt.BodyBytes)
 	if !m04Handled {
 		log.Printf("[TCP] M04 unhandled cmd %d", pkt.MsgID)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	for _, ps := range m04Reply.Pushes {
@@ -515,6 +650,7 @@ func (s *TCPServer) handleM08Cmd(conn net.Conn, pkt *TCPPacket, state *tcpConnSt
 	m08Reply, m08Handled := s.m08.Handle(state.uid, pb.CmdEnum(pkt.MsgID), pkt.BodyBytes)
 	if !m08Handled {
 		log.Printf("[TCP] M08 unhandled cmd %d", pkt.MsgID)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	for _, ps := range m08Reply.Pushes {
@@ -530,11 +666,13 @@ func (s *TCPServer) handleMails(conn net.Conn, pkt *TCPPacket, state *tcpConnSta
 	mailsRsp, err := s.mailHandler.HandleMails(state.uid)
 	if err != nil {
 		log.Printf("[TCP] HandleMails error: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	rspBytes, err := pb.MarshalMailsRsp(mailsRsp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal MailsRsp: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, rspBytes)

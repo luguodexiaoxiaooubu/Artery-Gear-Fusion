@@ -4,7 +4,7 @@ package storage
 //
 // 数据落点：AutoBattleConfig.BossFilter（domainAutoBattleConfigs 的一行，dkey=uid），
 // 随 storeSnapshot 全量快照进 SQLite；不再写 data/autobattle_target.json。
-// 旧 JSON 文件已彻底下线：运行期不读不写、不再导入（见 autobattle_paths.go）。
+// 旧 JSON 文件已彻底下线：运行期不读不写、不再导入。
 //
 // 取值语义与客户端 AutoConf.bossFilter 完全一致（t2 取证 §1.2）：
 //
@@ -29,19 +29,6 @@ func normalizeBossFilter(v int32) int32 {
 		return 0
 	}
 }
-
-// SetAutoBattleTargetPathForTest 重定向旧版策略文件（只影响 Load 期一次性导入）。
-func SetAutoBattleTargetPathForTest(path string) {
-	setLegacyPathOverride(legacyAutoBattleTargetFile, path)
-}
-
-// AutoBattleTargetPathForTest 返回当前策略旧文件路径（单测断言隔离生效）。
-func AutoBattleTargetPathForTest() string {
-	return abLegacyPath(legacyAutoBattleTargetFile)
-}
-
-// ResetAutoBattleTargetCacheForTest 保留旧测试 API：策略已随快照入库，无缓存可清。
-func ResetAutoBattleTargetCacheForTest() {}
 
 // GetAutoBattleBossFilter 读取账号级目标策略（0=不介入/1=头目/2=傀儡群）。
 // 无设置行或字段缺失一律返回 0（默认不介入，行为同 t5 之前）。

@@ -44,8 +44,6 @@ type part03RuntimeState struct {
 	mod158LastRound      map[part03BattleWaveKey]int32
 	mod1612HealStacks    map[part03BattleActorKey]int32
 	mod17203Consumed     map[part03BattleActorKey]bool
-	mod17602Consumed     map[part03BattleActorKey]bool
-	mod17603Consumed     map[part03BattleActorKey]bool
 	mod18301CounterWas   map[part03BattleActorKey]bool
 	mod18314LastRound    map[part03BattleWaveKey]int32
 	mod19014DRReady      map[part03BattleActorKey]bool
@@ -97,8 +95,6 @@ func (e *CombatEngine) part03RuntimeStateLocked() *part03RuntimeState {
 			mod158LastRound:      make(map[part03BattleWaveKey]int32),
 			mod1612HealStacks:    make(map[part03BattleActorKey]int32),
 			mod17203Consumed:     make(map[part03BattleActorKey]bool),
-			mod17602Consumed:     make(map[part03BattleActorKey]bool),
-			mod17603Consumed:     make(map[part03BattleActorKey]bool),
 			mod18301CounterWas:   make(map[part03BattleActorKey]bool),
 			mod18314LastRound:    make(map[part03BattleWaveKey]int32),
 			mod19014DRReady:      make(map[part03BattleActorKey]bool),
@@ -515,14 +511,22 @@ func part03BlackFoxS1Rule(extraPct int) SkillFullModifierRule {
 	}
 }
 
-func part03BlackFoxS2Rule(critOnlyDR bool) SkillFullModifierRule {
-	critDR := []float64{0.20, 0.25, 0.30, 0.35, 0.40, 0.50}
-	rule := SkillFullModifierRule{
+func part03BlackFoxS2Rule(_ bool) SkillFullModifierRule {
+	// HERO-P1-09a/b:
+	// - 暴击减伤已并入 t299ReductionPctLocked 共享 max-DR 池（不再额外连乘）；
+	// - 融合攻击后加攻改挂 HolderPostCastPreSnapshot，使 S1/S2/S3 任意攻击均在融合态下赋予 1 回合攻击力上升。
+	return SkillFullModifierRule{
 		PreCast: func(_ *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ *SkillExecutionResult) {
 			part03SetMustCrit(actor, true)
 		},
-		PostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
-			if e == nil || actor == nil || actor.IsDead || !part01HasInfluence(actor, 1004) {
+		HolderPostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, castSk, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
+			if e == nil || actor == nil || actor.IsDead || e.passivesDisabled || e.fighterHasPassiveLockLocked(actor) {
+				return
+			}
+			if castSk == nil || castSk.IsPassive || castSk.Heals || castSk.BoxType != 1 {
+				return
+			}
+			if !part01HasInfluence(actor, 1004) {
 				return
 			}
 			part01ApplySelfBuff(e, actor, 40102124, 1, "part03:191:s2atk")
@@ -531,15 +535,6 @@ func part03BlackFoxS2Rule(critOnlyDR bool) SkillFullModifierRule {
 			part03SetMustCrit(actor, false)
 		},
 	}
-	if critOnlyDR {
-		rule.WasCritIncomingDR = func(_ *CombatEngine, defender, _ *CombatFighter, _, passiveSk *CombatSkill, dmg int32, _ bool, wasCrit, ignoreDR bool) int32 {
-			if !wasCrit || ignoreDR || dmg <= 0 || defender == nil || !part01HasInfluence(defender, 1004) {
-				return dmg
-			}
-			return part03ScaleDR(dmg, critDR[part03LvIdx(passiveSk, len(critDR))])
-		}
-	}
-	return rule
 }
 
 func part03BlackFoxS3Rule() SkillFullModifierRule {
@@ -574,18 +569,10 @@ func part03GrantAllyShield(e *CombatEngine, actor, target *CombatFighter, dur in
 	e.applyBuffLocked(target.Side, target.Position, ShieldBuffSpec(40101143, dur, amt, label))
 }
 
-func part03RemoveBuffByStateAndSource(f *CombatFighter, stateID int32) {
-	if f == nil || len(f.Buffs) == 0 {
-		return
-	}
-	kept := f.Buffs[:0]
-	for _, b := range f.Buffs {
-		if b != nil && b.StateID == stateID {
-			continue
-		}
-		kept = append(kept, b)
-	}
-	f.Buffs = kept
+func part03RemoveBuffByStateAndSource(e *CombatEngine, f *CombatFighter, stateID int32) {
+	e.removeFighterBuffsLocked(f, "part03_remove_state", func(b *CombatBuff) bool {
+		return b.StateID == stateID
+	})
 }
 
 var skillsFullModPart03Rules = map[int32]SkillFullModifierRule{
@@ -611,7 +598,7 @@ var skillsFullModPart03Rules = map[int32]SkillFullModifierRule{
 				}
 				part03GrantAllyShield(e, actor, rec, 2, 0.15, "part03:15014404:shield")
 			}
-			part03RemoveBuffByStateAndSource(actor, 50093842)
+			part03RemoveBuffByStateAndSource(e, actor, 50093842)
 			var others []*CombatFighter
 			for _, ally := range skillFullSortedFightersLocked(team) {
 				if ally != nil && !ally.IsDead && ally != actor {
@@ -1009,38 +996,23 @@ var skillsFullModPart03Rules = map[int32]SkillFullModifierRule{
 	},
 	15016212: {
 		HitRateDelta: func(_ *CombatEngine, _, _ *CombatFighter, _, _ *CombatSkill) int32 { return 500 },
-		IncomingDR: func(_ *CombatEngine, defender, _ *CombatFighter, _, _ *CombatSkill, dmg int32, _, _ bool) int32 {
-			if defender != nil && (part03HasState(defender, 50162211) || part03HasState(defender, 50162610)) {
-				capDmg := int32(float64(defender.EffectiveMaxHP()) * 0.70)
-				if capDmg > 0 && dmg > capDmg {
-					return capDmg
-				}
-			}
-			return dmg
+		IncomingDR: func(e *CombatEngine, defender, _ *CombatFighter, _, _ *CombatSkill, dmg int32, _, _ bool) int32 {
+			// [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-05: 70% MaxHP cap cumulatively across all segments of the same cast.
+			return e.heroAuditLalisCapIncomingDmgLocked(defender, dmg)
 		},
 	},
 	15016213: {
 		HitRateDelta: func(_ *CombatEngine, _, _ *CombatFighter, _, _ *CombatSkill) int32 { return 500 },
-		IncomingDR: func(_ *CombatEngine, defender, _ *CombatFighter, _, _ *CombatSkill, dmg int32, _, _ bool) int32 {
-			if defender != nil && (part03HasState(defender, 50162211) || part03HasState(defender, 50162610)) {
-				capDmg := int32(float64(defender.EffectiveMaxHP()) * 0.70)
-				if capDmg > 0 && dmg > capDmg {
-					return capDmg
-				}
-			}
-			return dmg
+		IncomingDR: func(e *CombatEngine, defender, _ *CombatFighter, _, _ *CombatSkill, dmg int32, _, _ bool) int32 {
+			// [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-05: 70% MaxHP cap cumulatively across all segments of the same cast.
+			return e.heroAuditLalisCapIncomingDmgLocked(defender, dmg)
 		},
 	},
 	15016214: {
 		HitRateDelta: func(_ *CombatEngine, _, _ *CombatFighter, _, _ *CombatSkill) int32 { return 500 },
-		IncomingDR: func(_ *CombatEngine, defender, _ *CombatFighter, _, _ *CombatSkill, dmg int32, _, _ bool) int32 {
-			if defender != nil && (part03HasState(defender, 50162211) || part03HasState(defender, 50162610)) {
-				capDmg := int32(float64(defender.EffectiveMaxHP()) * 0.70)
-				if capDmg > 0 && dmg > capDmg {
-					return capDmg
-				}
-			}
-			return dmg
+		IncomingDR: func(e *CombatEngine, defender, _ *CombatFighter, _, _ *CombatSkill, dmg int32, _, _ bool) int32 {
+			// [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-05: 70% MaxHP cap cumulatively across all segments of the same cast.
+			return e.heroAuditLalisCapIncomingDmgLocked(defender, dmg)
 		},
 	},
 	15016473: {
@@ -1099,7 +1071,16 @@ var skillsFullModPart03Rules = map[int32]SkillFullModifierRule{
 			if e == nil || actor == nil || actor.IsDead || !part01HasInfluence(actor, 10003) {
 				return
 			}
+			// HERO-P2-11: S3 减 2 回合 CD 后必须同步 SkillListPb 与 CooldownUpdates（cdlist）。
+			var oldCD int32
+			if s3 := actor.Skills[3]; s3 != nil {
+				oldCD = s3.CurrentCD
+			}
 			part03ReduceSkillCD(actor, 3, 2)
+			if s3 := actor.Skills[3]; s3 != nil && !s3.IsPassive && s3.CurrentCD != oldCD {
+				actor.SkillListPb = BuildSkillListPb(actor, e.Players, e.Enemies)
+				e.t47PushCDUpdateLocked(actor, s3, res)
+			}
 			skillFullHealFighterLocked(e, actor, actor, int32(float64(actor.EffectiveMaxHP())*0.12), res)
 		},
 	},
@@ -1242,43 +1223,32 @@ var skillsFullModPart03Rules = map[int32]SkillFullModifierRule{
 		},
 	},
 	15016674: {
-		PostHit: func(e *CombatEngine, actor, target *CombatFighter, _ *CombatSkill, _ int32, _ bool, _ *SkillExecutionResult) {
-			if e != nil && actor != nil && target != nil && !target.IsDead && target.Atk < actor.Atk {
-				if bs := BuffSpecFromConfig(50000049, 2); bs != nil {
-					bs.SourceSide = actor.Side
-					bs.SourcePos = actor.Position
-					bs.Label = "part03:15016674:slow"
-					e.applyBuffLocked(target.Side, target.Position, bs)
-				}
+		PostHit: func(e *CombatEngine, actor, target *CombatFighter, _ *CombatSkill, _ int32, _ bool, res *SkillExecutionResult) {
+			if e == nil || actor == nil || target == nil || target.IsDead || target.Side == actor.Side {
+				return
+			}
+			if p2bPart01TargetDeflectedInRes(res, target) {
+				return
+			}
+			// D2-09: 原文「赋予攻击力低于自身基础值的目标速度下降状态，持续 2 回合」，走抵抗/免疫检定。
+			if target.EffectiveAtk() < actor.Atk {
+				part04ApplyDebuffWithResist(e, actor, target, 50000049, 2, 100, false, "part03:15016674:slow")
 			}
 		},
 	},
 	15016675: {
-		CastDamageAmp: func(_ *CombatEngine, actor, _ *CombatFighter, _ *CombatSkill, _ bool) float64 {
-			if actor != nil && part01HasShield(actor) {
+		PreCast: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, targets []*CombatFighter, _ *SkillExecutionResult) {
+			// D2-10: 伤害前执行自身拆盾、解除敌方 2 增益与抗性/免疫受控的 -30% 击退，并记录本帧护盾快照供伤害增幅使用。
+			e.bossAudit15016675PreCastLocked(actor, targets)
+		},
+		CastDamageAmp: func(e *CombatEngine, actor, _ *CombatFighter, _ *CombatSkill, _ bool) float64 {
+			if actor != nil && (part01HasShield(actor) || e.bossAudit15016675HadShieldLocked(actor)) {
 				return 1.30
 			}
 			return 1.0
 		},
-		PostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, targets []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
-			if e == nil || actor == nil || !part01HasShield(actor) {
-				return
-			}
-			kept := actor.Buffs[:0]
-			for _, b := range actor.Buffs {
-				if b != nil && isShieldBuffState(b.StateID) {
-					continue
-				}
-				kept = append(kept, b)
-			}
-			actor.Buffs = kept
-			e.syncShieldAfterBuffLossLocked(actor)
-			for _, t := range targets {
-				if t != nil && !t.IsDead && t.Side != actor.Side {
-					e.ExecuteDispelLocked(t, 1, 2)
-					e.addProceedingLocked(t, -0.30)
-				}
-			}
+		PostCastAfterReset: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
+			e.bossAudit15016675ClearLocked(actor)
 		},
 	},
 	15016677: {
@@ -1312,14 +1282,16 @@ var skillsFullModPart03Rules = map[int32]SkillFullModifierRule{
 		},
 	},
 	15016686: {
-		PostHit: func(e *CombatEngine, actor, target *CombatFighter, _ *CombatSkill, _ int32, _ bool, _ *SkillExecutionResult) {
-			if e != nil && actor != nil && target != nil && !target.IsDead && target.EffectiveSpd() < actor.EffectiveSpd() {
-				if bs := BuffSpecFromConfig(50000049, 2); bs != nil {
-					bs.SourceSide = actor.Side
-					bs.SourcePos = actor.Position
-					bs.Label = "part03:15016686:slow"
-					e.applyBuffLocked(target.Side, target.Position, bs)
-				}
+		PostHit: func(e *CombatEngine, actor, target *CombatFighter, _ *CombatSkill, _ int32, _ bool, res *SkillExecutionResult) {
+			if e == nil || actor == nil || target == nil || target.IsDead || target.Side == actor.Side {
+				return
+			}
+			if p2bPart01TargetDeflectedInRes(res, target) {
+				return
+			}
+			// D2-09: 原文「赋予速度低于自身的目标速度下降状态，持续 2 回合。判断条件不受自身被动提供属性增幅影响。」
+			if target.EffectiveSpd() < bossAuditNonPassiveSpd(actor) {
+				part04ApplyDebuffWithResist(e, actor, target, 50000049, 2, 100, false, "part03:15016686:slow")
 			}
 		},
 	},
@@ -1490,6 +1462,8 @@ var skillsFullModPart03Rules = map[int32]SkillFullModifierRule{
 			state.mod17203Consumed[key] = c
 			if c {
 				actor.CP -= 100
+				// HERO-P1-13: 100 CP 强化 S3 声明「本次攻击不会获得能量」，阻断 S2 暴击/施放回能。
+				e.heroAuditStateLocked().meiyingNoCPGainActive = true
 			}
 		},
 		DefPierce: func(e *CombatEngine, actor, _ *CombatFighter, _ *CombatSkill) float64 {
@@ -1612,14 +1586,7 @@ var skillsFullModPart03Rules = map[int32]SkillFullModifierRule{
 	15018519: part03SuiJinResAccRule([]int32{200}, 200, false),
 	15018520: part03SuiJinResAccRule([]int32{200}, 200, true),
 	15018503: {
-		PreCast: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ *SkillExecutionResult) {
-			if e == nil || actor == nil {
-				return
-			}
-			for _, foe := range e.t47LivingFoesLocked(actor) {
-				e.ExecuteDispelLocked(foe, 1, 2)
-			}
-		},
+		// HERO-P1-07: S3 驱散敌方 2 增益移至 Slot 6（伤害与 100% 吸血团疗之后、技能干扰之前）。
 		PostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
 			if e == nil || actor == nil {
 				return
@@ -1663,14 +1630,7 @@ var skillsFullModPart03Rules = map[int32]SkillFullModifierRule{
 		return base
 	}(),
 	15018505: {
-		PreCast: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ *SkillExecutionResult) {
-			if e == nil || actor == nil {
-				return
-			}
-			for _, foe := range e.t47LivingFoesLocked(actor) {
-				e.ExecuteDispelLocked(foe, 1, 2)
-			}
-		},
+		// HERO-P1-07: S3 驱散敌方 2 增益移至 Slot 6（伤害与 100% 吸血团疗之后、技能干扰之前）。
 		PostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
 			if e == nil || actor == nil {
 				return
@@ -1703,14 +1663,7 @@ var skillsFullModPart03Rules = map[int32]SkillFullModifierRule{
 		},
 	},
 	15018507: {
-		PreCast: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ *SkillExecutionResult) {
-			if e == nil || actor == nil {
-				return
-			}
-			for _, foe := range e.t47LivingFoesLocked(actor) {
-				e.ExecuteDispelLocked(foe, 1, 2)
-			}
-		},
+		// HERO-P1-07: S3 驱散敌方 2 增益移至 Slot 6（伤害与 100% 吸血团疗之后、技能干扰之前）。
 		PostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
 			if e == nil || actor == nil {
 				return
@@ -1735,14 +1688,7 @@ var skillsFullModPart03Rules = map[int32]SkillFullModifierRule{
 	},
 	15018508: {
 		CannotBeCounter: func(_ *CombatEngine, _ *CombatFighter, _ *CombatSkill) bool { return true },
-		PreCast: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ *SkillExecutionResult) {
-			if e == nil || actor == nil {
-				return
-			}
-			for _, foe := range e.t47LivingFoesLocked(actor) {
-				e.ExecuteDispelLocked(foe, 1, 2)
-			}
-		},
+		// HERO-P1-07: S3 驱散敌方 2 增益移至 Slot 6（伤害与 100% 吸血团疗之后、技能干扰之前）。
 		PostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
 			if e == nil || actor == nil {
 				return
@@ -1803,8 +1749,8 @@ var skillsFullModPart03Rules = map[int32]SkillFullModifierRule{
 			}
 			key := part03ActorKey(e, defender)
 			delete(e.part03RuntimeStateLocked().mod19014DRReady, key)
-			part03RemoveBuffByStateAndSource(defender, 50127330)
-			part03RemoveBuffByStateAndSource(defender, 40300002)
+			part03RemoveBuffByStateAndSource(e, defender, 50127330)
+			part03RemoveBuffByStateAndSource(e, defender, 40300002)
 		},
 	},
 	15019101: part03BlackFoxS1Rule(50),
@@ -1826,6 +1772,14 @@ var skillsFullModPart03Rules = map[int32]SkillFullModifierRule{
 			if maxHP > 0 && actor.HP*1000 >= maxHP*500 {
 				ratio := []float64{0.20, 0.20, 0.21, 0.21, 0.22, 0.22, 0.24, 0.24}[part03LvIdx(sk, 8)]
 				part03GrantAllyShield(e, actor, actor, 1, ratio, "part03:15019203:shield")
+			} else if maxHP > 0 && !part03HasState(actor, 40500001) {
+				if bs := BuffSpecFromConfig(40500001, 1); bs != nil {
+					bs.Uses = 1
+					bs.SourceSide = actor.Side
+					bs.SourcePos = actor.Position
+					bs.Label = "part03:15019203:inv"
+					e.applyBuffLocked(actor.Side, actor.Position, bs)
+				}
 			}
 		},
 	},
@@ -1847,6 +1801,14 @@ var skillsFullModPart03Rules = map[int32]SkillFullModifierRule{
 			if maxHP > 0 && actor.HP*1000 >= maxHP*500 {
 				selfRatio := []float64{0.20, 0.20, 0.21, 0.21, 0.22, 0.22, 0.24, 0.24}[idx]
 				part03GrantAllyShield(e, actor, actor, 1, selfRatio, "part03:15019204:shield")
+			} else if maxHP > 0 && !part03HasState(actor, 40500001) {
+				if bs := BuffSpecFromConfig(40500001, 1); bs != nil {
+					bs.Uses = 1
+					bs.SourceSide = actor.Side
+					bs.SourcePos = actor.Position
+					bs.Label = "part03:15019204:inv"
+					e.applyBuffLocked(actor.Side, actor.Position, bs)
+				}
 			}
 		},
 	},
@@ -1877,12 +1839,14 @@ var skillsFullModPart03Rules = map[int32]SkillFullModifierRule{
 			if !lowUnder50 {
 				return
 			}
-			key := part03WaveKey(e, holder)
-			state := e.part03RuntimeStateLocked()
-			if lastR, ok := state.mod18314LastRound[key]; ok && e.Round-lastR < 3 {
+			// HERO-P1-03b: 15018314 3 回合冷却按完整大回合 currentCycleRoundLocked 计，非单单位 e.Round。
+			cur := e.currentCycleRoundLocked()
+			stHA := e.heroAuditStateLocked()
+			ref := e.heroAuditActorRefLocked(holder)
+			if lastR, ok := stHA.midgard18314LastCyc[ref]; ok && cur-lastR < 3 {
 				return
 			}
-			state.mod18314LastRound[key] = e.Round
+			stHA.midgard18314LastCyc[ref] = cur
 			e.addProceedingLocked(holder, 0.30)
 			part01ApplySelfBuff(e, holder, 50183352, 1, "part03:15018314:acc")
 		},
@@ -2009,7 +1973,7 @@ func part03SpiderCoverRule(knock15 bool) SkillFullModifierRule {
 			if !ok {
 				return
 			}
-			if !e.debuffResistedLocked(actor, target, ActiveBuffSpec{}, "part03:150107:atkdn", 0) {
+			if e.stateResistBlockLocked(actor, target, resistGateSpec{StateID: 40901302, Duration: 2, Probability: 100, LegacyHostile: true}, "part03:150107:atkdn", 0) == resistNotBlocked {
 				if bs := BuffSpecFromConfig(40901302, 2); bs != nil {
 					bs.SourceSide = actor.Side
 					bs.SourcePos = actor.Position

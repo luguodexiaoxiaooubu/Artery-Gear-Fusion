@@ -21,14 +21,27 @@ const BuffInfluenceTaunt int32 = 5107
 // BuffInfluenceStealth 隐匿的 bsInfluence 取值（5005）。
 const BuffInfluenceStealth int32 = 5005
 
+// BuffInfluenceLimitedInvincible 限次无敌的 bsInfluence 取值（5051，buffItemShow=50999506）。
+const BuffInfluenceLimitedInvincible int32 = 5051
+
+// BuffInfluenceProtect 保护/援护的 bsInfluence 取值（5053，buffItemShow=50999507）。
+const BuffInfluenceProtect int32 = 5053
+
 // isSemanticOnlyInfluenceAllowed 逐项放行拥有真实 Influence 与当前已有消费点的无 Mods 语义状态（t38）。
 // 严禁简单对所有无 Mods 状态 fail-open：未知语义类别必须返回 false，由上层记录为「主动BUFF缺口」日志。
 func isSemanticOnlyInfluenceAllowed(inf int32) bool {
 	switch inf {
 	case BuffInfluenceTaunt, // 5107: 挑衅 (tauntSourceLocked 强制普攻目标)
-		BuffInfluenceTauntAreaAll,         // 5010: 全体挑衅 (t17，同 tauntSourceLocked)
-		BuffInfluenceTauntAreaGroup,       // 5061: 全体挑衅 (t17，同 tauntSourceLocked)
-		BuffInfluenceGuard,                // 5060: 援护 (t17，guardShareDamageLocked 分担)
+		BuffInfluenceTauntAreaAll,      // 5010: 全体挑衅 (t17，同 tauntSourceLocked)
+		BuffInfluenceTauntAreaGroup,    // 5061: 全体挑衅 (t17，同 tauntSourceLocked)
+		BuffInfluenceGuard,             // 5060: 援护 (t17，guardShareDamageLocked 分担)
+		BuffInfluenceProtect,           // 5053: 保护/援护 (IsGuardInfluence / t85ShareDamageLocked)
+		buffStateInfluenceUnweakness,   // 5009: 无懈 (fighterIgnoresElementBeats 不受属性克制影响)
+		BuffInfluenceGuaranteedDodge52, // 5052: 必定闪避 (IsGuaranteedDodgeInfluence / consumeGuaranteedDodgeLocked)
+		BuffInfluenceGuaranteedDodge54, // 5054: 必定闪避 (IsGuaranteedDodgeInfluence / consumeGuaranteedDodgeLocked)
+		// 注意：严禁把 5051 (BuffInfluenceLimitedInvincible 限次无敌, 如 40500001) 加入此处通配放行——
+		// 限次无敌依赖显式 Uses 次数，ActiveBuffSpec 不携带次数，必须保持 fail-closed 由专属技能路径显式施加
+		// (见 TestSkill15405104NoActiveBuffGapAndConditionalInvincible / TestSevenClosedActiveBuffGapsAndStrictFailClosedBoundaries)。
 		BuffInfluenceElementReduceFire,    // 20: 热熔减伤 (t17，伤害结算乘区)
 		BuffInfluenceElementReduceCrystal, // 21: 苍晶减伤 (t17)
 		BuffInfluenceElementReduceThunder, // 22: 电磁减伤 (t17)
@@ -62,6 +75,9 @@ func isSemanticOnlyInfluenceAllowed(inf int32) bool {
 }
 
 const BuffInfluenceHarpCurse int32 = 5998
+
+// BuffInfluenceReviveBan 复归禁止的 bsInfluence 取值（5007，消费点：revive_patch_t42.go / buff_tick.go / battle_start_t311.go）。
+const BuffInfluenceReviveBan int32 = 5007
 
 // semanticOnlyStateAllowed 判断「无属性 Mods」的状态是否允许落子（t38）。
 //
@@ -102,7 +118,29 @@ func semanticOnlyStateAllowed(stateID int32) bool {
 		// 服务端消费点（engine_skill.go 命中减伤 ×0.8、DOT/HOT 逐跳减伤），过去被这里的
 		// 「无 Mods 跳过」拦掉 ⇒ spec 已落地、状态从未挂上、消费者永远不触发。
 		// 只按展示载体放行这一族（20001 是反射+减伤混合大类，不能整类 fail-open）。
-		if st.ItemShow == buffItemShowDamageReduction || st.ItemShow == BuffItemShowDefPierce {
+		if st.ItemShow == buffItemShowDamageReduction || st.ItemShow == BuffItemShowDefPierce || st.ItemShow == supportItemBurnReset || st.ItemShow == supportItemElecInfect {
+			return true
+		}
+		// 复归禁止（bsInfluence=5007，仅放行具备真实展示载体 50999805/50999855 的 5 行，不放行无展示占位行）：
+		// 消费点已在 revive_patch_t42.go / buff_tick.go / skills_full_mod_part03.go / battle_start_t311.go 闭环。
+		if st.Influence == BuffInfluenceReviveBan && (st.ItemShow == 50999805 || st.ItemShow == 50999855) {
+			return true
+		}
+		// 隐匿跨族兼容（CFG-P1-04）：超猫球 58 的 7 行隐匿（250605810..250605816）配表为
+		// bsInfluence=1013 + buffItemShow=50999505 (bsIcon=buff_hidden)，仅按 isStealthBuffStateConfig 放行，
+		// 严禁把 1013 其余反击/被动占位行一并 fail-open。
+		if isStealthBuffStateConfig(st) {
+			return true
+		}
+		// 武装过热（t79：50166320/21/22，buffItemShow=50999612，消费点 skills.go:882 fighterHasOverheat）：
+		// 严禁按 bsInfluence==5113 整桶放行（同桶 50999034 为 buffItemShow=50999606 禁疗占位行）。
+		if overheatExplicitStates[stateID] || st.ItemShow == overheatItemShow {
+			return true
+		}
+		// t67/B1：防卫蜘蛛菲蒂 15001603「防卫模式」展示态 50016330（bsType=0, bsInfluence=20001, buffItemShow=50016310）。
+		// 无数值 Mods，由 t67OpenDefenseLocked 独占挂载永久态（Duration=0）并由 t67 减伤/耗能与 part01Complex(15001607/08) 消费。
+		// 仅精确放行 50016330，严禁整桶放行 bsInfluence==20001。
+		if stateID == T67GuardDisplayStateID {
 			return true
 		}
 	}

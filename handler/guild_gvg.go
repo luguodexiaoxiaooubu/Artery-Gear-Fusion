@@ -95,40 +95,511 @@ func gvgStatus(now int64) int32 {
 	return st
 }
 
+// gvgDefaultFactionForGuild 在非热身期为未选阵营的公会给出确定性的合法阵营（1/2），
+// 避免客户端 RefreshSelectTeamHome 拼接 pic_ghz_main_logo_00 报缺图。
+func gvgDefaultFactionForGuild(guildID int32) int32 {
+	if guildID%2 == 0 {
+		return 2
+	}
+	return 1
+}
+
+// gvgEffectiveFaction 推导当前时刻对客户端安全的阵营值：
+// 已选合法阵营（1/2）原样返回；WarmUp 阶段未选回 -1（触发客户端选阵营界面）；
+// 其余阶段未选自动落到确定性合法阵营（1/2），绝不返回 0。
+func gvgEffectiveFaction(g *model.GuildRecord, st *model.GuildGvgState, now int64) int32 {
+	if st != nil && config.IsValidGuildGvgFaction(st.Faction) {
+		return st.Faction
+	}
+	if gvgStatus(now) == gvgStatusWarmUp {
+		return -1
+	}
+	if g != nil {
+		return gvgDefaultFactionForGuild(g.ID)
+	}
+	return 1
+}
+
+// gvgMemberBattleshipPos 返回成员在 st.Battleships 中配置的舰位；未布防返回 -1。
+func gvgMemberBattleshipPos(st *model.GuildGvgState, uid int32) int32 {
+	if st == nil || uid <= 0 || len(st.Battleships) == 0 {
+		return -1
+	}
+	bestPos := int32(-1)
+	for pos, bs := range st.Battleships {
+		if bs != nil && bs.UID == uid {
+			p := bs.Position
+			if p <= 0 {
+				p = pos
+			}
+			if bestPos < 0 || p < bestPos {
+				bestPos = p
+			}
+		}
+	}
+	return bestPos
+}
+
+// gvgMemberAttacks 返回某成员本轮已使用的个人进攻次数（不再读公会级 st.MyAttackNum）。
+func gvgMemberAttacks(st *model.GuildGvgState, uid int32) int32 {
+	if st == nil || uid <= 0 {
+		return 0
+	}
+	if s := st.Members[uid]; s != nil && s.Attacks > 0 {
+		return s.Attacks
+	}
+	return 0
+}
+
+// gvgSyncMemberPositions 严格以 st.Battleships 为准同步成员的舰位/血量：
+//   - st.Members[uid].Position：布防舰位，未布防为 -1（230009/230021/230022/230012 口径）；
+//   - st.Squads[uid].Position：布防舰位，未布防为 0（230013 BindingFlags.lua:955 口径）。
+func gvgSyncMemberPositions(g *model.GuildRecord, st *model.GuildGvgState) {
+	if g == nil || st == nil {
+		return
+	}
+	if st.Members == nil {
+		st.Members = map[int32]*model.GuildGvgMemberStatus{}
+	}
+	bsByUID := make(map[int32]*model.GuildGvgBattleship, len(st.Battleships))
+	if len(st.Battleships) > 0 {
+		positions := make([]int32, 0, len(st.Battleships))
+		for pos := range st.Battleships {
+			positions = append(positions, pos)
+		}
+		sort.Slice(positions, func(i, j int) bool { return positions[i] < positions[j] })
+		for _, pos := range positions {
+			bs := st.Battleships[pos]
+			if bs == nil || bs.UID <= 0 {
+				continue
+			}
+			if _, exists := bsByUID[bs.UID]; !exists {
+				bsByUID[bs.UID] = bs
+			}
+		}
+	}
+	for uid := range g.Members {
+		if st.Members[uid] == nil {
+			st.Members[uid] = &model.GuildGvgMemberStatus{UID: uid, Position: -1}
+		}
+	}
+	for uid, s := range st.Members {
+		if s == nil {
+			continue
+		}
+		if bs := bsByUID[uid]; bs != nil {
+			s.Position = bs.Position
+			s.Blood = bs.Blood
+		} else {
+			s.Position = -1
+			s.Blood = 0
+		}
+	}
+	for uid, sq := range st.Squads {
+		if sq == nil {
+			continue
+		}
+		if bs := bsByUID[uid]; bs != nil {
+			sq.Position = bs.Position
+		} else {
+			sq.Position = 0
+		}
+	}
+}
+
+// gvgChatInfo 构造 GVG 域玩家 CHATINFO（必须在 GuildTx/GuildRead 锁外调用）。
+// 强制兜底合法 AvatarData_Xls 头像（4001）与 AvatarframeData_Xls 头像框（2000），
+// 避免玩家档案 icon/head 为 0 时触发客户端 AvatarData_Xls[0].icon nil-index 崩溃。
+func (h *GuildHandler) gvgChatInfo(uid int32, guildName string) []byte {
+	d := ChatInfoData{
+		ID:    uid,
+		Icon:  gvgDefaultAvatarIcon,
+		Head:  gvgDefaultAvatarFrame,
+		Level: 1,
+		Name:  "指挥官",
+	}
+	if h != nil && h.store != nil && uid > 0 {
+		if e, ok := h.store.FindFriendCandidate("", uid); ok {
+			d = ChatInfoData{
+				ID:            uid,
+				Icon:          e.Icon,
+				Level:         e.Level,
+				Name:          e.Name,
+				LastLoginTime: e.LastLoginTime,
+				Star1:         e.Star1,
+				Star2:         e.Star2,
+				Star3:         e.Star3,
+				Star4:         e.Star4,
+				Star5:         e.Star5,
+				Combat:        e.Combat,
+				Birthday:      e.Birthday,
+				CreateTime:    e.CreateTime,
+				Head:          e.Head,
+				NameCard:      e.NameCard,
+				CommanderBG:   e.CommanderBG,
+				PVPSeasonRank: e.PVPSeasonRank,
+			}
+		}
+	}
+	if d.Icon <= 0 {
+		d.Icon = gvgDefaultAvatarIcon
+	}
+	if d.Head <= 0 {
+		d.Head = gvgDefaultAvatarFrame
+	}
+	if d.Level <= 0 {
+		d.Level = 1
+	}
+	if d.Name == "" {
+		d.Name = "指挥官"
+	}
+	d.GuildName = guildName
+	return h.chat.EncodeChatInfo(d)
+}
+
+// gvgNormalizeDefenseSquadRaws 规范化 230008 提交的 ARMORGIRLFORMATION：
+// 客户端 230008 把二队也发成 position=1..4，而 230007/230000/230012/230013 均按 5..8 消费二队；
+// 这里统一把 set2 的 1..4 平移到 5..8，每队去重且上限 3 人，与原版 3v3 契约一致。
+func gvgNormalizeDefenseSquadRaws(raws [][]byte, isSet2 bool, usedGUID map[int32]bool) [][]byte {
+	if len(raws) == 0 {
+		return nil
+	}
+	if usedGUID == nil {
+		usedGUID = make(map[int32]bool, 6)
+	}
+	usedPos := make(map[int32]bool, 4)
+	out := make([][]byte, 0, 3)
+	for _, raw := range raws {
+		var f pb.ArmorGirlFormation
+		if err := (proto.UnmarshalOptions{AllowPartial: true}).Unmarshal(raw, &f); err != nil {
+			continue
+		}
+		pos := f.GetPosition()
+		guid := f.GetArmorGirlId()
+		if isSet2 {
+			if pos >= 1 && pos <= 4 {
+				pos += 4
+			}
+			if pos < 5 || pos > 8 {
+				continue
+			}
+		} else {
+			if pos < 1 || pos > 4 {
+				continue
+			}
+		}
+		if guid <= 0 || usedPos[pos] || usedGUID[guid] {
+			continue
+		}
+		usedPos[pos] = true
+		usedGUID[guid] = true
+		normalized, err := proto.Marshal(&pb.ArmorGirlFormation{
+			Position:    proto.Int32(pos),
+			ArmorGirlId: proto.Int32(guid),
+		})
+		if err != nil {
+			continue
+		}
+		out = append(out, normalized)
+		if len(out) >= 3 {
+			break
+		}
+	}
+	return out
+}
+
+// gvgFormationRawsToGvgAGInfos 将持久化的 ARMORGIRLFORMATION（{position, armorGirlId}）
+// 转为 230012/230013 协议要求的 GVGARMORGIRLINFO（{tableId, id, level, star, awake, pos, combat}）。
+// 必须在 GuildTx/GuildRead 锁外调用；查不到/已分解战姬优雅跳过。
+func (h *GuildHandler) gvgFormationRawsToGvgAGInfos(targetUID int32, set1Raw, set2Raw [][]byte) ([][]byte, [][]byte) {
+	if h == nil || h.store == nil || targetUID <= 0 || (len(set1Raw) == 0 && len(set2Raw) == 0) {
+		return nil, nil
+	}
+	allAGs := h.store.SnapshotPlayerArmorGirls(targetUID)
+	if len(allAGs) == 0 {
+		return nil, nil
+	}
+	agByGUID := make(map[int32]*model.ArmorGirl, len(allAGs))
+	for _, ag := range allAGs {
+		if ag != nil && ag.GUID > 0 {
+			agByGUID[ag.GUID] = ag
+		}
+	}
+	deps := snapshotArmorGirlBatchDeps(h.store, targetUID, nil)
+	usedGUID := make(map[int32]bool, 6)
+
+	convert := func(raws [][]byte, isSet2 bool) [][]byte {
+		if len(raws) == 0 {
+			return nil
+		}
+		usedPos := make(map[int32]bool, 4)
+		out := make([][]byte, 0, 3)
+		for _, raw := range raws {
+			var f pb.ArmorGirlFormation
+			if err := (proto.UnmarshalOptions{AllowPartial: true}).Unmarshal(raw, &f); err != nil {
+				continue
+			}
+			pos := f.GetPosition()
+			guid := f.GetArmorGirlId()
+			if isSet2 {
+				if pos >= 1 && pos <= 4 {
+					pos += 4
+				}
+				if pos < 5 || pos > 8 {
+					continue
+				}
+			} else {
+				if pos < 1 || pos > 4 {
+					continue
+				}
+			}
+			if guid <= 0 || usedPos[pos] || usedGUID[guid] {
+				continue
+			}
+			ag := agByGUID[guid]
+			if ag == nil {
+				continue
+			}
+			info := deps.buildInfo(ag)
+			if info == nil || info.GetTableId() <= 0 {
+				continue
+			}
+			usedPos[pos] = true
+			usedGUID[guid] = true
+			out = append(out, gvgMarshalGvgArmorGirlInfo(
+				info.GetTableId(),
+				info.GetId(),
+				info.GetLevelExp().GetLevel(),
+				info.GetStar(),
+				info.GetAwakeLevel(),
+				pos,
+				info.GetCombat(),
+			))
+			if len(out) >= 3 {
+				break
+			}
+		}
+		return out
+	}
+
+	return convert(set1Raw, false), convert(set2Raw, true)
+}
+
+// gvgMigrateLegacyState 幂等迁移旧版公会级单例字段至按成员隔离字段，并清理旧版 raw 战舰载荷。
+func gvgMigrateLegacyState(g *model.GuildRecord, st *model.GuildGvgState) {
+	if g == nil || st == nil {
+		return
+	}
+	if st.Members == nil {
+		st.Members = map[int32]*model.GuildGvgMemberStatus{}
+	}
+	for uid := range g.Members {
+		if st.Members[uid] == nil {
+			st.Members[uid] = &model.GuildGvgMemberStatus{UID: uid, Position: -1}
+		}
+	}
+	if st.PendingAttacks == nil {
+		st.PendingAttacks = map[int32]*model.GuildGvgPendingAttack{}
+	}
+	if st.MemberPendingRoundRewards == nil {
+		st.MemberPendingRoundRewards = map[int32]int32{}
+	}
+	if st.MemberRoundRewardDelivered == nil {
+		st.MemberRoundRewardDelivered = map[int32]bool{}
+	}
+	if st.MemberRoundRewardDeliveredRound == nil {
+		st.MemberRoundRewardDeliveredRound = map[int32]int32{}
+	}
+
+	// 1. 旧版公会级 PendingAttack -> 按进攻者 UID 隔离的 PendingAttacks[uid]。
+	if st.PendingAttack != nil {
+		owner := st.PendingAttack.AttackerUID
+		if owner <= 0 {
+			if len(g.Members) == 1 {
+				for u := range g.Members {
+					owner = u
+				}
+			} else if g.PresidentUID > 0 && g.IsMember(g.PresidentUID) {
+				owner = g.PresidentUID
+			}
+		}
+		if owner > 0 && st.PendingAttacks[owner] == nil {
+			cp := *st.PendingAttack
+			cp.AttackerUID = owner
+			st.PendingAttacks[owner] = &cp
+		}
+		st.PendingAttack = nil
+	}
+
+	// 2. 旧版公会级 MyAttackNum -> st.Members[uid].Attacks（幂等：仅当尚未有成员计数时迁移）。
+	if st.MyAttackNum > 0 {
+		hasMemberAttacks := false
+		for _, s := range st.Members {
+			if s != nil && s.Attacks > 0 {
+				hasMemberAttacks = true
+				break
+			}
+		}
+		if !hasMemberAttacks {
+			attributed := false
+			for _, logRow := range st.BattleLogs {
+				if logRow == nil || logRow.MyUID <= 0 || !g.IsMember(logRow.MyUID) {
+					continue
+				}
+				if st.SeasonID > 0 && logRow.SeasonID > 0 && logRow.SeasonID != st.SeasonID {
+					continue
+				}
+				if st.SoloRoundID > 0 && logRow.Rounds > 0 && logRow.Rounds != st.SoloRoundID {
+					continue
+				}
+				if st.Members[logRow.MyUID] == nil {
+					st.Members[logRow.MyUID] = &model.GuildGvgMemberStatus{UID: logRow.MyUID, Position: -1}
+				}
+				st.Members[logRow.MyUID].Attacks++
+				attributed = true
+			}
+			if !attributed {
+				var owner int32
+				if len(g.Members) == 1 {
+					for u := range g.Members {
+						owner = u
+					}
+				} else if g.PresidentUID > 0 && g.IsMember(g.PresidentUID) {
+					owner = g.PresidentUID
+				}
+				if owner > 0 {
+					if st.Members[owner] == nil {
+						st.Members[owner] = &model.GuildGvgMemberStatus{UID: owner, Position: -1}
+					}
+					st.Members[owner].Attacks = st.MyAttackNum
+				}
+			}
+		}
+		st.MyAttackNum = 0
+	}
+
+	// 3. 旧版公会级 PendingRoundReward / RoundRewardDelivered -> 按成员隔离 map。
+	if st.PendingRoundReward > 0 || st.RoundRewardDelivered || st.RoundRewardDeliveredRound > 0 {
+		owners := make([]int32, 0, len(g.Members))
+		if len(g.Members) == 1 {
+			for u := range g.Members {
+				owners = append(owners, u)
+			}
+		} else {
+			for u, s := range st.Members {
+				if s != nil && s.Attacks > 0 && g.IsMember(u) {
+					owners = append(owners, u)
+				}
+			}
+			if len(owners) == 0 && g.PresidentUID > 0 && g.IsMember(g.PresidentUID) {
+				owners = append(owners, g.PresidentUID)
+			}
+		}
+		for _, u := range owners {
+			if st.PendingRoundReward > 0 && st.MemberPendingRoundRewards[u] == 0 && !st.MemberRoundRewardDelivered[u] {
+				st.MemberPendingRoundRewards[u] = st.PendingRoundReward
+			}
+			if st.RoundRewardDelivered && !st.MemberRoundRewardDelivered[u] {
+				st.MemberRoundRewardDelivered[u] = true
+				st.MemberRoundRewardDeliveredRound[u] = st.RoundRewardDeliveredRound
+			}
+		}
+		st.PendingRoundReward = 0
+		st.RoundRewardDelivered = false
+		st.RoundRewardDeliveredRound = 0
+	}
+
+	// 4. 旧版 230004 直接落盘的客户端 stripped Raw 载荷：清 Raw 并按配表 shipHP 校正 0 血量。
+	for pos, bs := range st.Battleships {
+		if bs == nil {
+			delete(st.Battleships, pos)
+			continue
+		}
+		if len(bs.Raw) > 0 {
+			bs.Raw = nil
+			if ship, ok := config.GuildGvgFleetShip(pos); ok && ship.ShipHP > 0 {
+				if bs.Blood <= 0 && bs.AttackedNum == 0 {
+					bs.Blood = ship.ShipHP
+				} else if bs.Blood > ship.ShipHP {
+					bs.Blood = ship.ShipHP
+				}
+			}
+		}
+	}
+
+	// 5. 旧版 230008 未把二队 pos 1..4 平移到 5..8 的防守阵容，幂等规范化。
+	for _, sq := range st.Squads {
+		if sq == nil || len(sq.Set2) == 0 {
+			continue
+		}
+		needsShift := false
+		for _, raw := range sq.Set2 {
+			var f pb.ArmorGirlFormation
+			if err := (proto.UnmarshalOptions{AllowPartial: true}).Unmarshal(raw, &f); err == nil &&
+				f.GetArmorGirlId() > 0 && f.GetPosition() >= 1 && f.GetPosition() <= 4 {
+				needsShift = true
+				break
+			}
+		}
+		if needsShift {
+			usedGUID := make(map[int32]bool, 6)
+			sq.Set1 = gvgNormalizeDefenseSquadRaws(sq.Set1, false, usedGUID)
+			sq.Set2 = gvgNormalizeDefenseSquadRaws(sq.Set2, true, usedGUID)
+		}
+	}
+}
+
 // ensureGvg 保证公会 GVG 状态处于当前赛季并补齐成员条目。
 //
 // Batch 6B Wave2：solo 模式默认开启。开启时惰性初始化模拟敌方公会/据点/守军，
 // 并在 GuildgvgroundsData 轮次切换时按官方「每轮 3 次进攻」口径重置
-// MyAttackNum、回满 5 个影子据点；关闭开关只停用影子数据，不清除已落盘字段。
+// 各成员 Attacks、回满 5 个影子据点；关闭开关只停用影子数据，不清除已落盘字段。
 func ensureGvg(g *model.GuildRecord, now int64) *model.GuildGvgState {
 	st := g.GvgState()
+	gvgMigrateLegacyState(g, st)
+
 	season := gvgSeasonID(now)
 	if st.SeasonID != season {
 		st.SeasonID = season
 		st.Score = 0
 		st.SeasonScore = 0
 		st.Rank = 0
+		st.Faction = 0
 		st.MyAttackNum = 0
+		st.PendingAttack = nil
+		st.PendingAttacks = map[int32]*model.GuildGvgPendingAttack{}
 		st.PendingRoundReward = 0
 		st.RoundRewardDelivered = false
 		st.RoundRewardDeliveredRound = 0
+		st.MemberPendingRoundRewards = map[int32]int32{}
+		st.MemberRoundRewardDelivered = map[int32]bool{}
+		st.MemberRoundRewardDeliveredRound = map[int32]int32{}
+		for _, s := range st.Members {
+			if s == nil {
+				continue
+			}
+			s.Attacks = 0
+			s.AttackWin = 0
+			s.AttackLose = 0
+			s.AttackEven = 0
+			s.DefendWin = 0
+			s.DefendLose = 0
+			s.DefendEven = 0
+		}
 	}
 	if st.AttackMaxNum <= 0 {
 		st.AttackMaxNum = gvgAttackMaxNum
 	}
-	if st.Members == nil {
-		st.Members = map[int32]*model.GuildGvgMemberStatus{}
-	}
-	for uid := range g.Members {
-		s := st.Members[uid]
-		if s == nil {
-			s = &model.GuildGvgMemberStatus{UID: uid}
-			st.Members[uid] = s
-		}
-		if m := g.Members[uid]; m != nil {
-			s.Position = m.PermissionLevel
+	// 阵营安全规范化：WarmUp 未选为 -1（打开选阵营），非 WarmUp 未选分配合法阵营 1/2。
+	if !config.IsValidGuildGvgFaction(st.Faction) {
+		if gvgStatus(now) == gvgStatusWarmUp {
+			st.Faction = -1
+		} else {
+			st.Faction = gvgDefaultFactionForGuild(g.ID)
 		}
 	}
+
+	gvgSyncMemberPositions(g, st)
 
 	if gvgSoloEnabled() {
 		st.SoloMode = true
@@ -137,9 +608,19 @@ func ensureGvg(g *model.GuildRecord, now int64) *model.GuildGvgState {
 		if st.SoloRoundID != roundID {
 			st.SoloRoundID = roundID
 			st.MyAttackNum = 0
+			st.PendingAttack = nil
+			st.PendingAttacks = map[int32]*model.GuildGvgPendingAttack{}
 			st.PendingRoundReward = 0
 			st.RoundRewardDelivered = false
 			st.RoundRewardDeliveredRound = 0
+			st.MemberPendingRoundRewards = map[int32]int32{}
+			st.MemberRoundRewardDelivered = map[int32]bool{}
+			st.MemberRoundRewardDeliveredRound = map[int32]int32{}
+			for _, s := range st.Members {
+				if s != nil {
+					s.Attacks = 0
+				}
+			}
 			for p, fleet := range st.ShadowFleets {
 				if fleet == nil {
 					continue
@@ -148,7 +629,7 @@ func ensureGvg(g *model.GuildRecord, now int64) *model.GuildGvgState {
 					fleet.Blood = maxHP
 				}
 			}
-			log.Printf("[GUILDGVG] solo 轮次切换 guild=%d season=%d round=%d：MyAttackNum 归零、影子据点回满",
+			log.Printf("[GUILDGVG] solo 轮次切换 guild=%d season=%d round=%d：成员进攻次数归零、影子据点回满",
 				g.ID, season, roundID)
 		}
 		gvgEnsureShadow(g, st, now)
@@ -158,10 +639,16 @@ func ensureGvg(g *model.GuildRecord, now int64) *model.GuildGvgState {
 	return st
 }
 
-// gvgInfo 组装 GUILDGVGINFO（不含 CHATINFO，调用方在锁外补）。
-func gvgInfo(g *model.GuildRecord, st *model.GuildGvgState) *pb.GvgInfoWire {
+// gvgInfoForUID 组装某视角玩家的 GUILDGVGINFO（不含 CHATINFO，调用方在锁外补）。
+func gvgInfoForUID(g *model.GuildRecord, st *model.GuildGvgState, uid int32, now int64) *pb.GvgInfoWire {
 	if g == nil || st == nil {
 		return &pb.GvgInfoWire{}
+	}
+	var totalAttacks int32
+	for _, s := range st.Members {
+		if s != nil && s.Attacks > 0 {
+			totalAttacks += s.Attacks
+		}
 	}
 	return &pb.GvgInfoWire{
 		ID:              g.ID,
@@ -170,15 +657,15 @@ func gvgInfo(g *model.GuildRecord, st *model.GuildGvgState) *pb.GvgInfoWire {
 		Border:          g.Border,
 		Level:           g.Level,
 		Score:           st.Score,
-		Faction:         st.Faction,
+		Faction:         gvgEffectiveFaction(g, st, now),
 		Policy:          st.Policy,
 		Rank:            st.Rank,
 		SeasonScore:     st.SeasonScore,
 		AttackMaxNum:    st.AttackMaxNum,
-		AttackNum:       int32(len(st.BattleLogs)),
+		AttackNum:       totalAttacks,
 		PosConfigMaxNum: int32(len(g.Members)),
-		PosConfigNum:    int32(len(st.Squads)),
-		MyAttackNum:     st.MyAttackNum,
+		PosConfigNum:    int32(len(st.Battleships)),
+		MyAttackNum:     gvgMemberAttacks(st, uid),
 	}
 }
 
@@ -350,7 +837,11 @@ func (h *GuildHandler) buildGuildGvgBootstrapPushAt(uid int32, now int64) (Guild
 			// ensureGvg resets this counter on a season change. Project the same
 			// value without mutating persisted state during a read-only bootstrap.
 			if st.SeasonID == seasonEntry.ID {
-				myAttackNum = st.MyAttackNum
+				if m := st.Members[uid]; m != nil && m.Attacks > 0 {
+					myAttackNum = m.Attacks
+				} else if st.MyAttackNum > 0 && len(g.Members) == 1 {
+					myAttackNum = st.MyAttackNum
+				}
 				if st.SoloMode && st.SoloRoundID != gvgCurrentRoundID(now) {
 					myAttackNum = 0
 				}
@@ -468,27 +959,27 @@ func (h *GuildHandler) handleGvgGetInfo(uid int32, body []byte) []byte {
 			return
 		}
 		st := ensureGvg(g, now)
-		info = gvgInfo(g, st)
+		info = gvgInfoForUID(g, st, uid, now)
 		seasonName = g.Name
 		presidentUID = g.PresidentUID
 		if st.SoloMode && st.ShadowGuild != nil {
 			bye = false
 			enemyInfo = gvgShadowGuildInfo(st)
-			if st.PendingRoundReward > 0 && !st.RoundRewardDelivered {
+			pendingReward := st.MemberPendingRoundRewards[uid]
+			if pendingReward > 0 && !st.MemberRoundRewardDelivered[uid] {
 				roundRewardRaw = pb.MarshalGvgRoundReward(&pb.GvgRoundRewardWire{
 					WinEnum:     int32(pb.GuildGvgBattleWinEnum_GuildGvgBattleWinEnum_Win),
-					RoundReward: [][]byte{gvgRewardBytes(config.GuildGvgRewardItemID, st.PendingRoundReward)},
+					RoundReward: [][]byte{gvgRewardBytes(config.GuildGvgRewardItemID, pendingReward)},
 				})
-				st.RoundRewardDelivered = true
-				st.RoundRewardDeliveredRound = st.SoloRoundID
-				st.PendingRoundReward = 0
+				st.MemberRoundRewardDelivered[uid] = true
+				st.MemberRoundRewardDeliveredRound[uid] = st.SoloRoundID
+				delete(st.MemberPendingRoundRewards, uid)
 			}
 		}
 	})
 	if info != nil {
 		// updatePolicyPlayer:9 是 CHATINFO，锁外补（记录最后修改策略的人）。
-		_ = seasonName
-		info.UpdatePolicyInfo = h.chatInfo(presidentUID, seasonName)
+		info.UpdatePolicyInfo = h.gvgChatInfo(presidentUID, seasonName)
 	}
 	b := pb.NewWireBuf(512)
 	b.Varint(1, int64(code))
@@ -530,8 +1021,8 @@ func (h *GuildHandler) handleGvgChangeFaction(uid int32, body []byte) []byte {
 			code = errInsufficientAuthority
 			return
 		}
-		// 阵营来自 GuildgvgfactionData_Xls（1/2）；0 表示重置为未选阵营。
-		if faction != 0 && !config.IsValidGuildGvgFaction(faction) {
+		// 阵营严格来自 GuildgvgfactionData_Xls（1/2）；拒绝 0 或其他非法值，避免客户端渲染 pic_ghz_main_logo_00。
+		if !config.IsValidGuildGvgFaction(faction) {
 			code = errGvgNotFindFaction
 			return
 		}
@@ -541,6 +1032,9 @@ func (h *GuildHandler) handleGvgChangeFaction(uid int32, body []byte) []byte {
 			return
 		}
 		st.Faction = faction
+		if st.ShadowGuild != nil && st.ShadowGuild.Faction == faction {
+			st.ShadowGuild.Faction = 3 - faction
+		}
 	})
 	return errRsp(code)
 }
@@ -572,14 +1066,16 @@ func (h *GuildHandler) handleGvgChangePolicy(uid int32, body []byte) []byte {
 	b := pb.NewWireBuf(64)
 	b.Varint(1, int64(code))
 	if code == errOK {
-		b.Msg(2, h.chatInfo(uid, guildName))
+		b.Msg(2, h.gvgChatInfo(uid, guildName))
 	}
 	return b.Bytes()
 }
 
 // handleGvgBattleshipSet 对应 230004 GuildGvgBattleshipConfig（req infos rep，S2C 只有 err）。
 //
-// 每艘舰队按 position(1) 覆盖保存原始载荷；服务端不解释战姬明细，230005 原样回显。
+// 全量替换 st.Battleships（客户端每次提交完整部署列表，未出现的舰位即移除）；
+// 严格校验舰位与公会成员归属，按 GuildgvgfleetData/GuildgvgshiptypeData 初始化权威血量
+// （同一舰位同一成员未变更时保留既有残血/受击次数），绝不缓存客户端剥离的原始字节。
 func (h *GuildHandler) handleGvgBattleshipSet(uid int32, body []byte) []byte {
 	f, err := pb.ParseFields(body)
 	if err != nil {
@@ -599,6 +1095,9 @@ func (h *GuildHandler) handleGvgBattleshipSet(uid int32, body []byte) []byte {
 			return
 		}
 		st := ensureGvg(g, now)
+		nextShips := make(map[int32]*model.GuildGvgBattleship, len(infos))
+		seenPos := make(map[int32]bool, len(infos))
+		seenUID := make(map[int32]bool, len(infos))
 		for _, raw := range infos {
 			sub, perr := pb.ParseFields(raw)
 			if perr != nil {
@@ -606,15 +1105,35 @@ func (h *GuildHandler) handleGvgBattleshipSet(uid int32, body []byte) []byte {
 				return
 			}
 			pos := sub.Int32(1)
-			if pos <= 0 {
+			ship, ok := config.GuildGvgFleetShip(pos)
+			if !ok || seenPos[pos] {
 				code = errGvgPosBreak
 				return
 			}
-			st.Battleships[pos] = &model.GuildGvgBattleship{
-				Position: pos, Blood: sub.Int32(2), UID: sub.Int32(4),
-				AttackedNum: sub.Int32(6), Raw: append([]byte(nil), raw...),
+			memberUID := sub.Int32(4)
+			if memberUID <= 0 || !g.IsMember(memberUID) || seenUID[memberUID] {
+				code = errOperationNotAllow
+				return
+			}
+			blood := ship.ShipHP
+			attackedNum := int32(0)
+			if old := st.Battleships[pos]; old != nil && old.UID == memberUID {
+				if (old.Blood > 0 && old.Blood <= ship.ShipHP) || (old.Blood == 0 && old.AttackedNum > 0) {
+					blood = old.Blood
+					attackedNum = old.AttackedNum
+				}
+			}
+			seenPos[pos] = true
+			seenUID[memberUID] = true
+			nextShips[pos] = &model.GuildGvgBattleship{
+				Position:    pos,
+				Blood:       blood,
+				UID:         memberUID,
+				AttackedNum: attackedNum,
 			}
 		}
+		st.Battleships = nextShips
+		gvgSyncMemberPositions(g, st)
 	})
 	return errRsp(code)
 }
@@ -622,17 +1141,25 @@ func (h *GuildHandler) handleGvgBattleshipSet(uid int32, body []byte) []byte {
 // handleGvgBattleshipGet 对应 230005（S2C 1 err + 2 infos rep）。
 //
 // 请求体是 GuildGvgBattleshipConfig{guildId:1}（客户端 GetBattleshipConfig）。
-// solo 模式下 guildId == ShadowGuild.ID 回模拟据点的 5 艘舰队；attackedNum 恒 0，
-// 显式绕开 GuildconfigData 4022=1 的「同舰位只能打一次」（日志标注）。
+// solo 模式下 guildId == ShadowGuild.ID 回模拟据点的 5 艘舰队；本公会则在锁外实时装配
+// 成员合法 CHATINFO 与权威血量，绝不原样回放客户端剥离字节。
 func (h *GuildHandler) handleGvgBattleshipGet(uid int32, body []byte) []byte {
 	f, _ := pb.ParseFields(body)
 	reqGuildID := int32(0)
 	if f != nil {
 		reqGuildID = f.Int32(1)
 	}
+	type ownShipSnap struct {
+		pos         int32
+		blood       int32
+		memberUID   int32
+		attackedNum int32
+	}
 	now := guildNow()
 	var code int32 = errOK
 	var raws [][]byte
+	var ownSnaps []ownShipSnap
+	var guildName string
 	h.store.GuildTx(func(gw *storage.GuildWorld) {
 		g := gw.GuildOf(uid)
 		if g == nil {
@@ -655,6 +1182,7 @@ func (h *GuildHandler) handleGvgBattleshipGet(uid int32, body []byte) []byte {
 				g.ID, st.ShadowGuild.ID, len(raws))
 			return
 		}
+		guildName = g.Name
 		pos := make([]int32, 0, len(st.Battleships))
 		for p := range st.Battleships {
 			pos = append(pos, p)
@@ -665,15 +1193,33 @@ func (h *GuildHandler) handleGvgBattleshipGet(uid int32, body []byte) []byte {
 			if bs == nil {
 				continue
 			}
-			if len(bs.Raw) > 0 {
-				raws = append(raws, bs.Raw)
-				continue
+			blood := bs.Blood
+			if ship, ok := config.GuildGvgFleetShip(p); ok && ship.ShipHP > 0 {
+				if blood <= 0 && bs.AttackedNum == 0 {
+					blood = ship.ShipHP
+				} else if blood > ship.ShipHP {
+					blood = ship.ShipHP
+				}
 			}
-			raws = append(raws, pb.MarshalGvgBattleship(&pb.GvgBattleshipWire{
-				Position: bs.Position, Blood: bs.Blood, UID: bs.UID, AttackedNum: bs.AttackedNum,
-			}))
+			ownSnaps = append(ownSnaps, ownShipSnap{
+				pos:         bs.Position,
+				blood:       blood,
+				memberUID:   bs.UID,
+				attackedNum: bs.AttackedNum,
+			})
 		}
 	})
+	if code == errOK && len(ownSnaps) > 0 {
+		for _, snap := range ownSnaps {
+			raws = append(raws, pb.MarshalGvgBattleship(&pb.GvgBattleshipWire{
+				Position:    snap.pos,
+				Blood:       snap.blood,
+				UID:         snap.memberUID,
+				AttackedNum: snap.attackedNum,
+				ChatInfo:    h.gvgChatInfo(snap.memberUID, guildName),
+			}))
+		}
+	}
 	b := pb.NewWireBuf(256)
 	b.Varint(1, int64(code))
 	for _, r := range raws {
@@ -772,9 +1318,16 @@ func (h *GuildHandler) handleGvgSetSquad(uid int32, body []byte) []byte {
 			return
 		}
 		st := ensureGvg(g, now)
+		usedGUID := make(map[int32]bool, 6)
+		normSet1 := gvgNormalizeDefenseSquadRaws(set1, false, usedGUID)
+		normSet2 := gvgNormalizeDefenseSquadRaws(set2, true, usedGUID)
+		shipPos := gvgMemberBattleshipPos(st, uid)
+		if shipPos < 0 {
+			shipPos = 0
+		}
 		st.Squads[uid] = &model.GuildGvgSquad{
-			UID: uid, Position: g.Members[uid].PermissionLevel,
-			Set1: cloneRaws(set1), Set2: cloneRaws(set2), UpdateAt: now,
+			UID: uid, Position: shipPos,
+			Set1: normSet1, Set2: normSet2, UpdateAt: now,
 		}
 	})
 	return errRsp(code)
@@ -811,7 +1364,7 @@ func (h *GuildHandler) handleGvgMemberStatus(uid int32, body []byte) []byte {
 		guildName = g.Name
 	})
 	for i, w := range wires {
-		w.ChatInfo = h.chatInfo(uids[i], guildName)
+		w.ChatInfo = h.gvgChatInfo(uids[i], guildName)
 	}
 	b := pb.NewWireBuf(256)
 	b.Varint(1, int64(code))
@@ -866,7 +1419,7 @@ func (h *GuildHandler) handleGvgMemberSeasonStatus(uid int32, body []byte) []byt
 		_ = guildName
 		infos := make([][]byte, 0, len(wires))
 		for i, w := range wires {
-			w.ChatInfo = h.chatInfo(uids[i], guildName)
+			w.ChatInfo = h.gvgChatInfo(uids[i], guildName)
 			infos = append(infos, pb.MarshalGvgMemberStatus(w))
 		}
 		payload = pb.MarshalGvgMemberSeasonStatus(&pb.GvgMemberSeasonStatusWire{Season: s, Infos: infos})
@@ -881,7 +1434,9 @@ func (h *GuildHandler) handleGvgMemberSeasonStatus(uid int32, body []byte) []byt
 // GUILDGVGROUNDSBATTLESTATUSINFO（required 字段全部写满）；无战绩时仍回空列表。
 func (h *GuildHandler) handleGvgRoundsStatus(uid int32, body []byte) []byte {
 	type roundsRow struct {
+		myUID, enemyUID, enemyPos int32
 		winType, battle1, battle2 int32
+		attackOrDefend            int32
 		at                        int64
 	}
 	var code int32 = errOK
@@ -908,27 +1463,58 @@ func (h *GuildHandler) handleGvgRoundsStatus(uid int32, body []byte) []byte {
 			if logRow == nil {
 				continue
 			}
+			myUID := logRow.MyUID
+			if myUID <= 0 {
+				myUID = uid
+			}
+			enemyUID := logRow.EnemyUID
+			enemyPos := int32(0)
+			if enemyUID > 0 {
+				if sq := st.ShadowSquads[enemyUID]; sq != nil {
+					enemyPos = sq.Position
+				} else if fl := gvgShadowFleetByUID(st, enemyUID); fl != nil {
+					enemyPos = fl.Position
+				}
+			}
+			if enemyUID <= 0 {
+				enemyUID = shadowID
+			}
+			// BindingFlags_3e6d97.lua:851：0=进攻，1=防守；历史 solo 进攻日志误存为 1 时也归一为 0。
+			aod := logRow.AttackOrDefend
+			if enemyUID >= config.GuildGvgShadowUIDBase || st.ShadowSquads[enemyUID] != nil {
+				aod = 0
+			}
 			rows = append(rows, roundsRow{
-				winType: logRow.WinType,
-				battle1: logRow.Battle1,
-				battle2: logRow.Battle2,
-				at:      logRow.Time,
+				myUID:          myUID,
+				enemyUID:       enemyUID,
+				enemyPos:       enemyPos,
+				winType:        logRow.WinType,
+				battle1:        logRow.Battle1,
+				battle2:        logRow.Battle2,
+				attackOrDefend: aod,
+				at:             logRow.Time,
 			})
 		}
 	})
 	b := pb.NewWireBuf(512)
 	b.Varint(1, int64(code))
 	if code == errOK && len(rows) > 0 {
-		myChat := h.chatInfo(uid, guildName)
-		enemyChat := h.gvgShadowChatInfo(shadowID, 0, &model.GuildGvgShadowGuild{Name: shadowName})
+		myChats := make(map[int32][]byte, len(rows))
+		shadow := &model.GuildGvgShadowGuild{ID: shadowID, Name: shadowName}
 		for _, row := range rows {
+			myChat, ok := myChats[row.myUID]
+			if !ok {
+				myChat = h.gvgChatInfo(row.myUID, guildName)
+				myChats[row.myUID] = myChat
+			}
+			enemyChat := h.gvgShadowChatInfo(row.enemyUID, row.enemyPos, shadow)
 			b.Msg(2, pb.MarshalGvgRoundsBattleStatus(&pb.GvgRoundsBattleStatusWire{
 				MyChatInfo:     myChat,
 				EnemyChatInfo:  enemyChat,
 				WinType:        row.winType,
 				Battle1:        row.battle1,
 				Battle2:        row.battle2,
-				AttackOrDefend: 1,
+				AttackOrDefend: row.attackOrDefend,
 				BattleTime:     int32(row.at),
 			}))
 		}
@@ -937,7 +1523,13 @@ func (h *GuildHandler) handleGvgRoundsStatus(uid int32, body []byte) []byte {
 }
 
 // handleGvgSeasonRank 对应 230011（req rankType:1；S2C 1 err + 2 infos rep + 3 myInfo）。
+// 客户端 UIGuildPVP_RankCtrl.lua:155-160：rankType=0 全部，rankType=1/2 按阵营过滤。
 func (h *GuildHandler) handleGvgSeasonRank(uid int32, body []byte) []byte {
+	f, _ := pb.ParseFields(body)
+	rankType := int32(0)
+	if f != nil {
+		rankType = f.Int32(1)
+	}
 	now := guildNow()
 	var code int32 = errOK
 	var all []*pb.GvgInfoWire
@@ -949,30 +1541,37 @@ func (h *GuildHandler) handleGvgSeasonRank(uid int32, body []byte) []byte {
 			return
 		}
 		st := ensureGvg(g, now)
-		mine = gvgInfo(g, st)
-		// 排行榜：所有参战公会按 SeasonScore 降序（单机通常只有自己）。
+		mine = gvgInfoForUID(g, st, uid, now)
+		// 排行榜：所有参战公会按 SeasonScore 降序（稳定排序同分按 ID 升序）。
 		type row struct {
 			score int32
+			id    int32
 			info  *pb.GvgInfoWire
 		}
 		rows := make([]row, 0, len(gw.Guilds)+1)
 		for _, gg := range gw.All() {
-			s := gg.GvgState()
+			s := ensureGvg(gg, now)
 			if s == nil {
 				continue
 			}
-			rows = append(rows, row{score: s.SeasonScore, info: gvgInfo(gg, s)})
+			info := gvgInfoForUID(gg, s, uid, now)
+			rows = append(rows, row{score: s.SeasonScore, id: gg.ID, info: info})
 		}
 		// Batch 6B Wave2：solo 排行榜补入模拟敌方公会行。
 		if st.SoloMode && st.ShadowGuild != nil {
 			if shadow := gvgShadowGuildInfo(st); shadow != nil {
-				rows = append(rows, row{score: shadow.SeasonScore, info: shadow})
+				rows = append(rows, row{score: shadow.SeasonScore, id: shadow.ID, info: shadow})
 			}
 		}
-		sort.SliceStable(rows, func(i, j int) bool { return rows[i].score > rows[j].score })
+		sort.SliceStable(rows, func(i, j int) bool {
+			if rows[i].score != rows[j].score {
+				return rows[i].score > rows[j].score
+			}
+			return rows[i].id < rows[j].id
+		})
+		// 先算总榜名次并回写 st.Rank（查看敌对阵营榜不污染本公会总榜名次）。
 		for i, r := range rows {
 			r.info.Rank = int32(i + 1)
-			all = append(all, r.info)
 			if mine != nil && r.info.ID == mine.ID {
 				mine.Rank = r.info.Rank
 				st.Rank = r.info.Rank
@@ -982,6 +1581,24 @@ func (h *GuildHandler) handleGvgSeasonRank(uid int32, body []byte) []byte {
 			st.Rank = 1
 			if mine != nil {
 				mine.Rank = 1
+			}
+		}
+		if config.IsValidGuildGvgFaction(rankType) {
+			var filteredRank int32
+			for _, r := range rows {
+				if r.info.Faction != rankType {
+					continue
+				}
+				filteredRank++
+				r.info.Rank = filteredRank
+				all = append(all, r.info)
+				if mine != nil && r.info.ID == mine.ID {
+					mine.Rank = filteredRank
+				}
+			}
+		} else {
+			for _, r := range rows {
+				all = append(all, r.info)
 			}
 		}
 	})
@@ -999,8 +1616,8 @@ func (h *GuildHandler) handleGvgSeasonRank(uid int32, body []byte) []byte {
 // handleGvgConfigPlayerInfo 对应 230012（req uid:1 / guildId:2；S2C 1 err + 2 info GVGPLAYERINFO）。
 //
 // solo 模式：guildId == ShadowGuild.ID 且 uid 属于 ShadowSquads 时回该守军的
-// GVGPLAYERINFO；armorGirlSet1/2 严格使用 GVGARMORGIRLINFO 编码（修复 G5）。
-// 其余情况维持原「只许本公会」逻辑。
+// GVGPLAYERINFO（含真实 ShadowFleets[pos].Blood 与 3+3 GVGARMORGIRLINFO）。
+// 本公会成员：锁外将持久化的 ARMORGIRLFORMATION 转换为真实 GVGARMORGIRLINFO，绝不混发不同 wire 类型。
 func (h *GuildHandler) handleGvgConfigPlayerInfo(uid int32, body []byte) []byte {
 	f, _ := pb.ParseFields(body)
 	target := uid
@@ -1018,6 +1635,7 @@ func (h *GuildHandler) handleGvgConfigPlayerInfo(uid int32, body []byte) []byte 
 	var set1, set2 [][]byte
 	var shadowSet1, shadowSet2 [][]byte
 	var shadowPos int32
+	var shadowBlood int32
 	var shadowUID int32
 	var shadowChat []byte
 	h.store.GuildTx(func(gw *storage.GuildWorld) {
@@ -1035,6 +1653,11 @@ func (h *GuildHandler) handleGvgConfigPlayerInfo(uid int32, body []byte) []byte 
 			}
 			shadowUID = target
 			shadowPos = sq.Position
+			if fl := st.ShadowFleets[shadowPos]; fl != nil {
+				shadowBlood = fl.Blood
+			} else {
+				shadowBlood = config.GuildGvgFleetMaxHP(shadowPos)
+			}
 			shadowSet1 = cloneRaws(sq.Set1)
 			shadowSet2 = cloneRaws(sq.Set2)
 			shadowChat = h.gvgShadowChatInfo(target, shadowPos, st.ShadowGuild)
@@ -1054,24 +1677,24 @@ func (h *GuildHandler) handleGvgConfigPlayerInfo(uid int32, body []byte) []byte 
 		for i, w := range uids {
 			if w == target {
 				// t11 DEFECT-1（t6 修复）：锁内只拷贝纯标量骨架。
-				// chatInfo → FindFriendCandidate 会取 Store 读锁，而 GuildTx 持有写锁，
-				// Go sync.RWMutex 不可重入，锁内补 CHATINFO 会永久自死锁。
+				// gvgChatInfo / gvgFormationRawsToGvgAGInfos 会取 Store 读锁，而 GuildTx 持有写锁，
+				// Go sync.RWMutex 不可重入，必须在锁外构造。
 				memberWire = wires[i]
 				break
 			}
 		}
 		if sq := st.Squads[target]; sq != nil {
-			set1, set2 = sq.Set1, sq.Set2
+			set1, set2 = cloneRaws(sq.Set1), cloneRaws(sq.Set2)
 		}
 	})
-	// 锁外补 CHATINFO（读档案快照，不持任何公会锁）。
+	// 锁外补 CHATINFO 与 GVGARMORGIRLINFO（读档案快照，不持任何公会锁）。
 	var info *pb.GvgPlayerInfoWire
 	if code == errOK {
 		if shadowUID != 0 {
 			memberWire = &pb.GvgMemberStatusWire{
 				ChatInfo: shadowChat,
 				Position: shadowPos,
-				Blood:    100,
+				Blood:    shadowBlood,
 			}
 			info = &pb.GvgPlayerInfoWire{
 				ChatInfo: shadowChat,
@@ -1080,8 +1703,9 @@ func (h *GuildHandler) handleGvgConfigPlayerInfo(uid int32, body []byte) []byte 
 			}
 			info.MemberInfo = pb.MarshalGvgMemberStatus(memberWire)
 		} else {
-			ci := h.chatInfo(target, guildName)
-			info = &pb.GvgPlayerInfoWire{ChatInfo: ci, Set1: set1, Set2: set2}
+			ci := h.gvgChatInfo(target, guildName)
+			agSet1, agSet2 := h.gvgFormationRawsToGvgAGInfos(target, set1, set2)
+			info = &pb.GvgPlayerInfoWire{ChatInfo: ci, Set1: agSet1, Set2: agSet2}
 			if memberWire != nil {
 				memberWire.ChatInfo = ci
 				info.MemberInfo = pb.MarshalGvgMemberStatus(memberWire)
@@ -1097,6 +1721,7 @@ func (h *GuildHandler) handleGvgConfigPlayerInfo(uid int32, body []byte) []byte 
 }
 
 // handleGvgPosConfigList 对应 230013（S2C 1 err + 2 info rep GVGPLAYERPOSCONFIG）。
+// armorGirlSet1/2 严格编码为 GVGARMORGIRLINFO；position 取 st.Battleships 舰位，未布防为 0（BindingFlags.lua:955）。
 func (h *GuildHandler) handleGvgPosConfigList(uid int32, body []byte) []byte {
 	now := guildNow()
 	var code int32 = errOK
@@ -1122,18 +1747,25 @@ func (h *GuildHandler) handleGvgPosConfigList(uid int32, body []byte) []byte {
 			if sq == nil {
 				continue
 			}
+			shipPos := gvgMemberBattleshipPos(st, suid)
+			if shipPos < 0 {
+				shipPos = 0
+			}
 			uids = append(uids, suid)
-			positions = append(positions, sq.Position)
-			raws = append(raws, [2][][]byte{sq.Set1, sq.Set2})
+			positions = append(positions, shipPos)
+			raws = append(raws, [2][][]byte{cloneRaws(sq.Set1), cloneRaws(sq.Set2)})
 		}
 	})
-	_ = positions
-	_ = raws
 	b := pb.NewWireBuf(512)
 	b.Varint(1, int64(code))
 	for i, suid := range uids {
-		cfg := &pb.GvgPosConfigWire{ChatInfo: h.chatInfo(suid, guildName), Position: positions[i],
-			ArmorGirlSet1: raws[i][0], ArmorGirlSet2: raws[i][1]}
+		agSet1, agSet2 := h.gvgFormationRawsToGvgAGInfos(suid, raws[i][0], raws[i][1])
+		cfg := &pb.GvgPosConfigWire{
+			ChatInfo:      h.gvgChatInfo(suid, guildName),
+			Position:      positions[i],
+			ArmorGirlSet1: agSet1,
+			ArmorGirlSet2: agSet2,
+		}
 		b.Msg(2, pb.MarshalGvgPosConfig(cfg))
 	}
 	return b.Bytes()
@@ -1144,6 +1776,7 @@ func (h *GuildHandler) handleGvgPosConfigList(uid int32, body []byte) []byte {
 // Batch 6B Wave2：solo 模式把 st.BattleLogs 映射成真实战报，guild1=本公会、
 // guild2=ShadowGuild，两个 required GUILDGVGINFO 均非空。无战绩时回空列表。
 func (h *GuildHandler) handleGvgBattleLog(uid int32, body []byte) []byte {
+	now := guildNow()
 	var code int32 = errOK
 	var logs []*model.GuildGvgBattleLog
 	var seasonID int32
@@ -1159,7 +1792,7 @@ func (h *GuildHandler) handleGvgBattleLog(uid int32, body []byte) []byte {
 			return
 		}
 		seasonID = st.SeasonID
-		mineRaw = pb.MarshalGvgInfo(gvgInfo(g, st))
+		mineRaw = pb.MarshalGvgInfo(gvgInfoForUID(g, st, uid, now))
 		if shadow := gvgShadowGuildInfo(st); shadow != nil {
 			enemyRaw = pb.MarshalGvgInfo(shadow)
 		} else {
@@ -1188,8 +1821,8 @@ func (h *GuildHandler) handleGvgBattleLog(uid int32, body []byte) []byte {
 // handleGvgChoiceSection 对应 230020 GuildGvgChoiceSection。
 //
 // Batch 6B Wave2（solo）：
-//  1. 校验进攻次数 < GuildconfigData 4003、目标据点血量 > 0、target ∈ ShadowSquads；
-//  2. 把客户端 armorGirlSet1（pos 1..8）写入 PendingAttack（300s 过期）；
+//  1. 校验本成员个人进攻次数 < GuildconfigData 4003、目标据点血量 > 0、target ∈ ShadowSquads；
+//  2. 把客户端 armorGirlSet1/2（pos 1..8）写入按进攻者 UID 隔离的 PendingAttacks[uid]（300s 过期）；
 //  3. 真正创建 BattleSession(type=15, section=23999998)；
 //  4. 回 ChoiceSection_S2C{9, host, port, 23999998}。
 //
@@ -1223,8 +1856,9 @@ func (h *GuildHandler) handleGvgChoiceSection(uid int32, body []byte) []byte {
 				code = errOperationNotAllow
 				return
 			}
-			if st.MyAttackNum >= gvgAttackMaxNum {
-				log.Printf("[GUILDGVG] 230020 拒绝 uid=%d：进攻次数已用尽 %d/%d", uid, st.MyAttackNum, gvgAttackMaxNum)
+			myAttacks := gvgMemberAttacks(st, uid)
+			if myAttacks >= gvgAttackMaxNum {
+				log.Printf("[GUILDGVG] 230020 拒绝 uid=%d：个人进攻次数已用尽 %d/%d", uid, myAttacks, gvgAttackMaxNum)
 				code = errOperationNotAllow
 				return
 			}
@@ -1239,7 +1873,11 @@ func (h *GuildHandler) handleGvgChoiceSection(uid int32, body []byte) []byte {
 				code = errOperationNotAllow
 				return
 			}
-			st.PendingAttack = &model.GuildGvgPendingAttack{
+			if st.PendingAttacks == nil {
+				st.PendingAttacks = map[int32]*model.GuildGvgPendingAttack{}
+			}
+			st.PendingAttacks[uid] = &model.GuildGvgPendingAttack{
+				AttackerUID:   uid,
 				TargetUID:     target,
 				FleetPos:      fleet.Position,
 				Round:         round,
@@ -1250,7 +1888,7 @@ func (h *GuildHandler) handleGvgChoiceSection(uid int32, body []byte) []byte {
 			solo = true
 			fleetPos = fleet.Position
 			log.Printf("[GUILDGVG] 230020 solo uid=%d target=%d fleet=%d hp=%d attack=%d/%d units=%d",
-				uid, target, fleet.Position, fleet.Blood, st.MyAttackNum, gvgAttackMaxNum, len(raws))
+				uid, target, fleet.Position, fleet.Blood, myAttacks, gvgAttackMaxNum, len(raws))
 			return
 		}
 		// 原 MIN-COMPAT 分支：只许保存自己的 GVG 阵容。
@@ -1268,14 +1906,17 @@ func (h *GuildHandler) handleGvgChoiceSection(uid int32, body []byte) []byte {
 			sq = &model.GuildGvgSquad{UID: uid}
 			st.Squads[uid] = sq
 		}
-		if m := g.Members[uid]; m != nil {
-			sq.Position = m.PermissionLevel
+		shipPos := gvgMemberBattleshipPos(st, uid)
+		if shipPos < 0 {
+			shipPos = 0
 		}
+		sq.Position = shipPos
+		usedGUID := make(map[int32]bool, 6)
 		if len(set1) > 0 {
-			sq.Set1 = cloneRaws(set1)
+			sq.Set1 = gvgNormalizeDefenseSquadRaws(set1, false, usedGUID)
 		}
 		if len(set2) > 0 {
-			sq.Set2 = cloneRaws(set2)
+			sq.Set2 = gvgNormalizeDefenseSquadRaws(set2, true, usedGUID)
 		}
 		sq.UpdateAt = now
 	})
@@ -1316,16 +1957,16 @@ func gvgShadowFleetByUID(st *model.GuildGvgState, uid int32) *model.GuildGvgBatt
 // S2C: 1 err / 2 isQuit / 3 reward rep / 4 damageInfo rep DEMAGEINFO /
 // 5 enemyDamageInfo rep / 6 win1 / 7 win2 / 8 score。
 //
-// Batch 6B Wave2（solo）：
-//   - isQuit=true 业务零副作用（不扣次数、不扣据点血量、不发奖），但必须收口
-//     本局：认领会话 + 清 6019 结果/伤害遥测 + 清 PendingAttack；
-//   - 读取 6019 记录的本场结果与 6021 遥测伤害，按 pos<=4/>4 对称下发；
-//   - 6019 结果必须与本次认领会话的 PlaySessionID 一致，跨局残留整条丢弃；
-//   - win1/win2 取一队/二队存活快照（退化时 win1=win、win2=false 并打日志）；
-//   - score=胜?4002(10000):0，累加 Score/SeasonScore，MyAttackNum++；
-//   - 奖励严格取 4007/4008/4009：胜 1080×5、平 1080×3、负 1 条 0 数量占位
-//     （占位只用于客户端 RewardData[1].count，绝不写入背包）；
-//   - 扣减 ShadowFleets[pos].Blood 并追加 BattleLogs，供 230010/230014/230011。
+// 口径依据（配表 + 客户端精读）：
+//   - isQuit=true 业务零副作用（不扣次数、不扣据点血量、不发奖），仅收口本人的战斗会话、
+//     6019 结果/遥测与 PendingAttacks[uid]（绝不影响同公会其他成员）；
+//   - 两队战果：TwoWave=true 时以真实 win1/win2 判 2-0 胜 / 1-1 平 / 0-2 负；
+//     兼容旧夹具（TwoWave=false）读取 Win/Draw/Team1Alive/Team2Alive；
+//   - 舰船扣血：GuildconfigData 4010/4011/4012（2-0 扣 120、1-1 扣 60、0-2 扣 0，不扣为负）；
+//   - 军演积分：GuildconfigData 4026/4025（胜 120 / 平 60 / 负 0）+ 击破据点时加
+//     GuildgvgshiptypeData.breakPoint（1000/500/100）；
+//   - 奖章奖励：GuildconfigData 4007/4008/4009（胜 1080×5、平 1080×3、负 0 数量占位不入包）；
+//   - 个人计数/战绩/待领轮次弹窗均按 uid 隔离，BattleLog 记录 AttackOrDefend=0（进攻）。
 func (h *GuildHandler) handleGvgSettle(uid int32, body []byte) []byte {
 	f, err := pb.ParseFields(body)
 	isQuit := false
@@ -1333,12 +1974,6 @@ func (h *GuildHandler) handleGvgSettle(uid int32, body []byte) []byte {
 		isQuit = f.Bool(1)
 	}
 	if isQuit {
-		// Batch 6B Wave2 round1：撤退业务上零副作用（不扣次数、不扣据点血量、
-		// 不发奖/积分、不写 BattleLogs），但必须收口本局未完成状态，否则随后
-		// 再发 230030(isQuit=false) 仍能完整结算同一局：
-		//   - 认领（置 Settled）本次 GVG 战斗会话，阻断重放；
-		//   - 清 6019 结果与伤害遥测；
-		//   - 清 GuildGvgState.PendingAttack。
 		if sess, ok := h.store.GetActiveBattleSessionByUID(uid); ok && sess != nil &&
 			sess.SectionID == config.GuildGvgBattleSectionID &&
 			sess.BattleType == storage.BattleTypeGuildGvg {
@@ -1347,7 +1982,10 @@ func (h *GuildHandler) handleGvgSettle(uid int32, body []byte) []byte {
 		h.store.DiscardGvgRoundState(uid)
 		h.store.GuildTx(func(gw *storage.GuildWorld) {
 			if g := gw.GuildOf(uid); g != nil && g.Gvg != nil {
-				g.Gvg.PendingAttack = nil
+				delete(g.Gvg.PendingAttacks, uid)
+				if g.Gvg.PendingAttack != nil && (g.Gvg.PendingAttack.AttackerUID == uid || (g.Gvg.PendingAttack.AttackerUID == 0 && len(g.Members) == 1)) {
+					g.Gvg.PendingAttack = nil
+				}
 			}
 		})
 		return h.gvgSettleResponse(uid, true, errOK, nil, nil, nil, false, false, 0)
@@ -1373,22 +2011,35 @@ func (h *GuildHandler) handleGvgSettle(uid int32, body []byte) []byte {
 		hasResult = false
 	}
 	if hasResult && !gvgResultBelongsToSession(result, sessionID) {
-		// 局次绑定：每场 GVG 的 BattleID 恒为 23999998，只有 PlaySessionID
-		// 能区分「本局 6019」与上一局残留。不匹配时连伤害遥测一起丢弃，
-		// 绝不用上一局的遥测去扣本局据点血量。
 		log.Printf("[GUILDGVG] 230030 丢弃跨局结果 uid=%d result_session=%s settle_session=%s",
 			uid, result.PlaySessionID, sessionID)
 		result = model.GvgBattleResult{}
 		hasResult = false
 		records = nil
 	}
-	win := hasResult && result.Win
-	draw := hasResult && result.Draw
+
+	var win, draw, win1, win2 bool
+	if hasResult {
+		if result.TwoWave {
+			win1 = result.Win1
+			win2 = result.Win2
+			win = win1 && win2
+			draw = win1 != win2
+		} else {
+			win = result.Win
+			draw = result.Draw
+			win1 = result.Team1Alive
+			win2 = result.Team2Alive
+			if win && !win1 && !win2 {
+				win1 = true
+				log.Printf("[GUILDGVG] 230030 uid=%d 旧单波结果缺存活快照，退化为 win1=true/win2=false", uid)
+			}
+		}
+	}
 
 	now := guildNow()
 	var code int32 = errOK
 	var damageInfo, enemyDamageInfo []*pb.DemageInfo
-	var win1, win2 bool
 	var score int32
 	var fleetBlood int32
 	h.store.GuildTx(func(gw *storage.GuildWorld) {
@@ -1402,9 +2053,9 @@ func (h *GuildHandler) handleGvgSettle(uid int32, body []byte) []byte {
 			code = errOperationNotAllow
 			return
 		}
-		pa := st.PendingAttack
+		pa := st.PendingAttacks[uid]
 		if pa == nil {
-			log.Printf("[GUILDGVG] 230030 拒绝 uid=%d：无 PendingAttack", uid)
+			log.Printf("[GUILDGVG] 230030 拒绝 uid=%d：无本人 PendingAttack", uid)
 			code = errOperationNotAllow
 			return
 		}
@@ -1423,42 +2074,55 @@ func (h *GuildHandler) handleGvgSettle(uid int32, body []byte) []byte {
 			return
 		}
 
-		dealt := gvgSettleDamageDealt(records)
-		if dealt < 0 {
-			dealt = 0
+		// 舰船耐久扣减严格按 GuildconfigData 4010/4011/4012（120/60/0），绝不用原始伤害扣减。
+		prevBlood := fleet.Blood
+		shipDmg := config.GuildGvgShipDamage(win, draw)
+		if shipDmg < 0 {
+			shipDmg = 0
 		}
-		if dealt > int64(fleet.Blood) {
-			dealt = int64(fleet.Blood)
+		if shipDmg > fleet.Blood {
+			shipDmg = fleet.Blood
 		}
-		fleet.Blood -= int32(dealt)
+		fleet.Blood -= shipDmg
 		fleetBlood = fleet.Blood
-		st.MyAttackNum++
+		shipDestroyed := prevBlood > 0 && fleet.Blood == 0
 
+		// 积分按 GuildconfigData 4026/4025（120/60/0）+ 击破据点 breakPoint（1000/500/100）。
+		score = config.GuildGvgBattleScore(win, draw, fleet.Position, shipDestroyed)
+		st.Score += score
+		st.SeasonScore += score
+
+		// 个人进攻次数与战绩统计严格按成员隔离。
+		if st.Members == nil {
+			st.Members = map[int32]*model.GuildGvgMemberStatus{}
+		}
+		ms := st.Members[uid]
+		if ms == nil {
+			ms = &model.GuildGvgMemberStatus{UID: uid, Position: gvgMemberBattleshipPos(st, uid)}
+			st.Members[uid] = ms
+		}
+		ms.Attacks++
 		if win {
-			score = config.GuildGvgWinScore
-			st.Score += score
-			st.SeasonScore += score
-			st.PendingRoundReward = config.GuildGvgBattleRewardCount(true, false)
-			st.RoundRewardDelivered = false
-			st.RoundRewardDeliveredRound = 0
+			ms.AttackWin++
 		} else if draw {
-			st.PendingRoundReward = config.GuildGvgBattleRewardCount(false, true)
-			st.RoundRewardDelivered = false
-			st.RoundRewardDeliveredRound = 0
+			ms.AttackEven++
+		} else {
+			ms.AttackLose++
 		}
 
-		if hasResult {
-			win1 = result.Team1Alive
-			win2 = result.Team2Alive
-			if win && !win1 && !win2 {
-				win1 = true
-				log.Printf("[GUILDGVG] 230030 uid=%d 结果缺存活快照，退化为 win1=true/win2=false", uid)
-			} else if !win2 {
-				log.Printf("[GUILDGVG] 230030 uid=%d 二队未参战/无存活快照，按退化口径 win2=false", uid)
+		if win || draw {
+			if st.MemberPendingRoundRewards == nil {
+				st.MemberPendingRoundRewards = map[int32]int32{}
 			}
-		} else if win {
-			win1 = true
-			log.Printf("[GUILDGVG] 230030 uid=%d 无 6019 结果但判胜，退化为 win1=true/win2=false", uid)
+			if st.MemberRoundRewardDelivered == nil {
+				st.MemberRoundRewardDelivered = map[int32]bool{}
+			}
+			if st.MemberRoundRewardDeliveredRound == nil {
+				st.MemberRoundRewardDeliveredRound = map[int32]int32{}
+			}
+			st.MemberPendingRoundRewards[uid] = config.GuildGvgBattleRewardCount(win, draw)
+			st.MemberRoundRewardDelivered[uid] = false
+			st.MemberRoundRewardDeliveredRound[uid] = 0
 		}
 
 		winType := int32(pb.GuildGvgBattleWinEnum_GuildGvgBattleWinEnum_Fail)
@@ -1487,17 +2151,19 @@ func (h *GuildHandler) handleGvgSettle(uid int32, body []byte) []byte {
 			Time:           now,
 			Battle1:        battle1,
 			Battle2:        battle2,
-			AttackOrDefend: 1,
+			AttackOrDefend: 0, // 0=进攻（BindingFlags_3e6d97.lua:851）
 			MyUID:          uid,
 			EnemyUID:       pa.TargetUID,
 		})
-		st.Rank = 1
-		st.PendingAttack = nil
+		if st.Rank <= 0 {
+			st.Rank = 1
+		}
+		delete(st.PendingAttacks, uid)
 
 		damageInfo = gvgDamageInfo(records, 1)
 		enemyDamageInfo = gvgDamageInfo(records, 2)
-		log.Printf("[GUILDGVG] 230030 solo uid=%d target=%d fleet=%d win=%v draw=%v score=%d attack=%d fleetHP=%d dmg=%d enemyDmg=%d",
-			uid, pa.TargetUID, pa.FleetPos, win, draw, score, st.MyAttackNum, fleetBlood, len(damageInfo), len(enemyDamageInfo))
+		log.Printf("[GUILDGVG] 230030 solo uid=%d target=%d fleet=%d win1=%v win2=%v win=%v draw=%v shipDmg=%d destroyed=%v score=%d attack=%d fleetHP=%d dmg=%d enemyDmg=%d",
+			uid, pa.TargetUID, pa.FleetPos, win1, win2, win, draw, shipDmg, shipDestroyed, score, ms.Attacks, fleetBlood, len(damageInfo), len(enemyDamageInfo))
 	})
 	if code != errOK {
 		return h.gvgSettleResponse(uid, false, code, nil, nil, nil, false, false, 0)

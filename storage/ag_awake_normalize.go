@@ -37,6 +37,7 @@ func (s *Store) EnsureAwakeSkillsNormalized() int {
 	fixed := 0
 	if mgr != nil {
 		for uid, list := range s.playerArmorGirls {
+			uidChanged := false
 			for _, ag := range list {
 				if ag == nil || ag.AwakeLevel <= 0 || len(ag.Skills) == 0 {
 					continue
@@ -57,6 +58,7 @@ func (s *Store) EnsureAwakeSkillsNormalized() int {
 						sk.ID = to
 						sk.UpdateTime = s.nextArmorGirlUpdateTimeLocked()
 						fixed++
+						uidChanged = true
 						if atomic.AddInt64(&awakeSkillFixLogBudget, -1) >= 0 {
 							log.Printf("[STORE] 觉醒技能自愈：uid=%d ag=%d table=%d awake=%d num=%d skill %d->%d (lv=%d)",
 								uid, ag.GUID, ag.TableID, ag.AwakeLevel, num, from, to, sk.Level)
@@ -65,13 +67,16 @@ func (s *Store) EnsureAwakeSkillsNormalized() int {
 					}
 				}
 			}
+			if uidChanged {
+				s.markPlayerDirtyLocked(uid)
+			}
 		}
 	}
 	rankFixed := s.ensureRankSkillsNormalizedLocked()
 	weaponFixed := s.ensureWeaponSkillsNormalizedLocked()
 	total := fixed + rankFixed + weaponFixed
 	if total > 0 {
-		s.saveLocked()
+		s.saveDirtyLocked()
 		log.Printf("[STORE] 存量技能自愈完成：觉醒修复 %d 条，SP Rank 修复 %d 条，专武技能修复 %d 条", fixed, rankFixed, weaponFixed)
 	}
 	return total
@@ -85,6 +90,7 @@ func (s *Store) ensureWeaponSkillsNormalizedLocked() int {
 		if len(weapons) == 0 {
 			continue
 		}
+		uidChanged := false
 		for _, ag := range list {
 			if ag == nil || len(ag.Skills) == 0 {
 				continue
@@ -100,10 +106,14 @@ func (s *Store) ensureWeaponSkillsNormalizedLocked() int {
 			ag.UpdateTime = ts
 			s.refreshCombatLocked(ag)
 			fixed++
+			uidChanged = true
 			if atomic.AddInt64(&awakeSkillFixLogBudget, -1) >= 0 {
 				log.Printf("[STORE] 专武技能自愈：uid=%d ag=%d table=%d weapon=%d levelId=%d",
 					uid, ag.GUID, ag.TableID, w.WeaponID, w.LevelID)
 			}
+		}
+		if uidChanged {
+			s.markPlayerDirtyLocked(uid)
 		}
 	}
 	return fixed
@@ -113,6 +123,7 @@ func (s *Store) ensureWeaponSkillsNormalizedLocked() int {
 func (s *Store) ensureRankSkillsNormalizedLocked() int {
 	fixed := 0
 	for uid, list := range s.playerArmorGirls {
+		uidChanged := false
 		for _, ag := range list {
 			if ag == nil || ag.Rank <= 0 || len(ag.Skills) == 0 {
 				continue
@@ -132,6 +143,7 @@ func (s *Store) ensureRankSkillsNormalizedLocked() int {
 					sk.UpdateTime = ts
 					ag.UpdateTime = ts
 					fixed++
+					uidChanged = true
 					if atomic.AddInt64(&awakeSkillFixLogBudget, -1) >= 0 {
 						log.Printf("[STORE] SP Rank 技能自愈：uid=%d ag=%d table=%d rank=%d skill %d->%d (lv=%d)",
 							uid, ag.GUID, ag.TableID, ag.Rank, from, to, sk.Level)
@@ -139,6 +151,9 @@ func (s *Store) ensureRankSkillsNormalizedLocked() int {
 					break
 				}
 			}
+		}
+		if uidChanged {
+			s.markPlayerDirtyLocked(uid)
 		}
 	}
 	return fixed

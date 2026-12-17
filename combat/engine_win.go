@@ -43,8 +43,9 @@ func (e *CombatEngine) AdvanceWave() bool {
 	e.ReattachPassivesAfterClear()
 	e.mu.Lock()
 	// 登记新一波敌人并装配规则，再派发 wave-start。
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-ENG-04: 跨波保留首波 1208 免疫与开场护盾类超猫球状态，不剥离也不重复叠加。
 	e.SkillFWInstallLiveBattleLocked()
-	e.applyBattleStartPassivesCore()
+	e.applyWaveAdvanceBattleStartPassivesLocked()
 	e.mu.Unlock()
 	return true
 }
@@ -65,10 +66,7 @@ func (e *CombatEngine) AdvanceWave() bool {
 // 选 1 不选 0：info.type=0 在全链条 = "序章玩法"（关排异/关支援/关自动），
 // 非序章战斗的 wire type 绝不能是 0；且 type=1 能吃到 device 的 enemyWave 断言。
 func ClientBattleType(t int32) int32 {
-	if t >= 0 && t <= 4 {
-		return t
-	}
-	return 1 // EnumBattle.main：标准 PVE 出生语义
+	return BattleModePolicyFor(t).WireStartType
 }
 
 // TotalEnemyKills 返回本条战斗链（跨波次）累计击杀的敌方单位数（t29）。
@@ -108,15 +106,22 @@ func (e *CombatEngine) checkVictoryLocked() bool {
 		}
 	}
 
-	// 2. 击杀指定目标判定（loseCondition = 1, loseParam = {targetPos}）
+	// 2. 击杀指定目标判定：
+	//   - loseCondition = 1, loseParam = {targetPos}（击杀单目标）
+	//   - loseCondition = 2, loseParam = {pos1, pos2, ...}（击杀指定目标集合中任一目标即胜；
+	//     如主线/活动护送或双头领波次，配表 loseCondition=2 下配多个目标位置）
 	// 注：总力战（EnemywaveData loseConditionS=5, loseParamS=[6]）中，目标 Boss 通过
 	// EnemyData.changeTarget 经 P1-1..P1-5 -> P2-1..P2-5 -> P3 自指循环原地切形态，
 	// 不会保持 IsDead=true，因此不会触发虚假击杀胜利；局末由我方全灭接力或退出结算。
-	if e.LoseCondition == 1 && len(e.LoseParam) >= 1 {
-		targetPos := e.LoseParam[0]
-		if target, ok := e.Enemies[targetPos]; ok && target != nil {
-			if target.IsDead {
-				return true
+	if (e.LoseCondition == 1 || e.LoseCondition == 2) && len(e.LoseParam) >= 1 {
+		for _, targetPos := range e.LoseParam {
+			if target, ok := e.Enemies[targetPos]; ok && target != nil {
+				if target.IsDead {
+					return true
+				}
+			}
+			if e.LoseCondition == 1 {
+				break
 			}
 		}
 	}

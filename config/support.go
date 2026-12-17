@@ -161,8 +161,8 @@ func (m *ConfigManager) loadShowAGIDsLocked(dir string) error {
 	return nil
 }
 
-// showAGSwapAniRow 只解包「援护格挡换位演出」需要的 7 列动画名（其余 90+ 列不建结构，
-// 与 loadItemShowIDs 的轻量口径同源）。
+// showAGSwapAniRow 只解包「援护格挡换位演出」需要的 7 列动画名及形态切换 hensinForm
+// （其余 90+ 列不建结构，与 loadItemShowIDs 的轻量口径同源）。
 type showAGSwapAniRow struct {
 	GoAni       string `json:"goAni"`
 	DefAni      string `json:"defAni"`
@@ -171,13 +171,103 @@ type showAGSwapAniRow struct {
 	AwayAni     string `json:"awayAni"`
 	IdleAwayAni string `json:"idleAwayAni"`
 	AwayBackAni string `json:"awayBackAni"`
+	HensinForm  int32  `json:"hensinForm"`
+}
+
+type showEnemyHensinRow struct {
+	HensinForm int32 `json:"hensinForm"`
+}
+
+type showHensinIndex struct {
+	agForward    map[int32]int32
+	agReverse    map[int32]int32
+	enemyForward map[int32]int32
+	enemyReverse map[int32]int32
+}
+
+var (
+	showHensinMu    sync.RWMutex
+	showHensinByMgr = make(map[*ConfigManager]*showHensinIndex)
+)
+
+func buildReverseHensinMap(fwd map[int32]int32) map[int32]int32 {
+	if len(fwd) == 0 {
+		return nil
+	}
+	keys := make([]int32, 0, len(fwd))
+	for k := range fwd {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	rev := make(map[int32]int32, len(fwd))
+	for _, from := range keys {
+		to := fwd[from]
+		if to <= 0 || to == from {
+			continue
+		}
+		if fwd[to] == 0 {
+			if _, exists := rev[to]; !exists {
+				rev[to] = from
+			}
+		}
+	}
+	return rev
+}
+
+func commitShowHensinIndex(m *ConfigManager, agFwd, enemyFwd map[int32]int32) {
+	if m == nil {
+		return
+	}
+	idx := &showHensinIndex{
+		agForward:    agFwd,
+		agReverse:    buildReverseHensinMap(agFwd),
+		enemyForward: enemyFwd,
+		enemyReverse: buildReverseHensinMap(enemyFwd),
+	}
+	showHensinMu.Lock()
+	showHensinByMgr[m] = idx
+	showHensinMu.Unlock()
+}
+
+func (m *ConfigManager) showHensinIndex() *showHensinIndex {
+	if m == nil {
+		return nil
+	}
+	showHensinMu.RLock()
+	idx := showHensinByMgr[m]
+	showHensinMu.RUnlock()
+	return idx
 }
 
 // loadShowAGAllLocked 在单次流式扫描中同时加载 ShowagData_Xls 的主键集合与
 // 换位演出动画完备集合，避免启动时把 1.47 MB ShowagData_Xls.json 读两遍。
 func (m *ConfigManager) loadShowAGAllLocked(dir string) error {
+	agFwd, err := m.loadShowAGAllWithHensinLocked(dir)
+	if err != nil {
+		return err
+	}
+	showHensinMu.Lock()
+	existing := showHensinByMgr[m]
+	var enemyFwd map[int32]int32
+	if existing != nil {
+		enemyFwd = existing.enemyForward
+	}
+	showHensinByMgr[m] = &showHensinIndex{
+		agForward:    agFwd,
+		agReverse:    buildReverseHensinMap(agFwd),
+		enemyForward: enemyFwd,
+		enemyReverse: buildReverseHensinMap(enemyFwd),
+	}
+	showHensinMu.Unlock()
+	return nil
+}
+
+// loadShowAGAllWithHensinLocked 单次流式扫描 ShowagData_Xls.json，填充 showAGIDs、
+// showAGSwapAni 并返回 showAG -> hensinForm 映射（用于变身 ShowID 切换与重连同步）。
+func (m *ConfigManager) loadShowAGAllWithHensinLocked(dir string) (map[int32]int32, error) {
 	ids := make(map[int32]bool, 512)
 	complete := make(map[int32]bool, 512)
+	hensin := make(map[int32]int32, 32)
 	totalRows := 0
 	var discard json.RawMessage
 	_, err := streamJSONTopObject(filepath.Join(dir, "ShowagData_Xls.json"), func(k string, dec *json.Decoder) error {
@@ -200,18 +290,105 @@ func (m *ConfigManager) loadShowAGAllLocked(dir string) error {
 			r.AwayAni != "" && r.IdleAwayAni != "" && r.AwayBackAni != "" {
 			complete[id] = true
 		}
+		if r.HensinForm > 0 {
+			hensin[id] = r.HensinForm
+		}
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("failed to load ShowagData: %w", err)
+		return nil, fmt.Errorf("failed to load ShowagData: %w", err)
 	}
 	if len(ids) == 0 {
-		return fmt.Errorf("ShowagData_Xls.json has no integer id keys")
+		return nil, fmt.Errorf("ShowagData_Xls.json has no integer id keys")
 	}
 	m.showAGIDs = ids
 	m.showAGSwapAni = complete
-	log.Printf("[CONFIG] ShowagData_Xls loaded (single-pass): %d ids, %d/%d swap-ani complete", len(ids), len(complete), totalRows)
-	return nil
+	log.Printf("[CONFIG] ShowagData_Xls loaded (single-pass): %d ids, %d/%d swap-ani complete, %d hensinForm", len(ids), len(complete), totalRows, len(hensin))
+	return hensin, nil
+}
+
+// loadShowAGHensinOnly 仅流式提取 ShowagData_Xls.json 的 hensinForm 映射（供二进制快照命中分支复用）。
+func loadShowAGHensinOnly(dir string) (map[int32]int32, error) {
+	hensin := make(map[int32]int32, 32)
+	var discard json.RawMessage
+	_, err := streamJSONTopObject(filepath.Join(dir, "ShowagData_Xls.json"), func(k string, dec *json.Decoder) error {
+		id64, parseErr := strconv.ParseInt(k, 10, 32)
+		if parseErr != nil {
+			return dec.Decode(&discard)
+		}
+		var r showEnemyHensinRow
+		rp := &r
+		if err := dec.Decode(&rp); err != nil {
+			return err
+		}
+		if rp != nil && r.HensinForm > 0 {
+			hensin[int32(id64)] = r.HensinForm
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to load ShowagData hensinForm: %w", err)
+	}
+	return hensin, nil
+}
+
+// loadShowEnemyAllWithHensinLocked 单次流式扫描 ShowenemyData_Xls.json，填充 showEnemyIDs
+// 并返回 showEnemy -> hensinForm 映射。
+func (m *ConfigManager) loadShowEnemyAllWithHensinLocked(dir string) (map[int32]int32, error) {
+	ids := make(map[int32]bool, 512)
+	hensin := make(map[int32]int32, 32)
+	var discard json.RawMessage
+	_, err := streamJSONTopObject(filepath.Join(dir, "ShowenemyData_Xls.json"), func(k string, dec *json.Decoder) error {
+		id64, parseErr := strconv.ParseInt(k, 10, 32)
+		if parseErr != nil {
+			return dec.Decode(&discard)
+		}
+		var r showEnemyHensinRow
+		rp := &r
+		if err := dec.Decode(&rp); err != nil {
+			return err
+		}
+		id := int32(id64)
+		ids[id] = true
+		if rp != nil && r.HensinForm > 0 {
+			hensin[id] = r.HensinForm
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to load ShowenemyData: %w", err)
+	}
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("ShowenemyData_Xls.json has no integer id keys")
+	}
+	m.showEnemyIDs = ids
+	log.Printf("[CONFIG] ShowenemyData_Xls loaded: %d ids, %d hensinForm", len(ids), len(hensin))
+	return hensin, nil
+}
+
+// loadShowEnemyHensinOnly 仅流式提取 ShowenemyData_Xls.json 的 hensinForm 映射（供二进制快照命中分支复用）。
+func loadShowEnemyHensinOnly(dir string) (map[int32]int32, error) {
+	hensin := make(map[int32]int32, 32)
+	var discard json.RawMessage
+	_, err := streamJSONTopObject(filepath.Join(dir, "ShowenemyData_Xls.json"), func(k string, dec *json.Decoder) error {
+		id64, parseErr := strconv.ParseInt(k, 10, 32)
+		if parseErr != nil {
+			return dec.Decode(&discard)
+		}
+		var r showEnemyHensinRow
+		rp := &r
+		if err := dec.Decode(&rp); err != nil {
+			return err
+		}
+		if rp != nil && r.HensinForm > 0 {
+			hensin[int32(id64)] = r.HensinForm
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to load ShowenemyData hensinForm: %w", err)
+	}
+	return hensin, nil
 }
 
 // loadShowAGSwapAniLocked #25（Batch 6A / B6-T1 B-5②）：加载 ShowagData_Xls 的
@@ -265,6 +442,88 @@ func (m *ConfigManager) ShowAGSwapAniComplete(id int32) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.showAGSwapAni[id]
+}
+
+// GetShowAGHensinForm 返回 ShowagData_Xls[showID].hensinForm（未配置或为 0 返回 0）。
+func (m *ConfigManager) GetShowAGHensinForm(showID int32) int32 {
+	if showID <= 0 {
+		return 0
+	}
+	idx := m.showHensinIndex()
+	if idx == nil {
+		return 0
+	}
+	return idx.agForward[showID]
+}
+
+// GetShowAGBaseFromHensin 返回单向形态 showID（hensinForm==0，如 101000070）对应的原 ShowAG id。
+func (m *ConfigManager) GetShowAGBaseFromHensin(showID int32) int32 {
+	if showID <= 0 {
+		return 0
+	}
+	idx := m.showHensinIndex()
+	if idx == nil {
+		return 0
+	}
+	return idx.agReverse[showID]
+}
+
+// GetShowEnemyHensinForm 返回 ShowenemyData_Xls[showID].hensinForm（未配置或为 0 返回 0）。
+func (m *ConfigManager) GetShowEnemyHensinForm(showID int32) int32 {
+	if showID <= 0 {
+		return 0
+	}
+	idx := m.showHensinIndex()
+	if idx == nil {
+		return 0
+	}
+	return idx.enemyForward[showID]
+}
+
+// GetShowEnemyBaseFromHensin 返回单向敌人形态 showID（如 20910004/20910020/20900022）对应的原 ShowEnemy id。
+func (m *ConfigManager) GetShowEnemyBaseFromHensin(showID int32) int32 {
+	if showID <= 0 {
+		return 0
+	}
+	idx := m.showHensinIndex()
+	if idx == nil {
+		return 0
+	}
+	return idx.enemyReverse[showID]
+}
+
+// GetShowHensinForm 按单位类型优先查 ShowagData 或 ShowenemyData 的 hensinForm。
+func (m *ConfigManager) GetShowHensinForm(showID int32, isAG bool) int32 {
+	if showID <= 0 {
+		return 0
+	}
+	if isAG {
+		if h := m.GetShowAGHensinForm(showID); h > 0 {
+			return h
+		}
+		return m.GetShowEnemyHensinForm(showID)
+	}
+	if h := m.GetShowEnemyHensinForm(showID); h > 0 {
+		return h
+	}
+	return m.GetShowAGHensinForm(showID)
+}
+
+// GetShowBaseFromHensin 反向解析单向变身 showID 对应的原始基础 showID。
+func (m *ConfigManager) GetShowBaseFromHensin(showID int32, isAG bool) int32 {
+	if showID <= 0 {
+		return 0
+	}
+	if isAG {
+		if b := m.GetShowAGBaseFromHensin(showID); b > 0 {
+			return b
+		}
+		return m.GetShowEnemyBaseFromHensin(showID)
+	}
+	if b := m.GetShowEnemyBaseFromHensin(showID); b > 0 {
+		return b
+	}
+	return m.GetShowAGBaseFromHensin(showID)
 }
 
 // GetSupportAG 取支援 AG 母表行。

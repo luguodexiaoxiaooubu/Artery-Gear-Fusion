@@ -5,9 +5,11 @@ package network
 // 共 17 个 case 子句 / 55 个 CmdID。
 
 import (
+	"errors"
 	"log"
 	"server/game"
 	"server/handler"
+	"server/model"
 	"server/pb"
 	"server/storage"
 
@@ -36,7 +38,12 @@ func (g *HTTPGateway) servePve(call *httpCall) {
 		g.sendError(call.w, 9998)
 		return
 	}
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal Pve_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	// t4 异化航点修复：在 2005 Pve 回包尾随下发 3004 StorePush（全量商店货架）。
 	// 根因：客户端进入异化航点（UIWeekBossCtrl.lua:116）时同步调用 StoreDataManager.getGoodList(65000001)，
@@ -69,13 +76,34 @@ func (g *HTTPGateway) serveChoiceSection(call *httpCall) {
 		g.sendError(call.w, int32(pb.Err_TokenError))
 		return
 	}
+	beforeCurr, hasBeforeCurr := snapshotFullCurrency(g.store, uid)
 	resp, err := g.pveHandler.HandleChoiceSection(uid, csReq)
 	if err != nil {
 		log.Printf("[HTTP] HandleChoiceSection error: %v", err)
 		g.sendError(call.w, 9998)
 		return
 	}
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal ChoiceSection_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
+	// PVE-4：热熔裂缝刺激剂（2002 ChoiceSection.power>0）在进图时原子扣除金币，
+	// 此处比对前后货币快照并附带 10011 PlayerChangeInfo，确保客户端在进图及战败/撤退结算后金币余额实时同步。
+	if hasBeforeCurr {
+		if afterCurr, ok := snapshotFullCurrency(g.store, uid); ok {
+			if delta := CurrencyDelta(beforeCurr, afterCurr); len(delta) > 0 {
+				pc := &pb.PlayerChangeInfo{Currency: delta}
+				if pcBytes, mErr := pb.MarshalPlayerChangeInfo(pc); mErr == nil && len(pcBytes) > 0 {
+					call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+						Header:    proto.Int32(int32(pb.CmdPlayerChangeInfo)),
+						BodyBytes: pcBytes,
+					})
+				}
+			}
+		}
+	}
 
 	g.finish(call)
 }
@@ -103,10 +131,19 @@ func (g *HTTPGateway) serveSettleAccounts(call *httpCall) {
 	resp, push, granted, err := g.pveHandler.HandleSettleAccounts(uid, saReq)
 	if err != nil {
 		log.Printf("[HTTP] HandleSettleAccounts error: %v", err)
+		if errors.Is(err, handler.ErrSettleWinNotVerified) || errors.Is(err, handler.ErrSettleSectionMismatch) {
+			g.sendError(call.w, int32(pb.ErrorEnum_ErrorEnum_NotFightEnd))
+			return
+		}
 		g.sendError(call.w, 9998)
 		return
 	}
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal SettleAccounts_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 	g.appendDisplayPush(call, uid)
 	// t231：结算成功后补一帧 2006 PvePush。讨伐面板的「已通关 / 下一阶段解锁」
 	// 读的是 PveDataManager.counterfeitCopies（客户端 PveDataManager.lua:141-148
@@ -115,11 +152,15 @@ func (g *HTTPGateway) serveSettleAccounts(call *httpCall) {
 	// 面板依旧「第一阶段可打、第二阶段起上锁」）。
 	g.appendPvePush(call.trailingPushes, uid)
 	if push != nil {
-		pushBytes, _ := proto.Marshal(push)
-		call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
-			Header:    proto.Int32(int32(pb.Cmd_ChapterListPush)),
-			BodyBytes: pushBytes,
-		})
+		pushBytes, mErr := proto.Marshal(push)
+		if mErr != nil {
+			log.Printf("[HTTP] Failed to marshal ChapterListPush (2003): %v", mErr)
+		} else if len(pushBytes) > 0 {
+			call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+				Header:    proto.Int32(int32(pb.Cmd_ChapterListPush)),
+				BodyBytes: pushBytes,
+			})
+		}
 	}
 
 	// 10011 PlayerChangeInfo trailing push: 同步战斗消耗体力、获得的货币、
@@ -152,35 +193,59 @@ func (g *HTTPGateway) serveSettleAccounts(call *httpCall) {
 			}
 		}
 		if granted != nil {
+			// CurrencyDelta(beforeCurr, afterCurr) 已产出全部 12 具名货币 + 220 扩展货币的
+			// 操作后权威绝对余额终值；granted.Currency 仅承载本次掉落增量（delta），严禁
+			// 覆写 pc.Currency[idx].Count（否则客户端 CoinDataManager.SetDataFromPushData
+			// 会把主界面金币覆写成单场掉落量）。仅对净差为 0 未出现在 CurrencyDelta 中、
+			// 但本次确实发生过发放/扣费的合法币种，从 Store 补拉权威绝对终值。
 			seenCurr := make(map[int32]bool, len(pc.Currency))
 			for _, cr := range pc.Currency {
 				seenCurr[cr.DefID] = true
 			}
-			for _, gcr := range granted.Currency {
-				if gcr == nil || gcr.DefID <= 0 {
-					continue
+			ensureCurrBalance := func(defID int32) {
+				if defID <= 0 || seenCurr[defID] || !pb.AllowedCurrencyID(defID) {
+					return
 				}
-				if seenCurr[gcr.DefID] {
-					for idx := range pc.Currency {
-						if pc.Currency[idx].DefID == gcr.DefID {
-							pc.Currency[idx].Count = gcr.Count
-							pc.Currency[idx].UpdateTime = gcr.UpdateTime
-						}
+				seenCurr[defID] = true
+				bal := g.store.CurrencyBalance(uid, defID)
+				pc.Currency = append(pc.Currency, pb.PlayerChangeReward{
+					DefID:      defID,
+					Count:      bal,
+					UpdateTime: pb.NextSyncUpdateTimeMS(),
+				})
+				if defID == pb.CoinStrength && pc.Power == nil {
+					if _, pt, ok2 := g.store.PowerSnapshot(uid); ok2 {
+						pc.Power = game.BuildPowerInfo(bal, pt)
 					}
-					continue
 				}
-				seenCurr[gcr.DefID] = true
-				pc.Currency = append(pc.Currency, *gcr)
 			}
+			for _, gcr := range granted.Currency {
+				if gcr != nil {
+					ensureCurrBalance(gcr.DefID)
+				}
+			}
+			for _, cost := range granted.ConsumedCosts {
+				if cost != nil {
+					ensureCurrBalance(cost.GetDefId())
+				}
+			}
+			itemIdx := make(map[int32]int, len(granted.Items))
 			for _, it := range granted.Items {
-				if it == nil || it.ID <= 0 {
+				if it == nil || it.ID <= 0 || it.Count < 0 {
 					continue
 				}
-				pc.Items = append(pc.Items, pb.PlayerChangeItem{
+				entry := pb.PlayerChangeItem{
 					ID:         it.ID,
 					Count:      it.Count,
 					UpdateTime: it.UpdateTime,
-				})
+				}
+				if idx, ok := itemIdx[it.ID]; ok {
+					pc.Items[idx] = entry
+				} else {
+					itemIdx[it.ID] = len(pc.Items)
+					pc.Items = append(pc.Items, entry)
+				}
+				ensureCurrBalance(it.ID)
 			}
 			for _, e := range granted.Equips {
 				if e == nil {
@@ -340,14 +405,23 @@ func (g *HTTPGateway) serveSettleSpecialSection(call *httpCall) {
 			}
 		}
 	}
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal StorySection_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 	g.appendDisplayPush(call, uid)
 	if push != nil {
-		pushBytes, _ := proto.Marshal(push)
-		call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
-			Header:    proto.Int32(int32(pb.Cmd_ChapterListPush)),
-			BodyBytes: pushBytes,
-		})
+		pushBytes, mErr := proto.Marshal(push)
+		if mErr != nil {
+			log.Printf("[HTTP] Failed to marshal ChapterListPush (2010): %v", mErr)
+		} else if len(pushBytes) > 0 {
+			call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+				Header:    proto.Int32(int32(pb.Cmd_ChapterListPush)),
+				BodyBytes: pushBytes,
+			})
+		}
 	}
 	if resp.GetErrorCode() == int32(pb.Err_Success) && ssReq.GetType1() != 0 && g.activityHandler != nil {
 		if chapters := g.activityHandler.BuildActivityGroupChapters(uid, ssReq.GetType1()); len(chapters) > 0 {
@@ -420,16 +494,25 @@ func (g *HTTPGateway) serveGetChestReward(call *httpCall) {
 	if resp.GetErrorCode() == int32(pb.Err_Success) {
 		g.appendPlayerDelta(call.trailingPushes, uid, before)
 	}
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal GetChestReward_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 	// 2007 只推单章 2008（宝箱状态变化）；2012 仍是全量快照，且必须排在 2008 之前，
 	// 与 2003/2010 同序（客户端先更新可见性表，再由 2008 触发章节图重建）。
 	g.appendDisplayPush(call, uid)
 	if push != nil {
-		pushBytes, _ := proto.Marshal(push)
-		call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
-			Header:    proto.Int32(int32(pb.Cmd_ChapterListPush)),
-			BodyBytes: pushBytes,
-		})
+		pushBytes, mErr := proto.Marshal(push)
+		if mErr != nil {
+			log.Printf("[HTTP] Failed to marshal ChapterListPush (2007): %v", mErr)
+		} else if len(pushBytes) > 0 {
+			call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+				Header:    proto.Int32(int32(pb.Cmd_ChapterListPush)),
+				BodyBytes: pushBytes,
+			})
+		}
 	}
 
 	g.finish(call)
@@ -460,7 +543,12 @@ func (g *HTTPGateway) serveRaidSpire(call *httpCall) {
 		g.appendPlayerDelta(call.trailingPushes, uid, before)
 		g.appendPvePush(call.trailingPushes, uid)
 	}
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal RaidSpire_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }
@@ -479,18 +567,10 @@ func (g *HTTPGateway) serveSkipReward(call *httpCall) {
 		g.sendError(call.w, int32(pb.Err_TokenError))
 		return
 	}
-	// 2013 扫荡会扣能源/跳过券并向背包装备：先打快照，成功后补推 10011
-	// （货币/道具走 appendPlayerDelta，新铸装备走 field 5 equips）。
-	// 客户端 EquipData.Init 按实例 id 建对象，缺这一段时 History 里的
-	// reward.extral 在仓库里查无此人。
+	// 2013 扫荡会扣能源/跳过券并向背包装备：先打快照，成功后补推单帧 10011
+	// （appendPlayerDelta 统一涵盖货币/道具/EquipIDs 新增装备/战姬/等级，避免重复推第二帧 10011）。
 	g.armFunctionOpenSnapshot(call, uid)
 	before := g.snapshotPlayerDelta(uid)
-	equipsBefore := map[int32]bool{}
-	for _, e := range g.store.SnapshotPlayerEquips(uid) {
-		if e != nil {
-			equipsBefore[e.ID] = true
-		}
-	}
 	resp, err := g.pveHandler.HandleSkipReward(uid, srReq)
 	if err != nil {
 		log.Printf("[HTTP] HandleSkipReward error: %v", err)
@@ -499,23 +579,13 @@ func (g *HTTPGateway) serveSkipReward(call *httpCall) {
 	}
 	if resp.GetErrorCode() == int32(pb.Err_Success) {
 		g.appendPlayerDelta(call.trailingPushes, uid, before)
-		var newEquips []*pb.Equip
-		for _, e := range g.store.SnapshotPlayerEquips(uid) {
-			if e != nil && !equipsBefore[e.ID] {
-				newEquips = append(newEquips, storage.EquipToPb(e))
-			}
-		}
-		if len(newEquips) > 0 {
-			pcBytes, perr := pb.MarshalPlayerChangeInfo(&pb.PlayerChangeInfo{Equips: newEquips})
-			if perr == nil && len(pcBytes) > 0 {
-				call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
-					Header:    proto.Int32(int32(pb.CmdPlayerChangeInfo)),
-					BodyBytes: pcBytes,
-				})
-			}
-		}
 	}
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal SkipReward_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }
@@ -546,7 +616,12 @@ func (g *HTTPGateway) serveGetMopUpReward(call *httpCall) {
 		g.sendError(call.w, 9998)
 		return
 	}
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal GetMopUpReward_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 	if resp.GetErrorCode() == int32(pb.Err_Success) && len(resp.GetRewards()) > 0 {
 		g.appendPlayerDelta(call.trailingPushes, uid, before)
 		// 扫荡不改 mopup 之外的 pve 结构，但 MopupClaimed 变化后 mopup 应从 1 变 0；
@@ -559,11 +634,27 @@ func (g *HTTPGateway) serveGetMopUpReward(call *httpCall) {
 }
 
 // serveQuitButtle 处理 CmdID 2009。
+// HOLD-SYS-01：先执行 resolveUID 会话鉴权，再原子清理活跃战斗会话（ActiveSession /
+// MapCarryover）、残留 MOH 挂机会话与 SectionClearedEvents，确保战中重连放弃无脏状态残留。
 func (g *HTTPGateway) serveQuitButtle(call *httpCall) {
+	uid, ok := g.resolveUID(call.req)
+	if !ok {
+		g.sendError(call.w, int32(pb.Err_TokenError))
+		return
+	}
+	if g.store != nil {
+		g.store.ClearActiveBattleSession(uid)
+	}
 	quitResp := &pb.QuitButtle_S2C{
 		ErrorCode: proto.Int32(int32(pb.Err_Success)),
 	}
-	call.mainMsgBody, _ = proto.Marshal(quitResp)
+	var err error
+	call.mainMsgBody, err = proto.Marshal(quitResp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal QuitButtle_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }
@@ -689,6 +780,18 @@ func (g *HTTPGateway) serveGroup39PvPMain(call *httpCall) {
 		g.sendError(call.w, int32(pb.Err_TokenError))
 		return
 	}
+	isTaskProgressCmd := pb.CmdEnum(call.req.MsgID) == pb.CmdEnum_CmdEnum_WorldBossSettleAccounts ||
+		pb.CmdEnum(call.req.MsgID) == pb.CmdEnum_CmdEnum_WorldBossSweep ||
+		pb.CmdEnum(call.req.MsgID) == pb.CmdEnum_CmdEnum_PvPSettleAccounts ||
+		pb.CmdEnum(call.req.MsgID) == pb.CmdEnum_CmdEnum_PvPRefresh ||
+		pb.CmdEnum(call.req.MsgID) == pb.CmdEnum_CmdEnum_PvPChallengeTimesBuy ||
+		pb.CmdEnum(call.req.MsgID) == pb.CmdEnum_CmdEnum_ConfirmEvent ||
+		pb.CmdEnum(call.req.MsgID) == pb.CmdEnum_CmdEnum_RogueBattleSettle ||
+		pb.CmdEnum(call.req.MsgID) == pb.CmdEnum_CmdEnum_QuitChapterSettle
+	var beforeTasks []*model.PlayerTaskProgress
+	if isTaskProgressCmd && g.store != nil && g.taskHandler != nil {
+		beforeTasks, _ = g.store.TaskSnapshot(uid)
+	}
 	combatReply, combatHandled := g.mCombatHandler.Handle(uid, pb.CmdEnum(call.req.MsgID), call.req.BodyBytes)
 	if !combatHandled {
 		log.Printf("[HTTP] combat unhandled cmd %d", call.req.MsgID)
@@ -709,10 +812,31 @@ func (g *HTTPGateway) serveGroup39PvPMain(call *httpCall) {
 		}
 		call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, pushBody)
 	}
-	// t90：肉鸽 350005/350006 的 handler 直接返回 Sync（没有 before/after delta），
-	// HTTP 侧必须像 TCP handleCombatDomainCmd 一样补推 10011，否则领奖后客户端背包不刷新。
+	// t90：肉鸽 350005/350006 与 PVP 13002/13003/13008 的 handler 直接返回 Sync（没有 before/after delta），
+	// HTTP 侧必须像 TCP handleCombatDomainCmd 一样补推 10011，否则发奖/扣钻后客户端数值不刷新。
 	if combatReply.Sync != nil {
 		g.appendHandlerSync(call.trailingPushes, uid, combatReply.Sync)
+	}
+	// 对齐 TCP handleCombatDomainCmd：世界 Boss 结算/扫荡、演习结算/付费刷新/买次数产生任务进度增量时即时推 8003/8006。
+	if isTaskProgressCmd && g.store != nil && g.taskHandler != nil {
+		afterTasks, _ := g.store.TaskSnapshot(uid)
+		newly := g.store.ConsumeNewlyFinishedTaskIDs(uid)
+		if len(newly) > 0 || taskProgressListChanged(beforeTasks, afterTasks) {
+			tlBytes, extra := g.taskHandler.BuildTaskListPushWithNewly(uid)
+			newly = mergeUniqueTaskIDs(newly, extra)
+			if len(tlBytes) > 0 {
+				call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+					Header:    proto.Int32(int32(pb.CmdEnum_CmdEnum_TaskListPush)),
+					BodyBytes: tlBytes,
+				})
+			}
+			if push8006 := pb.MarshalFinishTaskPush(newly); len(push8006) > 0 {
+				call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+					Header:    proto.Int32(int32(pb.CmdEnum_CmdEnum_FinishTaskPush)),
+					BodyBytes: push8006,
+				})
+			}
+		}
 	}
 	call.mainMsgBody = combatReply.Rsp
 
@@ -883,6 +1007,78 @@ func (g *HTTPGateway) serveOfflineSettleAccounts(call *httpCall) {
 			if pwCur, pt, ok2 := g.store.PowerSnapshot(uid); ok2 {
 				pc.Power = game.BuildPowerInfo(pwCur, pt)
 			}
+		}
+		// 同步本次挂机历史消耗与奖励涉及的货币（含 1060 定向减能凭证、1009 体力、金币等）、
+		// 普通道具以及新铸装备权威终值，防止断线重连直达 HTTP 6029 时客户端背包/仓库缺少已入账资产。
+		seenCurr := make(map[int32]bool)
+		seenItems := make(map[int32]bool)
+		seenEquips := make(map[int32]bool)
+		var equipIDs []int32
+		var itemMap map[int32]int32
+		if items, ok := g.store.PlayerItemSnapshot(uid); ok {
+			itemMap = make(map[int32]int32, len(items))
+			for _, it := range items {
+				if it != nil {
+					itemMap[it.ID] = it.Count
+				}
+			}
+		}
+		syncTS := pb.NextSyncUpdateTimeMS()
+		addCurr := func(defID int32) {
+			if defID <= 0 || seenCurr[defID] || !pb.AllowedCurrencyID(defID) {
+				return
+			}
+			seenCurr[defID] = true
+			bal := g.store.CurrencyBalance(uid, defID)
+			pc.Currency = append(pc.Currency, pb.PlayerChangeReward{
+				DefID:      defID,
+				Count:      bal,
+				UpdateTime: syncTS,
+			})
+			if defID == pb.CoinStrength && pc.Power == nil {
+				if _, pt, ok2 := g.store.PowerSnapshot(uid); ok2 {
+					pc.Power = game.BuildPowerInfo(bal, pt)
+				}
+			}
+		}
+		for _, h := range offlineRsp.GetHistory() {
+			for _, c := range h.GetCost() {
+				addCurr(c.GetDefId())
+			}
+			for _, r := range h.GetReward() {
+				if r == nil {
+					continue
+				}
+				if r.GetType() == 11 && r.GetExtral() > 0 {
+					eid := r.GetExtral()
+					if !seenEquips[eid] {
+						seenEquips[eid] = true
+						equipIDs = append(equipIDs, eid)
+					}
+					continue
+				}
+				defID := r.GetDefId()
+				if defID <= 0 {
+					continue
+				}
+				if pb.AllowedCurrencyID(defID) {
+					addCurr(defID)
+					continue
+				}
+				if !seenItems[defID] && itemMap != nil {
+					if cnt, exists := itemMap[defID]; exists {
+						seenItems[defID] = true
+						pc.Items = append(pc.Items, pb.PlayerChangeItem{
+							ID:         defID,
+							Count:      cnt,
+							UpdateTime: syncTS,
+						})
+					}
+				}
+			}
+		}
+		if len(equipIDs) > 0 {
+			pc.Equips = g.store.PlayerEquipsByIDs(uid, equipIDs)
 		}
 		pc.ArmorGirls = buildBattleArmorGirlInfos(g.store, uid, nil, agExpSync, maxRoundHeart)
 		if pb.HasPlayerChangeDelta(pc) {

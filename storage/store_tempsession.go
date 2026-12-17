@@ -15,9 +15,18 @@ func (s *Store) CreateTempSession(accountID string) (*model.TempSession, string)
 	// A retry of 10000 for the same account is a replacement, not another
 	// independent prologue. Remove every legacy entry for this account before
 	// installing the new token so the two maps stay bounded at one session.
+	oldToken := s.accountTokens[accountID]
 	s.dropTempSessionsForAccountLocked(accountID)
 
 	token := GenerateToken(accountID)
+	if oldToken != "" && oldToken != token {
+		if oldUID, ok := s.tokenToUID[oldToken]; ok {
+			delete(s.tokenToUID, oldToken)
+			if oldUID > 0 {
+				s.markPlayerDirtyLocked(oldUID)
+			}
+		}
+	}
 	// 占位 uid 用独立段 900000001+，与正式玩家 uid(100001+)零重叠。
 	tempUID := s.allocTempUID()
 	session := &model.TempSession{

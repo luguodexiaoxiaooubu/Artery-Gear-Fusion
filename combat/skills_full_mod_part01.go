@@ -715,7 +715,8 @@ func part01ExtendGainBuffs(f *CombatFighter, turns int32) {
 	}
 	mgr := config.GetConfigManager()
 	for _, b := range f.Buffs {
-		if b == nil || b.Duration <= 0 {
+		// HERO-P2-06: 跳过次数型增益（b.Uses > 0），避免把限次状态延长成跨回合持久状态。
+		if b == nil || b.Duration <= 0 || b.Uses > 0 {
 			continue
 		}
 		isGain := isShieldBuffState(b.StateID)
@@ -746,7 +747,15 @@ func part01HasShield(f *CombatFighter) bool {
 }
 
 func part01HasStealth(f *CombatFighter) bool {
-	return part01HasInfluence(f, BuffInfluenceStealth)
+	if f == nil {
+		return false
+	}
+	for _, b := range f.Buffs {
+		if b != nil && isStealthBuffState(b.StateID) {
+			return true
+		}
+	}
+	return false
 }
 
 func part01HasInfluence(f *CombatFighter, inf int32) bool {

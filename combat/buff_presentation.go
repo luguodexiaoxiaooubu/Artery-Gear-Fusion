@@ -22,7 +22,7 @@ func (e *CombatEngine) currentActionIdentityLocked() int32 {
 // 51000103 是 BuffeffectData 中 beInfluence=2、beFloatType=0、无 beFloatText 的真实行；
 // 它保留客户端 HP-loss 血条通道，但不会把「分摊」错当烧伤飘字。
 func automaticDOTEffectForState(stateID int32) int32 {
-	if isAutomaticDOTState(stateID) {
+	if isAutomaticDOTState(stateID) || stateID == rogueStateBurnUnchanging || stateID == rogueStateElectricInfectDot {
 		return automaticDOTEffectClean
 	}
 	return automaticDOTEffect

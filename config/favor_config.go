@@ -63,6 +63,23 @@ type OathRippleLevelConfig struct {
 	OathAdvance string   `json:"oathAdvance"`
 	Num         IntList  `json:"Num"`
 	ConfigNum   []string `json:"configNum"`
+	// HOLD-CFG-09 (CFG-P2-08): 该洗练池档位的合法等级上下界（如 1..10 / 4..10 / 8..10）。
+	MinLevel int32 `json:"minLevel"`
+	MaxLevel int32 `json:"maxLevel"`
+}
+
+// LevelInBounds 判定词条等级 lv 是否落在该行声明的 [MinLevel, MaxLevel] 合法区间内。
+func (c *OathRippleLevelConfig) LevelInBounds(lv int32) bool {
+	if c == nil || lv <= 0 {
+		return false
+	}
+	if c.MinLevel > 0 && lv < c.MinLevel {
+		return false
+	}
+	if c.MaxLevel > 0 && lv > c.MaxLevel {
+		return false
+	}
+	return true
 }
 
 // OathRippleCombatSpec 是一条誓约洗练词条解析后的只读战斗规格。
@@ -250,8 +267,8 @@ func loadFavorTablesStaged(dir string) (*stagedFavorTables, error) {
 	}
 	log.Printf("[CONFIG] AgheartData_Xls loaded: %d rows (%d AGs)", len(st.agHearts), len(st.agHeartsByAgID))
 
-	// 2. OathlevelData_Xls
-	if err := loadJSONMap(filepath.Join(dir, "OathlevelData_Xls.json"), &st.oathLevels); err != nil {
+	// 2. OathlevelData_Xls（后期热更表；缺失时跳过）
+	if err := loadOptionalJSONMap(filepath.Join(dir, "OathlevelData_Xls.json"), &st.oathLevels); err != nil {
 		return nil, fmt.Errorf("failed to load OathlevelData_Xls: %w", err)
 	}
 	for _, c := range st.oathLevels {
@@ -265,13 +282,13 @@ func loadFavorTablesStaged(dir string) (*stagedFavorTables, error) {
 	log.Printf("[CONFIG] OathlevelData_Xls loaded: %d rows (%d AGs)", len(st.oathLevels), len(st.oathLevelsByAgID))
 
 	// 3. OathpropbuffData_Xls
-	if err := loadJSONMap(filepath.Join(dir, "OathpropbuffData_Xls.json"), &st.oathPropBuffs); err != nil {
+	if err := loadOptionalJSONMap(filepath.Join(dir, "OathpropbuffData_Xls.json"), &st.oathPropBuffs); err != nil {
 		return nil, fmt.Errorf("failed to load OathpropbuffData_Xls: %w", err)
 	}
 	log.Printf("[CONFIG] OathpropbuffData_Xls loaded: %d rows", len(st.oathPropBuffs))
 
 	// 4. OathripplepoolData_Xls
-	if err := loadJSONMap(filepath.Join(dir, "OathripplepoolData_Xls.json"), &st.oathRipplePools); err != nil {
+	if err := loadOptionalJSONMap(filepath.Join(dir, "OathripplepoolData_Xls.json"), &st.oathRipplePools); err != nil {
 		return nil, fmt.Errorf("failed to load OathripplepoolData_Xls: %w", err)
 	}
 	for _, c := range st.oathRipplePools {
@@ -282,7 +299,7 @@ func loadFavorTablesStaged(dir string) (*stagedFavorTables, error) {
 	log.Printf("[CONFIG] OathripplepoolData_Xls loaded: %d rows (%d groups)", len(st.oathRipplePools), len(st.oathRipplePoolsByGroup))
 
 	// 5. OathripplelevelData_Xls
-	if err := loadJSONMap(filepath.Join(dir, "OathripplelevelData_Xls.json"), &st.oathRippleLevels); err != nil {
+	if err := loadOptionalJSONMap(filepath.Join(dir, "OathripplelevelData_Xls.json"), &st.oathRippleLevels); err != nil {
 		return nil, fmt.Errorf("failed to load OathripplelevelData_Xls: %w", err)
 	}
 	for _, c := range st.oathRippleLevels {
@@ -313,22 +330,6 @@ func (fm *FavorManager) applyStaged(st *stagedFavorTables) {
 	fm.oathRipplePoolsByGroup = st.oathRipplePoolsByGroup
 	fm.oathRippleLevels = st.oathRippleLevels
 	fm.oathRippleLevelsByGroup = st.oathRippleLevelsByGroup
-}
-
-// GetHeartGiftValue 返回礼品道具增加的好感度点数
-func GetHeartGiftValue(itemID int32) int32 {
-	switch itemID {
-	case 60000073:
-		return 60
-	case 60000074:
-		return 180
-	case 60000075:
-		return 600
-	case 60000806:
-		return 3000
-	default:
-		return 0
-	}
 }
 
 // GetAgHeartList 获取指定战姬的好感度等级配置列表
@@ -418,15 +419,6 @@ func (fm *FavorManager) GetOathLevel(agID int32, level int32) *OathLevelConfig {
 	return nil
 }
 
-// RollRippleLevel 从指定池子单次随机抽取一个词条等级 ID
-func (fm *FavorManager) RollRippleLevel(poolGroup int32) int32 {
-	tids, _, err := fm.RollRippleSlots(poolGroup, 1, nil, nil)
-	if err == nil && len(tids) > 0 {
-		return tids[0]
-	}
-	return 200101
-}
-
 // GetFavorAttrs 计算当前好感度与誓约状态下提供的属性列表 (PropValue)。
 //
 // 属性有两个互不重复的来源（t84）：
@@ -512,41 +504,6 @@ func (fm *FavorManager) GetFavorAttrs(agID int32, curHeart int32, favorTime int6
 	return res
 }
 
-// GetRippleAttrs 把誓约洗练词条换算成属性列表。
-//
-// 数值单位（t84 已证）：OathripplelevelData.Num 是 **千分之一**。配表自带对照列
-// configNum：20010101 Num=[25] → configNum=["2.5%"]，20010102 Num=[50] → "5%"；
-// 与本工程既有的 buff 修正口径一致（combat/buff_modifier*_test.go：500 = 50%）。
-// 因此这里**原样透传 Num**，由属性消费方按 AG_ATTR 的 1/1000 语义放大（与
-// OathpropbuffData 的固定值走同一列表，不在此处做百分比换算）。
-//
-// 跳过规则：无配置行 / oathAdvance 不在 PropStringEnum / Num 为空 → 跳过该条
-// （不猜属性，宁可少给也不错给）。
-func (fm *FavorManager) GetRippleAttrs(tableIDs []int32) []PropValue {
-	if len(tableIDs) == 0 {
-		return nil
-	}
-	var res []PropValue
-	for _, tid := range tableIDs {
-		if tid <= 0 {
-			continue
-		}
-		cfg := fm.GetRippleLevel(tid)
-		if cfg == nil || len(cfg.Num) == 0 {
-			continue
-		}
-		enum, ok := PropStringEnum[cfg.OathAdvance]
-		if !ok {
-			continue
-		}
-		res = append(res, PropValue{
-			PropEnum: enum,
-			Value:    cfg.Num[0],
-		})
-	}
-	return res
-}
-
 // GetRippleLevel 按 OathripplelevelData.id 取词条档位配置。
 func (fm *FavorManager) GetRippleLevel(id int32) *OathRippleLevelConfig {
 	if id <= 0 {
@@ -559,6 +516,15 @@ func (fm *FavorManager) GetRippleLevel(id int32) *OathRippleLevelConfig {
 		return nil
 	}
 	return c
+}
+
+// ValidateRippleLevelInBounds 校验词条档位行自身 Level 落在 [MinLevel, MaxLevel] 合法区间内。
+func (fm *FavorManager) ValidateRippleLevelInBounds(tableID int32) bool {
+	cfg := fm.GetRippleLevel(tableID)
+	if cfg == nil {
+		return false
+	}
+	return cfg.LevelInBounds(cfg.Level)
 }
 
 // RollRippleSlots 洗练槽位随机抽取
@@ -639,18 +605,29 @@ func (fm *FavorManager) RollRippleSlots(poolGroup int32, slotCount int32, locked
 			excludedGroups[ex] = true
 		}
 
-		// 从 pickedPool.RippleLevelGroup 中按 levelWeight 抽取 Level
-		levels := fm.oathRippleLevelsByGroup[pickedPool.RippleLevelGroup]
-		if len(levels) == 0 {
+		// 从 pickedPool.RippleLevelGroup 中按 [minLevel, maxLevel] 与 levelWeight 抽取合法档位
+		rawLevels := fm.oathRippleLevelsByGroup[pickedPool.RippleLevelGroup]
+		if len(rawLevels) == 0 {
 			// 兜底为 20010101 等级 1
 			resTableIDs[i] = pickedPool.RippleLevelGroup*100 + 1
 			resLocks[i] = false
 			continue
 		}
+		levels := make([]*OathRippleLevelConfig, 0, len(rawLevels))
+		for _, l := range rawLevels {
+			if l != nil && l.LevelInBounds(l.Level) {
+				levels = append(levels, l)
+			}
+		}
+		if len(levels) == 0 {
+			levels = rawLevels
+		}
 
 		var totalLevelWeight int32
 		for _, l := range levels {
-			totalLevelWeight += l.LevelWeight
+			if l.LevelWeight > 0 {
+				totalLevelWeight += l.LevelWeight
+			}
 		}
 		if totalLevelWeight <= 0 {
 			resTableIDs[i] = levels[0].ID
@@ -662,6 +639,9 @@ func (fm *FavorManager) RollRippleSlots(poolGroup int32, slotCount int32, locked
 		var pickedLevel *OathRippleLevelConfig
 		var curLvWeight int32
 		for _, l := range levels {
+			if l.LevelWeight <= 0 {
+				continue
+			}
 			curLvWeight += l.LevelWeight
 			if rollLv < curLvWeight {
 				pickedLevel = l

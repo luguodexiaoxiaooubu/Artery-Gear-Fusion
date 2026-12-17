@@ -112,6 +112,35 @@ func (s *Store) RecordEquipMelt(uid int32) {
 	s.RecordTaskEvents(uid, []TaskEvent{{Key: TaskCounterEquipMelt, Delta: 1}})
 }
 
+// RecordEquipMeltGold 是持锁包装，供 handler 在 4046 装备熔铸将一条副词条升为金色（Intensify==5）后调用。
+//
+// 参数 goldAttrNum 为本次熔铸完成后该装备持有的金色副词条总条数（ExtrapropupcostData_Xls 仅配置
+// 熔铸前含 0/1/2 条金词条的 6★ 金装费用，每次熔铸至多新增 1 条金词条，因此产出总金条数落入 1/2/3）。
+//
+// 分档口径（依据 TaskData_Xls 101312..101325「通过熔铸获得含有N条金色词条的装备M件」，与 funType=90
+// 存量任务「含有N条及以上」措辞区分）：
+//   - goldAttrNum == 1 → TaskCounterEquipMeltGold（"equip_melt_gold"，兼容老存档）+1
+//   - goldAttrNum == 2 → TaskCounterEquipMeltGold2（"equip_melt_gold_2"）+1
+//   - goldAttrNum >= 3 → TaskCounterEquipMeltGold3（"equip_melt_gold_3"）+1
+//   - uid <= 0 或 goldAttrNum <= 0 → 直接忽略，不记账不落盘。
+//
+// 同一件装备从 0金→1金→2金→3金逐步熔铸时，每跨过一档仅给对应档位 +1，避免低档被同一装备重复计数。
+func (s *Store) RecordEquipMeltGold(uid, goldAttrNum int32) {
+	if uid <= 0 || goldAttrNum <= 0 {
+		return
+	}
+	var key string
+	switch {
+	case goldAttrNum == 1:
+		key = TaskCounterEquipMeltGold
+	case goldAttrNum == 2:
+		key = TaskCounterEquipMeltGold2
+	default:
+		key = TaskCounterEquipMeltGold3
+	}
+	s.RecordTaskEvents(uid, []TaskEvent{{Key: key, Delta: 1}})
+}
+
 // RecordEquipCompose 是持锁包装，供 handler 在合成成功后直接调用。
 func (s *Store) RecordEquipCompose(uid int32) {
 	if uid <= 0 {
@@ -124,25 +153,9 @@ func (s *Store) RecordEquipCompose(uid int32) {
 
 // PVPExerciseCount 返回玩家累计参与演习（竞技场 PVP）的战斗场次。
 //
-// 【为什么是 Wins + Attack】
-//
-//	handler/combat_pvp.go:748-766 的结算分支把两条路径分开累加：
-//	  胜利 → pvp.Wins++（同时累加 Week.Attack/Best.Attack，那是「周/最佳攻击
-//	         次数」快照，不是总场次，不能当总量读）；
-//	  失败 → pvp.Attack++。
-//	因此总场次 = Wins + Attack。两者都是只增不减的存档事实，对老存档同样成立，
-//	不需要新增计数器，也不会因重登清零。
-//
-// 【funType=46「进行N次演习」的落地依据】
-//
-//	ExperiencetaskData 1431（[5]，title「进行5次演习」）的 page=14；
-//	client_dump/lua/true.lua 的 m_JumpIdToUIName 表把
-//	[CONST.MISSION_JUMP_TYPE.JJCMAIN]=UIPrefabNames.UIJJCMain 标为 14，
-//	即「演习」跳转的就是竞技场主界面。TaskData 103020「每日任务：演习」
-//	desc「完成3次演习」与之同义。
-//	既有 TaskCounterExercise（task_progress.go:91）在非测试代码中**零写入点**
-//	（task_counter_map.go:76-82 注释已明示「演习玩法服务端未实现」），
-//	所以 ft46 必须读真实 PVP 场次，不能读那个永远为 0 的计数器。
+// GP-2 修复后 handler/combat_pvp.go 在胜负两路均累加 pvp.Attack++，因此
+// pvp.Attack 即为总攻击场次；同时对旧存档中曾因仅败北累加而出现 Attack < Wins
+// 的情况取 max(pvp.Attack, pvp.Wins) 兜底，避免胜场双计或老存档回退。
 func (s *Store) PVPExerciseCount(uid int32) int32 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -151,7 +164,10 @@ func (s *Store) PVPExerciseCount(uid int32) int32 {
 		return 0
 	}
 	pvp := p.Combat.PVP
-	total := pvp.Wins + pvp.Attack
+	total := pvp.Attack
+	if pvp.Wins > total {
+		total = pvp.Wins
+	}
 	if total < 0 {
 		return 0
 	}

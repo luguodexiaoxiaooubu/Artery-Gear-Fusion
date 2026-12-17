@@ -12,11 +12,12 @@ package game
 // 不碰任何配表解析、不碰存档。字段口径（枚举 / 量纲 / 星级基础值）见
 // docs/agent_cache/module_notes/equip_mainattr_capture_evidence.md。
 //
-// 【口径】部位候选池由客户端帮助 100501「主要属性」逐字限定（t45）：
-//   desc11/desc12「速度属性只会在推进系统当中出现」            -> 速度仅部位 4
-//   desc13/desc14「状态命中与状态抗性属性只会在瞄准元件中出现」 -> 命中/抵抗仅部位 5
-//   desc15/desc16「暴击率与暴击伤害属性只会在增幅元件当中出现」 -> 暴击/暴伤仅部位 6
-// 通用属性（攻击/防御/生命 + 攻击%/防御%/生命%）帮助未作部位限制，三个部位都保留。
+// 【口径】部位候选池由客户端运行时 I18nData_Xls_1.lua Help_content_100501、
+// UIEquipAutoWearCtrl.lua:68-93,309-313 及 ItemshowData_Xls.lua 72 件固定主属性 5/6 号位装备证实（EQ-5）：
+//   部位 4（推进系统）：通用 6 项 + 速度(4)
+//   部位 5（瞄准元件）：通用 6 项 + 暴击率(5) / 暴击伤害(6)
+//   部位 6（增幅元件）：通用 6 项 + 状态命中(7) / 状态抵抗(8)
+// 通用属性（攻击/防御/生命 + 攻击%/防御%/生命%）无部位限制，三个部位都保留。
 //
 // 【假设声明】用户授权的补全设定：部位 4/5/6 在【本部位候选池内等权】随机。
 // 帮助文本不涉及权重，配表也不给权重（EquipmakeData propType="ran"/propValue=0）；
@@ -63,15 +64,15 @@ var randomMainAttrSlotCommon = []int32{
 	RandomMainAttrAtkVary, RandomMainAttrDefVary, RandomMainAttrHpVary,
 }
 
-// randomMainAttrCandidatesBySlot 部位 -> 候选池（t45，依据帮助 100501 desc11-16）。
+// randomMainAttrCandidatesBySlot 部位 -> 候选池（EQ-5，依据运行时 Help_content_100501 与 UIEquipAutoWearCtrl.lua:68-87）。
 // 顺序固定：抽取按下标取模，改顺序会改变固定种子下的序列。
 //   - 部位 4 推进系统：通用 + 速度；不含 暴击/暴伤/命中/抵抗
-//   - 部位 5 瞄准元件：通用 + 状态命中/状态抗性；不含 速度/暴击/暴伤
-//   - 部位 6 增幅元件：通用 + 暴击/暴伤；不含 速度/命中/抵抗
+//   - 部位 5 瞄准元件：通用 + 暴击/暴伤；不含 速度/命中/抵抗
+//   - 部位 6 增幅元件：通用 + 状态命中/状态抗性；不含 速度/暴击/暴伤
 var randomMainAttrCandidatesBySlot = map[int32][]int32{
 	4: append(append([]int32{}, randomMainAttrSlotCommon...), RandomMainAttrSpd),
-	5: append(append([]int32{}, randomMainAttrSlotCommon...), RandomMainAttrAcc, RandomMainAttrRes),
-	6: append(append([]int32{}, randomMainAttrSlotCommon...), RandomMainAttrCrit, RandomMainAttrCMul),
+	5: append(append([]int32{}, randomMainAttrSlotCommon...), RandomMainAttrCrit, RandomMainAttrCMul),
+	6: append(append([]int32{}, randomMainAttrSlotCommon...), RandomMainAttrAcc, RandomMainAttrRes),
 }
 
 // randomMainAttrBaseByStar 星级 -> 属性枚举 -> 基础值（用户 m00275 权威表，
@@ -179,7 +180,7 @@ func RandomMainAttrCandidateCountForSlot(slot int32) int {
 }
 
 // IsRandomMainAttrSlotCandidate 报告某枚举能否在该部位作为主词条出现。
-// 例：速度(4) 只在部位 4；命中(7)/抵抗(8) 只在部位 5；暴击(5)/暴伤(6) 只在部位 6。
+// 例：速度(4) 只在部位 4；暴击(5)/暴伤(6) 只在部位 5；命中(7)/抵抗(8) 只在部位 6。
 func IsRandomMainAttrSlotCandidate(slot, enum int32) bool {
 	for _, c := range randomMainAttrCandidatesBySlot[slot] {
 		if c == enum {

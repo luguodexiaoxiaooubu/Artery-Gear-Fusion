@@ -31,7 +31,7 @@ func (h *PlayerCacheHandler) HandleGetPlayerCache(uid int32, req *pb.GetPlayerCa
 	if target <= 0 {
 		target = uid
 	}
-	girls := h.store.GetPlayerArmorGirls(target)
+	girls := h.store.SnapshotPlayerArmorGirls(target)
 	if len(girls) == 0 {
 		log.Printf("[CACHE] uid=%d 查询 target=%d 战姬缓存为空", uid, target)
 		return rsp, nil

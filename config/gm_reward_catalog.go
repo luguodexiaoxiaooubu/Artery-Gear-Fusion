@@ -778,7 +778,7 @@ var (
 )
 
 func gmArmorGirlTypeIndex() (map[int32]int32, error) {
-	if mgr := globalConfigMgr; mgr != nil {
+	if mgr := PeekLoadedConfigManager(); mgr != nil {
 		mgr.mu.RLock()
 		ags := mgr.armorGirls
 		loaded := mgr.isLoaded

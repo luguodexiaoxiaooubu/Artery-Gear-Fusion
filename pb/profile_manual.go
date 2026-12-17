@@ -148,8 +148,7 @@ func MarshalChangeDIYGroupRsp(code int32, g *DIYGroup) []byte {
 	if g != nil && proto.CheckInitialized(g) == nil {
 		msg.DiyGroup = g
 	}
-	b, _ := proto.Marshal(msg)
-	return b
+	return marshalProtoOrLog("MarshalChangeDIYGroupRsp", msg)
 }
 
 // ---- 10114 ChangeShowDIYGroup: req{id 1 opt} rsp{errorCode 1, diyGroup 2 msg} ----

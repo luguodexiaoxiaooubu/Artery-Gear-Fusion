@@ -373,14 +373,6 @@ func (m *ConfigManager) WeeklyBossFactorTarget(factorID int32) int32 {
 const (
 	weeklyBossTargetSelf  int32 = 21 // 【我方生效】
 	weeklyBossTargetEnemy int32 = 22 // 【敌方生效】
-	// weeklyBossTargetBoth 目前无因子命中，保留以标注取值域完整。
-	weeklyBossTargetBoth int32 = 23
-)
-
-// WeeklyBossTargetSelf / WeeklyBossTargetEnemy 供 storage 与测试引用。
-const (
-	WeeklyBossTargetSelf  int32 = weeklyBossTargetSelf
-	WeeklyBossTargetEnemy int32 = weeklyBossTargetEnemy
 )
 
 // containsAny 报告 s 是否包含任意一个子串。

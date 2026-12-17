@@ -3,6 +3,7 @@ package gm
 import (
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -24,13 +25,15 @@ type gmCatalogPool struct {
 }
 
 type gmCatalogActivity struct {
-	ID      int32   `json:"id"`
-	Name    string  `json:"name"`
-	Open    bool    `json:"open"`
-	Mode    string  `json:"mode"`
-	Enabled bool    `json:"enabled"`
-	StartAt *string `json:"startAt"`
-	EndAt   *string `json:"endAt"`
+	ID         int32   `json:"id"`
+	Name       string  `json:"name"`
+	Alias      string  `json:"alias,omitempty"`
+	IsResident bool    `json:"isResident"`
+	Open       bool    `json:"open"`
+	Mode       string  `json:"mode"`
+	Enabled    bool    `json:"enabled"`
+	StartAt    *string `json:"startAt"`
+	EndAt      *string `json:"endAt"`
 }
 
 type gmCatalogWorldBoss struct {
@@ -98,6 +101,74 @@ func formatWorldBossName(id int32, raw string) string {
 		return fmt.Sprintf("Boss #%d", id)
 	}
 	return v
+}
+
+var (
+	activityChapterDashSuffixRe  = regexp.MustCompile(`\s*[-－—]\s*第[一二三四五六七八九十0-9]+章$`)
+	activityChapterRomanSuffixRe = regexp.MustCompile(`\s*(?:前篇|后篇)?\s*(?:IV|III|II|I)$`)
+)
+
+func stripGMActivityChapterSuffix(title string) string {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := activityChapterDashSuffixRe.ReplaceAllString(trimmed, "")
+	cleaned = activityChapterRomanSuffixRe.ReplaceAllString(cleaned, "")
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return trimmed
+	}
+	return cleaned
+}
+
+// resolveGMActivityName 按游戏内真实展示口径解析活动名：
+//  1. 直接查 I18n Timeevent_name_<id>（与客户端 UICopyMainCtrl.lua:1234 一致，覆盖全部常驻活动）；
+//  2. 限时活动通过 TimeeventchapterData.replayBelongEvent 或常驻配对 id+900 复用同活动 I18n 标题；
+//  3. 无常驻配对的限时/联动活动回退至归属章节标题 Timeeventchapter_chapterTitle_<cid>
+//     或图鉴剧情标题 IllustratedBookPlot_name_<cid>（去除章节号后缀）；
+//  4. 以上皆缺失时 fail-open 回退至 TimeeventData.name（如 49 积分树或无 I18n 环境）。
+func resolveGMActivityName(cfg *config.ConfigManager, activity *config.ActivityEventConfig) (string, string) {
+	if activity == nil {
+		return "", ""
+	}
+	rawAlias := sanitizeGMDisplayText(activity.Name, fmt.Sprintf("Timeevent_name_%d", activity.ID))
+	resolved := resolveI18nKeyText(activity.ID, fmt.Sprintf("Timeevent_name_%d", activity.ID), false)
+	if resolved == "" && cfg != nil {
+		if replayID := cfg.ActivityReplayEventID(activity.ID); replayID > 0 {
+			resolved = resolveI18nKeyText(replayID, fmt.Sprintf("Timeevent_name_%d", replayID), false)
+		}
+	}
+	if resolved == "" && cfg != nil && activity.IsResident == 0 && activity.ID > 0 && activity.ID < 900 {
+		residentID := activity.ID + 900
+		if resident, ok := cfg.GetActivityEvent(residentID); ok && resident != nil && resident.IsResident == 1 {
+			resolved = resolveI18nKeyText(residentID, fmt.Sprintf("Timeevent_name_%d", residentID), false)
+		}
+	}
+	if resolved == "" && cfg != nil {
+		chapterIDs := cfg.ActivityDisplayChapterIDs(activity.ID)
+		for _, cid := range chapterIDs {
+			if title := resolveI18nKeyText(cid, fmt.Sprintf("Timeeventchapter_chapterTitle_%d", cid), false); title != "" {
+				resolved = stripGMActivityChapterSuffix(title)
+				break
+			}
+		}
+		if resolved == "" {
+			for _, cid := range chapterIDs {
+				if title := resolveI18nKeyText(cid, fmt.Sprintf("IllustratedBookPlot_name_%d", cid), false); title != "" {
+					resolved = stripGMActivityChapterSuffix(title)
+					break
+				}
+			}
+		}
+	}
+	if resolved == "" {
+		return rawAlias, ""
+	}
+	if rawAlias != "" && rawAlias != resolved {
+		return resolved, rawAlias
+	}
+	return resolved, ""
 }
 
 func formatWorldBossElementName(elem int32) string {
@@ -168,13 +239,16 @@ func (s *Server) handleCatalogOperations(w http.ResponseWriter, r *http.Request)
 			if !ok || activity == nil {
 				continue
 			}
+			displayName, alias := resolveGMActivityName(s.cfg, activity)
 			row := gmCatalogActivity{
-				ID:      activity.ID,
-				Name:    sanitizeGMDisplayText(activity.Name, fmt.Sprintf("Timeevent_name_%d", activity.ID)),
-				Open:    s.cfg.ActivityOpenAt(activity.ID, now.Unix()),
-				Mode:    s.cfg.OperationMode("activity", activity.ID),
-				StartAt: unixTimeOrNil(activity.StartTime),
-				EndAt:   unixTimeOrNil(activity.EndTime),
+				ID:         activity.ID,
+				Name:       displayName,
+				Alias:      alias,
+				IsResident: activity.IsResident == 1,
+				Open:       s.cfg.ActivityOpenAt(activity.ID, now.Unix()),
+				Mode:       s.cfg.OperationMode("activity", activity.ID),
+				StartAt:    unixTimeOrNil(activity.StartTime),
+				EndAt:      unixTimeOrNil(activity.EndTime),
 			}
 			row.Enabled = row.Open
 			if schedule, ok := s.cfg.OperationSchedule("activity", activity.ID); ok {

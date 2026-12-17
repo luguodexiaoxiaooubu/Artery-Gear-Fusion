@@ -1,9 +1,43 @@
 package combat
 
 import (
+	"log"
 	"math"
+	"reflect"
 	"strings"
 )
+
+var (
+	defaultProbabilityRollPtr = reflect.ValueOf(defaultProbabilityRoll).Pointer()
+	defaultT52RollPtr         = reflect.ValueOf(defaultT52Roll).Pointer()
+	defaultEffectHitRollPtr   = reflect.ValueOf(defaultEffectHitRoll).Pointer()
+	defaultT52WrapperPtr      = reflect.ValueOf(t52Roll).Pointer()
+)
+
+func isProbabilityRollerCustom() bool {
+	if probabilityRoller == nil {
+		return false
+	}
+	return reflect.ValueOf(probabilityRoller).Pointer() != defaultProbabilityRollPtr
+}
+
+func isT52RollCustom() bool {
+	if t52RollFn == nil {
+		return false
+	}
+	return reflect.ValueOf(t52RollFn).Pointer() != defaultT52RollPtr
+}
+
+func isEffectHitRollerCustom() bool {
+	if effectHitRoller == nil {
+		return false
+	}
+	return reflect.ValueOf(effectHitRoller).Pointer() != defaultEffectHitRollPtr
+}
+
+func isCustomWrapperOverT52(fn func(int32) bool) bool {
+	return fn != nil && reflect.ValueOf(fn).Pointer() != defaultT52WrapperPtr
+}
 
 // skillFWBattleSeedOverrideForTest 仅供测试固定某场/全部场战斗 RNG 种子；
 // 生产恒为 nil（#21 的独立每场种子派生语义丝毫不动）。
@@ -140,8 +174,11 @@ func (e *CombatEngine) rollChanceLocked(target *CombatFighter, chance float64, c
 }
 
 func (e *CombatEngine) rollActiveBuffProbabilityLocked(target *CombatFighter, chance int32, cause string, ordinal uint16) bool {
-	if probabilityRollerCustom {
+	if isProbabilityRollerCustom() {
 		return probabilityRoller(chance)
+	}
+	if e == nil {
+		return defaultProbabilityRoll(chance)
 	}
 	return e.SkillFWLiveLocked().rollPercentLocked(target, chance, SkillFWRollAxisTrigger, cause, cause, ordinal)
 }
@@ -150,12 +187,21 @@ func (e *CombatEngine) debuffResistedLocked(caster, target *CombatFighter, spec 
 	if caster == nil || target == nil {
 		return false
 	}
+	if spec.StateID > 0 && resistGateClassForState(spec.StateID) == resistGateSkip {
+		if spec.IsDebuff {
+			log.Printf("[Combat][resist-audit] state=%d 标为 debuff 但 bsType=1/3/护盾，跳过抵抗门", spec.StateID)
+		}
+		return false
+	}
 	if debuffResistanceHookForTest != nil {
 		return debuffResistanceHookForTest(caster, target, spec)
 	}
-	chance := EffectHitPermille(caster, target)
+	chance := EffectHitPermilleInEngine(e, caster, target)
 	if outcome, known := effectHitRollForTest(chance); known {
 		return outcome
+	}
+	if e == nil {
+		return defaultEffectHitRoll(chance)
 	}
 	rt := e.SkillFWLiveLocked()
 	record, issues := rt.RNG.SkillFWDrawBasisPoints(
@@ -171,9 +217,28 @@ func (e *CombatEngine) debuffResistedLocked(caster, target *CombatFighter, spec 
 	return !record.Outcome
 }
 
+// uniformIndexRollOverrideForTest 仅供测试注入确定性均匀索引抽样；生产恒为 nil。
+var uniformIndexRollOverrideForTest func(n int32) (int32, bool)
+
+// SetUniformIndexRollForTest 仅供测试注入 rollUniformIndexLocked 的确定性索引抽样，
+// 返回恢复闭包（defer 还原）。nil 或返回 handled=false 时走生产 SkillFWBattleRNG.SkillFWDrawIndex。
+func SetUniformIndexRollForTest(fn func(n int32) (int32, bool)) func() {
+	prev := uniformIndexRollOverrideForTest
+	uniformIndexRollOverrideForTest = fn
+	return func() { uniformIndexRollOverrideForTest = prev }
+}
+
 func (e *CombatEngine) rollUniformIndexLocked(target *CombatFighter, population int32, axis, cause, source string, ordinal uint16) int32 {
 	if e == nil || population <= 1 {
 		return 0
+	}
+	if fn := uniformIndexRollOverrideForTest; fn != nil {
+		if idx, handled := fn(population); handled {
+			if idx < 0 || idx >= population {
+				return 0
+			}
+			return idx
+		}
 	}
 	rt := e.SkillFWLiveLocked()
 	idx, issues := rt.RNG.SkillFWDrawIndex(rt.currentRollKeyLocked(target, axis, cause, ordinal), population, source)
@@ -251,10 +316,79 @@ func (e *CombatEngine) rollT52PercentLocked(target *CombatFighter, percent int32
 	if percent <= 0 {
 		return false
 	}
-	if t52RollCustom && t52RollFn != nil {
+	if isT52RollCustom() {
 		return t52RollFn(percent)
 	}
+	if e == nil {
+		return defaultT52Roll(percent)
+	}
 	return e.SkillFWLiveLocked().rollPercentLocked(target, percent, SkillFWRollAxisTrigger, cause, cause, ordinal)
+}
+
+func (e *CombatEngine) rollT60PercentLocked(target *CombatFighter, percent int32, cause string, ordinal uint16) bool {
+	if isCustomWrapperOverT52(t60Roll) {
+		return t60Roll(percent)
+	}
+	return e.rollT52PercentLocked(target, percent, cause, ordinal)
+}
+
+func (e *CombatEngine) rollT61PercentLocked(target *CombatFighter, percent int32, cause string, ordinal uint16) bool {
+	if isCustomWrapperOverT52(t61Roll) {
+		return t61Roll(percent)
+	}
+	return e.rollT52PercentLocked(target, percent, cause, ordinal)
+}
+
+func (e *CombatEngine) rollT50PercentLocked(target *CombatFighter, percent int32, cause string, ordinal uint16) bool {
+	if isCustomWrapperOverT52(t50Roll) {
+		return t50Roll(percent)
+	}
+	return e.rollT52PercentLocked(target, percent, cause, ordinal)
+}
+
+func (e *CombatEngine) rollT35CounterPercentLocked(target *CombatFighter, percent int32, cause string, ordinal uint16) bool {
+	if isCustomWrapperOverT52(t35CounterRoll) {
+		return t35CounterRoll(percent)
+	}
+	return e.rollT52PercentLocked(target, percent, cause, ordinal)
+}
+
+func (e *CombatEngine) rollT35AppendPercentLocked(target *CombatFighter, percent int32, cause string, ordinal uint16) bool {
+	if isCustomWrapperOverT52(t35AppendRollFn) {
+		return t35AppendRollFn(percent)
+	}
+	return e.rollT52PercentLocked(target, percent, cause, ordinal)
+}
+
+func (e *CombatEngine) rollT12CounterPercentLocked(target *CombatFighter, percent int32, cause string, ordinal uint16) bool {
+	if isCustomWrapperOverT52(t12CounterRollFn) {
+		return t12CounterRollFn(percent)
+	}
+	return e.rollT52PercentLocked(target, percent, cause, ordinal)
+}
+
+func (e *CombatEngine) rollT182PercentLocked(target *CombatFighter, percent int32, cause string, ordinal uint16) bool {
+	if isCustomWrapperOverT52(t182RollFn) {
+		return t182RollFn(percent)
+	}
+	return e.rollT52PercentLocked(target, percent, cause, ordinal)
+}
+
+func (e *CombatEngine) rollT16PercentLocked(target *CombatFighter, pct float64, cause string, ordinal uint16) bool {
+	if t16RollForTest != nil {
+		return t16RollForTest(pct)
+	}
+	return e.rollT60PercentLocked(target, int32(pct+0.5), cause, ordinal)
+}
+
+func (e *CombatEngine) rollT296PercentLocked(target *CombatFighter, pct int32, cause string, ordinal uint16) bool {
+	if pct >= 100 {
+		return true
+	}
+	if pct <= 0 {
+		return false
+	}
+	return e.rollT60PercentLocked(target, pct, cause, ordinal)
 }
 
 func (e *CombatEngine) superCatRollPermilleLocked(target *CombatFighter, permille int32, cause string, ordinal uint16) bool {
@@ -264,12 +398,15 @@ func (e *CombatEngine) superCatRollPermilleLocked(target *CombatFighter, permill
 	if permille >= 1000 {
 		return true
 	}
-	if probabilityRollerCustom && probabilityRoller != nil {
+	if isProbabilityRollerCustom() {
 		pct := (permille + 5) / 10
 		if pct <= 0 {
 			pct = 1
 		}
 		return probabilityRoller(pct)
+	}
+	if e == nil {
+		return superCatRollPermille(permille)
 	}
 	return e.SkillFWLiveLocked().rollPermilleLocked(target, permille, SkillFWRollAxisTrigger, cause, cause, ordinal)
 }

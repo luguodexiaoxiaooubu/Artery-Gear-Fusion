@@ -260,15 +260,18 @@ func (e *CombatEngine) t42ReviveFighterLocked(f *CombatFighter, hp int32, res *S
 	if f.MaxHP > 0 && hp > f.MaxHP {
 		hp = f.MaxHP
 	}
-	// 清掉阵亡前留下的临时状态；永久被动由 attachPassivesForLocked 幂等重装。
-	f.Buffs = nil
+	// 清掉阵亡前留下的临时状态；先还原变身前基态技能与 ShowID（B7），再由 attachPassivesForLocked 幂等重装基态被动，
+	// 防止菲蒂 15001606 形态被动（50016311/50016312）或修罗/辛迪形态技能残留进 Patchlist。
+	e.removeFighterBuffsLocked(f, "revive_reset", func(*CombatBuff) bool { return true })
 	f.Shield = 0
 	f.ShieldBuffBacked = 0
 	f.supportRogueShields = nil
+	f.GuardEnergy = 0
 	f.IsDead = false
 	f.HP = hp
 	f.Proceeding = 0
 	markUnitRevivedLocked(f)
+	e.revertFighterMorphToBaseLocked(f)
 	e.attachPassivesForLocked(f)
 	e.applyEquipmentSuitPassivesForFighterLocked(f, false)
 	e.applyRankAuraBuffsCore()
@@ -377,21 +380,14 @@ func (e *CombatEngine) t93ShortenAlliedDebuffsLocked(actor *CombatFighter, turns
 		if f == nil || f.IsDead {
 			continue
 		}
-		kept := f.Buffs[:0]
-		for _, b := range f.Buffs {
-			if b == nil {
-				continue
-			}
-			st, ok := config.GetConfigManager().GetBuffState(b.StateID)
+		e.removeFighterBuffsLocked(f, "t93_shorten_debuff", func(b *CombatBuff) bool {
+			st, ok := mgr.GetBuffState(b.StateID)
 			if ok && st != nil && st.Type == 2 && b.Duration > 0 {
 				b.Duration -= turns
-				if b.Duration <= 0 {
-					continue
-				}
+				return b.Duration <= 0
 			}
-			kept = append(kept, b)
-		}
-		f.Buffs = kept
+			return false
+		})
 	}
 }
 

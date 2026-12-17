@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	rtaBarrierTimeoutS      int64 = 5
-	rtaSettlePVEGuardWindow       = 60 * time.Second
+	rtaBarrierTimeoutS           int64 = 5
+	rtaSettlePVEGuardWindow            = 60 * time.Second
+	rtaSettleGuardPruneThreshold       = 256
 )
 
 type rtaSettleGuardEntry struct {
@@ -29,16 +30,148 @@ type rtaSettleGuardEntry struct {
 	settledAt time.Time
 }
 
-var (
-	rtaReconnectMu        sync.Mutex
-	rtaReconnectRoundSync = make(map[*liveRTABattleState][2]bool)
+// rtaSettleGuardRegistry encapsulates per-UID RTA live/post-settle PVE 2003 guard state.
+// Lock ordering invariant: never call rtaCoordHasLiveBattle (which takes c.mu) while holding r.mu.
+type rtaSettleGuardRegistry struct {
+	mu             sync.Mutex
+	entries        map[int32]rtaSettleGuardEntry
+	pruneThreshold int
+}
 
-	rtaSettleGuardMu sync.Mutex
-	rtaSettleGuards  = make(map[int32]rtaSettleGuardEntry)
-)
+var rtaDefaultSettleGuards = &rtaSettleGuardRegistry{
+	entries:        make(map[int32]rtaSettleGuardEntry),
+	pruneThreshold: rtaSettleGuardPruneThreshold,
+}
+
+func (r *rtaSettleGuardRegistry) pruneExpiredLocked(now time.Time) {
+	if r == nil || len(r.entries) == 0 || now.IsZero() {
+		return
+	}
+	limit := r.pruneThreshold
+	if limit <= 0 {
+		limit = rtaSettleGuardPruneThreshold
+	}
+	if len(r.entries) < limit {
+		return
+	}
+	for uid, entry := range r.entries {
+		if entry.coord == nil && !entry.settledAt.IsZero() && now.Sub(entry.settledAt) > rtaSettlePVEGuardWindow {
+			delete(r.entries, uid)
+		}
+	}
+}
+
+func (r *rtaSettleGuardRegistry) markLive(uid int32, c *RTACoordinator) {
+	if r == nil || uid <= 0 || c == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.entries == nil {
+		r.entries = make(map[int32]rtaSettleGuardEntry)
+	}
+	r.pruneExpiredLocked(time.Now())
+	r.entries[uid] = rtaSettleGuardEntry{coord: c}
+	r.mu.Unlock()
+}
+
+func (r *rtaSettleGuardRegistry) markSettled(uid int32, at time.Time) {
+	if r == nil || uid <= 0 {
+		return
+	}
+	now := at
+	if now.IsZero() {
+		now = time.Now()
+	}
+	r.mu.Lock()
+	if r.entries == nil {
+		r.entries = make(map[int32]rtaSettleGuardEntry)
+	}
+	r.pruneExpiredLocked(now)
+	r.entries[uid] = rtaSettleGuardEntry{coord: nil, settledAt: at}
+	r.mu.Unlock()
+}
+
+func (r *rtaSettleGuardRegistry) clear(uid int32) {
+	if r == nil || uid <= 0 {
+		return
+	}
+	r.mu.Lock()
+	cur, ok := r.entries[uid]
+	r.mu.Unlock()
+	if !ok {
+		return
+	}
+	if cur.coord != nil && rtaCoordHasLiveBattle(cur.coord, uid) {
+		return
+	}
+	r.mu.Lock()
+	if latest, exists := r.entries[uid]; exists && latest.coord == cur.coord && latest.settledAt.Equal(cur.settledAt) {
+		delete(r.entries, uid)
+	}
+	r.mu.Unlock()
+}
+
+func (r *rtaSettleGuardRegistry) reason(uid int32, now time.Time) (bool, string) {
+	if r == nil || uid <= 0 {
+		return false, ""
+	}
+	r.mu.Lock()
+	r.pruneExpiredLocked(now)
+	cur, ok := r.entries[uid]
+	r.mu.Unlock()
+	if !ok {
+		return false, ""
+	}
+	if cur.coord != nil {
+		if rtaCoordHasLiveBattle(cur.coord, uid) {
+			return true, "active_live_rta"
+		}
+		// 房间已不存在或已终局：自动清理过期 coord 引用，避免永久锁死后续 PVE 空体 2003。
+		r.mu.Lock()
+		if latest, exists := r.entries[uid]; exists && latest.coord == cur.coord && latest.settledAt.Equal(cur.settledAt) {
+			latest.coord = nil
+			if latest.settledAt.IsZero() {
+				delete(r.entries, uid)
+			} else {
+				r.entries[uid] = latest
+			}
+			cur = latest
+		} else if exists {
+			cur = latest
+		} else {
+			cur = rtaSettleGuardEntry{}
+		}
+		r.mu.Unlock()
+	}
+	if !cur.settledAt.IsZero() {
+		if now.Sub(cur.settledAt) <= rtaSettlePVEGuardWindow {
+			return true, "recent_rta_settle"
+		}
+		r.mu.Lock()
+		if latest, exists := r.entries[uid]; exists && latest.coord == nil && latest.settledAt.Equal(cur.settledAt) {
+			delete(r.entries, uid)
+		}
+		r.mu.Unlock()
+	}
+	return false, ""
+}
+
+func (r *rtaSettleGuardRegistry) reset() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.entries = make(map[int32]rtaSettleGuardEntry)
+	r.mu.Unlock()
+}
+
+// ResetRTASettleGuardsForTest clears the global RTA settle guard registry for test isolation.
+func ResetRTASettleGuardsForTest() {
+	rtaDefaultSettleGuards.reset()
+}
 
 // rtaCoordHasLiveBattle 只读校验指定协调器上该玩家是否仍在 [rtaPhaseStart, rtaPhaseEnd) 活跃战局中。
-// 严禁在持有 rtaSettleGuardMu 时调用，以保证锁序单调（仅 c.mu -> rtaSettleGuardMu）。
+// 严禁在持有 rtaSettleGuardRegistry.mu 时调用，以保证锁序单调（仅 c.mu -> r.mu）。
 func rtaCoordHasLiveBattle(c *RTACoordinator, uid int32) bool {
 	if c == nil || uid <= 0 {
 		return false
@@ -51,114 +184,36 @@ func rtaCoordHasLiveBattle(c *RTACoordinator, uid int32) bool {
 }
 
 func rtaMarkLiveBattleUID(uid int32, c *RTACoordinator) {
-	if uid <= 0 || c == nil {
-		return
-	}
-	rtaSettleGuardMu.Lock()
-	rtaSettleGuards[uid] = rtaSettleGuardEntry{coord: c}
-	rtaSettleGuardMu.Unlock()
+	rtaDefaultSettleGuards.markLive(uid, c)
 }
 
 func rtaMarkSettledUID(uid int32, at time.Time) {
-	if uid <= 0 {
-		return
-	}
-	rtaSettleGuardMu.Lock()
-	rtaSettleGuards[uid] = rtaSettleGuardEntry{coord: nil, settledAt: at}
-	rtaSettleGuardMu.Unlock()
+	rtaDefaultSettleGuards.markSettled(uid, at)
 }
 
 func rtaClearSettleGuardUID(uid int32) {
-	if uid <= 0 {
-		return
-	}
-	rtaSettleGuardMu.Lock()
-	cur, ok := rtaSettleGuards[uid]
-	rtaSettleGuardMu.Unlock()
-	if !ok {
-		return
-	}
-	if cur.coord != nil && rtaCoordHasLiveBattle(cur.coord, uid) {
-		return
-	}
-	rtaSettleGuardMu.Lock()
-	if latest, exists := rtaSettleGuards[uid]; exists && latest.coord == cur.coord {
-		delete(rtaSettleGuards, uid)
-	}
-	rtaSettleGuardMu.Unlock()
+	rtaDefaultSettleGuards.clear(uid)
 }
 
 func rtaSettleGuardReason(uid int32, now time.Time) (bool, string) {
-	if uid <= 0 {
-		return false, ""
-	}
-	rtaSettleGuardMu.Lock()
-	cur, ok := rtaSettleGuards[uid]
-	rtaSettleGuardMu.Unlock()
-	if !ok {
-		return false, ""
-	}
-	if cur.coord != nil {
-		if rtaCoordHasLiveBattle(cur.coord, uid) {
-			return true, "active_live_rta"
-		}
-		// 房间已不存在或已终局：自动清理过期 coord 引用，避免永久锁死后续 PVE 空体 2003。
-		rtaSettleGuardMu.Lock()
-		if latest, exists := rtaSettleGuards[uid]; exists && latest.coord == cur.coord {
-			latest.coord = nil
-			if latest.settledAt.IsZero() {
-				delete(rtaSettleGuards, uid)
-			} else {
-				rtaSettleGuards[uid] = latest
-			}
-			cur = latest
-		}
-		rtaSettleGuardMu.Unlock()
-	}
-	if !cur.settledAt.IsZero() {
-		if now.Sub(cur.settledAt) <= rtaSettlePVEGuardWindow {
-			return true, "recent_rta_settle"
-		}
-		rtaSettleGuardMu.Lock()
-		if latest, exists := rtaSettleGuards[uid]; exists && latest.coord == nil && latest.settledAt.Equal(cur.settledAt) {
-			delete(rtaSettleGuards, uid)
-		}
-		rtaSettleGuardMu.Unlock()
-	}
-	return false, ""
+	return rtaDefaultSettleGuards.reason(uid, now)
 }
 
 func setReconnectRoundSync(b *liveRTABattleState, idx int, v bool) {
 	if b == nil || idx < 0 || idx > 1 {
 		return
 	}
-	rtaReconnectMu.Lock()
-	defer rtaReconnectMu.Unlock()
-	flags := rtaReconnectRoundSync[b]
-	flags[idx] = v
-	if !flags[0] && !flags[1] {
-		delete(rtaReconnectRoundSync, b)
-		return
-	}
-	rtaReconnectRoundSync[b] = flags
+	b.reconnectRoundSync[idx] = v
 }
 
 func consumeReconnectRoundSync(b *liveRTABattleState, idx int) bool {
 	if b == nil || idx < 0 || idx > 1 {
 		return false
 	}
-	rtaReconnectMu.Lock()
-	defer rtaReconnectMu.Unlock()
-	flags, ok := rtaReconnectRoundSync[b]
-	if !ok || !flags[idx] {
+	if !b.reconnectRoundSync[idx] {
 		return false
 	}
-	flags[idx] = false
-	if !flags[0] && !flags[1] {
-		delete(rtaReconnectRoundSync, b)
-	} else {
-		rtaReconnectRoundSync[b] = flags
-	}
+	b.reconnectRoundSync[idx] = false
 	return true
 }
 
@@ -166,9 +221,7 @@ func clearReconnectRoundSync(b *liveRTABattleState) {
 	if b == nil {
 		return
 	}
-	rtaReconnectMu.Lock()
-	delete(rtaReconnectRoundSync, b)
-	rtaReconnectMu.Unlock()
+	b.reconnectRoundSync = [2]bool{}
 }
 
 type rtaStoreSyncJob struct {
@@ -262,7 +315,13 @@ func (c *RTACoordinator) tick(now time.Time) {
 			}
 		}
 
-		// 2a. Bot BP 阶段拟真延迟驱动（400~700ms），始终先于 BP 超时检查，确保 Bot 侧永不触发超时。
+		// 2a-hover. Bot 选人阶段 300018 预选悬停预览（拟人模式下 ~55% 思考进度时发一次）
+		if room.status >= rtaPhasePick1 && room.status < rtaPhaseBan2 && room.hasBot() &&
+			room.botBPHoverAtMs > 0 && !room.botBPHoverSent && nowMs >= room.botBPHoverAtMs && nowMs < room.botBPActAtMs {
+			c.emitBotBPHoverLocked(room, &pushes)
+		}
+
+		// 2a. Bot BP 阶段拟真延迟驱动，始终先于 BP 超时检查，确保 Bot 侧永不触发超时。
 		if room.status < rtaPhaseStart && room.hasBot() && room.botBPActAtMs > 0 && nowMs >= room.botBPActAtMs {
 			c.driveBotBPLocked(room, now, &pushes, &storeSyncs)
 			continue
@@ -300,11 +359,15 @@ func (c *RTACoordinator) tick(now time.Time) {
 			c.dispatchRoundStartLocked(room, now, &pushes)
 			continue
 		}
-		// 3b-bot. Bot 回合主动出招（~650ms，不等待 15s 超时；若人类断线则暂缓至重连 6015 后再推 6018）
+		// 3b-bot. Bot 回合主动出招（支持必败/僵局安全认输；若人类断线则暂缓至重连 6015 后再推 6018）
 		if b.roundStartSent && !b.skillCastThisAct && !b.awaitingRoundEnd && b.botActAtMs > 0 && nowMs >= b.botActAtMs {
 			human := room.humanSide()
 			if human == nil || human.disconnectedAt == 0 {
-				c.executeBotTurnLocked(room, nowSec, &pushes)
+				if c.executeBotTurnLocked(room, nowSec, &pushes) {
+					if human != nil && human.uid > 0 {
+						settlements = append(settlements, settleJob{room: room, winnerUID: human.uid, surrender: true})
+					}
+				}
 				continue
 			}
 		}
@@ -394,6 +457,137 @@ func (c *RTACoordinator) pairTwoHumansFromQueueLocked(h *RTAHandler, firstTicket
 	log.Printf("[RTA] tick 放宽双人匹配成功 room=%d first=%d second=%d battleId=%d", roomID, s0.uid, s1.uid, battleID)
 }
 
+// buildHumanPowerAndRoster 在锁外只读分析人类玩家机库实际练度（按真实战力降序 Top-16 快照 + Top-6 战力/一速/深研/誓约/连败），
+// 绝不修改任何玩家存档，不持 c.mu。
+func (h *RTAHandler) buildHumanPowerAndRoster(uid int32, rtaSnap *model.RTAState) (rtaHumanPowerSummary, []model.RTAPick) {
+	var summary rtaHumanPowerSummary
+	if rtaSnap != nil {
+		summary.PlacementNum = rtaSnap.PlacementNum
+		summary.PlacementAll = rtaSettingInt("placementNum", rtaDefaultPlacementAll)
+		for _, rec := range rtaSnap.BattleLogs {
+			if rec.IsWin == 2 {
+				summary.RecentLossStreak++
+			} else {
+				break
+			}
+		}
+	}
+	if h == nil || h.store == nil || uid <= 0 {
+		return summary, nil
+	}
+	ags := h.store.SnapshotPlayerArmorGirls(uid)
+	if len(ags) == 0 {
+		return summary, h.rtaShadowPool(uid)
+	}
+	deps := snapshotArmorGirlBatchDeps(h.store, uid, nil)
+	type agPowerItem struct {
+		ag         *model.ArmorGirl
+		combat     int32
+		speed      int32
+		researchLv int32
+		hasOath    bool
+		hasEW      int32
+	}
+	items := make([]agPowerItem, 0, len(ags))
+	for _, ag := range ags {
+		if ag == nil || ag.TableID <= 0 {
+			continue
+		}
+		info := deps.buildInfo(ag)
+		var combatVal, spdVal int32
+		if info != nil {
+			combatVal = info.GetCombat()
+			for _, a := range info.GetLastAttrs() {
+				if a != nil && a.GetPropEnum() == 4 {
+					spdVal = a.GetValue()
+					break
+				}
+			}
+		}
+		if combatVal <= 0 {
+			combatVal = ag.Combat
+		}
+		var resSum, resCnt int32
+		for _, eqID := range deps.wornEquipIDs(ag.GUID) {
+			if eq := deps.equipByID[eqID]; eq != nil {
+				resSum += eq.AwakeLevel
+				resCnt++
+			}
+		}
+		var avgRes int32
+		if resCnt > 0 {
+			avgRes = resSum / resCnt
+		}
+		hasOath := ag.FavorTime > 0 || len(ag.FavorRemouldAttrs) > 0
+		var hasEW int32
+		if w := deps.weaponsByAG[ag.GUID]; w != nil && w.WeaponID > 0 {
+			hasEW = 1
+		}
+		items = append(items, agPowerItem{
+			ag:         ag,
+			combat:     combatVal,
+			speed:      spdVal,
+			researchLv: avgRes,
+			hasOath:    hasOath,
+			hasEW:      hasEW,
+		})
+	}
+	if len(items) == 0 {
+		return summary, h.rtaShadowPool(uid)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].combat != items[j].combat {
+			return items[i].combat > items[j].combat
+		}
+		if items[i].ag.Star != items[j].ag.Star {
+			return items[i].ag.Star > items[j].ag.Star
+		}
+		if items[i].ag.Level != items[j].ag.Level {
+			return items[i].ag.Level > items[j].ag.Level
+		}
+		return items[i].ag.GUID < items[j].ag.GUID
+	})
+
+	topN := 6
+	if len(items) < topN {
+		topN = len(items)
+	}
+	var sumCombat, sumRes int64
+	for i := 0; i < topN; i++ {
+		sumCombat += int64(items[i].combat)
+		sumRes += int64(items[i].researchLv)
+		if items[i].speed > summary.Top6MaxSpeed {
+			summary.Top6MaxSpeed = items[i].speed
+		}
+		if items[i].hasOath {
+			summary.Top6OathCount++
+		}
+	}
+	summary.HasData = true
+	summary.Top6AvgCombat = int32(sumCombat / int64(topN))
+	summary.Top6AvgResearchLv = int32(sumRes / int64(topN))
+
+	rosterLimit := 16
+	if len(items) < rosterLimit {
+		rosterLimit = len(items)
+	}
+	roster := make([]model.RTAPick, 0, rosterLimit)
+	for i := 0; i < rosterLimit; i++ {
+		it := items[i]
+		roster = append(roster, model.RTAPick{
+			ID:         it.ag.GUID,
+			TableID:    it.ag.TableID,
+			Level:      it.ag.Level,
+			Star:       it.ag.Star,
+			Tech:       it.ag.AwakeLevel,
+			ExclWeapon: it.hasEW,
+			Rank:       it.ag.Rank,
+			FashionID:  it.ag.FashionID,
+		})
+	}
+	return summary, roster
+}
+
 // spawnSoloBotRoom 在 c.mu 锁外完成人类机库快照与 Bot 档案构建，再短锁建房并向人类推送 300005。
 func (c *RTACoordinator) spawnSoloBotRoom(ticket *rtaMatchTicket, now time.Time) {
 	if ticket == nil || ticket.uid <= 0 {
@@ -402,10 +596,11 @@ func (c *RTACoordinator) spawnSoloBotRoom(ticket *rtaMatchTicket, now time.Time)
 	nowSec := now.Unix()
 	h := &RTAHandler{store: c.store, cfg: c.cfg, coord: c}
 
-	// 锁外只读读取人类机库与近期禁选（绝不持 c.mu 读 store）
+	// 锁外只读读取人类机库练度与近期禁选（绝不持 c.mu 读 store）
 	var seasonID int32
 	var humanRecentBan []int32
-	if rtaSnap, _ := h.rtaSnapshot(ticket.uid); rtaSnap != nil {
+	rtaSnap, _ := h.rtaSnapshot(ticket.uid)
+	if rtaSnap != nil {
 		seasonID = rtaSnap.SeasonID
 		if len(rtaSnap.RecentBan) > 0 {
 			humanRecentBan = append([]int32(nil), rtaSnap.RecentBan...)
@@ -422,7 +617,7 @@ func (c *RTACoordinator) spawnSoloBotRoom(ticket *rtaMatchTicket, now time.Time)
 			battleID = sc.BattleFrenzy
 		}
 	}
-	humanRoster := h.rtaShadowPool(ticket.uid)
+	humanPower, humanRoster := h.buildHumanPowerAndRoster(ticket.uid, rtaSnap)
 
 	var roomID int64
 	var matchPush []byte
@@ -457,7 +652,8 @@ func (c *RTACoordinator) spawnSoloBotRoom(ticket *rtaMatchTicket, now time.Time)
 	if botPlat == "" {
 		botPlat = "bilibili"
 	}
-	profile := newRTABotProfileWithTier(botUID, botPlat, ticket.score, c.cfg, roomID^int64(ticket.uid), c.botTierOverride)
+	recentHist := c.snapshotBotHistoryLocked(ticket.uid)
+	profile := newRTABotProfileAdaptive(botUID, botPlat, ticket.score, c.cfg, roomID^int64(ticket.uid), uint8(c.botTierOverride), humanPower, recentHist)
 
 	humanSide := &liveRTASide{
 		uid:         ticket.uid,
@@ -501,8 +697,45 @@ func (c *RTACoordinator) spawnSoloBotRoom(ticket *rtaMatchTicket, now time.Time)
 		cmdID: int32(pb.CmdEnum_CmdEnum_RTAMatch_S2C_Push),
 		body:  matchPush,
 	}})
-	log.Printf("[RTA] 单人排队超时转最强 AI 影子 room=%d human=%d bot=%d(%s) botFirst=%v battleId=%d",
-		roomID, ticket.uid, botUID, profile.Name, botFirst, battleID)
+	log.Printf("[RTA] 单人排队超时转 AI 影子 room=%d human=%d(score=%d avgCombat=%d maxSpd=%d resLv=%d lossStreak=%d) bot=%d(%s tier=%d strat=%s capSpd=%d) botFirst=%v battleId=%d",
+		roomID, ticket.uid, ticket.score, humanPower.Top6AvgCombat, humanPower.Top6MaxSpeed, humanPower.Top6AvgResearchLv, humanPower.RecentLossStreak,
+		botUID, profile.Name, profile.Tier, profile.Strategy, profile.AdaptiveMaxSpeed, botFirst, battleID)
+}
+
+// emitBotBPHoverLocked 在 Bot 选人思考过半时推送一条 300018 Preliminary_S2C_Push 预选悬停给人类玩家。
+func (c *RTACoordinator) emitBotBPHoverLocked(room *liveRTARoom, pushes *[]rtaPendingPush) {
+	if room == nil || !room.hasBot() || room.botBPHoverSent {
+		return
+	}
+	room.botBPHoverSent = true
+	room.botBPHoverAtMs = 0
+	if expectedPickSideIndex(room.status) != room.botSideIndex() {
+		return
+	}
+	bot, human := room.findBotAndHuman()
+	if bot == nil || human == nil || human.uid <= 0 || bot.botProfile == nil {
+		return
+	}
+	h := &RTAHandler{store: c.store, cfg: c.cfg, coord: c}
+	ctx := c.buildBotBPContextLocked(room, bot, human)
+	pick, ok := rtaBotDecidePick(bot.botProfile, ctx)
+	if !ok || pick.TableID <= 0 || rtaPickHas(bot.picks, pick.ID) || h.isTableBannedInRoomLocked(room, pick.TableID) {
+		return
+	}
+	position := int32(len(bot.picks)) + 1
+	if position > rtaPicksPerSide {
+		position = rtaPicksPerSide
+	}
+	pickPB := &pb.RTAPickAG{
+		ID: pick.ID, TableID: pick.TableID, Level: pick.Level, Star: pick.Star,
+		Tech: pick.Tech, ExclWeapon: pick.ExclWeapon, Rank: pick.Rank,
+		IsBan: pick.IsBan, FashionID: pick.FashionID,
+	}
+	*pushes = append(*pushes, rtaPendingPush{
+		uid:   human.uid,
+		cmdID: int32(pb.CmdEnum_CmdEnum_Preliminary),
+		body:  pb.BuildRTAPreliminaryPush(position, pickPB),
+	})
 }
 
 func (c *RTACoordinator) buildBotBPContextLocked(room *liveRTARoom, bot, human *liveRTASide) rtaBotBPContext {
@@ -543,7 +776,7 @@ func (c *RTACoordinator) driveBotBPLocked(room *liveRTARoom, now time.Time, push
 	}
 	nowSec := now.Unix()
 	nowMs := now.UnixMilli()
-	room.botBPActAtMs = 0
+	c.clearBotBPScheduleLocked(room)
 	h := &RTAHandler{store: c.store, cfg: c.cfg, coord: c}
 	ctx := c.buildBotBPContextLocked(room, bot, human)
 
@@ -557,7 +790,7 @@ func (c *RTACoordinator) driveBotBPLocked(room *liveRTARoom, now time.Time, push
 			room.status = rtaPhasePick1
 			room.phaseDeadline = nowSec + int64(rtaSettingInt("countdownPick", rtaPhaseTimeoutS))
 			if expectedPickSideIndex(room.status) == room.botSideIndex() {
-				room.botBPActAtMs = nowMs + c.nextBotBPDelayMsLocked()
+				c.scheduleBotBPLocked(room, nowMs)
 			}
 			c.queueRoomPushAllLocked(room, h, pushes)
 		}
@@ -577,7 +810,7 @@ func (c *RTACoordinator) driveBotBPLocked(room *liveRTARoom, now time.Time, push
 		if total >= rtaPicksPerSide*2 {
 			room.status = rtaPhaseBan2
 			room.phaseDeadline = nowSec + int64(rtaSettingInt("countdownBan", rtaPhaseTimeoutS))
-			room.botBPActAtMs = nowMs + c.nextBotBPDelayMsLocked()
+			c.scheduleBotBPLocked(room, nowMs)
 		} else {
 			room.status = rtaPhasePick1 + int32(total)
 			if expectedPickSideIndex(room.status) != prevIdx {
@@ -586,7 +819,7 @@ func (c *RTACoordinator) driveBotBPLocked(room *liveRTARoom, now time.Time, push
 				room.phaseDeadline = nowSec + 5
 			}
 			if expectedPickSideIndex(room.status) == room.botSideIndex() {
-				room.botBPActAtMs = nowMs + c.nextBotBPDelayMsLocked()
+				c.scheduleBotBPLocked(room, nowMs)
 			}
 		}
 		c.queueRoomPushAllLocked(room, h, pushes)
@@ -605,7 +838,7 @@ func (c *RTACoordinator) driveBotBPLocked(room *liveRTARoom, now time.Time, push
 			markPickBanned(bot.picks, human.ban2TargetGUID)
 			room.status = rtaPhaseTrim
 			room.phaseDeadline = nowSec + int64(rtaSettingInt("countdownSet", rtaPhaseTimeoutS))
-			room.botBPActAtMs = nowMs + c.nextBotBPDelayMsLocked()
+			c.scheduleBotBPLocked(room, nowMs)
 			c.queueRoomPushAllLocked(room, h, pushes)
 		}
 
@@ -620,6 +853,9 @@ func (c *RTACoordinator) driveBotBPLocked(room *liveRTARoom, now time.Time, push
 			bot.trimDone = true
 		}
 		if human.trimDone && bot.trimDone {
+			if bot.botProfile != nil {
+				c.recordBotHistoryLocked(human.uid, bot.botProfile.Strategy, bot.picks)
+			}
 			room.status = rtaPhaseStart
 			room.phaseDeadline = nowSec + int64(rtaSettingInt("battleLoadingTime", rtaBattleLoadTimeoutS))
 			c.queueRoomPushAllLocked(room, h, pushes)
@@ -641,7 +877,7 @@ func (c *RTACoordinator) handleBPTimeoutLocked(room *liveRTARoom, now time.Time,
 		room.status = rtaPhaseBan1
 		room.phaseDeadline = nowSec + int64(rtaSettingInt("countdownPreBan", rtaPhaseTimeoutS))
 		if room.hasBot() {
-			room.botBPActAtMs = nowMs + c.nextBotBPDelayMsLocked()
+			c.scheduleBotBPLocked(room, nowMs)
 		}
 		c.queueRoomPushAllLocked(room, h, pushes)
 	case room.status == rtaPhaseBan1:
@@ -660,7 +896,7 @@ func (c *RTACoordinator) handleBPTimeoutLocked(room *liveRTARoom, now time.Time,
 		room.status = rtaPhasePick1
 		room.phaseDeadline = nowSec + int64(rtaSettingInt("countdownPick", rtaPhaseTimeoutS))
 		if room.hasBot() && expectedPickSideIndex(room.status) == room.botSideIndex() {
-			room.botBPActAtMs = nowMs + c.nextBotBPDelayMsLocked()
+			c.scheduleBotBPLocked(room, nowMs)
 		}
 		c.queueRoomPushAllLocked(room, h, pushes)
 	case room.status >= rtaPhasePick1 && room.status < rtaPhaseBan2:
@@ -677,13 +913,13 @@ func (c *RTACoordinator) handleBPTimeoutLocked(room *liveRTARoom, now time.Time,
 			room.status = rtaPhaseBan2
 			room.phaseDeadline = nowSec + int64(rtaSettingInt("countdownBan", rtaPhaseTimeoutS))
 			if room.hasBot() {
-				room.botBPActAtMs = nowMs + c.nextBotBPDelayMsLocked()
+				c.scheduleBotBPLocked(room, nowMs)
 			}
 		} else {
 			room.status = rtaPhasePick1 + int32(total)
 			room.phaseDeadline = nowSec + int64(rtaSettingInt("countdownPick", rtaPhaseTimeoutS))
 			if room.hasBot() && expectedPickSideIndex(room.status) == room.botSideIndex() {
-				room.botBPActAtMs = nowMs + c.nextBotBPDelayMsLocked()
+				c.scheduleBotBPLocked(room, nowMs)
 			}
 		}
 		c.queueRoomPushAllLocked(room, h, pushes)
@@ -700,7 +936,7 @@ func (c *RTACoordinator) handleBPTimeoutLocked(room *liveRTARoom, now time.Time,
 		room.status = rtaPhaseTrim
 		room.phaseDeadline = nowSec + int64(rtaSettingInt("countdownSet", rtaPhaseTimeoutS))
 		if room.hasBot() {
-			room.botBPActAtMs = nowMs + c.nextBotBPDelayMsLocked()
+			c.scheduleBotBPLocked(room, nowMs)
 		}
 		c.queueRoomPushAllLocked(room, h, pushes)
 	case room.status == rtaPhaseTrim:
@@ -710,10 +946,15 @@ func (c *RTACoordinator) handleBPTimeoutLocked(room *liveRTARoom, now time.Time,
 				s.trimDone = true
 			}
 		}
-		if bot, _ := room.findBotAndHuman(); bot != nil && bot.botSrc == nil {
-			bot.botSrc = rtaBotBuildSquadSource(bot.botProfile, bot.picks)
+		if bot, human := room.findBotAndHuman(); bot != nil {
+			if bot.botSrc == nil {
+				bot.botSrc = rtaBotBuildSquadSource(bot.botProfile, bot.picks)
+			}
+			if human != nil && bot.botProfile != nil {
+				c.recordBotHistoryLocked(human.uid, bot.botProfile.Strategy, bot.picks)
+			}
 		}
-		room.botBPActAtMs = 0
+		c.clearBotBPScheduleLocked(room)
 		room.status = rtaPhaseStart
 		room.phaseDeadline = nowSec + int64(rtaSettingInt("battleLoadingTime", rtaBattleLoadTimeoutS))
 		c.queueRoomPushAllLocked(room, h, pushes)
@@ -778,7 +1019,7 @@ func (h *RTAHandler) autoNextPickForSideLocked(room *liveRTARoom, s *liveRTASide
 	if s == nil || s.isBot || s.uid <= 0 {
 		return model.RTAPick{}, false
 	}
-	ags := h.store.GetPlayerArmorGirls(s.uid)
+	ags := h.store.SnapshotPlayerArmorGirls(s.uid)
 	sort.SliceStable(ags, func(i, j int) bool {
 		if ags[i].Star != ags[j].Star {
 			return ags[i].Star > ags[j].Star
@@ -823,7 +1064,7 @@ func (h *RTAHandler) squadSourceForSide(side *liveRTASide) game.SquadDataSource 
 		}
 		return side.botSrc
 	}
-	return h.store
+	return h.store.SnapshotSquadDataSource()
 }
 
 func (h *RTAHandler) sideNameAndLevel(side *liveRTASide, fallbackName string) (string, int32) {
@@ -845,12 +1086,16 @@ func (h *RTAHandler) sideNameAndLevel(side *liveRTASide, fallbackName string) (s
 		return fallbackName, 60
 	}
 	if side.uid > 0 {
-		if p, ok := h.store.GetPlayer(side.uid); ok && p != nil {
-			lv := p.Level
+		var name string
+		var lv int32
+		if h.store.WithPlayerRLocked(side.uid, func(p *model.Player) {
+			name = p.Name
+			lv = p.Level
+		}) {
 			if lv <= 0 {
 				lv = 60
 			}
-			return p.Name, lv
+			return name, lv
 		}
 	}
 	return fallbackName, 60
@@ -917,7 +1162,7 @@ func (h *RTAHandler) LiveHandleEnterSection(uid int32, flag int32) ([]byte, bool
 	if len(order) == 0 {
 		order = autoBattleOrderForPicks(picks)
 	}
-	_, squadPb, err := game.BuildRTASquadSnapshotAndPb(h.store, uid, picks, order)
+	_, squadPb, err := game.BuildRTASquadSnapshotAndPb(h.store.SnapshotSquadDataSource(), uid, picks, order)
 	if err != nil || squadPb == nil {
 		log.Printf("[RTA] 6001 EnterSection 编队构造失败 uid=%d err=%v", uid, err)
 		return nil, false
@@ -1021,23 +1266,37 @@ func syncSquadWithLiveEngine(e *combat.CombatEngine, sq *pb.BattleSquad, isFirst
 	if e == nil || sq == nil {
 		return
 	}
-	var src map[int32]*combat.CombatFighter
-	if isFirstSide {
-		src = e.Players
-	} else {
-		src = e.Enemies
-	}
 	for _, bag := range sq.GetArmorGirls() {
 		if bag == nil || bag.Ag == nil {
 			continue
 		}
-		if f := src[bag.GetPosition()]; f != nil {
-			bag.Ag.Hp = proto.Int32(f.HP)
-			bag.Ag.Maxhp = proto.Int32(f.MaxHP)
-			bag.Ag.Cp = proto.Int32(f.CP)
-			bag.Ag.Shield = proto.Int32(f.Shield)
-			bag.IsDied = proto.Bool(f.IsDead)
+		snap, isDead, ok := e.LiveUnitSyncSnapshot(isFirstSide, bag.GetPosition())
+		if !ok || snap == nil {
+			continue
 		}
+		targetSide := bag.Ag.GetSide()
+		bag.Ag.Hp = proto.Int32(snap.GetHp())
+		bag.Ag.Maxhp = proto.Int32(snap.GetMaxhp())
+		bag.Ag.Cp = proto.Int32(snap.GetCp())
+		bag.Ag.Shield = proto.Int32(snap.GetShield())
+		bag.Ag.Showid = proto.Int32(snap.GetShowid())
+		bag.Ag.Weary = proto.Int32(snap.GetWeary())
+		bag.Ag.Life = proto.Int32(snap.GetLife())
+		if len(snap.GetSkilllist()) > 0 {
+			for _, sk := range snap.GetSkilllist() {
+				if sk != nil && targetSide != "" {
+					sk.Side = proto.String(targetSide)
+				}
+			}
+			bag.Ag.Skilllist = snap.GetSkilllist()
+		}
+		if snap.Showbufflist != nil {
+			if targetSide != "" {
+				snap.Showbufflist.Side = proto.String(targetSide)
+			}
+			bag.Ag.Showbufflist = snap.Showbufflist
+		}
+		bag.IsDied = proto.Bool(isDead)
 	}
 }
 
@@ -1060,7 +1319,11 @@ func (h *RTAHandler) LiveHandleFightStart(uid int32, flag int32) ([]byte, bool) 
 		Flag:      proto.Int32(flag),
 		BattleId:  proto.String(battleID),
 	}
-	b, _ := proto.Marshal(rsp)
+	b, err := proto.Marshal(rsp)
+	if err != nil {
+		log.Printf("[RTA] 6004 FightStart_S2C marshal failed uid=%d: %v", uid, err)
+		return nil, false
+	}
 	return b, true
 }
 
@@ -1116,6 +1379,9 @@ func (h *RTAHandler) LiveHandleBattleStart(uid int32) (rsp []byte, pushBytes []b
 		if createdEngine == nil {
 			return nil, nil, false
 		}
+		if s1.uid > 0 {
+			createdEngine.PeerUID = s1.uid
+		}
 	}
 
 	nowSec := time.Now().Unix()
@@ -1138,6 +1404,8 @@ func (h *RTAHandler) LiveHandleBattleStart(uid int32) (rsp []byte, pushBytes []b
 			loaded:        [2]bool{s0.isBot, s1.isBot},
 			loadDeadline:  nowSec + int64(rtaSettingInt("battleLoadingTime", rtaBattleLoadTimeoutS)),
 		}
+		log.Printf("[RTA] battle_bind room=%d sid=%s battleId=%d uidA=%d(bot=%v,wire=%s) uidB=%d(bot=%v,wire=%s)",
+			room.roomID, createdEngine.SessionID, battleID, s0.uid, s0.isBot, s0.wireSide, s1.uid, s1.isBot, s1.wireSide)
 	}
 	b := room.battle
 	if uid == s0.uid {
@@ -1146,13 +1414,23 @@ func (h *RTAHandler) LiveHandleBattleStart(uid int32) (rsp []byte, pushBytes []b
 		b.loaded[1] = true
 	}
 	push := h.buildProjectedBattleStartPushLocked(room, uid)
+	var pushErr error
+	pushBytes, pushErr = proto.Marshal(push)
 	c.mu.Unlock()
+	if pushErr != nil {
+		log.Printf("[RTA] 6014 BattleStartPush marshal failed uid=%d: %v", uid, pushErr)
+		return nil, nil, false
+	}
 
 	rspObj := &pb.BattleStart_S2C{
 		ErrorCode: proto.Int32(int32(pb.Err_Success)),
 	}
-	rsp, _ = proto.Marshal(rspObj)
-	pushBytes, _ = proto.Marshal(push)
+	var rspErr error
+	rsp, rspErr = proto.Marshal(rspObj)
+	if rspErr != nil {
+		log.Printf("[RTA] 6013 BattleStart_S2C marshal failed uid=%d: %v", uid, rspErr)
+		return nil, nil, false
+	}
 	return rsp, pushBytes, true
 }
 
@@ -1187,9 +1465,9 @@ func (h *RTAHandler) LiveHandleRoundStart(uid int32, round int32) ([]byte, bool)
 		if raw, err := proto.Marshal(push); err == nil {
 			pushes = append(pushes, rtaPendingPush{uid: uid, cmdID: int32(pb.Cmd_RoundStartPush), body: raw})
 		}
-		// 若重连回来正值 Bot 未出招回合，刷新 650ms 延迟确保客户端解完 RTABlocker 后收到 6018
+		// 若重连回来正值 Bot 未出招回合，刷新出招延迟确保客户端解完 RTABlocker 后收到 6018
 		if room.hasBot() && !b.skillCastThisAct && !b.awaitingRoundEnd && isBotCurrentActorLocked(room) {
-			b.botActAtMs = now.UnixMilli() + c.botTurnDelayMsLocked()
+			b.botActAtMs = now.UnixMilli() + c.nextBotTurnDelayMsLocked(b)
 		}
 	} else {
 		if b.roundReadyRound != b.engine.Round {
@@ -1206,7 +1484,11 @@ func (h *RTAHandler) LiveHandleRoundStart(uid int32, round int32) ([]byte, bool)
 	c.mu.Unlock()
 
 	c.emit(pushes)
-	rspBytes, _ := proto.Marshal(&pb.RoundStart_S2C{ErrorCode: proto.Int32(int32(pb.Err_Success))})
+	rspBytes, err := proto.Marshal(&pb.RoundStart_S2C{ErrorCode: proto.Int32(int32(pb.Err_Success))})
+	if err != nil {
+		log.Printf("[RTA] 6015 RoundStart_S2C marshal failed uid=%d: %v", uid, err)
+		return nil, false
+	}
 	return rspBytes, true
 }
 
@@ -1234,7 +1516,7 @@ func (c *RTACoordinator) dispatchRoundStartLocked(room *liveRTARoom, now time.Ti
 	} else {
 		b.turnDeadline = nowSec + int64(rtaTurnTimeoutS)
 		if isBotCurrentActorLocked(room) {
-			b.botActAtMs = nowMs + c.botTurnDelayMsLocked()
+			b.botActAtMs = nowMs + c.nextBotTurnDelayMsLocked(b)
 		}
 	}
 	if raw, err := proto.Marshal(push); err == nil {
@@ -1248,6 +1530,18 @@ func (c *RTACoordinator) dispatchRoundStartLocked(room *liveRTARoom, now time.Ti
 			}
 		}
 	}
+	rtaConsumeBuffWire(b.engine)
+}
+
+// rtaConsumeBuffWire 在 6016/6018 完成全员构包并排队广播后，消费本轮累积的 pendingEffects 并复位 buffisnew，
+// 与 PVE tcpConsumeBuffWire（server/network/tcp_battle_runtime.go:662-670）保持同口径；
+// 绝不在 6014（双端独立拉取）或 6015 重连补推分支调用，避免双人 RTA 中先发一方吞掉另一方的增量表现。
+func rtaConsumeBuffWire(e *combat.CombatEngine) {
+	if e == nil {
+		return
+	}
+	e.ConsumePendingBuffEffects()
+	e.ClearBuffNewFlags()
 }
 
 func (c *RTACoordinator) buildProjectedRoundStartPush(room *liveRTARoom, b *liveRTABattleState) *pb.RoundStart_S2C_Push {
@@ -1288,13 +1582,21 @@ func (h *RTAHandler) LiveHandleRoundSkill(uid int32, agID, selectIdx, useIdx, ro
 
 	// 校验轮次与当前行动者归属
 	if !b.roundStartSent || b.skillCastThisAct || b.awaitingRoundEnd {
-		c.mu.Unlock()
 		empty := b.engine.BuildEmptyRoundSkillPush()
 		if empty != nil && empty.CombatRoundDataBag != nil {
 			rewriteRoundBagSides(empty.CombatRoundDataBag, b.internalSideA, b.wireSideA, b.wireSideB)
 		}
-		eb, _ := proto.Marshal(empty)
-		rb, _ := proto.Marshal(&pb.RoundSkill_S2C{ErrorCode: proto.Int32(int32(pb.Err_ParamError))})
+		eb, ebErr := proto.Marshal(empty)
+		c.mu.Unlock()
+		if ebErr != nil {
+			log.Printf("[RTA] 6018 empty RoundSkillPush marshal failed uid=%d: %v", uid, ebErr)
+			eb = nil
+		}
+		rb, rbErr := proto.Marshal(&pb.RoundSkill_S2C{ErrorCode: proto.Int32(int32(pb.Err_ParamError))})
+		if rbErr != nil {
+			log.Printf("[RTA] 6017 RoundSkill_S2C marshal failed uid=%d: %v", uid, rbErr)
+			return nil, eb, false
+		}
 		return rb, eb, true
 	}
 
@@ -1322,9 +1624,17 @@ func (h *RTAHandler) LiveHandleRoundSkill(uid int32, agID, selectIdx, useIdx, ro
 		if skillPush != nil && skillPush.CombatRoundDataBag != nil {
 			rewriteRoundBagSides(skillPush.CombatRoundDataBag, b.internalSideA, b.wireSideA, b.wireSideB)
 		}
+		sb, sbErr := proto.Marshal(skillPush)
 		c.mu.Unlock()
-		rb, _ := proto.Marshal(&pb.RoundSkill_S2C{ErrorCode: proto.Int32(errCode)})
-		sb, _ := proto.Marshal(skillPush)
+		if sbErr != nil {
+			log.Printf("[RTA] 6018 reject RoundSkillPush marshal failed uid=%d errCode=%d: %v", uid, errCode, sbErr)
+			sb = nil
+		}
+		rb, rbErr := proto.Marshal(&pb.RoundSkill_S2C{ErrorCode: proto.Int32(errCode)})
+		if rbErr != nil {
+			log.Printf("[RTA] 6017 reject RoundSkill_S2C marshal failed uid=%d errCode=%d: %v", uid, errCode, rbErr)
+			return nil, sb, false
+		}
 		return rb, sb, true
 	}
 
@@ -1342,33 +1652,82 @@ func (h *RTAHandler) LiveHandleRoundSkill(uid int32, agID, selectIdx, useIdx, ro
 		}
 		rewriteRoundBagSides(skillPush.CombatRoundDataBag, b.internalSideA, b.wireSideA, b.wireSideB)
 	}
-	selfPush, _ = proto.Marshal(skillPush)
-	if !other.isBot && other.uid > 0 {
+	var selfPushErr error
+	selfPush, selfPushErr = proto.Marshal(skillPush)
+	if selfPushErr != nil {
+		log.Printf("[RTA] 6018 RoundSkillPush marshal failed uid=%d: %v", uid, selfPushErr)
+		selfPush = nil
+	}
+	if len(selfPush) > 0 && !other.isBot && other.uid > 0 {
 		oppPushes = append(oppPushes, rtaPendingPush{
 			uid:   other.uid,
 			cmdID: int32(pb.Cmd_RoundSkillPush),
 			body:  selfPush,
 		})
 	}
+	rtaConsumeBuffWire(b.engine)
 	c.mu.Unlock()
 
 	c.emit(oppPushes)
-	rb, _ := proto.Marshal(&pb.RoundSkill_S2C{ErrorCode: proto.Int32(errCode)})
+	rb, rbErr := proto.Marshal(&pb.RoundSkill_S2C{ErrorCode: proto.Int32(errCode)})
+	if rbErr != nil {
+		log.Printf("[RTA] 6017 RoundSkill_S2C marshal failed uid=%d errCode=%d: %v", uid, errCode, rbErr)
+		return nil, selfPush, len(selfPush) > 0
+	}
 	return rb, selfPush, true
 }
 
-// executeBotTurnLocked 在持有 c.mu 时通过最强战术 AI（异常自动回落 RTAAutoActLocked）驱动 Bot 出招并广播 6018。
-func (c *RTACoordinator) executeBotTurnLocked(room *liveRTARoom, nowSec int64, pushes *[]rtaPendingPush) {
+// executeBotTurnLocked 在持有 c.mu 时通过统一 5 档战术 AI（异常自动回落 RTAAutoActLocked）驱动 Bot 出招并广播 6018；
+// 若命中必败/超长僵局认输条件则返回 true，交由外层 tick 在锁外推送 300015(win=1, isSurrender=true)。
+func (c *RTACoordinator) executeBotTurnLocked(room *liveRTARoom, nowSec int64, pushes *[]rtaPendingPush) bool {
 	b := room.battle
 	if b == nil || b.engine == nil || b.skillCastThisAct || b.awaitingRoundEnd {
-		return
+		return false
 	}
-	botSide, _ := room.findBotAndHuman()
-	apexMode := botSide != nil && botSide.botProfile != nil && botSide.botProfile.Tier == rtaBotTierApex
+	botSide, humanSide := room.findBotAndHuman()
+	b.botTurnCount++
+
+	// 仅在双方加载完毕且已下发 6016（客户端已解除 RTABlocker）后的 Bot 自身回合评估认输，
+	// 严格遵守客户端 CDN v106067 300015(win=1, isSurrender=true) 安全契约（不发 6018/6008_S2C）。
+	if c.botSurrenderEnabled && b.loaded[0] && b.loaded[1] && humanSide != nil && humanSide.uid > 0 {
+		botUnitSide := combat.UnitSide(b.internalSideA)
+		if room.botSideIndex() == 1 {
+			botUnitSide = combat.SideEnemy
+		}
+		if b.engine.ShouldRTABotSurrenderLocked(botUnitSide, b.engine.Round, b.botTurnCount) {
+			b.skillCastThisAct = true
+			b.awaitingRoundEnd = true
+			b.turnDeadline = 0
+			b.botActAtMs = 0
+			log.Printf("[RTA-BOT] room=%d sid=%s round=%d botTurns=%d 触发必败/僵局安全认输 -> human=%d",
+				room.roomID, b.engine.SessionID, b.engine.Round, b.botTurnCount, humanSide.uid)
+			return true
+		}
+	}
+
+	tactLevel := combat.RTATacticalLevelGrandmaster
+	apexMode := false
+	if botSide != nil && botSide.botProfile != nil {
+		tactLevel = botSide.botProfile.Tier.tacticalLevel()
+		apexMode = botSide.botProfile.Tier.isApexOrHigher()
+	}
+	var humanAliveBefore int
+	if c.humanLikePacing && b.botEmoteCount < 2 {
+		humanUnitSide := combat.SideEnemy
+		if room.botSideIndex() == 1 {
+			humanUnitSide = combat.UnitSide(b.internalSideA)
+		}
+		humanAliveBefore = countSideAlive(b.engine, humanUnitSide)
+	}
+
 	var res *combat.SkillExecutionResult
 	b.engine.SkillFWWithLive(func(rt *combat.SkillFWLiveRuntime) {
 		key := fmt.Sprintf("rta-bot:room%d:act%d", room.roomID, b.currentActSeq)
-		res = b.engine.RTABotActWithOptionsLocked(rt, key, combat.RTABotAIOptions{ApexMode: apexMode})
+		res = b.engine.RTABotActWithOptionsLocked(rt, key, combat.RTABotAIOptions{
+			ApexMode:         apexMode,
+			TacticalLevel:    tactLevel,
+			UseTacticalLevel: true,
+		})
 	})
 	b.skillCastThisAct = true
 	b.awaitingRoundEnd = true
@@ -1378,13 +1737,33 @@ func (c *RTACoordinator) executeBotTurnLocked(room *liveRTARoom, nowSec int64, p
 	b.roundEndDeadline = 0 // 单人 Bot 局等待人类客户端正常播完动画上行 6019
 
 	var skillPush *pb.RoundSkill_S2C_Push
+	var errCode int32
+	if res != nil {
+		errCode = res.ErrorCode
+	}
+	var actorID, skillOv int32
+	if cur := b.engine.CurrentActor; cur != nil {
+		actorID = cur.ID
+	}
+	if res != nil {
+		skillOv = res.SkillOvID
+	}
+	var humanUID int32
+	if humanSide != nil {
+		humanUID = humanSide.uid
+	}
+	log.Printf("[RTA-BOT] room=%d uid=%d sid=%s round=%d actSeq=%d lvl=%d apex=%v actor=%d ov=%d err=%d",
+		room.roomID, humanUID, b.engine.SessionID, b.engine.Round, b.currentActSeq, tactLevel, apexMode, actorID, skillOv, errCode)
+	builtSkillPush := false
 	if res != nil && res.ErrorCode != 0 {
 		skillPush = b.engine.BuildEmptyRoundSkillPush()
 	} else {
 		skillPush = b.engine.BuildRoundSkillPush()
+		builtSkillPush = true
 	}
+	hasResult := b.engine.IsAllEnemiesDead() || b.engine.IsAllPlayersDead()
 	if skillPush != nil && skillPush.CombatRoundDataBag != nil {
-		if b.engine.IsAllEnemiesDead() || b.engine.IsAllPlayersDead() {
+		if hasResult {
 			skillPush.CombatRoundDataBag.Hasresult = proto.Bool(true)
 		}
 		rewriteRoundBagSides(skillPush.CombatRoundDataBag, b.internalSideA, b.wireSideA, b.wireSideB)
@@ -1400,6 +1779,50 @@ func (c *RTACoordinator) executeBotTurnLocked(room *liveRTARoom, nowSec int64, p
 			}
 		}
 	}
+	if builtSkillPush {
+		rtaConsumeBuffWire(b.engine)
+	}
+	// 拟人模式下适度发战中表情（开局问候或击杀回应，单局最多 2 条，决胜帧绝不发）
+	if c.humanLikePacing && !hasResult && botSide != nil && humanSide != nil && humanSide.uid > 0 && b.botEmoteCount < 2 {
+		var emoji string
+		if b.botTurnCount == 1 && (room.roomID&3) == 0 {
+			emoji = "rta_emoji_1001"
+		} else if humanAliveBefore > 0 {
+			humanUnitSide := combat.SideEnemy
+			if room.botSideIndex() == 1 {
+				humanUnitSide = combat.UnitSide(b.internalSideA)
+			}
+			if countSideAlive(b.engine, humanUnitSide) < humanAliveBefore && (b.currentActSeq&1) == 0 {
+				emoji = "rta_emoji_1007"
+			}
+		}
+		if emoji != "" {
+			b.botEmoteCount++
+			*pushes = append(*pushes, rtaPendingPush{
+				uid:   humanSide.uid,
+				cmdID: int32(pb.CmdEnum_CmdEnum_RTAExpression),
+				body:  pb.BuildRTAExpressionS2C(emoji, botSide.wireSide),
+			})
+		}
+	}
+	return false
+}
+
+func countSideAlive(e *combat.CombatEngine, side combat.UnitSide) int {
+	if e == nil {
+		return 0
+	}
+	team := e.Players
+	if side == combat.SideEnemy {
+		team = e.Enemies
+	}
+	n := 0
+	for _, f := range team {
+		if f != nil && !f.IsDead {
+			n++
+		}
+	}
+	return n
 }
 
 func (c *RTACoordinator) autoActTurnTimeoutLocked(room *liveRTARoom, nowSec int64, pushes *[]rtaPendingPush) {
@@ -1424,10 +1847,32 @@ func (c *RTACoordinator) autoActTurnTimeoutLocked(room *liveRTARoom, nowSec int6
 	}
 
 	var skillPush *pb.RoundSkill_S2C_Push
+	var errCode int32
+	if res != nil {
+		errCode = res.ErrorCode
+	}
+	var actorID, skillOv int32
+	if cur := b.engine.CurrentActor; cur != nil {
+		actorID = cur.ID
+	}
+	if res != nil {
+		skillOv = res.SkillOvID
+	}
+	var uidA, uidB int32
+	if room.sides[0] != nil {
+		uidA = room.sides[0].uid
+	}
+	if room.sides[1] != nil {
+		uidB = room.sides[1].uid
+	}
+	log.Printf("[RTA] auto_timeout room=%d uidA=%d uidB=%d sid=%s round=%d actSeq=%d actor=%d ov=%d err=%d",
+		room.roomID, uidA, uidB, b.engine.SessionID, b.engine.Round, b.currentActSeq, actorID, skillOv, errCode)
+	builtSkillPush := false
 	if res != nil && res.ErrorCode != 0 {
 		skillPush = b.engine.BuildEmptyRoundSkillPush()
 	} else {
 		skillPush = b.engine.BuildRoundSkillPush()
+		builtSkillPush = true
 	}
 	if skillPush != nil && skillPush.CombatRoundDataBag != nil {
 		if b.engine.IsAllEnemiesDead() || b.engine.IsAllPlayersDead() {
@@ -1445,6 +1890,9 @@ func (c *RTACoordinator) autoActTurnTimeoutLocked(room *liveRTARoom, nowSec int6
 				})
 			}
 		}
+	}
+	if builtSkillPush {
+		rtaConsumeBuffWire(b.engine)
 	}
 }
 
@@ -1469,7 +1917,11 @@ func (h *RTAHandler) LiveHandleRoundEnd(uid int32, round int32) ([]byte, bool) {
 	b := room.battle
 	if b.settled {
 		c.mu.Unlock()
-		ack, _ := proto.Marshal(&pb.RoundEnd_S2C{ErrorCode: proto.Int32(int32(pb.Err_Success))})
+		ack, err := proto.Marshal(&pb.RoundEnd_S2C{ErrorCode: proto.Int32(int32(pb.Err_Success))})
+		if err != nil {
+			log.Printf("[RTA] 6019 settled RoundEnd_S2C marshal failed uid=%d: %v", uid, err)
+			return nil, false
+		}
 		return ack, true
 	}
 	idx := 0
@@ -1479,9 +1931,15 @@ func (h *RTAHandler) LiveHandleRoundEnd(uid int32, round int32) ([]byte, bool) {
 	if !b.awaitingRoundEnd {
 		// 重复或过早 6019：只回 ACK+6020 防止卡死
 		c.mu.Unlock()
-		ack, _ := proto.Marshal(&pb.RoundEnd_S2C{ErrorCode: proto.Int32(int32(pb.Err_Success))})
-		if reRaw, err := proto.Marshal(&pb.RoundEnd_S2C_Push{Round: proto.Int32(round), HasResult: proto.Bool(false)}); err == nil {
+		if reRaw, err := proto.Marshal(&pb.RoundEnd_S2C_Push{Round: proto.Int32(round), HasResult: proto.Bool(false)}); err != nil {
+			log.Printf("[RTA] 6020 early RoundEndPush marshal failed uid=%d: %v", uid, err)
+		} else {
 			c.emit([]rtaPendingPush{{uid: uid, cmdID: int32(pb.Cmd_RoundEndPush), body: reRaw}})
+		}
+		ack, err := proto.Marshal(&pb.RoundEnd_S2C{ErrorCode: proto.Int32(int32(pb.Err_Success))})
+		if err != nil {
+			log.Printf("[RTA] 6019 early RoundEnd_S2C marshal failed uid=%d: %v", uid, err)
+			return nil, false
 		}
 		return ack, true
 	}
@@ -1502,7 +1960,11 @@ func (h *RTAHandler) LiveHandleRoundEnd(uid int32, round int32) ([]byte, bool) {
 	if shouldSettle && roomRef != nil {
 		h.settleLiveRoom(roomRef, settleWinner, false)
 	}
-	ack, _ := proto.Marshal(&pb.RoundEnd_S2C{ErrorCode: proto.Int32(int32(pb.Err_Success))})
+	ack, err := proto.Marshal(&pb.RoundEnd_S2C{ErrorCode: proto.Int32(int32(pb.Err_Success))})
+	if err != nil {
+		log.Printf("[RTA] 6019 RoundEnd_S2C marshal failed uid=%d: %v", uid, err)
+		return nil, false
+	}
 	return ack, true
 }
 
@@ -1528,17 +1990,20 @@ func (c *RTACoordinator) finalizeRoundEndLocked(room *liveRTARoom, clientRound i
 	enemiesDead := b.engine.IsAllEnemiesDead()
 	playersDead := b.engine.IsAllPlayersDead()
 	if enemiesDead || playersDead {
-		reRaw, _ := proto.Marshal(&pb.RoundEnd_S2C_Push{
+		if reRaw, err := proto.Marshal(&pb.RoundEnd_S2C_Push{
 			Round:     proto.Int32(clientRound),
 			HasResult: proto.Bool(true),
-		})
-		for _, s := range room.sides {
-			if s != nil && !s.isBot && s.uid > 0 {
-				*pushes = append(*pushes, rtaPendingPush{
-					uid:   s.uid,
-					cmdID: int32(pb.Cmd_RoundEndPush),
-					body:  reRaw,
-				})
+		}); err != nil {
+			log.Printf("[RTA] 6020 game-over RoundEndPush marshal failed room=%d: %v", room.roomID, err)
+		} else {
+			for _, s := range room.sides {
+				if s != nil && !s.isBot && s.uid > 0 {
+					*pushes = append(*pushes, rtaPendingPush{
+						uid:   s.uid,
+						cmdID: int32(pb.Cmd_RoundEndPush),
+						body:  reRaw,
+					})
+				}
 			}
 		}
 		if enemiesDead {
@@ -1549,17 +2014,20 @@ func (c *RTACoordinator) finalizeRoundEndLocked(room *liveRTARoom, clientRound i
 
 	b.engine.NextRound()
 	room.resetRoundReadyLocked(b.engine.Round)
-	reRaw, _ := proto.Marshal(&pb.RoundEnd_S2C_Push{
+	if reRaw, err := proto.Marshal(&pb.RoundEnd_S2C_Push{
 		Round:     proto.Int32(clientRound),
 		HasResult: proto.Bool(false),
-	})
-	for _, s := range room.sides {
-		if s != nil && !s.isBot && s.uid > 0 {
-			*pushes = append(*pushes, rtaPendingPush{
-				uid:   s.uid,
-				cmdID: int32(pb.Cmd_RoundEndPush),
-				body:  reRaw,
-			})
+	}); err != nil {
+		log.Printf("[RTA] 6020 next-round RoundEndPush marshal failed room=%d: %v", room.roomID, err)
+	} else {
+		for _, s := range room.sides {
+			if s != nil && !s.isBot && s.uid > 0 {
+				*pushes = append(*pushes, rtaPendingPush{
+					uid:   s.uid,
+					cmdID: int32(pb.Cmd_RoundEndPush),
+					body:  reRaw,
+				})
+			}
 		}
 	}
 	return 0, false
@@ -1632,7 +2100,7 @@ func (h *RTAHandler) settleLiveRoom(room *liveRTARoom, winnerUID int32, surrende
 	if s0 == nil || s1 == nil {
 		return
 	}
-	demage := rtaDemageInfo(eng)
+	demageRecs := rtaCollectDamageRecords(eng)
 	now := int32(time.Now().Unix())
 	placeAll := rtaSettingInt("placementNum", rtaDefaultPlacementAll)
 	initPt := rtaSettingInt("initPoint", rtaDefaultInitPoint)
@@ -1774,11 +2242,13 @@ func (h *RTAHandler) settleLiveRoom(room *liveRTARoom, winnerUID int32, surrende
 	}
 	var settlePushes []rtaPendingPush
 	if !s0.isBot && s0.uid > 0 {
-		b0 := pb.BuildRTASettlePush(d0, wInt(w0), pl0, placeAll, rw0, wn0, ln0, demage, rank0, sc0, dr0, surrender && w0, now)
+		demage0 := rtaProjectDemageInfo(demageRecs, false)
+		b0 := pb.BuildRTASettlePush(d0, wInt(w0), pl0, placeAll, rw0, wn0, ln0, demage0, rank0, sc0, dr0, surrender && w0, now)
 		settlePushes = append(settlePushes, rtaPendingPush{uid: s0.uid, cmdID: int32(pb.CmdEnum_CmdEnum_RTASettlePush), body: b0})
 	}
 	if !s1.isBot && s1.uid > 0 {
-		b1 := pb.BuildRTASettlePush(d1, wInt(w1), pl1, placeAll, rw1, wn1, ln1, demage, rank1, sc1, dr1, surrender && w1, now)
+		demage1 := rtaProjectDemageInfo(demageRecs, true)
+		b1 := pb.BuildRTASettlePush(d1, wInt(w1), pl1, placeAll, rw1, wn1, ln1, demage1, rank1, sc1, dr1, surrender && w1, now)
 		settlePushes = append(settlePushes, rtaPendingPush{uid: s1.uid, cmdID: int32(pb.CmdEnum_CmdEnum_RTASettlePush), body: b1})
 	}
 	c.emit(settlePushes)
@@ -1899,6 +2369,16 @@ func rewriteActionBagSides(bag *pb.CombatActionDataBag, internalA, wireA, wireB 
 	}
 	for _, u := range bag.GetSidebcemetery() {
 		rewriteUnitBagSide(u, internalA, wireA, wireB)
+	}
+	for _, u := range bag.GetReinlist() {
+		rewriteUnitBagSide(u, internalA, wireA, wireB)
+	}
+	// D-07 / Batch A Review #30: 重写 Combatdicelist 阵营字符串，确保双人实时 RTA 两端客户端
+	// CombatDataManager.lua:150-156 能按 sideAID 匹配到 playerdice 并正确渲染危险度上升 HUD。
+	for _, dice := range bag.GetCombatdicelist() {
+		if dice != nil {
+			rewriteSidePtr(dice.Side, internalA, wireA, wireB)
+		}
 	}
 	// #28（B6-T4 §3.3）：原此处对 unknown-field 注入的子包（6/7/12/22）做 side 改写 ——
 	// pb 已有 Preparebelist(6)/Preparebslist(7)/Combatdicelist(22) 类型化字段且组包侧

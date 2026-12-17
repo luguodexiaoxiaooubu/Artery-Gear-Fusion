@@ -33,6 +33,16 @@ func restoreAutoBattleForEntry(store *storage.Store, state *tcpConnState) {
 		state.autoBattle = false
 		return
 	}
+	if state.battleType == battleTypeRogue {
+		if store != nil {
+			if cs, ok := store.CombatSnapshot(state.uid); ok && cs != nil && cs.Rogue != nil {
+				state.autoBattle = cs.Rogue.Auto
+				return
+			}
+		}
+		state.autoBattle = false
+		return
+	}
 	if pref, found := store.GetAutobattlePref(state.uid); found {
 		state.autoBattle = pref
 		return

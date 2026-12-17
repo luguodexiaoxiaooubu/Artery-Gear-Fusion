@@ -221,15 +221,7 @@ func (e *CombatEngine) t226LandReflectLocked(res *SkillExecutionResult, reflecto
 	remain := amount
 	hpBeforeActor := attacker.HP
 	// t24/B13 ②：反射对攻击者也走护盾吸收（dmgtype=6 非治疗），与客户端 OnHit 同口径。
-	if attacker.Shield > 0 {
-		absorbRef := remain
-		if absorbRef > attacker.Shield {
-			absorbRef = attacker.Shield
-		}
-		attacker.Shield -= absorbRef
-		remain -= absorbRef
-		e.clipShieldBuffsLocked(attacker)
-	}
+	_, remain = e.absorbShieldLocked(attacker, remain, "reflect")
 	attacker.HP -= remain
 	if attacker.HP < 0 {
 		attacker.HP = 0
@@ -240,6 +232,9 @@ func (e *CombatEngine) t226LandReflectLocked(res *SkillExecutionResult, reflecto
 		// t224/t12：反射致死与主伤害同构，击杀登记收敛到唯一实现。
 		counted := e.registerKillLocked(attacker, true)
 		actorDead = e.finishDeathLocked(attacker, true, counted)
+	}
+	if hpBeforeActor-attacker.HP > 0 {
+		e.removeDowntimeOnDamageLocked(attacker)
 	}
 	res.TargetHits = append(res.TargetHits, TargetHit{
 		PosIndex:    attacker.Position,
@@ -420,8 +415,8 @@ func (e *CombatEngine) t226ReturnGrantLocked(f *CombatFighter) {
 	}
 	// 标记一次性：无论本次掷骰通过与否，都在「下回合开始」消费掉。
 	f.T226ReturnPending = false
-	for _, sp := range specs {
-		if !t52Roll(prob) {
+	for idx, sp := range specs {
+		if !e.rollT52PercentLocked(f, prob, "t226:return:"+itoa32(sp.StateID), uint16(idx)) {
 			continue
 		}
 		spec := BuffSpecFromConfig(sp.StateID, dur)

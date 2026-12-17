@@ -83,10 +83,13 @@ func (h *EquipExtHandler) HandleEquipCompose(uid int32, req *pb.EquipComposeReq)
 
 // HandleEquipComposeWithSync 处理 4023 EquipCompose（科研舰装备合成）：
 //   - 按 EquipfusionData_Xls(masterCfg.Star, masterCfg.Type) 校验材料品质 changeStar，并扣除 extraCostID；
-//   - 将副装备全部副词条及副词条品质（ExtraQuality）转移给主装备；若某条副词条与主装备主属性同枚举，
-//     按同档位在未占用属性池重掷新词条并保证数值 > 0；
-//   - 仅当 req.Inherit == true 时校验并扣除 expCostID（1075 情报书），继承副装备经验并触发主属性成长与强化跳点；
-//   - 禁止操作已觉醒装备或锁定/穿戴中副装备；主装备允许锁定及穿戴中并在锁内同步刷新战姬战力与 10011 推送。
+//   - 禁止白装（Quality==1）、1★ 主/副装备、已觉醒装备、锁定/穿戴中副装备及待决重塑冲突装备（4036）；
+//   - 接入 Systemconfig 99900196（重复词条禁合）与 99900197（限同歼灭套装类型合成，按 EquipSuit.Type 比较）；
+//   - 将副装备全部副词条及副词条品质（ExtraQuality）转移给主装备；若某条副词条与主装备主属性同枚举且未禁合，
+//     按同档位在副装备词条星级池（PickSubAttrPropIDForStar）重掷新词条并保证数值 > 0；
+//   - 转移后严格按主装备当前 Enhanced 重算每条词条的 Lock（不照抄副装备 Lock），再决定是否继承经验并触发跳点，
+//     同时按「品质 = clamp(1 + 副词条数, 1, 5)」同步更新主装备 Quality；
+//   - 主装备允许锁定及穿戴中并在锁内同步刷新战姬战力与 10011 推送。
 func (h *EquipExtHandler) HandleEquipComposeWithSync(uid int32, req *pb.EquipComposeReq) (*pb.EquipComposeRsp, *HandlerSync) {
 	fail := func(code int32) (*pb.EquipComposeRsp, *HandlerSync) {
 		return &pb.EquipComposeRsp{ErrorCode: code}, nil
@@ -102,6 +105,12 @@ func (h *EquipExtHandler) HandleEquipComposeWithSync(uid int32, req *pb.EquipCom
 	if !ok || slave == nil {
 		return fail(int32(pb.Err_EquipIsNull))
 	}
+	if _, pendingM, _, _ := h.store.EquipRemouldState(uid, req.Master); pendingM != nil {
+		return fail(workshopErrRemouldChoice)
+	}
+	if _, pendingS, _, _ := h.store.EquipRemouldState(uid, req.Slave); pendingS != nil {
+		return fail(workshopErrRemouldChoice)
+	}
 	if slave.IsLock {
 		return fail(int32(pb.Err_Locked))
 	}
@@ -109,6 +118,9 @@ func (h *EquipExtHandler) HandleEquipComposeWithSync(uid int32, req *pb.EquipCom
 		return fail(errComposeOnGirl)
 	}
 	if master.AwakeAttr != 0 || master.AwakeLevel != 0 || slave.AwakeAttr != 0 || slave.AwakeLevel != 0 {
+		return fail(int32(pb.Err_ParamError))
+	}
+	if master.Quality == 1 || slave.Quality == 1 {
 		return fail(int32(pb.Err_ParamError))
 	}
 
@@ -121,11 +133,26 @@ func (h *EquipExtHandler) HandleEquipComposeWithSync(uid int32, req *pb.EquipCom
 	if !ok || slaveCfg == nil {
 		return fail(int32(pb.Err_EquipTableNull))
 	}
-	if masterCfg.Star <= 1 {
+	if masterCfg.Star <= 1 || slaveCfg.Star <= 1 {
 		return fail(int32(pb.Err_ParamError))
 	}
 	if slaveCfg.Type != masterCfg.Type {
 		return fail(errComposeSamePos)
+	}
+	if cfg.IsEquipComposeSameSuitOnly() {
+		masterSuitID := master.SuitID
+		if masterSuitID <= 0 && len(masterCfg.SuitID) > 0 {
+			masterSuitID = masterCfg.SuitID[0]
+		}
+		slaveSuitID := slave.SuitID
+		if slaveSuitID <= 0 && len(slaveCfg.SuitID) > 0 {
+			slaveSuitID = slaveCfg.SuitID[0]
+		}
+		masterSuit, mSuitOk := cfg.GetEquipSuit(masterSuitID)
+		slaveSuit, sSuitOk := cfg.GetEquipSuit(slaveSuitID)
+		if !mSuitOk || masterSuit == nil || !sSuitOk || slaveSuit == nil || masterSuit.Type != slaveSuit.Type {
+			return fail(int32(pb.Err_ParamError))
+		}
 	}
 	fusionCfg, ok := cfg.GetEquipFusion(masterCfg.Star, masterCfg.Type)
 	if !ok || fusionCfg == nil {
@@ -137,6 +164,21 @@ func (h *EquipExtHandler) HandleEquipComposeWithSync(uid int32, req *pb.EquipCom
 	}
 	if !fusionCfg.AllowsSlaveQuality(slaveExtraQuality) {
 		return fail(int32(pb.Err_ParamError))
+	}
+
+	inst := storage.ModelToEquipInst(master)
+	mainEnum := int32(0)
+	if inst.MainAttrs != nil && inst.MainAttrs.PropEnum > 0 {
+		mainEnum = inst.MainAttrs.PropEnum
+	} else if resolvedEnum, _, rOk := cfg.ResolveEquipMainAttr(master.TableID, nil); rOk {
+		mainEnum = resolvedEnum
+	}
+	if cfg.IsEquipComposeRepeatAttrForbidden() && mainEnum > 0 {
+		for _, a := range slave.ExtraAttrs {
+			if a.PropEnum == mainEnum {
+				return fail(int32(pb.Err_ParamError))
+			}
+		}
 	}
 
 	growth, gErr := config.GetAGGrowth()
@@ -164,14 +206,6 @@ func (h *EquipExtHandler) HandleEquipComposeWithSync(uid int32, req *pb.EquipCom
 		}
 	}
 
-	inst := storage.ModelToEquipInst(master)
-	mainEnum := int32(0)
-	if inst.MainAttrs != nil && inst.MainAttrs.PropEnum > 0 {
-		mainEnum = inst.MainAttrs.PropEnum
-	} else if resolvedEnum, _, rOk := cfg.ResolveEquipMainAttr(master.TableID, nil); rOk {
-		mainEnum = resolvedEnum
-	}
-
 	transferred := make([]game.SubAttr, len(slave.ExtraAttrs))
 	used := make(map[int32]bool, len(slave.ExtraAttrs)+1)
 	if mainEnum > 0 {
@@ -184,13 +218,12 @@ func (h *EquipExtHandler) HandleEquipComposeWithSync(uid int32, req *pb.EquipCom
 			Intensify: a.Intensify,
 			Value:     a.Value,
 			No:        int32(i + 1),
-			Lock:      a.Lock,
 		}
 		if a.PropEnum > 0 {
 			used[a.PropEnum] = true
 		}
 	}
-	// 副装备中若含与主装备主属性同枚举的副词条，按原版规则同档位重掷。
+	// 副装备中若含与主装备主属性同枚举的副词条，按原版规则在副装备词条星级池同档位重掷。
 	for i := range transferred {
 		if mainEnum <= 0 || transferred[i].PropEnum != mainEnum {
 			continue
@@ -200,9 +233,9 @@ func (h *EquipExtHandler) HandleEquipComposeWithSync(uid int32, req *pb.EquipCom
 			tier = game.NewAttrInitialIntensify
 		}
 		for attempt := 0; attempt < 16; attempt++ {
-			pid, enum, pOk := game.PickSubAttrPropID(tier, used)
+			pid, enum, pOk := game.PickSubAttrPropIDForStar(slaveExtraQuality, tier, used)
 			if !pOk {
-				continue
+				break
 			}
 			val, vOk := game.RollSubAttrValue(pid, tier)
 			if !vOk || val <= 0 {
@@ -216,11 +249,10 @@ func (h *EquipExtHandler) HandleEquipComposeWithSync(uid int32, req *pb.EquipCom
 			break
 		}
 	}
+	// 严格按主装备当前强化等级重算锁定态（绝不照抄副装备 Lock），堵住 +15 副装合到 +0 主装白嫖跳档漏洞。
 	unlockLvs := game.SubAttrUnlockLevelsOf()
 	for i := range transferred {
-		if i < len(unlockLvs) && inst.Enhanced >= unlockLvs[i] {
-			transferred[i].Lock = false
-		}
+		transferred[i].Lock = i < len(unlockLvs) && inst.Enhanced < unlockLvs[i]
 	}
 	inst.ExtraAttrs = transferred
 
@@ -243,6 +275,14 @@ func (h *EquipExtHandler) HandleEquipComposeWithSync(uid int32, req *pb.EquipCom
 
 	updated := storage.EquipInstToModel(inst)
 	updated.ExtraQuality = slaveExtraQuality
+	// 对齐 Systemconfig 99900160=2（READ_SERVER）与 HelpData_Xls:21：装备品质 = clamp(1 + 副词条数量, 1, 5)。
+	quality := int32(1 + len(updated.ExtraAttrs))
+	if quality < 1 {
+		quality = 1
+	} else if quality > 5 {
+		quality = 5
+	}
+	updated.Quality = quality
 
 	syncSnap := takeSyncSnapshot(h.store, uid)
 	failure, committed := h.store.CommitEquipCompose(uid, master.ID, slave.ID, master.UpdateTime, updated, costs)
@@ -266,6 +306,8 @@ func (h *EquipExtHandler) HandleEquipComposeWithSync(uid int32, req *pb.EquipCom
 		return &pb.EquipComposeRsp{ErrorCode: int32(pb.Err_Success), Equip: pbEquip}, sync
 	case storage.WorkshopEquipMissing:
 		return fail(int32(pb.Err_EquipIsNull))
+	case storage.WorkshopPendingChoice:
+		return fail(workshopErrRemouldChoice)
 	case storage.WorkshopLocked:
 		return fail(int32(pb.Err_Locked))
 	case storage.WorkshopOnGirl:

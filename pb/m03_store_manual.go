@@ -58,15 +58,14 @@ type BeginPackReq struct {
 	PackIDs []int32
 }
 
-func marshalPushGift(g *PushGiftWire) []byte {
+func marshalPushGift(g *PushGiftWire) ([]byte, error) {
 	if g == nil {
-		return nil
+		return nil, nil
 	}
-	b, _ := proto.Marshal(&PushGift{
+	return proto.Marshal(&PushGift{
 		Id:          proto.Int32(g.ID),
 		RefreshTime: proto.Int32(g.RefreshTime),
 	})
-	return b
 }
 
 // MarshalPushPackPush 编码 3009 PushPackPush{repeated PUSHGIFT pushGiftList=1}。
@@ -100,7 +99,10 @@ func MarshalStoreListPush(stores []*Store) ([]byte, error) {
 		if s == nil {
 			continue
 		}
-		raw := MarshalStore(s)
+		raw, err := TryMarshalStore(s)
+		if err != nil {
+			return nil, fmt.Errorf("pb: StoreList marshal store %d: %w", s.ID, err)
+		}
 		if len(raw) == 0 {
 			continue
 		}
@@ -176,8 +178,7 @@ func UnmarshalSetGoodsReq(data []byte) (*SetGoodsReq, error) {
 
 // MarshalSetGoodsRsp 编码 3013 SetGoods_S2C{errorCode=1}。
 func MarshalSetGoodsRsp(errorCode int32) []byte {
-	b, _ := proto.Marshal(&SetGoods_S2C{ErrorCode: proto.Int32(errorCode)})
-	return b
+	return marshalProtoOrLog("MarshalSetGoodsRsp", &SetGoods_S2C{ErrorCode: proto.Int32(errorCode)})
 }
 
 // UnmarshalGetGoodsReq 解析 3014 GetGoods{repeated int32 rewardPoolId=1}。

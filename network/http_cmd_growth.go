@@ -460,14 +460,6 @@ func (g *HTTPGateway) serveEquipRemould(call *httpCall) {
 		return
 	}
 	g.appendPlayerDelta(call.trailingPushes, uid, before)
-	if remouldRsp != nil && remouldRsp.ErrorCode == int32(pb.Err_Success) {
-		if push4048, ok := g.m04Handler.BuildEquipRemouldPush(uid, remouldReq.EquipId); ok {
-			call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
-				Header:    proto.Int32(push4048.CmdID),
-				BodyBytes: push4048.Body,
-			})
-		}
-	}
 
 	g.finish(call)
 }
@@ -950,14 +942,6 @@ func (g *HTTPGateway) serveEquipAwake(call *httpCall) {
 		log.Printf("[HTTP] Failed to marshal EquipAwake_s2c: %v", err)
 		g.sendError(call.w, 9998)
 		return
-	}
-	if t14Rsp != nil && t14Rsp.ErrorCode == int32(pb.ErrorEnum_ErrorEnum_Success) {
-		if push4038, perr := handler.BuildTechTreeInfoPush(uid); perr == nil && len(push4038) > 0 {
-			call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
-				Header:    proto.Int32(int32(pb.CmdEnum_CmdEnum_TechTreeInfoPush)),
-				BodyBytes: push4038,
-			})
-		}
 	}
 	g.appendPlayerDelta(call.trailingPushes, uid, before)
 	g.appendSyncEquips(call.trailingPushes, t14Sync, "4051")

@@ -62,17 +62,6 @@ func (m *ConfigManager) GetMaterialCopy(id int32) (*MaterialCopyConfig, bool) {
 	return c, ok
 }
 
-// GetMaterialGroup 取单组配置。
-func (m *ConfigManager) GetMaterialGroup(id int32) (*MaterialGroupConfig, bool) {
-	if m == nil {
-		return nil, false
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	g, ok := m.materiaGroups[id]
-	return g, ok
-}
-
 // MaterialGroups 返回按 id 升序排列的全部组（2005 AwakeningMateria 装配用）。
 //
 // 返回的是配置指针的浅拷贝切片：调用方只读，不得修改 Leves 内容。

@@ -156,20 +156,12 @@ func equipMainAttrPropValue(cfg *config.ConfigManager, pe *model.PlayerEquip) (c
 	return config.PropValue{}, false
 }
 
-// equipExtraAttrPropValuesForWearer 取一件装备实例的副词条，并按原版 AGDataManager.GetEquipAttrValue
+// appendEquipExtraAttrPropValuesForWearer 取一件装备实例的副词条，并按原版 AGDataManager.GetEquipAttrValue
 // 与 Utility.GetEquipAttrValueWithResearchLv 口径结算深研属性/职业匹配加成：
 //   - lock==true 跳过；PropEnum<=0 跳过；
 //   - 当 equip.AwakeAttr > 0 && equip.AwakeLevel > 0 && a.PropEnum == equip.AwakeAttr 时，
 //     若已知穿戴者属性/职业，则仅当 wearerElement == equip.Element && wearerCareer == equip.Career 时
 //     累加 EquipresearchlvData_Xls[0..AwakeLevel-1].IncreaseRange 乘区；否则按原值直加。
-func equipExtraAttrPropValuesForWearer(cfg *config.ConfigManager, pe *model.PlayerEquip, wearerElement, wearerCareer int32) []config.PropValue {
-	if pe == nil || len(pe.ExtraAttrs) == 0 {
-		return nil
-	}
-	out := make([]config.PropValue, 0, len(pe.ExtraAttrs))
-	return appendEquipExtraAttrPropValuesForWearer(out, cfg, pe, wearerElement, wearerCareer)
-}
-
 func appendEquipExtraAttrPropValuesForWearer(out []config.PropValue, cfg *config.ConfigManager, pe *model.PlayerEquip, wearerElement, wearerCareer int32) []config.PropValue {
 	if pe == nil || len(pe.ExtraAttrs) == 0 {
 		return out

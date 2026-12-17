@@ -87,7 +87,7 @@ func init() {
 		},
 		// 15006782（康纳敌方被动）：自身回避率提升 20%，若自身存在增益状态则提升至 50%（200 / 500 permille）。
 		15006782: {
-			EvasionDelta: func(e *CombatEngine, _, defender *CombatFighter, _, passiveSk *CombatSkill) int32 {
+			EvasionDelta: func(e *CombatEngine, defender, _ *CombatFighter, _, passiveSk *CombatSkill) int32 {
 				if e != nil && e.passivesDisabled {
 					return 0
 				}
@@ -126,19 +126,22 @@ type p2bPart01EngineState struct {
 	hit6214Targets map[*CombatFighter]bool
 }
 
-var p2bPart01EngineStates sync.Map // *CombatEngine -> *p2bPart01EngineState
-
 func p2bPart01StateForEngine(e *CombatEngine) *p2bPart01EngineState {
-	if v, ok := p2bPart01EngineStates.Load(e); ok {
-		return v.(*p2bPart01EngineState)
+	if e == nil {
+		return nil
+	}
+	if st := e.p2bPart01State.Load(); st != nil {
+		return st
 	}
 	st := &p2bPart01EngineState{
 		prismAnchors:   map[*CombatFighter]*CombatFighter{},
 		pre6214Targets: map[string][]p2bPart01SavedBuffs{},
 		hit6214Targets: map[*CombatFighter]bool{},
 	}
-	actual, _ := p2bPart01EngineStates.LoadOrStore(e, st)
-	return actual.(*p2bPart01EngineState)
+	if e.p2bPart01State.CompareAndSwap(nil, st) {
+		return st
+	}
+	return e.p2bPart01State.Load()
 }
 
 func p2bPart01FighterKey(f *CombatFighter) string {
@@ -311,30 +314,14 @@ func p2bPart01PostHit6104(e *CombatEngine, actor, target *CombatFighter, sk *Com
 			return
 		}
 	}
-	if e.t68FixedResistBlocks(actor, target) {
-		e.queueBuffEffectLocked(buffEffectWire{
-			Side:     string(target.Side),
-			Pos:      target.Position,
-			EffectID: PseudoBuffEffectResist,
-		})
-		return
-	}
-	if e.debuffResistedLocked(actor, target, sp, "part01:15006104:extra-defdown", uint16(target.Position)) {
-		e.queueBuffEffectLocked(buffEffectWire{
-			Side:     string(target.Side),
-			Pos:      target.Position,
-			EffectID: PseudoBuffEffectResist,
-		})
-		return
-	}
-	buffSpec := BuffSpecFromConfig(sp.StateID, dur)
-	if buffSpec == nil {
-		return
-	}
-	buffSpec.Label = "part01:15006104:extra-defdown"
-	buffSpec.SourceSide = actor.Side
-	buffSpec.SourcePos = actor.Position
-	e.applyBuffLocked(target.Side, target.Position, buffSpec)
+	e.applyStateWithResistGateLocked(actor, target, sp.StateID, prob, dur, stateApplyOptions{
+		ItemShowID:       sp.ItemShowID,
+		Cause:            "part01:15006104:extra-defdown",
+		Ordinal:          uint16(target.Position),
+		Label:            "part01:15006104:extra-defdown",
+		LegacyHostile:    true,
+		QueueResistFloat: true,
+	})
 }
 
 // ---- 15006214：伊莎贝尔 EW30 按 I18n 原文顺序与概率判定〈不可强化〉/〈防御力下降〉/〈防御力大幅下降〉 ----
@@ -465,46 +452,27 @@ func p2bPart01PostCast15006214(e *CombatEngine, actor *CombatFighter, sk *Combat
 				return
 			}
 		}
-		if e.t68FixedResistBlocks(actor, t) {
-			e.queueBuffEffectLocked(buffEffectWire{
-				Side:     string(t.Side),
-				Pos:      t.Position,
-				EffectID: PseudoBuffEffectResist,
-			})
-			return
-		}
-		if e.debuffResistedLocked(actor, t, sp, cause, uint16(t.Position)) {
-			e.queueBuffEffectLocked(buffEffectWire{
-				Side:     string(t.Side),
-				Pos:      t.Position,
-				EffectID: PseudoBuffEffectResist,
-			})
-			return
-		}
-		spec := BuffSpecFromConfig(sp.StateID, dur)
-		if spec == nil {
-			return
-		}
-		spec.Label = cause
-		spec.SourceSide = actor.Side
-		spec.SourcePos = actor.Position
-		e.applyBuffLocked(t.Side, t.Position, spec)
+		e.applyStateWithResistGateLocked(actor, t, sp.StateID, prob, dur, stateApplyOptions{
+			ItemShowID:       sp.ItemShowID,
+			Cause:            cause,
+			Ordinal:          uint16(t.Position),
+			Label:            cause,
+			LegacyHostile:    true,
+			QueueResistFloat: true,
+		})
 	}
 
 	for _, t := range effTargets {
 		if preActive {
-			kept := t.Buffs[:0]
-			for _, b := range t.Buffs {
-				if b != nil && isTrackedState(b.StateID) {
-					continue
-				}
-				kept = append(kept, b)
-			}
-			t.Buffs = kept
+			e.removeFighterBuffsLocked(t, "p2b_15006214_restore_strip", func(b *CombatBuff) bool {
+				return isTrackedState(b.StateID)
+			})
 			if savedList, ok := savedMap[p2bPart01FighterKey(t)]; ok {
 				for _, sb := range savedList {
 					for _, b := range sb.entries {
-						t.Buffs = append(t.Buffs, p2bPart01CloneBuff(b))
+						cl := p2bPart01CloneBuff(b)
+						t.Buffs = append(t.Buffs, cl)
+						e.logBuffEventLocked("restore", t, cl, "p2b_15006214")
 					}
 				}
 			}

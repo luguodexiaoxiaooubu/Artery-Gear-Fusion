@@ -215,6 +215,12 @@ func (e *CombatEngine) b02L06GrantWhitelistedSurvivalStateLocked(holder *CombatF
 // 时点：原文句序「造成伤害，延长…减益 1 回合，并击退…」，因此在伤害结算之后、击退（t113）之前调用。
 // 返回实际延长条数。
 func b02L06ExtendTargetDebuffsLocked(e *CombatEngine, actor *CombatFighter, sk *CombatSkill, targets []*CombatFighter) int {
+	return b02L06ExtendTargetDebuffsFilteredLocked(e, actor, sk, targets, nil, nil)
+}
+
+// b02L06ExtendTargetDebuffsFilteredLocked 延长本次施放未偏斜/未闪避目标身上的减益持续回合（HERO-P1-32：
+// 过滤偏斜/闪避、走状态抵抗门，并兼容 bsType=0 减益如技能干扰/控制/debuff_ 图标族）。
+func b02L06ExtendTargetDebuffsFilteredLocked(e *CombatEngine, actor *CombatFighter, sk *CombatSkill, targets []*CombatFighter, deflected, dodged map[*CombatFighter]bool) int {
 	if e == nil || actor == nil || sk == nil || sk.SkillLevel <= 0 {
 		return 0
 	}
@@ -230,8 +236,16 @@ func b02L06ExtendTargetDebuffsLocked(e *CombatEngine, actor *CombatFighter, sk *
 		return 0
 	}
 	extended := 0
-	for _, t := range targets {
-		if t == nil || t.IsDead {
+	for i, t := range targets {
+		if t == nil || t.IsDead || deflected[t] || dodged[t] {
+			continue
+		}
+		if e.stateResistBlockLocked(actor, t, resistGateSpec{LegacyHostile: true}, "b02L06:extend-debuff:"+itoa32(sk.OverviewID), uint16(i)) != resistNotBlocked {
+			e.queueBuffEffectLocked(buffEffectWire{
+				Side:     string(t.Side),
+				Pos:      t.Position,
+				EffectID: PseudoBuffEffectResist,
+			})
 			continue
 		}
 		for _, b := range t.Buffs {
@@ -239,7 +253,10 @@ func b02L06ExtendTargetDebuffsLocked(e *CombatEngine, actor *CombatFighter, sk *
 				continue
 			}
 			st, ok := mgr.GetBuffState(b.StateID)
-			if !ok || st == nil || st.Type != 2 {
+			if !ok || st == nil {
+				continue
+			}
+			if st.Type != 2 && st.Type != 4 && !isControlBuffState(b.StateID) && !isDebuffBuffState(b.StateID) && !strings.HasPrefix(st.Icon, "debuff_") {
 				continue
 			}
 			b.Duration += n
@@ -258,6 +275,11 @@ func b02L06ExtendTargetDebuffsLocked(e *CombatEngine, actor *CombatFighter, sk *
 // 两者相加 = 原文「击退 30%，目标身上每有 1 个减益状态，额外击退 10%」。
 // 目标域与 t113 同口径：全体技走存活敌全表，单体技走本次目标。
 func (e *CombatEngine) b02L06ExtraKnockByDebuffLocked(actor *CombatFighter, sk *CombatSkill, targets []*CombatFighter) float32 {
+	return e.b02L06ExtraKnockByDebuffFilteredLocked(actor, sk, targets, nil, nil)
+}
+
+// b02L06ExtraKnockByDebuffFilteredLocked 15004204 额外击退（HERO-P1-32：过滤偏斜/闪避并走状态抵抗门）。
+func (e *CombatEngine) b02L06ExtraKnockByDebuffFilteredLocked(actor *CombatFighter, sk *CombatSkill, targets []*CombatFighter, deflected, dodged map[*CombatFighter]bool) float32 {
 	if e == nil || actor == nil || sk == nil || sk.SkillLevel <= 0 {
 		return 0
 	}
@@ -275,14 +297,10 @@ func (e *CombatEngine) b02L06ExtraKnockByDebuffLocked(actor *CombatFighter, sk *
 	var list []*CombatFighter
 	baseKnock := 0.0
 	if _, scope, okK := skilltext.EnemyKnockFor(sk.OverviewID, sk.SkillLevel); okK {
-		// 通用门已覆盖基础击退（t113 唯一结算），本层只补「额外」部分。
 		if scope == "all_enemies" {
 			list = t113LivingEnemies(actor, e)
 		}
 	} else {
-		// 通用门对该行整句解析失败（15004204 实测 none：同句出现「30%」与「额外击退 10%」两个
-		// 百分比，通用门拒收）⇒ 基础击退按原文句首「并击退目标行动条 N%」由本层补上，
-		// 端到端合计 = 基础 + 每减益额外，与原文一致；不会与 t113 双扣。
 		if bm := b02L06ReBaseKnock.FindStringSubmatch(strings.Join(t12SkillTexts(sk.OverviewID, sk.SkillLevel), "\n")); bm != nil {
 			if v, err := strconv.ParseFloat(bm[1], 64); err == nil && v > 0 && v <= 100 {
 				baseKnock = v / 100.0
@@ -297,7 +315,18 @@ func (e *CombatEngine) b02L06ExtraKnockByDebuffLocked(actor *CombatFighter, sk *
 		}
 	}
 	var total float32
-	for _, t := range list {
+	for i, t := range list {
+		if t == nil || t.IsDead || deflected[t] || dodged[t] {
+			continue
+		}
+		if e.stateResistBlockLocked(actor, t, resistGateSpec{LegacyHostile: true}, "b02L06:extra-knock:"+itoa32(sk.OverviewID), uint16(i)) != resistNotBlocked {
+			e.queueBuffEffectLocked(buffEffectWire{
+				Side:     string(t.Side),
+				Pos:      t.Position,
+				EffectID: PseudoBuffEffectResist,
+			})
+			continue
+		}
 		if baseKnock > 0 {
 			e.addProceedingLocked(t, -float32(baseKnock))
 			total += float32(baseKnock)
@@ -474,32 +503,42 @@ func (e *CombatEngine) b02L06HiddenAtkUpLocked(actor *CombatFighter, sk *CombatS
 
 // ---- ⑤ 15004812-814：自身使用普通攻击外的技能后 → 隐匿 ----
 
-// b02L06PostCastHiddenLocked 施放后授予自身隐匿。
-// 只对「战斗开始时及自身使用普通攻击外的技能后」这一族；普通攻击（t60BasicSkillIDs 的 1 号槽）不触发。
+// b02L06PostCastHiddenLocked 施放后授予自身隐匿（HERO-P1-14：校验持有者装备 15004812..14 被动
+// 且本次施放为非普攻技能，使 S2 15004802 与 S3 15004812..14 均可正常触发隐匿）。
 func (e *CombatEngine) b02L06PostCastHiddenLocked(actor *CombatFighter, sk *CombatSkill) int {
-	if e == nil || actor == nil || sk == nil || sk.SkillLevel <= 0 || actor.IsDead || e.passivesDisabled {
-		return 0
-	}
-	if !b02L06PostCastHiddenSkills[sk.OverviewID] {
-		return 0
-	}
-	if !b02L06ReAfterNonBasicCast.MatchString(strings.Join(t12SkillTexts(sk.OverviewID, sk.SkillLevel), "\n")) {
+	if e == nil || actor == nil || sk == nil || sk.IsPassive || actor.IsDead || e.passivesDisabled || e.fighterHasPassiveLockLocked(actor) {
 		return 0
 	}
 	// 原文「**普通攻击外**的技能」⇒ 1 号槽（普攻位）施放不触发。
-	// t60BasicSkillIDs 的三个返回值是 (SumID, BranchID, OverviewID)，普攻技能 id 在第三个；
-	// 另外一律排除 SkillPos==1（普攻位），避免技能表未标定时用 OverviewID 比对漏判。
 	if sk.SkillPos == 1 {
 		return 0
 	}
 	if _, _, basicOv := t60BasicSkillIDs(actor); basicOv > 0 && sk.OverviewID == basicOv {
 		return 0
 	}
-	dur, ok := t12MatchInt(sk.OverviewID, sk.SkillLevel, b02L06ReGrantHidden)
+	var ewSk *CombatSkill
+	if b02L06PostCastHiddenSkills[sk.OverviewID] && sk.SkillLevel > 0 {
+		ewSk = sk
+	} else {
+		for _, slot := range t114SortedSlots(actor) {
+			held := actor.Skills[slot]
+			if held != nil && held.SkillLevel > 0 && b02L06PostCastHiddenSkills[held.OverviewID] {
+				ewSk = held
+				break
+			}
+		}
+	}
+	if ewSk == nil {
+		return 0
+	}
+	if !b02L06ReAfterNonBasicCast.MatchString(strings.Join(t12SkillTexts(ewSk.OverviewID, ewSk.SkillLevel), "\n")) {
+		return 0
+	}
+	dur, ok := t12MatchInt(ewSk.OverviewID, ewSk.SkillLevel, b02L06ReGrantHidden)
 	if !ok || dur <= 0 || dur > 10 {
 		return 0
 	}
-	if e.b02L06GrantWhitelistedSurvivalStateLocked(actor, b02L06HiddenStateFor(sk.OverviewID, sk.SkillLevel), dur, "b02L06:hidden-cast:"+itoa32(sk.OverviewID)) {
+	if e.b02L06GrantWhitelistedSurvivalStateLocked(actor, b02L06HiddenStateFor(ewSk.OverviewID, ewSk.SkillLevel), dur, "b02L06:hidden-cast:"+itoa32(ewSk.OverviewID)) {
 		return int(dur)
 	}
 	return 0

@@ -48,18 +48,6 @@ func powerRecoverParamsForPlayer(player *model.Player) (interval int64, limit in
 	return interval, limit
 }
 
-// computeSettledPlayerPower 纯函数计算玩家在 now 秒时刻的结算后体力与新恢复锚点。
-// 不修改任何外部状态，可在只读锁（RLock）下安全投影调用。
-func computeSettledPlayerPower(
-	power int32,
-	powerTime int32,
-	powerUpdateTime int64,
-	level int32,
-	now int64,
-) (newPower int32, newAnchor int64, changed bool) {
-	return computeSettledPlayerPowerWithBonus(power, powerTime, powerUpdateTime, level, 0, now)
-}
-
 func computeSettledPlayerPowerWithBonus(
 	power int32,
 	powerTime int32,

@@ -69,7 +69,11 @@ func ParseSetAgAutoSkillC2S(body []byte) (*SetAgAutoSkillReq, error) {
 }
 
 func MarshalSetAgAutoSkillRsp(errorCode int32) []byte {
-	data, _ := proto.Marshal(&pb.SetAgAutoSkill_S2C{ErrorCode: proto.Int32(errorCode)})
+	data, err := proto.Marshal(&pb.SetAgAutoSkill_S2C{ErrorCode: proto.Int32(errorCode)})
+	if err != nil {
+		log.Printf("[Combat] MarshalSetAgAutoSkillRsp marshal failed (errCode=%d): %v", errorCode, err)
+		return nil
+	}
 	return data
 }
 
@@ -137,6 +141,19 @@ func fighterHasStateInfluence(f *CombatFighter, influence int32) bool {
 	return fighterCountStateInfluence(f, influence) > 0
 }
 
+// fighterHasActiveStealth 判断单位是否持有 Duration>0 的隐匿状态（含 5005 及 1013+50999505）。
+func fighterHasActiveStealth(f *CombatFighter) bool {
+	if f == nil || f.IsDead {
+		return false
+	}
+	for _, b := range f.Buffs {
+		if b != nil && b.Duration > 0 && isStealthBuffState(b.StateID) {
+			return true
+		}
+	}
+	return false
+}
+
 // fighterCountStateInfluence 统计单位身上 Duration>0 且 bsInfluence==influence 的状态数。
 func fighterCountStateInfluence(f *CombatFighter, influence int32) int32 {
 	if f == nil || f.IsDead {
@@ -178,8 +195,36 @@ func autoCondStateInfluence(influence int32) func(*CombatFighter) bool {
 	return func(u *CombatFighter) bool { return fighterHasStateInfluence(u, influence) }
 }
 
-// autoCondUltOnCD 生成「必杀槽（3）冷却中」谓词。
+// effectiveInterTurnCD returns the effective remaining cooldown of a skill on u when
+// inspected during actor's turn. Because TickActorCooldownsLocked runs at u's own turn
+// start (after u's first turn) instead of turn end (HelpData 100302 desc3), another
+// non-overheated unit that already started its first turn carries a +1 inter-turn offset.
+func effectiveInterTurnCD(u, actor *CombatFighter, rawCD int32) int32 {
+	if rawCD <= 0 {
+		return 0
+	}
+	if u != nil && u != actor && u.hasStartedFirstTurn && !fighterHasOverheat(u) {
+		return rawCD - 1
+	}
+	return rawCD
+}
+
+// autoCondUltOnCD 生成「必杀槽（3）冷却中」谓词（按 actor 视角对齐回合末 CD 口径）。
+func autoCondUltOnCDFor(actor *CombatFighter) func(*CombatFighter) bool {
+	return func(u *CombatFighter) bool {
+		if u == nil {
+			return false
+		}
+		ult := u.Skills[3]
+		return ult != nil && effectiveInterTurnCD(u, actor, ult.CurrentCD) > 0
+	}
+}
+
+// autoCondUltOnCD 兼容无 actor 参数的自身必杀冷却判定。
 func autoCondUltOnCD(u *CombatFighter) bool {
+	if u == nil {
+		return false
+	}
 	ult := u.Skills[3]
 	return ult != nil && ult.CurrentCD > 0
 }
@@ -273,7 +318,7 @@ func AutoConditionMetFor(f *CombatFighter, cond int32, players, enemies map[int3
 	case 10015001:
 		return autoCondUltOnCD(f)
 	case 10016101:
-		return fighterHasStateInfluence(f, BuffInfluenceStealth)
+		return fighterHasActiveStealth(f)
 	// ---- 敌方状态 ----
 	case 10080001:
 		return anyFoe(autoCondStateInfluence(BuffStateInfluenceElectric))
@@ -330,7 +375,7 @@ func AutoConditionMetFor(f *CombatFighter, cond int32, players, enemies map[int3
 	case 30010006:
 		return anyAlly(autoCondHPBelow(30))
 	case 30015001:
-		return anyAlly(autoCondUltOnCD)
+		return anyAlly(autoCondUltOnCDFor(f))
 	default:
 		autoPlanWarnOnce(fmt.Sprintf("auto-condition-%d", cond),
 			"[Combat] 自动战斗条件 %d 不在 CombatconditionData 已知集合内，按「满足」处理（不锁死技能）", cond)
@@ -358,7 +403,7 @@ func ChooseSkillForWithPlan(f *CombatFighter, plan []SkillPlanSlot, players map[
 		return nil
 	}
 	if len(plan) == 0 {
-		return ChooseSkillFor(f)
+		return ChooseSkillForWithAllies(f, players, 0)
 	}
 	ordered := make([]SkillPlanSlot, len(plan))
 	copy(ordered, plan)
@@ -368,14 +413,17 @@ func ChooseSkillForWithPlan(f *CombatFighter, plan []SkillPlanSlot, players map[
 		}
 		return ordered[i].SkillPos < ordered[j].SkillPos
 	})
-	// t68：5103 技能干扰下方案里的主动技同样不可执行，只保留普攻槽位。
-	locked := fighterHasSkillLock(f)
+	// t68：5103 技能干扰及 Rogue 106001 下方案里的主动技同样不可执行，只保留普攻槽位。
+	locked := fighterHasSkillLock(f) || (f != nil && f.RogueBasicOnly)
 	for _, slot := range ordered {
 		sk := resolveSkillSlotForPlan(f, slot.SkillPos)
 		if sk == nil || sk.IsPassive || sk.CurrentCD > 0 || isBattleStartOnlyPseudoActive(sk) {
 			continue
 		}
-		if locked && sk.SkillPos > 1 {
+		if locked && isNonBasicSkill(sk) {
+			continue
+		}
+		if players != nil && ExcludesSelfAllySkill(sk) && !hasOtherAliveAlly(f, players) {
 			continue
 		}
 		if !skillAffordableForNormalCast(f, sk) {
@@ -389,7 +437,7 @@ func ChooseSkillForWithPlan(f *CombatFighter, plan []SkillPlanSlot, players map[
 	if basic := resolveSkillSlotForPlan(f, 1); basic != nil && !basic.IsPassive && !isBattleStartOnlyPseudoActive(basic) && skillAffordableForNormalCast(f, basic) {
 		return basic
 	}
-	return ChooseSkillFor(f)
+	return ChooseSkillForWithAllies(f, players, 0)
 }
 
 // resolveSkillSlotForPlan 按「技能槽位 SkillPos」解析方案要释放的技能。
@@ -494,7 +542,7 @@ func selectPriorityScore(actor, u *CombatFighter, priority int32) (int32, bool) 
 		var cd int32
 		for _, sk := range u.Skills {
 			if sk != nil && sk.CurrentCD > 0 {
-				cd += sk.CurrentCD
+				cd += effectiveInterTurnCD(u, actor, sk.CurrentCD)
 			}
 		}
 		return -cd, true

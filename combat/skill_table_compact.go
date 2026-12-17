@@ -32,36 +32,6 @@ func newSkillCompactTable(specs []skillCompactRuleSpec) *skillCompactTable {
 	return tbl
 }
 
-func (t *skillCompactTable) registerRange(space SkillFWKeySpace, id, minLv, maxLv int32, effs []SkillAllEffect) {
-	if minLv <= 0 {
-		minLv = 1
-	}
-	if maxLv < minLv {
-		maxLv = minLv
-	}
-	wk := SkillFWSkillKey{Space: space, ID: id, Level: 0}
-	if _, hasWild := t.wild[wk]; !hasWild && maxLv > minLv {
-		if t.wild == nil {
-			t.wild = make(map[SkillFWSkillKey][]SkillAllEffect)
-			t.bounds = make(map[SkillFWSkillKey]skillCompactLevelRange)
-		}
-		t.wild[wk] = effs
-		t.bounds[wk] = skillCompactLevelRange{MinLv: minLv, MaxLv: maxLv}
-		return
-	}
-	if t.exact == nil {
-		t.exact = make(map[SkillFWSkillKey][]SkillAllEffect)
-	}
-	for lv := minLv; lv <= maxLv; lv++ {
-		k := SkillFWSkillKey{Space: space, ID: id, Level: lv}
-		if cur, exists := t.exact[k]; exists {
-			t.exact[k] = appendSkillEffectsCOW(cur, effs...)
-		} else {
-			t.exact[k] = effs
-		}
-	}
-}
-
 func (t *skillCompactTable) registerSpecs(specs []skillCompactRuleSpec) {
 	// Count how many distinct specs target each (Space, ID) so single-range
 	// multi-level skills use a single Level: 0 wildcard entry while multi-band

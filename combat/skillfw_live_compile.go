@@ -5,12 +5,14 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"math"
 	"sort"
 	"strings"
 	"sync"
 
 	"server/config"
+	"server/pb"
 	"server/skilltext"
 )
 
@@ -254,31 +256,54 @@ func (e *CombatEngine) SkillFWExecuteCastWithFallbackLocked(rt *SkillFWLiveRunti
 		return &SkillExecutionResult{ErrorCode: 1001, TargetHits: []TargetHit{}, DeadUnits: []DeadUnit{}}
 	}
 	reqSk, hasSlot := actor.Skills[useIdx]
+	if !hasSlot {
+		for _, s := range actor.Skills {
+			if s != nil && s.OverviewID == useIdx {
+				reqSk = s
+				hasSlot = true
+				break
+			}
+		}
+	}
+	isPassiveReq := hasSlot && reqSk != nil && reqSk.IsPassive
+	if !isPassiveReq && !hasSlot && useIdx > 10000000 {
+		if cfgMgr := config.GetConfigManager(); cfgMgr != nil {
+			if rs := cfgMgr.ResolveSkill(useIdx, 1); rs != nil && rs.IsPassive {
+				isPassiveReq = true
+			}
+		}
+	}
 	targetPos := selectIdx
 	if IsSelfOnlySkill(reqSk) {
 		targetPos = actor.Position
 	}
-	res := e.SkillFWExecuteCastForActorLocked(castKey, actorID, actorRef, useIdx, targetPos, nil, false, false, nil)
+	var res *SkillExecutionResult
+	if isPassiveReq {
+		log.Printf("[COMBAT] 手动请求命中被动技能拒绝 battleId=%d agID=%d idx=%d", e.BattleID, actor.ID, useIdx)
+		res = &SkillExecutionResult{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_SysError), TargetHits: []TargetHit{}, DeadUnits: []DeadUnit{}}
+	} else {
+		res = e.SkillFWExecuteCastForActorLocked(castKey, actorID, actorRef, useIdx, targetPos, nil, false, false, nil)
+	}
 	if res == nil || res.ErrorCode == 0 {
 		return res
 	}
 	if IsFighterStunned(actor) || e.CurrentActor != actor {
 		return res
 	}
-	nonBasicOrInvalid := useIdx > 1 || !hasSlot || reqSk == nil || reqSk.IsPassive
+	nonBasicOrInvalid := useIdx > 1 || !hasSlot || reqSk == nil || reqSk.IsPassive || isPassiveReq
 	if !nonBasicOrInvalid {
 		return res
 	}
 	fallbackSk := ChooseSkillFor(actor)
 	if fallbackSk != nil {
 		fbTarget := e.skillFWFallbackTargetPosLocked(actor, reqSk, fallbackSk, selectIdx)
-		if !(hasSlot && reqSk != nil && fallbackSk.SkillPos == reqSk.SkillPos && fbTarget == targetPos) {
+		if !(!isPassiveReq && hasSlot && reqSk != nil && fallbackSk.SkillPos == reqSk.SkillPos && fbTarget == targetPos) {
 			if fbRes := e.SkillFWExecuteCastForActorLocked(castKey+":fallback", actorID, actorRef, fallbackSk.SkillPos, fbTarget, nil, false, false, nil); fbRes != nil && fbRes.ErrorCode == 0 {
 				return fbRes
 			}
 		}
 	}
-	if basic := chooseBasicAttack(actor); basic != nil && (fallbackSk == nil || basic.SkillPos != fallbackSk.SkillPos) && (!hasSlot || reqSk == nil || basic.SkillPos != reqSk.SkillPos) {
+	if basic := chooseBasicAttack(actor); basic != nil && (fallbackSk == nil || basic.SkillPos != fallbackSk.SkillPos) && (isPassiveReq || !hasSlot || reqSk == nil || basic.SkillPos != reqSk.SkillPos) {
 		basicTarget := e.skillFWFallbackTargetPosLocked(actor, reqSk, basic, selectIdx)
 		if fbRes := e.SkillFWExecuteCastForActorLocked(castKey+":fallback-basic", actorID, actorRef, basic.SkillPos, basicTarget, nil, false, false, nil); fbRes != nil && fbRes.ErrorCode == 0 {
 			return fbRes

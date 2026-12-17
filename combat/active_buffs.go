@@ -185,7 +185,6 @@ var (
 	// 一旦候选数与 Desc2 条目数不等就整体回落 100 —— 15004401 L1「有 25% 的概率…
 	// 若目标处于〈标记〉状态，造成〈技能干扰〉状态的概率提升 25%」因此被读成「必中」
 	// （实测 spec prob=100），原文只给了 25%。
-	reT173Tag      = regexp.MustCompile(`(?is)(?:<color=[^<>]*>|<color=#[0-9a-f]{6}|</color>|</?(?:b|i|size(?:=[^<>]*)?)>)`)
 	reT173ProbBase = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)\s*%\s*的?\s*(?:概率|几率|机率)`)
 	// 「概率提升 N%」是条件追加门，不是基础概率。
 	reT173ProbRaise = regexp.MustCompile(`(?:概率|几率|机率)\s*(?:提升|提高|增加|\+|＋)\s*([0-9]+(?:\.[0-9]+)?)\s*%`)
@@ -212,7 +211,7 @@ func parseActiveProbabilities(desc string, n int) []int32 {
 	if i := strings.Index(desc, "\n"); i >= 0 {
 		active = desc[:i]
 	}
-	active = reT173Tag.ReplaceAllString(active, "")
+	active = skilltext.StripMarkup(active)
 	raises := map[string]bool{}
 	for _, m := range reT173ProbRaise.FindAllStringSubmatch(active, -1) {
 		raises[m[1]] = true
@@ -300,7 +299,7 @@ func activeDurationValuesWithPassive(desc string, isPassive bool) []int32 {
 			active = active[:i]
 		}
 	}
-	clean := reSkillTextTag.ReplaceAllString(active, "")
+	clean := skilltext.StripMarkup(active)
 	type span struct {
 		start int
 		end   int
@@ -409,6 +408,14 @@ func familyDominantType(mgr *config.ConfigManager, ids []int32, want *bool) (int
 
 func representativeStateForItemShowWithHint(itemShow int32, want *bool) (int32, bool, bool) {
 	mgr := config.GetConfigManager()
+	// B1：防卫蜘蛛菲蒂 S3（15001603）lvNDesc2=50016310 指向防卫模式展示图标 50016330
+	// （bsType=0, bsInfluence=20001, bsIcon=buff_spider_unchanging）；同 buffItemShow 下的
+	// 50999021/50999022 为 bsType=1 / bsInfluence=5002（急救自动复活），绝不得被误选为代表行。
+	if itemShow == 50016310 && mgr != nil {
+		if st, ok := mgr.GetBuffState(50016330); ok && st != nil {
+			return 50016330, st.Type == 2, len(mgr.BuffModifiersForState(50016330)) > 0
+		}
+	}
 	ids := cachedBuffStateIDsForItemShow(mgr, itemShow)
 	if len(ids) == 0 {
 		// 世隙观者狸鞠 S3（15022203/04）lvNDesc2 的 50999610〈时序封锁〉对应 BuffstateData 50222310
@@ -999,6 +1006,12 @@ func debuffResisted(caster, target *CombatFighter, spec ActiveBuffSpec) bool {
 	if caster == nil || target == nil {
 		return false
 	}
+	if spec.StateID > 0 && resistGateClassForState(spec.StateID) == resistGateSkip {
+		if spec.IsDebuff {
+			log.Printf("[Combat][resist-audit] state=%d 标为 debuff 但 bsType=1/3/护盾，跳过抵抗门", spec.StateID)
+		}
+		return false
+	}
 	if debuffResistanceHookForTest != nil {
 		return debuffResistanceHookForTest(caster, target, spec)
 	}
@@ -1026,14 +1039,50 @@ func FighterForbidsExtraTurn(f *CombatFighter) bool {
 		if !ok || cfg == nil {
 			continue
 		}
-		// t17：5115 禁制结界与 5116「无效敌方获得的追加回合效果」共用同一门控
-		// （5116 全表 1 行 50412210，Itemshow 50999512；两族语义都是「该单位拿不到
-		// 追加回合」）。
-		if IsVoidExtraTurnInfluence(cfg.Influence) {
+		// HERO-P0-10：5115（禁制结界）是作用于自身、阻自身追加回合的减益；
+		// 5116（绝对秩序 50412210, I18nData_Xls.lua:11919「无效敌方获得的追加回合效果」）是自身增益，
+		// 仅由 OpponentVoidsExtraTurnLocked 阻拦对侧敌方，不得误封持有者自身追加回合。
+		if cfg.Influence == BuffInfluenceForbidExtraTurn {
 			return true
 		}
 	}
 	return false
+}
+
+// OpponentVoidsExtraTurnLocked 判断 f 的对侧是否存在存活单位持有 5116〈绝对秩序〉（Duration>0）。
+func (e *CombatEngine) OpponentVoidsExtraTurnLocked(f *CombatFighter) bool {
+	if e == nil || f == nil {
+		return false
+	}
+	mgr := config.GetConfigManager()
+	if mgr == nil {
+		return false
+	}
+	oppTeam := e.Enemies
+	if f.Side == SideEnemy || (e.Enemies != nil && e.Enemies[f.Position] == f) {
+		oppTeam = e.Players
+	}
+	for _, pos := range combatPositions() {
+		foe := oppTeam[pos]
+		if foe == nil || foe.IsDead {
+			continue
+		}
+		for _, b := range foe.Buffs {
+			if b == nil || b.Duration <= 0 {
+				continue
+			}
+			cfg, ok := cachedBuffStateConfig(mgr, b.StateID)
+			if ok && cfg != nil && IsOpponentVoidExtraTurnInfluence(cfg.Influence) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// FighterForbidsExtraTurnLocked 综合判定单位是否被禁制追加回合（自身 5115 或敌方存活单位持 5116）。
+func (e *CombatEngine) FighterForbidsExtraTurnLocked(f *CombatFighter) bool {
+	return FighterForbidsExtraTurn(f) || e.OpponentVoidsExtraTurnLocked(f)
 }
 
 func (e *CombatEngine) applyActiveSkillBuffsLocked(actor *CombatFighter, sk *CombatSkill, targets []*CombatFighter) int {
@@ -1072,6 +1121,16 @@ var activeDispelExclusiveOwned = map[int32]bool{
 	15901202:       true, // 15901202/05/08 分别 2 次驱散由专属规则独占
 	15901205:       true,
 	15901208:       true,
+	15016675:       true, // A-P0-11: 星火燎原 自身有护盾才清自盾+驱目标2增益+击退30% 由 skills_full_mod_part03 独占
+	15014703:       true, // B-P0-05: 晖芒掠影 攻击力高于目标时攻击前无视抗性全驱散 由 skills_full_modifiers PreCast 独占
+	15006691:       true, // B-P0-05: 制导轰炸 伤害<目标MaxHP 15% 才全驱散 由 phase3b_nonplayer_s01 PostHit 独占
+	15405303:       true, // B-P0-03: 行星女神变 按敌方人数(4/2..3/1)分支驱散 由 part04S045303Rule 独占
+	15405304:       true, // B-P0-03: 行星女神变觉醒 按敌方人数分支驱散 由 part04S045303Rule 独占
+	15004211:       true, // HERO-P0-16: 洛贝莉亚 EW S3 攻击前清除 1 增益移至 Slot 2 PreDispel 独占
+	15004212:       true, // HERO-P0-16: 洛贝莉亚 EW S3 攻击前清除 1 增益移至 Slot 2 PreDispel 独占
+	15004213:       true, // HERO-P0-16: 洛贝莉亚 EW S3 攻击前清除 1 增益移至 Slot 2 PreDispel 独占
+	15004214:       true, // HERO-P0-16: 洛贝莉亚 EW S3 攻击前清除 1 增益移至 Slot 2 PreDispel 独占
+	15008102:       true, // HERO-P1-18: 神乐 S2 治疗前清除全体己方 2 减益移至 Slot 2 PreDispel 独占
 }
 
 func (e *CombatEngine) applyActiveSkillBuffsWithHitsExLocked(actor *CombatFighter, sk *CombatSkill, targets []*CombatFighter, result *SkillExecutionResult, skipTargetFallback bool) int {
@@ -1244,9 +1303,13 @@ func (e *CombatEngine) resolveActiveBuffSpecsLocked(actor *CombatFighter, sk *Co
 	specs = b02L05AdjustSpecs(sk.OverviewID, sk.SkillLevel, specs)
 	specs = e.b3L03RandomOneOfSpecsLocked(sk.OverviewID, sk.SkillLevel, specs)
 	specs = b03L02AdjustSpecs(sk.OverviewID, sk.SkillLevel, specs)
-	specs = h2CharlotteS3NarrowSpecs(sk, specs)
+	specs = e.h2CharlotteS3NarrowSpecsLocked(actor, sk, specs)
 	specs = b02L06NarrowSpecs(actor, sk, specs)
-	specs = b03L06NarrowSpecs(actor, sk, specs)
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-06a: Sirius S1 (15009001) accepts both
+	// 〈速度上升〉 (50999009) and 〈速度大幅上升〉 (50999109/40102116 / bsInfluence==9).
+	if sk.OverviewID != b03L06SiriusS1 || !heroAuditHasSpdUpOrLarge(actor) {
+		specs = b03L06NarrowSpecs(actor, sk, specs)
+	}
 	specs = e.wave2NpANarrowSpecsLocked(actor, sk, specs)
 	specs = e.wave2NpBNarrowSpecsLocked(actor, sk, specs)
 	specs = heroBatch06FilterShuraS3Specs(sk.OverviewID, specs)
@@ -1285,6 +1348,10 @@ func (e *CombatEngine) applyOneActiveBuffSpecLocked(actor *CombatFighter, sk *Co
 	if t47InterfereAllEnemySkills[sk.OverviewID] && sp.ItemShowID == 50999611 {
 		return 0
 	}
+	// B-P0-08：15009704（百武轰箭）的〈攻击力下降〉(50999201) 仅在击杀目标时对全体敌方生效，由 t114KillNamedLocked 独占。
+	if sk.OverviewID == 15009704 && sp.ItemShowID == 50999201 {
+		return 0
+	}
 	// Yield only this exact current cast spec to its admitted frozen rule.
 	if rt := e.skillFWLive; rt != nil && rt.currentResult != nil && rt.currentResult.Request.Actor == actor.skillFWActor && rt.SkillAllOwnsPrimitiveLocked(SkillFWLiveSkillKey(actor.usesEnemySkillDefinitions(), sk.OverviewID, sk.SkillLevel), "active-state:"+itoa32(sp.StateID)) {
 		return 0
@@ -1299,6 +1366,11 @@ func (e *CombatEngine) applyOneActiveBuffSpecLocked(actor *CombatFighter, sk *Co
 	if t11303OwnsCritDmgItem(sk.OverviewID, sp.ItemShowID) {
 		return 0
 	}
+	// t67/B1：防卫蜘蛛菲蒂 15001603 的防卫模式展示态 50016330 由 t67OpenDefenseLocked 独占以永久态（Duration=0）挂载；
+	// 此处让位避免通用主动 BUFF 管线用配表 Duration=1 覆盖永久态。
+	if sk.OverviewID == 15001603 && sp.StateID == T67GuardDisplayStateID {
+		return 0
+	}
 	shieldState := isShieldBuffState(sp.StateID)
 	dotHotState := isDOTOrHOTBuffState(sp.StateID)
 	injectedMods := activeBuffSkillInjectedMods(sk, sp)
@@ -1311,10 +1383,11 @@ func (e *CombatEngine) applyOneActiveBuffSpecLocked(actor *CombatFighter, sk *Co
 		}
 	}
 	if !sp.HasMods && len(injectedMods) == 0 && !shieldState && !dotHotState && !semanticOnlyStateAllowed(sp.StateID) {
-		log.Printf("[Combat] 主动BUFF缺口 skill=%d lv=%d %s", sk.OverviewID, sk.SkillLevel, ActiveBuffGapNote(sp))
+		log.Printf("[Combat] %s 主动BUFF缺口 skill=%d lv=%d %s", combatLogCtx(e), sk.OverviewID, sk.SkillLevel, ActiveBuffGapNote(sp))
 		return 0
 	}
-	if skipTargetFallback && sp.IsDebuff {
+	ignoresHit := heroAuditActiveDebuffIgnoresHit(sk, sp)
+	if skipTargetFallback && sp.IsDebuff && !ignoresHit {
 		return 0
 	}
 	prob, dur, singleTarget := exclusiveWeaponSpecAdjust(actor, sk, sp)
@@ -1340,14 +1413,14 @@ func (e *CombatEngine) applyOneActiveBuffSpecLocked(actor *CombatFighter, sk *Co
 	if t11301ProbBonus > 0 {
 		prob = min(prob+t11301ProbBonus, 100)
 	}
-	perTargetRoll := t173PerTargetRoll(sk.OverviewID, sk.SkillLevel)
+	perTargetRoll := t173DebuffPerTargetRoll(sk, sp)
 	if prob < 100 && !perTargetRoll {
 		if prob <= 0 {
 			return 0
 		}
 		if !e.rollActiveBuffProbabilityLocked(nil, prob, activeBuffRandomCause(sk, sp, "chance"), ordinal) {
-			log.Printf("[Combat] 状态概率未中 skill=%d lv=%d state=%d prob=%d%% cause=%s",
-				sk.OverviewID, sk.SkillLevel, sp.StateID, prob, activeBuffRandomCause(sk, sp, "chance"))
+			log.Printf("[Combat] %s 状态概率未中 skill=%d lv=%d state=%d prob=%d%% cause=%s",
+				combatLogCtx(e), sk.OverviewID, sk.SkillLevel, sp.StateID, prob, activeBuffRandomCause(sk, sp, "chance"))
 			return 0
 		}
 	}
@@ -1363,22 +1436,50 @@ func (e *CombatEngine) applyOneActiveBuffSpecLocked(actor *CombatFighter, sk *Co
 			shieldVal = 0
 		}
 	} else if len(injectedMods) == 0 && !hasEffectiveConfigMods(sp.StateID) && !isAutomaticDOTState(sp.StateID) && !dotHotState && !semanticOnlyStateAllowed(sp.StateID) {
-		log.Printf("[Combat] 主动BUFF缺口 skill=%d lv=%d %s", sk.OverviewID, sk.SkillLevel, ActiveBuffGapNote(sp))
+		log.Printf("[Combat] %s 主动BUFF缺口 skill=%d lv=%d %s", combatLogCtx(e), sk.OverviewID, sk.SkillLevel, ActiveBuffGapNote(sp))
 		return 0
 	}
 	rt := e.SkillFWLiveLocked()
 	actorRef := rt.ActorLocked(actor)
 	label := "active:" + itoa32(sk.OverviewID)
 	if sp.IsDebuff {
-		return e.applyActiveDebuffSpecLocked(rt, actorRef, actor, sk, liveTargets, result, sp, prob, dur, shieldVal, shieldState, injectedMods, singleTarget, perTargetRoll, t11301IgnoreResist, ordinal, label)
+		debuffTargets := liveTargets
+		if ignoresHit && len(debuffTargets) == 0 {
+			// [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-01: 15400104 lv1-6 ignores hit/deflect/dodge
+			// when inflicting Mark (50999604): recover living hostile targets from the current cast
+			// even when the attack deflected or dodged (skipTargetFallback == true).
+			for _, ct := range e.heroAuditCurrentCastTargetsLocked() {
+				if ct != nil && !ct.IsDead && ct.Side != actor.Side {
+					debuffTargets = append(debuffTargets, ct)
+				}
+			}
+			if len(debuffTargets) == 0 && e.curTargetPos > 0 {
+				if opp := e.opposingTeamForSideLocked(actor.Side); opp != nil {
+					if ct := opp[e.curTargetPos]; ct != nil && !ct.IsDead {
+						debuffTargets = append(debuffTargets, ct)
+					}
+				}
+			}
+		}
+		return e.applyActiveDebuffSpecLocked(rt, actorRef, actor, sk, debuffTargets, result, sp, prob, dur, shieldVal, shieldState, injectedMods, singleTarget, perTargetRoll, t11301IgnoreResist, ordinal, label)
 	}
 	return e.applyActiveAllyBuffSpecLocked(rt, actorRef, actor, sk, liveTargets, skipTargetFallback, sp, dur, shieldVal, shieldState, injectedMods, singleTarget, label)
 }
 
 func (e *CombatEngine) applyActiveDebuffSpecLocked(rt *SkillFWLiveRuntime, actorRef SkillFWActorRef, actor *CombatFighter, sk *CombatSkill, liveTargets []*CombatFighter, result *SkillExecutionResult, sp ActiveBuffSpec, prob, dur, shieldVal int32, shieldState bool, injectedMods []AttrModifier, singleTarget, perTargetRoll, t11301IgnoreResist bool, ordinal uint16, label string) int {
+	// HERO-P0-06/07: 死亡苏利尔 S2/觉醒（15010202/04）总计随机分配 2/4 个〈烧伤〉（非每人 2/4 个），
+	// 并把 +25%/层自推延迟至行动条归零后结算。
+	if (sk.OverviewID == 15010202 || sk.OverviewID == 15010204) && sp.ItemShowID == skillAllPart02BurnItemShow {
+		return e.heroAuditSuilierApplyBurnsLocked(rt, actorRef, actor, sk, sp, liveTargets, dur, label)
+	}
 	recipients := liveTargets
 	if singleTarget {
-		recipients = e.exclusiveWeaponSingleTargetLocked(liveTargets)
+		// HERO-P2-01: 粉鸢希尔维娅 EW+1..+20（15001211..13）挑衅为「随机单体敌方」；EW+30（15001214）为所选主目标。
+		if sk.OverviewID >= 15001211 && sk.OverviewID <= 15001213 && sp.ItemShowID == itemShowTaunt {
+			recipients = e.exclusiveWeaponRandomSingleTargetLocked(liveTargets)
+		} else {
+			recipients = e.exclusiveWeaponSingleTargetLocked(liveTargets)
+		}
 	}
 	if b02SilviaS3TauntSingle(e, sk, sp) {
 		recipients = e.exclusiveWeaponSingleTargetLocked(liveTargets)
@@ -1391,34 +1492,49 @@ func (e *CombatEngine) applyActiveDebuffSpecLocked(rt *SkillFWLiveRuntime, actor
 	}
 	ignoreStatusResistance := (sk.OverviewID == 15010802 && sk.SkillLevel >= 1 &&
 		sk.SkillLevel <= 8 && sp.ItemShowID == 50999211) ||
+		(sk.OverviewID == 15011102 && sp.ItemShowID == 50999203) ||
 		heroBatch06ShuraS2IgnoresResistLocked(actor, sk) ||
 		t11301IgnoreResist
 	var topUpWant int32
 	if want, ok := b03T14StateInstanceCount(sk.OverviewID, sk.SkillLevel, sp.StateID); ok && want > 1 {
 		topUpWant = int32(want)
 	}
+	// HERO-P2-05: 白狐银河 S1/EW（15007601/15007611..14）双〈电击〉每份独立掷概率与抵抗，不再单掷克隆。
+	independentMultiShock := topUpWant > 1 &&
+		(sk.OverviewID == 15007601 || (sk.OverviewID >= 15007611 && sk.OverviewID <= 15007614)) &&
+		isDOTBuffState(sp.StateID)
 	applied := 0
 	for _, rc := range recipients {
 		if rc == nil || rc.IsDead {
 			continue
 		}
-		if !ignoreStatusResistance && e.t68FixedResistBlocks(actor, rc) {
-			e.queueBuffEffectLocked(buffEffectWire{
-				Side:     string(rc.Side),
-				Pos:      rc.Position,
-				EffectID: PseudoBuffEffectResist,
-			})
-			continue
-		}
-		if !ignoreStatusResistance && e.debuffResistedLocked(actor, rc, sp, activeBuffRandomCause(sk, sp, "resistance"), ordinal) {
-			e.queueBuffEffectLocked(buffEffectWire{
-				Side:     string(rc.Side),
-				Pos:      rc.Position,
-				EffectID: PseudoBuffEffectResist,
-			})
-			log.Printf("[Combat] 状态抵抗 actor=%s target=%s pos=%d state=%d cause=%s permille=%d",
-				actor.Name, rc.Name, rc.Position, sp.StateID,
-				activeBuffRandomCause(sk, sp, "resistance"), EffectHitPermille(actor, rc))
+		if independentMultiShock {
+			for inst := int32(0); inst < topUpWant; inst++ {
+				instOrd := ordinal*16 + uint16(inst)
+				if prob < 100 {
+					if prob <= 0 {
+						continue
+					}
+					if !e.rollActiveBuffProbabilityLocked(rc, prob, activeBuffRandomCause(sk, sp, "per-inst-chance"), instOrd) {
+						continue
+					}
+				}
+				if !ignoreStatusResistance {
+					switch e.stateResistBlockLocked(actor, rc, resistGateSpecFromActive(sp, true), activeBuffRandomCause(sk, sp, "resistance"), instOrd) {
+					case resistBlockedFixed, resistBlockedEffectHit:
+						e.queueBuffEffectLocked(buffEffectWire{
+							Side:     string(rc.Side),
+							Pos:      rc.Position,
+							EffectID: PseudoBuffEffectResist,
+						})
+						continue
+					}
+				}
+				line := buildActiveBuffStatusDeltaLine(actorRef, sp, dur, shieldVal, shieldState, injectedMods, false, 0, label)
+				if out, _, ok := rt.ApplyActiveBuffDeltaLocked(actor, rc, sk, []SkillFWDeltaLine{line}); ok && out.AppliedLines > 0 {
+					applied++
+				}
+			}
 			continue
 		}
 		if perTargetRoll && prob < 100 {
@@ -1426,9 +1542,30 @@ func (e *CombatEngine) applyActiveDebuffSpecLocked(rt *SkillFWLiveRuntime, actor
 				continue
 			}
 			if !e.rollActiveBuffProbabilityLocked(rc, prob, activeBuffRandomCause(sk, sp, "per-target-chance"), ordinal) {
-				log.Printf("[Combat] 状态概率未中 skill=%d lv=%d state=%d prob=%d%% target=%s pos=%d cause=%s",
-					sk.OverviewID, sk.SkillLevel, sp.StateID, prob, rc.Name, rc.Position,
+				log.Printf("[Combat] %s 状态概率未中 skill=%d lv=%d state=%d prob=%d%% target=%s pos=%d cause=%s",
+					combatLogCtx(e), sk.OverviewID, sk.SkillLevel, sp.StateID, prob, rc.Name, rc.Position,
 					activeBuffRandomCause(sk, sp, "per-target-chance"))
+				continue
+			}
+		}
+		if !ignoreStatusResistance {
+			switch e.stateResistBlockLocked(actor, rc, resistGateSpecFromActive(sp, true), activeBuffRandomCause(sk, sp, "resistance"), ordinal) {
+			case resistBlockedFixed:
+				e.queueBuffEffectLocked(buffEffectWire{
+					Side:     string(rc.Side),
+					Pos:      rc.Position,
+					EffectID: PseudoBuffEffectResist,
+				})
+				continue
+			case resistBlockedEffectHit:
+				e.queueBuffEffectLocked(buffEffectWire{
+					Side:     string(rc.Side),
+					Pos:      rc.Position,
+					EffectID: PseudoBuffEffectResist,
+				})
+				log.Printf("[Combat] %s 状态抵抗 actor=%s target=%s pos=%d state=%d cause=%s permille=%d",
+					combatLogCtx(e), actor.Name, rc.Name, rc.Position, sp.StateID,
+					activeBuffRandomCause(sk, sp, "resistance"), EffectHitPermilleInEngine(e, actor, rc))
 				continue
 			}
 		}
@@ -1600,6 +1737,22 @@ func (e *CombatEngine) applyActiveDispelDeltaLocked(actor, target *CombatFighter
 	if e == nil || target == nil {
 		return 0
 	}
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-08b: hostile active buff-dispel (dispelType==1,
+	// opposing side) respects Effect Hit vs Effect Resistance unless the skill explicitly specifies
+	// "无视状态抗性"/"无视抗性"/"必定". Self/ally cleanse (dispelType==2) bypasses resistance.
+	if dispelType == 1 && actor != nil && actor.Side != target.Side && !dispelSkillIgnoresResist(sk) {
+		if !hasDispellableBuffOfType(target, 1) {
+			return 0
+		}
+		if e.hostileDispelResistedLocked(actor, target, sk, label+":resist") {
+			e.queueBuffEffectLocked(buffEffectWire{
+				Side:     string(target.Side),
+				Pos:      target.Position,
+				EffectID: PseudoBuffEffectResist,
+			})
+			return 0
+		}
+	}
 	if count < 0 {
 		count = 0
 	}
@@ -1671,7 +1824,7 @@ func buildActiveSpecAdjustRules() map[int32]activeSpecAdjustPolicy {
 		{[]int32{15022002, 15022004, 15022011, 15022012, 15022013, 15022014}, activeSpecAdjustPolicy{dropItemShows: []int32{50999504}}},
 		// 换色苏利尔 S3 家族：全队〈免疫〉由 part04S022003Rule 按己方不屈条件接管。
 		{[]int32{15022003, 15022005, 15022006}, activeSpecAdjustPolicy{dropItemShows: []int32{50999503}}},
-		// 谢珀特 S2/觉醒：〈隐匿〉仅由被动触发（skills_full_mod_part03 接管）。
+		// 谢珀特 S2/觉醒：〈隐匿〉仅由被动触发（event_round_t225.go 的 t225Start14702 接管）。
 		{[]int32{15014702, 15014704}, activeSpecAdjustPolicy{dropItemShows: []int32{50999505}}},
 		// 副会长今井觉醒 S2：〈隐匿〉与〈攻击力上升〉属阵亡触发被动（skills_bulk_part02_complex 接管）。
 		{[]int32{15012604}, activeSpecAdjustPolicy{dropItemShows: []int32{50999505, 50999001}}},
@@ -1679,11 +1832,30 @@ func buildActiveSpecAdjustRules() map[int32]activeSpecAdjustPolicy {
 		{[]int32{15015704}, activeSpecAdjustPolicy{dropItemShows: []int32{50999002, 50999701}}},
 		// 薇拉 S3：全队〈防御力上升〉无条件 100% 持续 1 回合，不被挑衅概率串染。
 		{[]int32{15015703}, activeSpecAdjustPolicy{overrides: []activeSpecFieldOverride{{itemShow: 50999002, setProb: 100, minDur: 1}}}},
-		// 绀紫之心 S3/觉醒：〈裂电激雷〉由 part04S045103Rule 独占；自身〈速度上升〉100% 持续 2 回合。
-		{[]int32{15405103, 15405104}, activeSpecAdjustPolicy{
+		// 绀紫之心 S3：〈裂电激雷〉由 part04S045103Rule 独占；自身〈速度上升〉100% 持续 2 回合。
+		{[]int32{15405103}, activeSpecAdjustPolicy{
 			dropItemShows: []int32{50451110},
 			overrides:     []activeSpecFieldOverride{{itemShow: 50999009, setProb: 100, setDur: 2}},
 		}},
+		// 绀紫之心觉醒 S3：除 15405103 外，〈限次无敌〉(50999506→40500001) 由 part04S045103Rule 在命中处于电击目标时条件付与，禁止无条件预挂。
+		{[]int32{15405104}, activeSpecAdjustPolicy{
+			dropItemShows: []int32{50451110, 50999506},
+			overrides:     []activeSpecFieldOverride{{itemShow: 50999009, setProb: 100, setDur: 2}},
+		}},
+		// 雷神觉醒 S3：全队〈限次无敌〉(50999506→50138310 Uses=1) 已由 skills_full_mod_part02 PostCastPreSnapshot 接管。
+		{[]int32{15013803}, activeSpecAdjustPolicy{dropItemShows: []int32{50999506}}},
+		// 斯莫克 S3：〈神火印记〉/〈灭绝神火〉(50161310, 50161320) 已由 phase2a_hero_p0_20261123 smokoApplyExactBrandLocked 接管。
+		{[]int32{15016103}, activeSpecAdjustPolicy{dropItemShows: []int32{50161310, 50161320}}},
+		// 希斯缇娜 / 特化：〈复归禁止〉(50999805 / 50999855) 由 battle_start_t311 在回合结束按条件触发。
+		{[]int32{15022202, 15022205}, activeSpecAdjustPolicy{dropItemShows: []int32{50999805}}},
+		{[]int32{15022206}, activeSpecAdjustPolicy{dropItemShows: []int32{50999855}}},
+		// 换色希里乌斯 S2 / R3 / R6：〈必定闪避〉(50079210→50216241) 为开战/回合末被动触发，由 skillsFullPart04ComplexRule 独占。
+		{[]int32{15021602, 15021615, 15021616}, activeSpecAdjustPolicy{dropItemShows: []int32{50079210}}},
+		// 拉莉斯专武 +20/+30：不可解除的〈复归禁止〉(50999855→50162610) 已由 lvNPassive 携带并于 passive.go dur=2 施放自挂。
+		{[]int32{15016213, 15016214}, activeSpecAdjustPolicy{dropItemShows: []int32{50999855}}},
+		// 行路踏雪格蕾丝 S3 / 科技3：〈防护罩〉(>=50% HP) 由 skills_full_mod_part03 精确按级系数施加，
+		// 〈限次无敌〉(<50% HP，1次) 由 part03Wave2Complex / skills_full_mod_part03 按生命比例条件付与，禁止通用 Desc2 无条件预挂。
+		{[]int32{15019203, 15019204}, activeSpecAdjustPolicy{dropItemShows: []int32{50999506, 50999701}}},
 		// 纱卡布拉 S3/专武：〈持续恢复〉由 part04S022103Rule 按己方生命<50% 条件接管。
 		{[]int32{15022103, 15022111, 15022112, 15022113, 15022114}, activeSpecAdjustPolicy{dropItemShows: []int32{50999804}}},
 		// 菲蒂 S1 / 中庭巨蟒 S2 / 修罗 EW S2：Desc2 50999701 仅用于图鉴展示，运行时过滤消除 0 值假盾。
@@ -1695,8 +1867,17 @@ func buildActiveSpecAdjustRules() map[int32]activeSpecAdjustPolicy {
 		{[]int32{15405213}, activeSpecAdjustPolicy{dropItemShows: []int32{50999014}}},
 		// SP 蕾拉 S3：全队〈速度上升〉持续 2 回合（〈不屈〉维持 1 回合）。
 		{[]int32{15021506, 15021507, 15021509}, activeSpecAdjustPolicy{overrides: []activeSpecFieldOverride{{itemShow: 50999009, setDur: 2}}}},
+		// 会计莉兹贝思 S3 / 觉醒 S3：〈吸引火力〉(50999510→40300002) 由 skills_full_mod_part02 仅赋予最大生命值最高的单个己方目标，
+		// 禁止通用 Desc2 将 50127330 施加给全体己方目标。
+		{[]int32{15012703, 15012704}, activeSpecAdjustPolicy{dropItemShows: []int32{50999510}}},
+		// 安姬蒂特 S3 / 觉醒 S3：非演习时无视抵抗的〈防御力下降〉(50999202) 与 15402604 全队 20% 护盾(50999701)
+		// 由 skills_full_mod_part04 独占，防止演习 PvP 泄漏破甲及 PvE 双挂。
+		{[]int32{15402603}, activeSpecAdjustPolicy{dropItemShows: []int32{50999202}}},
+		{[]int32{15402604}, activeSpecAdjustPolicy{dropItemShows: []int32{50999202, 50999701}}},
 		// 科洛蒂娅 S3：〈防御力下降〉由 part04 仅对存在增益状态的目标施加。
 		{[]int32{15400203}, activeSpecAdjustPolicy{dropItemShows: []int32{50999202}}},
+		// A-P0-12：璀璨猎刃（15402302 及专武 15402311..14）的〈命中率降低〉(50999214) 仅在 100 CP 反击时由 part04S042302Rule 施加，禁止主动普放泄漏及反击双掷骰。
+		{[]int32{15402302, 15402311, 15402312, 15402313, 15402314}, activeSpecAdjustPolicy{dropItemShows: []int32{50999214}}},
 		// 轰雷 S3/专武 & 短剑 S3 & 黑蝎觉醒 S3：自身 2 回合〈攻击力上升〉已由 PreCast 在伤害前施加。
 		{[]int32{15402103, 15402111, 15402112, 15402113, 15402114, 15402203, 15002104}, activeSpecAdjustPolicy{dropItemShows: []int32{50999001}}},
 		// 短剑觉醒/专武 S3：自身 2 回合〈攻击力上升〉与〈速度上升〉已由 PreCast 在伤害前施加。
@@ -1740,7 +1921,7 @@ func buildActiveSpecAdjustRules() map[int32]activeSpecAdjustPolicy {
 			{itemShow: 50999701, setDur: 2},
 		}}},
 	}
-	rules := make(map[int32]activeSpecAdjustPolicy, 56)
+	rules := make(map[int32]activeSpecAdjustPolicy, 68)
 	for _, entry := range entries {
 		for _, id := range entry.ids {
 			rules[id] = entry.policy

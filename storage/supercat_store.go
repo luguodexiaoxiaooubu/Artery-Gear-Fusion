@@ -129,27 +129,34 @@ func (s *Store) ensureSuperCatBallsMigrated(uid int32) {
 	s.mu.Unlock()
 }
 
+// superCatBallUpdateTimeWatermark returns the current atomic SuperCatBall updateTime watermark.
+func (s *Store) superCatBallUpdateTimeWatermark() int64 {
+	return s.lastSuperCatBallUpdateTime.Load()
+}
+
+// raiseSuperCatBallUpdateTimeWatermark atomically raises the SuperCatBall updateTime watermark.
+func (s *Store) raiseSuperCatBallUpdateTimeWatermark(watermark int64) bool {
+	return raiseAtomicWatermark(&s.lastSuperCatBallUpdateTime, watermark)
+}
+
 // nextSuperCatBallUpdateTimeLocked returns a strictly increasing timestamp string for super cat ball updates.
 // Caller must hold s.mu (write lock).
 func (s *Store) nextSuperCatBallUpdateTimeLocked() string {
-	now := time.Now().UnixMilli()
-	if s.lastSuperCatBallUpdateTime == 0 {
+	if s.lastSuperCatBallUpdateTime.Load() == 0 {
+		var maxExisting int64
 		for _, m := range s.playerSuperCatBalls {
 			for _, scb := range m {
 				if scb == nil {
 					continue
 				}
-				if n, err := strconv.ParseInt(scb.UpdateTime, 10, 64); err == nil && n > s.lastSuperCatBallUpdateTime {
-					s.lastSuperCatBallUpdateTime = n
+				if n := parseUpdateTimeInt64(scb.UpdateTime); n > maxExisting {
+					maxExisting = n
 				}
 			}
 		}
+		raiseAtomicWatermark(&s.lastSuperCatBallUpdateTime, maxExisting)
 	}
-	if now <= s.lastSuperCatBallUpdateTime {
-		now = s.lastSuperCatBallUpdateTime + 1
-	}
-	s.lastSuperCatBallUpdateTime = now
-	return strconv.FormatInt(now, 10)
+	return strconv.FormatInt(nextAtomicWatermark(&s.lastSuperCatBallUpdateTime, 0), 10)
 }
 
 // GetPlayerSuperCatBalls returns all super cat balls of a player sorted by ID.

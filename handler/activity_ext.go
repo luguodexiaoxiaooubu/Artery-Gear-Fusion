@@ -20,9 +20,13 @@ package handler
 //   4) 一旦对应配表补齐，只需替换本文件内 build*/判定处，不改协议编解码。
 
 import (
+	"slices"
 	"sort"
 
+	"google.golang.org/protobuf/proto"
+
 	"server/config"
+	"server/model"
 	"server/pb"
 	"server/storage"
 )
@@ -41,6 +45,7 @@ func NewActivityExtHandler(store *storage.Store, cfg *config.ConfigManager) *Act
 // 持久化命名空间（storage.ActivityExtClaims.Kinds 的 key）。
 const (
 	axKindJigsaw        = "jigsaw"
+	axKindJigsawRedAck  = "jigsaw_red_ack"
 	axKindLevelGame     = "levelgame"
 	axKindLevelScore    = "levelgame_score"
 	axKindReasoning     = "reasoning"
@@ -67,10 +72,61 @@ func axSortedIDs(m map[int32]int32) []int32 {
 
 // ---- M20 拼图 ----
 
+// jigsawActivityMeta 返回沙海寻宝拼图所属的限时活动与地图碎片道具/货币 ID。
+// 配表真源：TimeeventData_Xls[30]（王牌骑士，miniGameType=1, pointId=1052 地图碎片）。
+func (h *ActivityExtHandler) jigsawActivityMeta() (eventID int32, pointID int32) {
+	eventID = 30
+	pointID = 1052
+	if h.cfg != nil {
+		if ev, ok := h.cfg.GetActivityEvent(eventID); ok && ev != nil && ev.PointID > 0 {
+			pointID = ev.PointID
+		}
+	}
+	return eventID, pointID
+}
+
+// jigsawPointBalance 读取玩家当前持有的地图碎片（1052）数量（兼容货币与背包双路径）。
+func (h *ActivityExtHandler) jigsawPointBalance(uid, pointID int32) int32 {
+	if h.store == nil || uid <= 0 || pointID <= 0 {
+		return 0
+	}
+	bal := h.store.CurrencyBalance(uid, pointID)
+	if cnt := h.store.PlayerItemCount(uid, pointID); cnt > bal {
+		bal = cnt
+	}
+	return bal
+}
+
+// jigsawRequiredUnlockPt 计算完成指定拼图所需的最低地图碎片点数（所有子碎片 UnlockPt 的最大值）。
+func jigsawRequiredUnlockPt(afm *config.ActivityFullManager, puzzle *config.JigsawPuzzleConfig) int32 {
+	if afm == nil || puzzle == nil {
+		return 0
+	}
+	var reqPt int32
+	for _, pieceID := range puzzle.Pieces {
+		if piece, ok := afm.GetJigsawPiece(pieceID); ok && piece != nil && piece.UnlockPt > reqPt {
+			reqPt = piece.UnlockPt
+		}
+	}
+	return reqPt
+}
+
+// jigsawPrereqPuzzleIDs 返回大奖拼图（100004）所需的前置拼图列表（Help_content_101102 desc8 / UIJigsawMainCtrl.lua:120-135）。
+func jigsawPrereqPuzzleIDs(id int32) []int32 {
+	if id == 100004 {
+		return []int32{100001, 100002, 100003}
+	}
+	return nil
+}
+
 // finishJigsawCore 处理 210001 / 210004：
-//   - 若 id 命中 JigsawpuzzleData_Xls（100001..100004），首次完成按 dropId 查 RewardpoolData 并 14 域发奖；
-//   - 重复完成幂等，不重复发奖；
-//   - 兼容拼图片/测试正整数 id（不编造奖励）。
+//   - 若 id 命中 JigsawpuzzleData_Xls（100001..100004）：
+//     1) 校验所属限时活动（TimeeventData[30] 王牌骑士）处于开放时间窗（ActivityOpenAt），否则拒回 ErrorEnum_NotOpenTime；
+//     2) 重复完成幂等返回 Success + 零奖励；
+//     3) 校验玩家地图碎片点数（1052）>= 拼图所有碎片的最大 UnlockPt（JigsawpuzzlepieceData_Xls），
+//     大奖（100004）额外要求前三张拼图（100001..100003）已完成，不达标拒回 ErrorEnum_NotUpToCondition；
+//     4) 首次完成按 dropId 查 RewardpoolData 并 14 域发奖；
+//   - 非配表合成正整数 id 保持兼容标记（不编造奖励）。
 func (h *ActivityExtHandler) finishJigsawCore(uid int32, body []byte) ([]byte, *HandlerSync) {
 	f, err := pb.ParseFields(body)
 	if err != nil {
@@ -80,24 +136,46 @@ func (h *ActivityExtHandler) finishJigsawCore(uid int32, body []byte) ([]byte, *
 	if id <= 0 {
 		return pb.MarshalFinishJigsawS2C(int32(pb.Err_ParamError), id, nil, nil), nil
 	}
+
+	afm := config.GetActivityFullManager()
+	puzzle, isRealPuzzle := afm.GetJigsawPuzzle(id)
+	if isRealPuzzle && puzzle != nil {
+		actID, pointID := h.jigsawActivityMeta()
+		if h.cfg != nil && actID > 0 && !h.cfg.ActivityOpenAt(actID, int64(h.store.ActExtNowUnix())) {
+			return pb.MarshalFinishJigsawS2C(int32(pb.ErrorEnum_ErrorEnum_NotOpenTime), id, nil, nil), nil
+		}
+		done := h.store.ActExtAll(uid, axKindJigsaw)
+		if done[id] != 0 {
+			return pb.MarshalFinishJigsawS2C(int32(pb.Err_Success), id, h.buildJigsawInfo(uid), nil), nil
+		}
+		reqPt := jigsawRequiredUnlockPt(afm, puzzle)
+		havePt := h.jigsawPointBalance(uid, pointID)
+		if reqPt > 0 && havePt < reqPt {
+			return pb.MarshalFinishJigsawS2C(int32(pb.ErrorEnum_ErrorEnum_NotUpToCondition), id, h.buildJigsawInfo(uid), nil), nil
+		}
+		for _, prereq := range jigsawPrereqPuzzleIDs(id) {
+			if done[prereq] == 0 {
+				return pb.MarshalFinishJigsawS2C(int32(pb.ErrorEnum_ErrorEnum_NotUpToCondition), id, h.buildJigsawInfo(uid), nil), nil
+			}
+		}
+	}
+
 	first := h.store.ActExtMark(uid, axKindJigsaw, id, 1)
 	var rewards []*pb.Reward
 	var sync *HandlerSync
-	if first && h.cfg != nil {
-		if puzzle, ok := config.GetActivityFullManager().GetJigsawPuzzle(id); ok && puzzle != nil && puzzle.DropID > 0 {
-			for _, rr := range h.cfg.RewardPoolRows(puzzle.DropID) {
-				if rr == nil || rr.RewardID <= 0 || rr.RewardValue <= 0 {
-					continue
-				}
-				rewards = append(rewards, &pb.Reward{
-					DefId: agInt32(rr.RewardID),
-					Count: agInt32(rr.RewardValue),
-					Type:  agInt32(2),
-				})
+	if first && h.cfg != nil && isRealPuzzle && puzzle != nil && puzzle.DropID > 0 {
+		for _, rr := range h.cfg.RewardPoolRows(puzzle.DropID) {
+			if rr == nil || rr.RewardID <= 0 || rr.RewardValue <= 0 {
+				continue
 			}
-			if len(rewards) > 0 {
-				sync, _ = grantRoutedRewardsSync(h.store, h.cfg, uid, rewards)
-			}
+			rewards = append(rewards, &pb.Reward{
+				DefId: agInt32(rr.RewardID),
+				Count: agInt32(rr.RewardValue),
+				Type:  agInt32(2),
+			})
+		}
+		if len(rewards) > 0 {
+			sync, _ = grantRoutedRewardsSync(h.store, h.cfg, uid, rewards)
 		}
 	}
 	return pb.MarshalFinishJigsawS2C(int32(pb.Err_Success), id, h.buildJigsawInfo(uid), rewards), sync
@@ -113,63 +191,362 @@ func (h *ActivityExtHandler) HandleFinishBigJigsaw(uid int32, body []byte) ([]by
 	return h.finishJigsawCore(uid, body)
 }
 
-// buildJigsawInfo 由已点亮拼图片构造 JIGSAWINFO。
-func (h *ActivityExtHandler) buildJigsawInfo(uid int32) []byte {
-	done := h.store.ActExtAll(uid, axKindJigsaw)
-	ids := axSortedIDs(done)
-	pieces := make([]pb.AjaxJigsaw, 0, len(ids))
-	for _, id := range ids {
-		// status=2 表示该片已完成（客户端同一字段既有 0/1 也有 2，按已完成取值）。
-		pieces = append(pieces, pb.AjaxJigsaw{ID: id, Index: id, Status: 2})
-	}
-	return pb.MarshalJigsawInfo(int32(len(ids)), 0, pieces, false)
+// jigsawCanonicalSlots 锁定王牌骑士拼图 4 组与客户端 UIJigsawMainCtrl.lua:39,61,90,120 索引的权威映射：
+//
+//	index=1 -> 100001（map 01，碎片 unlockPt 15..105）
+//	index=2 -> 100003（map 02，碎片 unlockPt 130..280）
+//	index=3 -> 100002（map 03，碎片 unlockPt 310..490）
+//	index=-1 -> 100004（大奖，全部 21 片）
+var jigsawCanonicalSlots = []struct {
+	id    int32
+	index int32
+}{
+	{id: 100001, index: 1},
+	{id: 100003, index: 2},
+	{id: 100002, index: 3},
+	{id: 100004, index: -1},
 }
 
-// HandleJigsawRedPoint 处理 210003 JigsawRedPoint{}（读红点，无参数、无状态写入）。
+func jigsawUnlockedPieceCount(afm *config.ActivityFullManager, point int32) int32 {
+	if afm == nil {
+		return 0
+	}
+	var unlocked int32
+	for _, pid := range []int32{100001, 100003, 100002} {
+		pz, ok := afm.GetJigsawPuzzle(pid)
+		if !ok || pz == nil {
+			continue
+		}
+		for _, pieceID := range pz.Pieces {
+			pc, pok := afm.GetJigsawPiece(pieceID)
+			if pok && pc != nil && pc.UnlockPt <= point {
+				unlocked++
+			}
+		}
+	}
+	return unlocked
+}
+
+// BuildJigsawInfoProto 构造 JIGSAWINFO 原生 protobuf 结构，供 12003/12018 与 210001/210004 共用。
+//
+// 口径依据：
+//   - LTActivityDataManager.lua:1259-1262：按 tempdata.index 建表，iscomplete = (tempdata.status == 1)；
+//   - UIJigsawMainCtrl.lua:39,61,90,120,157：固定读取 jigsawmap[1/2/3/-1]，缺失 index=1 必 nil 崩；
+//   - UIJigsawMainCtrl.lua:181-186 + JigsawPuzzle_tips4（“下个新碎片还需”）：needPointForNextPiece 为
+//     距下一未解锁碎片的差值（unlockPt - point），全部解锁时回 -1 隐藏提示。
+func (h *ActivityExtHandler) BuildJigsawInfoProto(uid int32) *pb.JigsawInfo {
+	done := h.store.ActExtAll(uid, axKindJigsaw)
+	jigsaws := make([]*pb.Jigsaw, 0, len(jigsawCanonicalSlots))
+	for _, slot := range jigsawCanonicalSlots {
+		status := int32(0)
+		if done[slot.id] != 0 {
+			status = 1
+		}
+		jigsaws = append(jigsaws, &pb.Jigsaw{
+			Id:     proto.Int32(slot.id),
+			Index:  proto.Int32(slot.index),
+			Status: proto.Int32(status),
+		})
+	}
+	_, pointID := h.jigsawActivityMeta()
+	point := h.jigsawPointBalance(uid, pointID)
+	needNext := int32(-1)
+	afm := config.GetActivityFullManager()
+	for _, pid := range []int32{100001, 100003, 100002} {
+		pz, ok := afm.GetJigsawPuzzle(pid)
+		if !ok || pz == nil {
+			continue
+		}
+		for _, pieceID := range pz.Pieces {
+			pc, pok := afm.GetJigsawPiece(pieceID)
+			if !pok || pc == nil || pc.UnlockPt <= point {
+				continue
+			}
+			delta := pc.UnlockPt - point
+			if needNext < 0 || delta < needNext {
+				needNext = delta
+			}
+		}
+	}
+	unlocked := jigsawUnlockedPieceCount(afm, point)
+	acked := h.store.ActExtValue(uid, axKindJigsawRedAck, 1)
+	redPoint := unlocked > acked
+	return &pb.JigsawInfo{
+		Point:                 proto.Int32(point),
+		NeedPointForNextPiece: proto.Int32(needNext),
+		Jigsaws:               jigsaws,
+		RedPoint:              proto.Bool(redPoint),
+	}
+}
+
+// buildJigsawInfo 由 BuildJigsawInfoProto 编码为 JIGSAWINFO 字节。
+func (h *ActivityExtHandler) buildJigsawInfo(uid int32) []byte {
+	info := h.BuildJigsawInfoProto(uid)
+	pieces := make([]pb.AjaxJigsaw, 0, len(info.GetJigsaws()))
+	for _, j := range info.GetJigsaws() {
+		pieces = append(pieces, pb.AjaxJigsaw{
+			ID:     j.GetId(),
+			Index:  j.GetIndex(),
+			Status: j.GetStatus(),
+		})
+	}
+	return pb.MarshalJigsawInfo(info.GetPoint(), info.GetNeedPointForNextPiece(), pieces, info.GetRedPoint())
+}
+
+// HandleJigsawRedPoint 处理 210003 JigsawRedPoint{}（离开拼图面板时确认当前已解锁碎片红点）。
 func (h *ActivityExtHandler) HandleJigsawRedPoint(uid int32, body []byte) ([]byte, *HandlerSync) {
+	if h.store != nil && uid > 0 {
+		_, pointID := h.jigsawActivityMeta()
+		point := h.jigsawPointBalance(uid, pointID)
+		unlocked := jigsawUnlockedPieceCount(config.GetActivityFullManager(), point)
+		if unlocked > h.store.ActExtValue(uid, axKindJigsawRedAck, 1) {
+			h.store.ActExtSet(uid, axKindJigsawRedAck, 1, unlocked)
+		}
+	}
 	return pb.MarshalJigsawRedPointS2C(int32(pb.Err_Success)), nil
 }
 
+// levelGameStoreKey 隔离活动 27（id=1，沿用 sectionID=1..6 兼容旧存档）与常驻活动 927（id=2 -> 201..206）的通关位。
+func levelGameStoreKey(levelGameID, sectionID int32) int32 {
+	if levelGameID <= 1 {
+		return sectionID
+	}
+	return levelGameID*100 + sectionID
+}
+
 // HandleFinishLevelGameSection 处理 210005 FinishLevelGameSection{sectionId=1,score=2,activityId=3,complete=4}。
+// 配表权威校验：score>=0、LevelgameData_Xls 活动存在且处于开放窗（兼容客户端传 TimeEventID=27/927
+// 与历史测试传 LevelgameData.ID=1/2）、sectionID 归属 levelGame.Levels 且存在于 LevelgamesectionData_Xls；
+// WinScore>0 时由服务端权威计算 completed = score >= sec.WinScore。
 func (h *ActivityExtHandler) HandleFinishLevelGameSection(uid int32, body []byte) ([]byte, *HandlerSync) {
 	f, err := pb.ParseFields(body)
 	if err != nil {
 		return pb.MarshalFinishLevelGameSectionS2C(int32(pb.Err_ParamError), nil), nil
 	}
 	sectionID := f.Int32(1)
-	if sectionID <= 0 {
+	score := f.Int32(2)
+	if sectionID <= 0 || score < 0 {
 		return pb.MarshalFinishLevelGameSectionS2C(int32(pb.Err_ParamError), nil), nil
 	}
-	score := f.Int32(2)
 	activityID := f.Int32(3)
 	if activityID <= 0 {
 		activityID = 1
 	}
-	if h.cfg != nil {
-		if levelGame, ok := config.GetActivityFullManager().GetLevelGame(activityID); ok && levelGame != nil &&
-			!h.cfg.ActivityOpenAt(levelGame.TimeEventID, int64(h.store.ActExtNowUnix())) {
-			return pb.MarshalFinishLevelGameSectionS2C(int32(pb.ErrorEnum_ErrorEnum_NotOpenTime), nil), nil
-		}
+	afm := config.GetActivityFullManager()
+	levelGame, ok := afm.ResolveLevelGame(activityID)
+	if !ok || levelGame == nil {
+		return pb.MarshalFinishLevelGameSectionS2C(int32(pb.Err_ParamError), nil), nil
 	}
-	completed := f.Bool(4)
-	if sec, ok := config.GetActivityFullManager().GetLevelGameSection(sectionID); ok && sec != nil && sec.WinScore > 0 && score >= sec.WinScore {
-		completed = true
+	if h.cfg != nil && !h.cfg.ActivityOpenAt(levelGame.TimeEventID, int64(h.store.ActExtNowUnix())) {
+		return pb.MarshalFinishLevelGameSectionS2C(int32(pb.ErrorEnum_ErrorEnum_NotOpenTime), nil), nil
+	}
+	if !slices.Contains(levelGame.Levels, sectionID) {
+		return pb.MarshalFinishLevelGameSectionS2C(int32(pb.Err_ParamError), nil), nil
+	}
+	sec, ok := afm.GetLevelGameSection(sectionID)
+	if !ok || sec == nil {
+		return pb.MarshalFinishLevelGameSectionS2C(int32(pb.Err_ParamError), nil), nil
+	}
+	var completed bool
+	if sec.WinScore > 0 {
+		completed = score >= sec.WinScore
+	} else {
+		completed = f.Bool(4)
 	}
 	if completed {
-		h.store.ActExtMark(uid, axKindLevelGame, sectionID, 1)
+		h.store.ActExtMark(uid, axKindLevelGame, levelGameStoreKey(levelGame.ID, sectionID), 1)
 	}
-	best := h.store.ActExtMax(uid, axKindLevelScore, activityID, score)
-	return pb.MarshalFinishLevelGameSectionS2C(int32(pb.Err_Success), h.buildLevelGameInfo(uid, best)), nil
+	h.store.ActExtMax(uid, axKindLevelScore, levelGame.ID, score)
+	return pb.MarshalFinishLevelGameSectionS2C(int32(pb.Err_Success), h.buildLevelGameInfo(uid, levelGame)), nil
 }
 
-func (h *ActivityExtHandler) buildLevelGameInfo(uid int32, maxScore int32) []byte {
-	done := h.store.ActExtAll(uid, axKindLevelGame)
-	ids := axSortedIDs(done)
-	levels := make([]pb.AjaxLevel, 0, len(ids))
-	for _, id := range ids {
-		levels = append(levels, pb.AjaxLevel{ID: id, Complete: done[id] != 0})
+// BuildLevelGameInfoProto 构造 LEVELGAMEINFO 原生 protobuf 结构，供 12003/12018 与 210005 共用。
+//
+// 口径依据：UIGameNSShaftCtrl.lua:58-83,103-116 要求 lvgame 包含全部配置楼层（1..6）的
+// complete 状态，才能渲染全部资料徽章并定位首个未通楼层（空列表会让 currentid=0 触发 nil 崩）。
+func (h *ActivityExtHandler) BuildLevelGameInfoProto(uid int32, levelGame *config.LevelGameConfig) *pb.LevelGameInfo {
+	if levelGame == nil {
+		return nil
 	}
-	return pb.MarshalLevelGameInfo(levels, maxScore)
+	done := h.store.ActExtAll(uid, axKindLevelGame)
+	best := h.store.ActExtValue(uid, axKindLevelScore, levelGame.ID)
+	levelIDs := make([]int32, len(levelGame.Levels))
+	copy(levelIDs, levelGame.Levels)
+	sort.Slice(levelIDs, func(i, j int) bool { return levelIDs[i] < levelIDs[j] })
+	unlock := make([]*pb.Level, 0, len(levelIDs))
+	for _, secID := range levelIDs {
+		complete := done[levelGameStoreKey(levelGame.ID, secID)] != 0
+		unlock = append(unlock, &pb.Level{
+			Id:       proto.Int32(secID),
+			Complete: proto.Bool(complete),
+		})
+	}
+	return &pb.LevelGameInfo{
+		Unlock:   unlock,
+		MaxScore: proto.Int32(best),
+	}
+}
+
+func (h *ActivityExtHandler) buildLevelGameInfo(uid int32, levelGame *config.LevelGameConfig) []byte {
+	info := h.BuildLevelGameInfoProto(uid, levelGame)
+	if info == nil {
+		return nil
+	}
+	levels := make([]pb.AjaxLevel, 0, len(info.GetUnlock()))
+	for _, l := range info.GetUnlock() {
+		levels = append(levels, pb.AjaxLevel{ID: l.GetId(), Complete: l.GetComplete()})
+	}
+	return pb.MarshalLevelGameInfo(levels, info.GetMaxScore())
+}
+
+// evalReasoningCondition 依 ConditionData_Xls 评估推理底座/线索的解锁条件（Void/Section/Currency）。
+func (h *ActivityExtHandler) evalReasoningCondition(uid, condID int32, handbookIDs map[int32]int32) bool {
+	if condID <= 0 {
+		return true
+	}
+	cond, ok := config.GetConditionConfig(condID)
+	if !ok || cond == nil {
+		return false
+	}
+	switch cond.Condition {
+	case "Void":
+		return true
+	case "Section":
+		if len(cond.Params) == 0 || cond.Params[0] <= 0 {
+			return false
+		}
+		secID := cond.Params[0]
+		if rec, found := h.store.GetPlayerSection(uid, secID); found && rec != nil && rec.State == model.SectionStatePass {
+			return true
+		}
+		// 剧情关（sectionType==2）兼容按剧集图鉴解锁判定，与 ConditionDataManager.lua:41-46 一致。
+		if h.cfg != nil {
+			if secCfg, hasSec := h.cfg.GetSection(secID); hasSec && secCfg != nil && secCfg.SectionType == 2 && len(secCfg.Drama) > 0 && len(secCfg.Drama[0]) >= 2 {
+				if handbookIDs[secCfg.Drama[0][1]] != 0 {
+					return true
+				}
+			}
+		}
+		return false
+	case "Currency":
+		if len(cond.Params) < 2 || cond.Params[0] <= 0 {
+			return false
+		}
+		curID, need := cond.Params[0], cond.Params[1]
+		bal := h.store.CurrencyBalance(uid, curID)
+		if cnt := h.store.PlayerItemCount(uid, curID); cnt > bal {
+			bal = cnt
+		}
+		return bal >= need
+	default:
+		return false
+	}
+}
+
+// BuildSandboxProto 构造 SANDBOX 原生 protobuf 结构，供 12003/12018 与 210006 共用。
+//
+// 口径依据：UIGameReasoningCtrl.lua:128-150,736-750 客户端完全以服务端下发的
+// sandbox.bases 与 sandbox.clues 判定底座与线索是否解锁（本地 Condition 校验已注释）。
+func (h *ActivityExtHandler) BuildSandboxProto(uid, sandboxID int32) *pb.Sandbox {
+	if sandboxID <= 0 {
+		return nil
+	}
+	afm := config.GetActivityFullManager()
+	allSaved := h.store.ActExtAll(uid, axKindReasoning)
+	var endingIDs []int32
+	for _, k := range axSortedIDs(h.store.ActExtAll(uid, axKindReasoningEnd)) {
+		if k/10000 == sandboxID {
+			endingIDs = append(endingIDs, k%10000)
+		}
+	}
+
+	grp, ok := afm.GetReasoningGroup(sandboxID)
+	if !ok || grp == nil {
+		// 非配表合成 sandboxID 保留最小兼容（只回填存档已有记录）。
+		var bases []*pb.SandboxBase
+		var clues []*pb.Clue
+		seenClue := make(map[int32]bool)
+		for _, k := range axSortedIDs(allSaved) {
+			if k/1000 != sandboxID {
+				continue
+			}
+			bid := k % 1000
+			cid := allSaved[k]
+			bases = append(bases, &pb.SandboxBase{Id: proto.Int32(bid), Clue: &pb.Clue{Id: proto.Int32(cid)}})
+			if cid > 0 && !seenClue[cid] {
+				seenClue[cid] = true
+				clues = append(clues, &pb.Clue{Id: proto.Int32(cid)})
+			}
+		}
+		return &pb.Sandbox{
+			Id:        proto.Int32(sandboxID),
+			Bases:     bases,
+			EndingIds: endingIDs,
+			Clues:     clues,
+		}
+	}
+
+	handbookIDs := h.store.HandbookIDSet(uid)
+	bases := make([]*pb.SandboxBase, 0, len(grp.BaseIDs))
+	savedClueSet := make(map[int32]bool)
+	for _, bid := range grp.BaseIDs {
+		savedClue := allSaved[sandboxID*1000+bid]
+		if savedClue > 0 {
+			savedClueSet[savedClue] = true
+		}
+		openType := int32(1)
+		if bCfg, hasBase := afm.GetReasoningBase(bid); hasBase && bCfg != nil {
+			openType = bCfg.OpenType
+		}
+		if h.evalReasoningCondition(uid, openType, handbookIDs) || savedClue > 0 {
+			bases = append(bases, &pb.SandboxBase{
+				Id:   proto.Int32(bid),
+				Clue: &pb.Clue{Id: proto.Int32(savedClue)},
+			})
+		}
+	}
+
+	clues := make([]*pb.Clue, 0, len(grp.ClueIDs))
+	seenClue := make(map[int32]bool, len(grp.ClueIDs))
+	for _, cid := range grp.ClueIDs {
+		openType := int32(0)
+		if cCfg, hasClue := afm.GetReasoningClue(cid); hasClue && cCfg != nil {
+			openType = cCfg.OpenType
+		}
+		if h.evalReasoningCondition(uid, openType, handbookIDs) || savedClueSet[cid] {
+			seenClue[cid] = true
+			clues = append(clues, &pb.Clue{Id: proto.Int32(cid)})
+		}
+	}
+	for cid := range savedClueSet {
+		if cid > 0 && !seenClue[cid] {
+			clues = append(clues, &pb.Clue{Id: proto.Int32(cid)})
+		}
+	}
+	sort.Slice(clues, func(i, j int) bool { return clues[i].GetId() < clues[j].GetId() })
+
+	return &pb.Sandbox{
+		Id:        proto.Int32(sandboxID),
+		Bases:     bases,
+		EndingIds: endingIDs,
+		Clues:     clues,
+	}
+}
+
+func (h *ActivityExtHandler) buildSandbox(uid, sandboxID int32) []byte {
+	sb := h.BuildSandboxProto(uid, sandboxID)
+	if sb == nil {
+		return nil
+	}
+	bases := make([]pb.AjaxSandboxBase, 0, len(sb.GetBases()))
+	for _, b := range sb.GetBases() {
+		bases = append(bases, pb.AjaxSandboxBase{ID: b.GetId(), ClueID: b.GetClue().GetId()})
+	}
+	clues := make([]pb.AjaxClue, 0, len(sb.GetClues()))
+	for _, c := range sb.GetClues() {
+		clues = append(clues, pb.AjaxClue{ID: c.GetId()})
+	}
+	return pb.MarshalSandbox(sb.GetId(), bases, sb.GetEndingIds(), clues)
 }
 
 // HandleReasoning 处理 210006 Reasoning{id=1(sandboxGroupId),type=2,bases=3}。
@@ -178,7 +555,8 @@ func (h *ActivityExtHandler) buildLevelGameInfo(uid int32, maxScore int32) []byt
 //   - 保存玩家提交的底座/线索对（sandboxID*1000+baseID）；
 //   - 当 type==1（点击推理）且 sandboxID 命中配表时，按 baseId 顺序与 ReasoningdataData.clueList
 //     （-1 为通配）匹配结局 id（未命中特定组合则落入 defaultEnding），并持久化已解锁 endingIds；
-//   - type!=1（仅保存）或未入表 id 时，endId 为 0（绝不编造结局）。
+//   - type!=1（仅保存）或未入表 id 时，endId 为 0（绝不编造结局）；
+//   - 回包 sandbox 与 12003 共用 BuildSandboxProto，始终包含完整已解锁底座与线索集。
 func (h *ActivityExtHandler) HandleReasoning(uid int32, body []byte) ([]byte, *HandlerSync) {
 	f, err := pb.ParseFields(body)
 	if err != nil {
@@ -196,7 +574,6 @@ func (h *ActivityExtHandler) HandleReasoning(uid int32, body []byte) ([]byte, *H
 	}
 	reqType := f.Int32(2)
 
-	submitted := make([]pb.AjaxSandboxBase, 0, 8)
 	baseClueMap := make(map[int32]int32, 8)
 	for _, raw := range f.Msgs(3) {
 		bf, err := pb.ParseFields(raw)
@@ -213,7 +590,6 @@ func (h *ActivityExtHandler) HandleReasoning(uid int32, body []byte) ([]byte, *H
 		if baseID <= 0 {
 			continue
 		}
-		submitted = append(submitted, pb.AjaxSandboxBase{ID: baseID, ClueID: clueID})
 		baseClueMap[baseID] = clueID
 		if clueID > 0 {
 			h.store.ActExtSet(uid, axKindReasoning, sandboxID*1000+baseID, clueID)
@@ -229,7 +605,6 @@ func (h *ActivityExtHandler) HandleReasoning(uid int32, body []byte) ([]byte, *H
 			if _, has := baseClueMap[bid]; !has {
 				if savedClue := allSaved[sandboxID*1000+bid]; savedClue > 0 {
 					baseClueMap[bid] = savedClue
-					submitted = append(submitted, pb.AjaxSandboxBase{ID: bid, ClueID: savedClue})
 				}
 			}
 		}
@@ -241,21 +616,7 @@ func (h *ActivityExtHandler) HandleReasoning(uid int32, body []byte) ([]byte, *H
 		}
 	}
 
-	var endingIDs []int32
-	for _, k := range axSortedIDs(h.store.ActExtAll(uid, axKindReasoningEnd)) {
-		if k/10000 == sandboxID {
-			endingIDs = append(endingIDs, k%10000)
-		}
-	}
-
-	clues := make([]pb.AjaxClue, 0, len(submitted))
-	for _, s := range submitted {
-		if s.ClueID > 0 {
-			clues = append(clues, pb.AjaxClue{ID: s.ClueID})
-		}
-	}
-	sandbox := pb.MarshalSandbox(sandboxID, submitted, endingIDs, clues)
-	return pb.MarshalReasoningS2C(int32(pb.Err_Success), endID, sandbox), nil
+	return pb.MarshalReasoningS2C(int32(pb.Err_Success), endID, h.buildSandbox(uid, sandboxID)), nil
 }
 
 // evaluateReasoningEnding 按 ReasoningdataData_Xls.clueList（-1 为通配）匹配推理结局。
@@ -396,17 +757,27 @@ func (h *ActivityExtHandler) cumClaim(uid int32, body []byte, kind string, build
 
 // HandleGetReturnReward 处理 250002 ReturnReward{id=1}。
 // ReturneventData_Xls / ReturneventreturnrewardData_Xls 仅含展示与剧情字段，无奖励物品列，
-// 服务端如实记录已领取状态，不编造奖励。
+// 服务端按配表与回归资格锚点校验后如实记录已领取状态，重复领取返回 24002，不编造奖励。
 func (h *ActivityExtHandler) HandleGetReturnReward(uid int32, body []byte) ([]byte, *HandlerSync) {
 	f, err := pb.ParseFields(body)
 	if err != nil {
 		return pb.MarshalReturnRewardS2C(int32(pb.Err_ParamError), nil, false), nil
 	}
 	id := f.Int32(1)
-	if id <= 0 {
+	if id <= 0 || h.cfg == nil {
 		return pb.MarshalReturnRewardS2C(int32(pb.Err_ParamError), nil, false), nil
 	}
-	h.store.ActExtMark(uid, axKindReturnReward, id, 1)
+	ev, ok := config.GetActivityFullManager().GetReturnEvent(id)
+	if !ok || ev == nil {
+		return pb.MarshalReturnRewardS2C(int32(pb.Err_ParamError), nil, false), nil
+	}
+	st, eligible := h.store.EnsureReturnEventAnchor(int64(uid), id, storage.ActExtNow())
+	if !eligible || !st.Eligible {
+		return pb.MarshalReturnRewardS2C(int32(pb.ErrorEnum_ErrorEnum_NotUpToCondition), nil, false), nil
+	}
+	if !h.store.ActExtMark(uid, axKindReturnReward, id, 1) {
+		return pb.MarshalReturnRewardS2C(int32(pb.ErrorEnum_ErrorEnum_ReturnRewardReceived), nil, true), nil
+	}
 	return pb.MarshalReturnRewardS2C(int32(pb.Err_Success), nil, true), nil
 }
 
@@ -928,8 +1299,9 @@ func (h *ActivityExtHandler) HandleGetCharacterGroupReward(uid int32, body []byt
 // ---- M24 奖励树 ----
 
 // HandleGetTreeNodeReward 处理 290002 GetTreeNodeReward{nodeId=1,promotionId=2}。
-// 节点必须存在于 TimeeventrewardtreenodesData_Xls；活动行必须存在且 open!=0；
-// lastNodes 必须已领取；重复节点返回 28002，奖励按 itemShowId/itemAmount 下发。
+// 活动行必须存在、open!=0、template==51 且 params.rewardTree.originNode 指向有效树；
+// 节点必须存在于 TimeeventrewardtreenodesData_Xls 且归属该树的 TreeID；
+// 前置 lastNodes 校验、14 域路由发奖与已领标记在同一存储写锁内原子完成，发奖失败/空结果绝不标已领。
 func (h *ActivityExtHandler) HandleGetTreeNodeReward(uid int32, body []byte) ([]byte, *HandlerSync) {
 	f, err := pb.ParseFields(body)
 	if err != nil || f == nil {
@@ -943,30 +1315,33 @@ func (h *ActivityExtHandler) HandleGetTreeNodeReward(uid int32, body []byte) ([]
 	if !ok || promo == nil || promo.Open == 0 {
 		return pb.MarshalGetTreeNodeRewardS2CFull(int32(pb.ErrorEnum_ErrorEnum_RewardTreeNotActive), nodeID, promotionID, 0, nil), nil
 	}
-	node, ok := h.cfg.GetRewardTreeNode(nodeID)
-	if !ok || node == nil || node.ItemShowID <= 0 || node.ItemAmount <= 0 {
+	treeID, ok := h.cfg.RewardTreeID(promotionID)
+	if !ok || promo.Template != 51 {
 		return pb.MarshalGetTreeNodeRewardS2CFull(int32(pb.Err_ParamError), nodeID, promotionID, 0, nil), nil
 	}
-	claimed := h.store.ActExtAll(uid, axKindTreeNode)
-	if claimed[nodeID] != 0 {
-		return pb.MarshalGetTreeNodeRewardS2CFull(int32(pb.ErrorEnum_ErrorEnum_RewardTreeNodeReceived), nodeID, promotionID, rewardTreeLast(claimed), nil), nil
-	}
-	for _, prev := range node.LastNodes {
-		if claimed[prev] == 0 {
-			return pb.MarshalGetTreeNodeRewardS2CFull(int32(pb.ErrorEnum_ErrorEnum_RewardTreeNodeNotAchieved), nodeID, promotionID, rewardTreeLast(claimed), nil), nil
-		}
-	}
-	if !h.store.ActExtMark(uid, axKindTreeNode, nodeID, 1) {
-		claimed = h.store.ActExtAll(uid, axKindTreeNode)
-		return pb.MarshalGetTreeNodeRewardS2CFull(int32(pb.ErrorEnum_ErrorEnum_RewardTreeNodeReceived), nodeID, promotionID, rewardTreeLast(claimed), nil), nil
+	node, ok := h.cfg.GetRewardTreeNode(nodeID)
+	if !ok || node == nil || node.TreeID != treeID || node.ItemShowID <= 0 || node.ItemAmount <= 0 {
+		return pb.MarshalGetTreeNodeRewardS2CFull(int32(pb.Err_ParamError), nodeID, promotionID, 0, nil), nil
 	}
 	rewards := []*pb.Reward{{
 		DefId: agInt32(node.ItemShowID),
 		Count: agInt32(node.ItemAmount),
 		Type:  agInt32(2),
 	}}
-	sync, _ := grantRoutedRewardsSync(h.store, h.cfg, uid, rewards)
-	last := rewardTreeLast(h.store.ActExtAll(uid, axKindTreeNode))
+	before := takeSyncSnapshot(h.store, uid)
+	claimRes := h.store.ClaimTreeNodeReward(uid, axKindTreeNode, nodeID, node.LastNodes, h.cfg, rewards)
+	last := rewardTreeLast(claimRes.ClaimedIDs)
+	if claimRes.AlreadyClaimed {
+		return pb.MarshalGetTreeNodeRewardS2CFull(int32(pb.ErrorEnum_ErrorEnum_RewardTreeNodeReceived), nodeID, promotionID, last, nil), nil
+	}
+	if claimRes.MissingPrev {
+		return pb.MarshalGetTreeNodeRewardS2CFull(int32(pb.ErrorEnum_ErrorEnum_RewardTreeNodeNotAchieved), nodeID, promotionID, last, nil), nil
+	}
+	if claimRes.GrantResult == nil || len(claimRes.GrantResult.Rewards) == 0 {
+		return pb.MarshalGetTreeNodeRewardS2CFull(int32(pb.Err_ParamError), nodeID, promotionID, last, nil), nil
+	}
+	sync := before.diff(h.store, uid)
+	appendGrantResultToSync(h.store, uid, sync, claimRes.GrantResult)
 	return pb.MarshalGetTreeNodeRewardS2CFull(int32(pb.Err_Success), nodeID, promotionID, last, rewards), sync
 }
 
@@ -1030,65 +1405,6 @@ func (h *ActivityExtHandler) buildReturnSigns(uid int32) []pb.AjaxReturnSign {
 }
 
 // ---- M23 / M24 S2C 推送构造器 ----
-
-// BuildCumRechargePush 构造 240001 CumRechargePush。
-func (h *ActivityExtHandler) BuildCumRechargePush(uid int32, promotionID int32) []byte {
-	cur := int32(h.store.GetCumProgress(int64(uid), axKindCumRecharge, promotionID))
-	return pb.MarshalCumRechargePush(promotionID, h.buildCumGears(uid, axKindCumRecharge, promotionID), cur)
-}
-
-// BuildCumConsumePush 构造 240003 CumConsumePush。
-func (h *ActivityExtHandler) BuildCumConsumePush(uid int32, promotionID int32) []byte {
-	cur := int32(h.store.GetCumProgress(int64(uid), axKindCumConsume, promotionID))
-	return pb.MarshalCumConsumePush(promotionID, h.buildCumGears(uid, axKindCumConsume, promotionID), cur)
-}
-
-// BuildReturnEventPush 构造 250001 ReturnEventPush。
-func (h *ActivityExtHandler) BuildReturnEventPush(uid int32, id int32) []byte {
-	signs := h.buildReturnSigns(uid)
-	rewardGet := h.store.ActExtValue(uid, axKindReturnReward, id) != 0
-	st := h.store.GetReturnEventState(int64(uid), id, storage.ActExtNow())
-	return pb.MarshalReturnEventMainPush(id, rewardGet, signs, st.EndUnix, 0, false)
-}
-
-// BuildCharacterTaskPush 构造 270005 CharacterTaskPush（全量任务真数据，
-// 与 270001 同一 charTaskWire 口径：进度/状态/unlockTime 俱全）。
-//
-// 接线限制（t11 记录，非代码缺口）：当前网关没有登录时推送雇佣的挂载点
-// （initialPushes 机制存在但 hire 无调用方；全部 Build*Push 同状），故本函数
-// 暂无调用方。客户端对此容错：InitHireTaskInfoData:1330-1333 明确推送可忽略
-// （nil 守卫 + "登录下面会有雇佣主界面的推送"），270001 全量下发保证正确性；
-// 跨域实时推送（如战斗结算完成 hire 任务）需动 battle/equip 等他域 handler，
-// 不在本任务范围。若后续接线，直接调本函数取 body 并按
-// http_cmd_battle.go:336-348 的 initialPush 模式挂载（Header=270005），
-// 同一响应内不得与 270001 主包重复下发同一任务（客户端幂等覆盖但浪费流量）。
-func (h *ActivityExtHandler) BuildCharacterTaskPush(uid int32) []byte {
-	if h.cfg == nil {
-		return nil
-	}
-	claimed := h.store.ActExtAll(uid, axKindCharTask)
-	items := make([]storage.CharHireObserveItem, 0, 64)
-	taskCfgs := make(map[int32]*config.CharHireTaskConfig, 64)
-	for _, gid := range h.cfg.CharHireGroupIDs() {
-		for _, tid := range h.cfg.CharHireTaskIDsByGroup(gid) {
-			tc, ok := h.cfg.GetCharHireTask(tid)
-			if !ok || tc == nil {
-				continue
-			}
-			taskCfgs[tid] = tc
-			params := make([]int32, len(tc.Parameter))
-			copy(params, []int32(tc.Parameter))
-			items = append(items, storage.CharHireObserveItem{TaskID: tid, FunType: tc.FunType, Parameter: params})
-		}
-	}
-	observed := h.store.ObserveCharHire(uid, items)
-	tasks := make([]pb.AjaxCharTask, 0, len(items))
-	for _, it := range items {
-		task, _ := charTaskWire(it.TaskID, taskCfgs[it.TaskID], claimed, observed)
-		tasks = append(tasks, task)
-	}
-	return pb.MarshalCharacterTaskListPush(tasks)
-}
 
 // BuildRewardTreeNodePush 构造 280001 RewardTreeNodePush（repeated int32 nodeList=1）。
 func (h *ActivityExtHandler) BuildRewardTreeNodePush(uid int32, promotionID int32) []byte {

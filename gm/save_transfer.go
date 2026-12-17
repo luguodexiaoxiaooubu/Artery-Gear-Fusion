@@ -222,10 +222,33 @@ func (s *Server) handleSaveTransferImport(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	var (
+		res          *storage.TransferImportResult
+		importErr    error
+		kickedOnline bool
+	)
 	s.operationMu.Lock()
-	res, importErr := s.store.ImportPlayerTransfer(uid, raw, s.options.BackupDir)
+	if _, previewErr := s.store.PreviewPlayerTransfer(raw); previewErr != nil {
+		importErr = previewErr
+	} else if strings.TrimSpace(s.options.BackupDir) == "" {
+		importErr = fmt.Errorf("%w: backup directory is required", storage.ErrSaveTransferInvalid)
+	} else if !s.store.GMPlayerExists(uid) {
+		importErr = storage.ErrGMPlayerNotFound
+	} else {
+		if kicked, ok := callKickPlayer(s.options.KickPlayer, uid, "gm_save_transfer_import"); ok && kicked {
+			kickedOnline = true
+		}
+		res, importErr = s.store.ImportPlayerTransfer(uid, raw, s.options.BackupDir)
+		if importErr == nil {
+			// 兜底踢断导入备份/写盘窗口内重连的旧会话，避免客户端以旧内存状态继续交互。
+			if kickedAfter, ok := callKickPlayer(s.options.KickPlayer, uid, "gm_save_transfer_import"); ok && kickedAfter {
+				kickedOnline = true
+			}
+		}
+	}
 	s.operationMu.Unlock()
 
+	details["kickedOnline"] = kickedOnline
 	if importErr != nil {
 		details["error"] = importErr.Error()
 		if auditErr := s.auditAction(action, uid, "failure", details); auditErr != nil {

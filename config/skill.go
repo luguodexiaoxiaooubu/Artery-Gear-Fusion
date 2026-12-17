@@ -68,7 +68,9 @@ type SkillOverviewConfig struct {
 	// 客户端战斗代码完全不读 cost（全树 grep 只命中道具/重置/觉醒消耗），
 	// 6017 也没有任何消耗字段。因此本字段**只做透传，不参与任何逻辑** ——
 	// 扣减公式与门槛属 B5b，必须等用户裁定（见 docs/analysis/.../B5/B5_SPLIT_AND_EVIDENCE_GAPS.md）。
-	Cost   int32
+	Cost int32
+	// Boost = 配表 boost 列（HOLD-CFG-06 / CFG-P2-04：SkilloverviewData_Xls_2 中 17 行 isCharge=1 的充能参数）。
+	Boost  int32             `json:"boost"`
 	Levels map[int32][]int32 // level -> []SkillsumID
 	CDs    map[int32]int32   // level -> 冷却回合
 	// ActiveItems = level -> []ItemshowData id（客户端配表 lvNDesc2 列）。
@@ -202,7 +204,9 @@ type SkillSumConfig struct {
 	BoxType      int32 // 1 = 打敌方, 2 = 己方(含自身), 3 = 仅自身, 4 = 除自身外己方
 	TargetOnly   int32
 	TargetAmount int32 // -1 = 全体
-	FloorBranch  int32
+	// MarkType = 配表 markType 列（HOLD-CFG-06 / CFG-P2-04：SkillsumData 2,890 行 {1,2,3} 标记类型）。
+	MarkType    int32 `json:"markType"`
+	FloorBranch int32
 	// STParam 是 skillType 的特殊载荷原始 JSON（各类型形态完全不同，见 accessors）：
 	//   2/3 变身族 : [[0,0,<Skilloverview id 列表>]]
 	//   4   boss追击: {"Random":N(1..4),"ReviveHP":0.1..1}
@@ -932,11 +936,15 @@ func (m *ConfigManager) loadSkillOverviews(dir string, names ...string) error {
 		m.skills = make(map[int32]*SkillOverviewConfig, 2048)
 	}
 	var val json.RawMessage
+	loaded := 0
 	for _, name := range names {
 		p := filepath.Join(dir, name+".json")
 		fi, statErr := os.Stat(p)
 		if statErr != nil {
-			continue
+			if os.IsNotExist(statErr) {
+				continue
+			}
+			return statErr
 		}
 		slab := newStructSlab[SkillOverviewConfig](fi.Size())
 		_, err := streamJSONTopObject(p, func(k string, dec *json.Decoder) error {
@@ -952,57 +960,99 @@ func (m *ConfigManager) loadSkillOverviews(dir string, names ...string) error {
 				}
 				switch field {
 				case "note":
-					_ = json.Unmarshal(val, &cfg.Note)
+					if !isJSONNull(val) && !isJSONEmptyObject(val) {
+						if err := json.Unmarshal(val, &cfg.Note); err != nil {
+							return fmt.Errorf("skill %d note: %w", cfg.ID, err)
+						}
+					}
 				case "skillName":
 					// t50：技能名（原文引号内名称的归属定位真源，见结构体注释）。
-					var s string
-					if json.Unmarshal(val, &s) == nil {
+					if !isJSONNull(val) && !isJSONEmptyObject(val) {
+						var s string
+						if err := json.Unmarshal(val, &s); err != nil {
+							return fmt.Errorf("skill %d skillName: %w", cfg.ID, err)
+						}
 						cfg.SkillName = s
 					}
 				case "autoOrder":
-					decodeTolerantInt32(val, &cfg.AutoOrder)
+					if err := decodeTolerantInt32(val, &cfg.AutoOrder); err != nil {
+						return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+					}
 				case "defaultAutoCondition":
-					decodeTolerantInt32(val, &cfg.DefaultAutoCondition)
+					if err := decodeTolerantInt32(val, &cfg.DefaultAutoCondition); err != nil {
+						return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+					}
 				case "defaultAutoPriority":
-					decodeTolerantInt32(val, &cfg.DefaultAutoPriority)
+					if err := decodeTolerantInt32(val, &cfg.DefaultAutoPriority); err != nil {
+						return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+					}
 				case "isCharge":
-					decodeTolerantInt32(val, &cfg.IsCharge)
+					if err := decodeTolerantInt32(val, &cfg.IsCharge); err != nil {
+						return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+					}
 				case "isPassive":
-					decodeTolerantInt32(val, &cfg.IsPassive)
+					if err := decodeTolerantInt32(val, &cfg.IsPassive); err != nil {
+						return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+					}
 				case "skillPos":
-					decodeTolerantInt32(val, &cfg.SkillPos)
+					if err := decodeTolerantInt32(val, &cfg.SkillPos); err != nil {
+						return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+					}
 				case "targetNum":
-					decodeTolerantInt32(val, &cfg.TargetNum)
+					if err := decodeTolerantInt32(val, &cfg.TargetNum); err != nil {
+						return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+					}
 				case "maxLevel":
-					decodeTolerantInt32(val, &cfg.MaxLevel)
+					if err := decodeTolerantInt32(val, &cfg.MaxLevel); err != nil {
+						return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+					}
 				case "initCD":
-					decodeTolerantInt32(val, &cfg.InitCD)
+					if err := decodeTolerantInt32(val, &cfg.InitCD); err != nil {
+						return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+					}
 				case "evolSkill":
 					// t25/B11：形态技能列表（{} 表示不变身）。只解析，不改任何数值。
 					if ids, ok := parseFastInt32Array(val); ok {
 						if len(ids) > 0 {
 							cfg.EvolSkill = ids
 						}
-					} else {
+					} else if !isJSONNull(val) && !isJSONEmptyObject(val) {
 						var ids []int32
-						if json.Unmarshal(val, &ids) == nil && len(ids) > 0 {
+						if err := json.Unmarshal(val, &ids); err != nil {
+							return fmt.Errorf("skill %d evolSkill: %w", cfg.ID, err)
+						}
+						if len(ids) > 0 {
 							cfg.EvolSkill = ids
 						}
 					}
 				case "inheritLv":
-					decodeTolerantInt32(val, &cfg.InheritLv)
+					if err := decodeTolerantInt32(val, &cfg.InheritLv); err != nil {
+						return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+					}
 				case "inheritCD":
-					decodeTolerantInt32(val, &cfg.InheritCD)
+					if err := decodeTolerantInt32(val, &cfg.InheritCD); err != nil {
+						return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+					}
 				case "cpGain":
-					decodeTolerantInt32(val, &cfg.CPGain)
+					if err := decodeTolerantInt32(val, &cfg.CPGain); err != nil {
+						return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+					}
 				case "cost":
 					// t14/B5a：只解析透传，不参与任何判定（语义待 B5b 裁定）。
-					decodeTolerantInt32(val, &cfg.Cost)
+					if err := decodeTolerantInt32(val, &cfg.Cost); err != nil {
+						return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+					}
+				case "boost":
+					if err := decodeTolerantInt32(val, &cfg.Boost); err != nil {
+						return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+					}
 				case "upgradeCost":
 					if ids, ok := parseFastInt32Array(val); ok {
 						cfg.UpgradeCost = ids
-					} else {
-						_ = json.Unmarshal(val, &cfg.UpgradeCost)
+					} else if !isJSONNull(val) && !isJSONEmptyObject(val) {
+						if err := json.Unmarshal(val, &cfg.UpgradeCost); err != nil {
+							return fmt.Errorf("skill %d upgradeCost: %w", cfg.ID, err)
+						}
 					}
 				case "skillUpgradeDescription":
 					// t3：技能等级增伤的唯一配表真源（{} = 无升级文案）。
@@ -1014,8 +1064,10 @@ func (m *ConfigManager) loadSkillOverviews(dir string, names ...string) error {
 						var ids []int32
 						if fast, ok := parseFastInt32Array(val); ok {
 							ids = fast
-						} else if json.Unmarshal(val, &ids) != nil {
-							ids = nil
+						} else if !isJSONNull(val) && !isJSONEmptyObject(val) {
+							if err := json.Unmarshal(val, &ids); err != nil {
+								return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+							}
 						}
 						if len(ids) > 0 {
 							if cfg.Levels == nil {
@@ -1030,19 +1082,24 @@ func (m *ConfigManager) loadSkillOverviews(dir string, names ...string) error {
 								cfg.CDs = make(map[int32]int32, 6)
 							}
 							cfg.CDs[lv] = fastCD
-						} else if json.Unmarshal(val, &cd) == nil {
+						} else if !isJSONNull(val) && !isJSONEmptyObject(val) && !isJSONEmptyString(val) {
+							if err := decodeTolerantInt32(val, &cd); err != nil {
+								return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+							}
 							if cfg.CDs == nil {
 								cfg.CDs = make(map[int32]int32, 6)
 							}
 							cfg.CDs[lv] = cd
 						}
 					case skillLevelFieldPassive:
-						// lvNPassive：非被动技能是 {}（空对象），Unmarshal 到 []int32 失败即跳过。
+						// lvNPassive：非被动技能是 {}（空对象），放行 null / {}。
 						var ids []int32
 						if fast, ok := parseFastInt32Array(val); ok {
 							ids = fast
-						} else if json.Unmarshal(val, &ids) != nil {
-							ids = nil
+						} else if !isJSONNull(val) && !isJSONEmptyObject(val) {
+							if err := json.Unmarshal(val, &ids); err != nil {
+								return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+							}
 						}
 						if len(ids) > 0 {
 							if cfg.Passives == nil {
@@ -1051,12 +1108,17 @@ func (m *ConfigManager) loadSkillOverviews(dir string, names ...string) error {
 							cfg.Passives[lv] = ids
 						}
 					case skillLevelFieldDesc:
-						var s string
-						if json.Unmarshal(val, &s) == nil && s != "" {
-							if cfg.ActiveDescs == nil {
-								cfg.ActiveDescs = make(map[int32]string, 4)
+						if !isJSONNull(val) && !isJSONEmptyObject(val) {
+							var s string
+							if err := json.Unmarshal(val, &s); err != nil {
+								return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
 							}
-							cfg.ActiveDescs[lv] = s
+							if s != "" {
+								if cfg.ActiveDescs == nil {
+									cfg.ActiveDescs = make(map[int32]string, 4)
+								}
+								cfg.ActiveDescs[lv] = s
+							}
 						}
 					case skillLevelFieldDesc2:
 						if ids := parseDesc2IDs(val); len(ids) > 0 {
@@ -1081,6 +1143,10 @@ func (m *ConfigManager) loadSkillOverviews(dir string, names ...string) error {
 		if err != nil {
 			return err
 		}
+		loaded++
+	}
+	if loaded == 0 && len(names) > 0 {
+		return fmt.Errorf("SkilloverviewData: no shard could be loaded from %s: %w", dir, os.ErrNotExist)
 	}
 	return nil
 }
@@ -1357,15 +1423,29 @@ func (m *ConfigManager) loadSkillSums(path string) error {
 			}
 			switch field {
 			case "skillType":
-				decodeTolerantInt32(val, &cfg.SkillType)
+				if err := decodeTolerantInt32(val, &cfg.SkillType); err != nil {
+					return fmt.Errorf("skillsum %d %s: %w", cfg.ID, field, err)
+				}
 			case "boxType":
-				decodeTolerantInt32(val, &cfg.BoxType)
+				if err := decodeTolerantInt32(val, &cfg.BoxType); err != nil {
+					return fmt.Errorf("skillsum %d %s: %w", cfg.ID, field, err)
+				}
 			case "targetOnly":
-				decodeTolerantInt32(val, &cfg.TargetOnly)
+				if err := decodeTolerantInt32(val, &cfg.TargetOnly); err != nil {
+					return fmt.Errorf("skillsum %d %s: %w", cfg.ID, field, err)
+				}
 			case "targetAmount":
-				decodeTolerantInt32(val, &cfg.TargetAmount)
+				if err := decodeTolerantInt32(val, &cfg.TargetAmount); err != nil {
+					return fmt.Errorf("skillsum %d %s: %w", cfg.ID, field, err)
+				}
+			case "markType":
+				if err := decodeTolerantInt32(val, &cfg.MarkType); err != nil {
+					return fmt.Errorf("skillsum %d %s: %w", cfg.ID, field, err)
+				}
 			case "floorBranch":
-				decodeTolerantInt32(val, &cfg.FloorBranch)
+				if err := decodeTolerantInt32(val, &cfg.FloorBranch); err != nil {
+					return fmt.Errorf("skillsum %d %s: %w", cfg.ID, field, err)
+				}
 			case "stParam":
 				if !isJSONNull(val) {
 					cfg.STParam = append(json.RawMessage(nil), val...)
@@ -1406,17 +1486,31 @@ func (m *ConfigManager) loadSkillBranches(path string) error {
 			}
 			switch field {
 			case "note":
-				_ = json.Unmarshal(val, &cfg.Note)
+				if !isJSONNull(val) && !isJSONEmptyObject(val) {
+					if err := json.Unmarshal(val, &cfg.Note); err != nil {
+						return fmt.Errorf("skillbranch %d note: %w", cfg.ID, err)
+					}
+				}
 			case "Skills":
 				if ids, ok := parseFastInt32Array(val); ok {
 					cfg.Skills = ids
-				} else {
-					_ = json.Unmarshal(val, &cfg.Skills)
+				} else if !isJSONNull(val) && !isJSONEmptyObject(val) {
+					if err := json.Unmarshal(val, &cfg.Skills); err != nil {
+						return fmt.Errorf("skillbranch %d Skills: %w", cfg.ID, err)
+					}
 				}
 			case "SkillsSeg":
-				_ = json.Unmarshal(val, &cfg.SkillsSeg)
+				if !isJSONNull(val) && !isJSONEmptyObject(val) {
+					if err := json.Unmarshal(val, &cfg.SkillsSeg); err != nil {
+						return fmt.Errorf("skillbranch %d SkillsSeg: %w", cfg.ID, err)
+					}
+				}
 			case "Skinskills":
-				_ = json.Unmarshal(val, &cfg.SkinSkills)
+				if !isJSONNull(val) && !isJSONEmptyObject(val) {
+					if err := json.Unmarshal(val, &cfg.SkinSkills); err != nil {
+						return fmt.Errorf("skillbranch %d Skinskills: %w", cfg.ID, err)
+					}
+				}
 			}
 			return nil
 		}); err != nil {
@@ -1458,15 +1552,27 @@ func (m *ConfigManager) loadSkillShows(path string) error {
 			}
 			switch field {
 			case "aniName":
-				_ = json.Unmarshal(val, &cfg.AniName)
+				if !isJSONNull(val) && !isJSONEmptyObject(val) {
+					if err := json.Unmarshal(val, &cfg.AniName); err != nil {
+						return fmt.Errorf("skillshow %d aniName: %w", cfg.ID, err)
+					}
+				}
 			case "camAnimation":
-				decodeTolerantInt32(val, &cfg.CamAnimation)
+				if err := decodeTolerantInt32(val, &cfg.CamAnimation); err != nil {
+					return fmt.Errorf("skillshow %d %s: %w", cfg.ID, field, err)
+				}
 			case "skillVideo":
-				decodeTolerantInt32(val, &cfg.SkillVideo)
+				if err := decodeTolerantInt32(val, &cfg.SkillVideo); err != nil {
+					return fmt.Errorf("skillshow %d %s: %w", cfg.ID, field, err)
+				}
 			case "endEvt":
-				decodeTolerantInt32(val, &cfg.EndEvt)
+				if err := decodeTolerantInt32(val, &cfg.EndEvt); err != nil {
+					return fmt.Errorf("skillshow %d %s: %w", cfg.ID, field, err)
+				}
 			case "appendEvt":
-				decodeTolerantInt32(val, &cfg.AppendEvt)
+				if err := decodeTolerantInt32(val, &cfg.AppendEvt); err != nil {
+					return fmt.Errorf("skillshow %d %s: %w", cfg.ID, field, err)
+				}
 			}
 			return nil
 		}); err != nil {
@@ -1733,17 +1839,9 @@ func (m *ConfigManager) resolveSkillLocked(overviewID int32, level int32) *Resol
 // 未做的（等证据，不得顺手扩）：S2/S3 接入、能量强化倍率、cost/CP、lvNDesc2。
 // ---------------------------------------------------------------------------
 
+const maxSkillRateFailOpenLogs = 4096
+
 var (
-	playerFamilyMu    sync.RWMutex
-	playerFamilyOwner *ConfigManager
-	playerFamilySet   map[int32]struct{}
-
-	// t20/P1-2：敌方技能并集与「敌方专属」差集，供阵营判定闸门使用。
-	enemySkillMu    sync.RWMutex
-	enemySkillOwner *ConfigManager
-	enemySkillSet   map[int32]struct{} // 全部 EnemyData[].admissionSkill 的并集
-	enemyOnlySet    map[int32]struct{} // 上者减去全部 ArmorgirlData[].skillInfo（= 敌方专属）
-
 	textRateLogMu  sync.Mutex
 	textRateLogged = map[string]struct{}{}
 
@@ -1761,48 +1859,82 @@ var (
 func skillFamily(overviewID int32) int32 { return overviewID / 100 }
 
 // invalidateSkillClassificationCachesLocked 清理依赖 ArmorgirlData / EnemyData 的派生集合。
-// 调用方必须已经持有 m.mu 写锁。
+// 调用方必须已经持有 m.mu 写锁，锁顺序固定为 m.mu -> m.skillClassMu。
 func (m *ConfigManager) invalidateSkillClassificationCachesLocked() {
-	playerFamilyMu.Lock()
-	playerFamilyOwner = nil
-	playerFamilySet = nil
-	playerFamilyMu.Unlock()
-
-	enemySkillMu.Lock()
-	enemySkillOwner = nil
-	enemySkillSet = nil
-	enemyOnlySet = nil
-	enemySkillMu.Unlock()
+	if m == nil {
+		return
+	}
+	m.skillClassMu.Lock()
+	m.skillClassBuilt = false
+	m.playerFamilySet = nil
+	m.enemySkillSet = nil
+	m.enemyOnlySet = nil
+	m.skillClassMu.Unlock()
 }
 
-// playerSkillFamiliesLocked 返回全部玩家战姬技能家族（进程内按 Manager 缓存）。
-// 调用方必须已经持有 m.mu 读锁，锁顺序固定为 m.mu -> playerFamilyMu。
-func (m *ConfigManager) playerSkillFamiliesLocked() map[int32]struct{} {
-	playerFamilyMu.RLock()
-	if playerFamilyOwner == m && playerFamilySet != nil {
-		set := playerFamilySet
-		playerFamilyMu.RUnlock()
-		return set
+// ensureSkillClassificationCachesLocked 按 ConfigManager 实例懒构建玩家技能家族、
+// 敌方技能并集与敌方专属技能差集，避免包级单槽缓存在多实例并发时反复抖动并滞留 GC 引用。
+// 调用方必须已经持有 m.mu 读锁，锁顺序固定为 m.mu -> m.skillClassMu。
+func (m *ConfigManager) ensureSkillClassificationCachesLocked() (playerFamilies, enemyIDs, enemyOnly map[int32]struct{}) {
+	m.skillClassMu.RLock()
+	if m.skillClassBuilt {
+		pf, en, ex := m.playerFamilySet, m.enemySkillSet, m.enemyOnlySet
+		m.skillClassMu.RUnlock()
+		return pf, en, ex
 	}
-	playerFamilyMu.RUnlock()
+	m.skillClassMu.RUnlock()
 
-	set := make(map[int32]struct{}, 512)
+	m.skillClassMu.Lock()
+	defer m.skillClassMu.Unlock()
+	if m.skillClassBuilt {
+		return m.playerFamilySet, m.enemySkillSet, m.enemyOnlySet
+	}
+
+	playerFamilies = make(map[int32]struct{}, 512)
+	playerIDs := make(map[int32]struct{}, 1024)
+	enemyIDs = make(map[int32]struct{}, 1024)
+
 	for _, ag := range m.armorGirls {
 		if ag == nil {
 			continue
 		}
 		for _, sk := range ag.SkillInfo {
 			if sk > 0 {
-				set[skillFamily(sk)] = struct{}{}
+				playerFamilies[skillFamily(sk)] = struct{}{}
+				playerIDs[sk] = struct{}{}
+			}
+		}
+	}
+	for _, en := range m.enemies {
+		if en == nil {
+			continue
+		}
+		for _, sk := range en.AdmissionSkill {
+			if sk > 0 {
+				enemyIDs[sk] = struct{}{}
 			}
 		}
 	}
 
-	playerFamilyMu.Lock()
-	playerFamilyOwner = m
-	playerFamilySet = set
-	playerFamilyMu.Unlock()
-	return set
+	enemyOnly = make(map[int32]struct{}, len(enemyIDs))
+	for id := range enemyIDs {
+		if _, isPlayer := playerIDs[id]; !isPlayer {
+			enemyOnly[id] = struct{}{}
+		}
+	}
+
+	m.playerFamilySet = playerFamilies
+	m.enemySkillSet = enemyIDs
+	m.enemyOnlySet = enemyOnly
+	m.skillClassBuilt = true
+	return playerFamilies, enemyIDs, enemyOnly
+}
+
+// playerSkillFamiliesLocked 返回全部玩家战姬技能家族（按 ConfigManager 实例缓存）。
+// 调用方必须已经持有 m.mu 读锁，锁顺序固定为 m.mu -> m.skillClassMu。
+func (m *ConfigManager) playerSkillFamiliesLocked() map[int32]struct{} {
+	playerFamilies, _, _ := m.ensureSkillClassificationCachesLocked()
+	return playerFamilies
 }
 
 // IsPlayerSkillOverview 判断技能概述 id 是否属于玩家战姬（家族口径，见 skillFamily）。
@@ -1834,7 +1966,7 @@ func (m *ConfigManager) enemySkillSets() (enemy map[int32]struct{}, exclusive ma
 	return m.enemySkillSetsLocked()
 }
 
-// enemySkillSetsLocked 返回「敌方技能并集」与「敌方专属技能差集」（进程内按 Manager 缓存）。
+// enemySkillSetsLocked 返回「敌方技能并集」与「敌方专属技能差集」（按 ConfigManager 实例缓存）。
 //
 // t20/P1-2：为什么不直接用计划里的「93 个重叠家族黑名单」——家族级黑名单会误杀合法
 // 玩家技能。决定性反例：15004101 是玩家战姬「爆破金雉菲比」(AG 10000041) 的 skillInfo
@@ -1844,53 +1976,10 @@ func (m *ConfigManager) enemySkillSets() (enemy map[int32]struct{}, exclusive ma
 // 因此判定改成「集合差」：先取敌方全部 admissionSkill 的并集，再减去玩家 skillInfo 的
 // 并集，剩下的才是**确凿的敌方专属**。共享 id 因为在玩家侧出现过而被自然保留。
 // 实测：敌方 603 个 id 中 601 个为敌方专属，2 个为共享（15004101、15500023）。
-// 调用方必须已经持有 m.mu 读锁，锁顺序固定为 m.mu -> enemySkillMu。
+// 调用方必须已经持有 m.mu 读锁，锁顺序固定为 m.mu -> m.skillClassMu。
 func (m *ConfigManager) enemySkillSetsLocked() (enemy map[int32]struct{}, exclusive map[int32]struct{}) {
-	enemySkillMu.RLock()
-	if enemySkillOwner == m && enemySkillSet != nil {
-		e, x := enemySkillSet, enemyOnlySet
-		enemySkillMu.RUnlock()
-		return e, x
-	}
-	enemySkillMu.RUnlock()
-
-	playerIDs := make(map[int32]struct{}, 1024)
-	enemyIDs := make(map[int32]struct{}, 1024)
-
-	for _, ag := range m.armorGirls {
-		if ag == nil {
-			continue
-		}
-		for _, sk := range ag.SkillInfo {
-			if sk > 0 {
-				playerIDs[sk] = struct{}{}
-			}
-		}
-	}
-	for _, en := range m.enemies {
-		if en == nil {
-			continue
-		}
-		for _, sk := range en.AdmissionSkill {
-			if sk > 0 {
-				enemyIDs[sk] = struct{}{}
-			}
-		}
-	}
-
-	only := make(map[int32]struct{}, len(enemyIDs))
-	for id := range enemyIDs {
-		if _, isPlayer := playerIDs[id]; !isPlayer {
-			only[id] = struct{}{}
-		}
-	}
-
-	enemySkillMu.Lock()
-	enemySkillOwner = m
-	enemySkillSet = enemyIDs
-	enemyOnlySet = only
-	enemySkillMu.Unlock()
-	return enemyIDs, only
+	_, enemyIDs, enemyOnly := m.ensureSkillClassificationCachesLocked()
+	return enemyIDs, enemyOnly
 }
 
 // IsEnemyExclusiveSkill 判断技能概述 id 是否为「确凿的敌方专属技能」
@@ -2086,29 +2175,34 @@ func (m *ConfigManager) applySplitDamageRateLocked(rs *ResolvedSkill) {
 	rs.TextRateSplitNote = ""
 }
 
-// logSplitRateFailOpen 每个 (技能, 等级, 原因) 只打一次日志，避免战斗循环刷屏。
+func recordSkillRateFailOpenLog(logged map[string]struct{}, key string) bool {
+	textRateLogMu.Lock()
+	defer textRateLogMu.Unlock()
+	if _, ok := logged[key]; ok {
+		return false
+	}
+	if len(logged) >= maxSkillRateFailOpenLogs {
+		return false
+	}
+	logged[key] = struct{}{}
+	return true
+}
+
+// logSplitRateFailOpen 每个 (技能, 等级, 原因) 只打一次日志，避免战斗循环刷屏（有上限守卫）。
 func logSplitRateFailOpen(overviewID, level int32, reason string) {
 	key := skilltext.TextKey{Kind: "Skilloverview", ID: overviewID, Level: level}.String() + "/" + reason
-	textRateLogMu.Lock()
-	if _, ok := splitRateLogged[key]; ok {
-		textRateLogMu.Unlock()
+	if !recordSkillRateFailOpenLog(splitRateLogged, key) {
 		return
 	}
-	splitRateLogged[key] = struct{}{}
-	textRateLogMu.Unlock()
 	log.Printf("[SkillText] 主/附目标分流 fail-open（保持现有倍率）: %s", key)
 }
 
-// logTextRateFailOpen 每个 (技能, 等级, 原因) 只打一次日志，避免战斗循环刷屏。
+// logTextRateFailOpen 每个 (技能, 等级, 原因) 只打一次日志，避免战斗循环刷屏（有上限守卫）。
 func logTextRateFailOpen(overviewID, level int32, reason string) {
 	key := skilltext.TextKey{Kind: "Skilloverview", ID: overviewID, Level: level}.String() + "/" + reason
-	textRateLogMu.Lock()
-	if _, ok := textRateLogged[key]; ok {
-		textRateLogMu.Unlock()
+	if !recordSkillRateFailOpenLog(textRateLogged, key) {
 		return
 	}
-	textRateLogged[key] = struct{}{}
-	textRateLogMu.Unlock()
 	log.Printf("[SkillText] 文案倍率 fail-open（保持现有倍率）: %s", key)
 }
 

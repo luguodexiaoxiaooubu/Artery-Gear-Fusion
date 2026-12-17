@@ -114,6 +114,9 @@ var skillAllPart04ExcludedSkills = map[int32]bool{
 	15014403: true, // 由 skills_full_mod_part02.go 路由（自身+4号位清2减益+防御上升/盾）
 	15014404: true, // 由 skills_full_mod_part03.go 路由（自身+4号位防御上升/盾 + 随机其他友军反击）
 	15015704: true, // 由 skills_full_mod_part03.go 路由（全体友方防御上升 + 敌方挑衅时自身护盾）
+	15022202: true, // 世隙观者狸鞠 S2：Desc2 50999805〈复归禁止〉由 battle_start_t311 在敌方存在减益的回合末触发（activeSpecAdjustRules 已过滤），禁止主动施放无条件自挂
+	15022205: true, // 世隙观者狸鞠 S2 RANK2：同 15022202，禁止主动施放无条件自挂
+	15022206: true, // 世隙观者狸鞠 S2 RANK4：同 15022202（50999855 不可解除复归禁止，且 lvNPassive 50222240 缺行 blocked）
 }
 
 // skillAllPart04ShieldItemShow 护盾载体：盾量待取证，不接管。
@@ -167,7 +170,7 @@ func skillAllPart04RuleFor(overviewID, level int32, sk *CombatSkill) (SkillAllRu
 	if desc == "" {
 		return SkillAllRule{}, false
 	}
-	stripped := reT173Tag.ReplaceAllString(desc, "")
+	stripped := stripSkillTextTags(desc)
 	if len(reT173ProbBase.FindAllStringSubmatch(stripped, -1)) == 0 {
 		// 无概率句 ⇒ verified 无条件 100（原文缺席可证）；记录显隐性供台账。
 	}
@@ -738,11 +741,11 @@ func skillAllPart04ReuseReason(overviewID, level int32, sk *CombatSkill) string 
 	if skillAllPart04ExcludedFamilies[overviewID/100] {
 		return "family-excluded:" + skillAllPart04FamilyConsumer(overviewID/100)
 	}
-	if skillAllPart04ExcludedSkills[overviewID] {
-		return "skill-excluded:specialist gate / exclusive-weapon version / routing override keeps the old producer (see fences E4/E6-E10)"
-	}
 	if r, ok := skillAllPart04Blocked[overviewID]; ok {
 		return "blocked:" + r
+	}
+	if skillAllPart04ExcludedSkills[overviewID] {
+		return "skill-excluded:specialist gate / exclusive-weapon version / routing override keeps the old producer (see fences E4/E6-E10)"
 	}
 	if r, ok := skillAllPart04PreciseConsumer[overviewID]; ok {
 		return r
@@ -779,7 +782,7 @@ func skillAllPart04ReuseReason(overviewID, level int32, sk *CombatSkill) string 
 		}
 		return "no-desc2-specs:this level loads no Desc2 state specs into SkillAll and no native channel could be proven at the exact level (state/sub-skill reference or unsupported clause), pending_unproven retained"
 	}
-	strippedForGate := reT173Tag.ReplaceAllString(ov.ActiveDescForExactParse(level), "")
+	strippedForGate := stripSkillTextTags(ov.ActiveDescForExactParse(level))
 	if len(specs) > 1 && containsPart04RandomWord(strippedForGate) {
 		return "random-gate:multi-spec random clause cannot be expanded into independent effects, old path kept"
 	}

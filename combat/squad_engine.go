@@ -26,7 +26,6 @@ package combat
 import (
 	"fmt"
 	"log"
-	"math"
 	"sort"
 	"strings"
 	"time"
@@ -41,18 +40,20 @@ type SquadUnitInput struct {
 	// t62：专武装配（进图定格；0=无专武）。
 	WeaponID   int32
 	WeaponTier int32
-	GUID       int32 // 玩家存档里的战姬 GUID（客户端用于区分同 tableID 的两只）
-	TableID    int32 // ArmorgirlData 主键，客户端用它查模型/技能
-	ShowID     int32 // ShowAG，客户端渲染用
-	Name       string
-	Level      int32
-	HP         int32
-	MaxHP      int32
-	Atk        int32
-	Def        int32
-	Speed      int32
-	Crit       int32 // 千分比（面板 attr 5，1000 = 100%；在 buildSquadFighter 中 ×10 转为 CombatFighter 万分比）
-	CritMul    int32 // 千分比（面板 attr 6）
+	// Position 编队站位（1..4；0 表示未显式指定，由引擎按切片顺序回退分配，保持向后兼容）。
+	Position int32
+	GUID     int32 // 玩家存档里的战姬 GUID（客户端用于区分同 tableID 的两只）
+	TableID  int32 // ArmorgirlData 主键，客户端用它查模型/技能
+	ShowID   int32 // ShowAG，客户端渲染用
+	Name     string
+	Level    int32
+	HP       int32
+	MaxHP    int32
+	Atk      int32
+	Def      int32
+	Speed    int32
+	Crit     int32 // 千分比（面板 attr 5，1000 = 100%；在 buildSquadFighter 中 ×10 转为 CombatFighter 万分比）
+	CritMul  int32 // 千分比（面板 attr 6）
 	// Acc/Res = 面板 attr 7/8（效果命中 / 效果抵抗，mt.lua:621-622）。
 	// t46 前这两个属性从未从面板流进战斗：玩家侧 ArmorgirlData.baseAcc/baseRes
 	// 250 行全 0，但**装备**能给（ItemshowEquipAttr mainProp==7 共 5 行、
@@ -136,6 +137,7 @@ func NewCombatEngineFromSquad(sessionID string, battleID int32, uid int32, snap 
 	}
 	// 先安装本场规则，再单次有序派发战斗开始被动（含 SkillAll battle-start），最后刷新技能列表快照。
 	e.mu.Lock()
+	e.initTeamProceedingLocked(side)
 	e.SkillFWInstallLiveBattleLocked()
 	e.OnBattleStartPassivesLocked()
 	e.mu.Unlock()
@@ -193,6 +195,21 @@ func (e *CombatEngine) SkillFWInstallLiveBattleLocked() (issues []SkillFWIssue) 
 	return issues
 }
 
+func cloneSquadSkills(src map[int32]*CombatSkill) map[int32]*CombatSkill {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[int32]*CombatSkill, len(src))
+	for k, sk := range src {
+		if sk == nil {
+			continue
+		}
+		cp := *sk
+		dst[k] = &cp
+	}
+	return dst
+}
+
 // buildSquadFighter 把一张 SquadUnitInput 落成 CombatFighter。
 //
 // t73：从 NewCombatEngineFromSquad 的循环体抽出，供 RTA 双人真实对局把
@@ -222,6 +239,7 @@ func buildSquadFighter(u *SquadUnitInput, pos int32, side UnitSide) *CombatFight
 	baseCP := int32(0)
 	initCP := int32(0)
 	element := int32(0)
+	innateResist := config.EnemyResistMask(0)
 	if cfgMgr := config.GetConfigManager(); cfgMgr != nil {
 		if agCfg, ok := cfgMgr.GetArmorGirl(u.TableID); ok && agCfg != nil {
 			baseCP = agCfg.BaseCP
@@ -234,6 +252,7 @@ func buildSquadFighter(u *SquadUnitInput, pos int32, side UnitSide) *CombatFight
 				}
 			}
 			element = agCfg.Element
+			innateResist = agCfg.ResistMask()
 		}
 	}
 	return &CombatFighter{
@@ -241,6 +260,7 @@ func buildSquadFighter(u *SquadUnitInput, pos int32, side UnitSide) *CombatFight
 		skillsFromPlayerSquad: true,
 		ShowID:                u.ShowID,
 		Element:               element,
+		InnateResist:          innateResist,
 		GUID:                  u.GUID,
 		Side:                  side,
 		Position:              pos,
@@ -265,8 +285,8 @@ func buildSquadFighter(u *SquadUnitInput, pos int32, side UnitSide) *CombatFight
 		CP:                    initCP, // 全体按 ArmorgirlData.cp 夹 [0, baseCP] 开局初始充能（非 SP 同源，不再恒填 baseCP）
 		Remould:               u.Remould,
 		Weary:                 u.Weary,
-		Proceeding:            float32(pos) * 0.1,
-		Skills:                u.Skills,
+		Proceeding:            0,
+		Skills:                cloneSquadSkills(u.Skills),
 		SuperCatBallID:        u.SuperCatBallID,
 		SuperCatSkillLv:       u.SuperCatSkillLv,
 		WeaponID:              u.WeaponID,
@@ -478,17 +498,22 @@ func BuildTrialUnitSpec(customID, pos int32, rejectionEnabled bool) *TrialUnitSp
 		}
 	}
 
-	basicMap := map[int32]float64{
-		1:  atkF,
-		2:  defF,
-		3:  hpF,
-		4:  float64(speed),
-		5:  float64(baseCrit),
-		6:  float64(baseCritMul),
-		7:  float64(baseAcc),
-		8:  float64(baseRes),
-		9:  float64(baseAppend),
-		10: float64(baseCounter),
+	var techArr [config.AGAttrMaxSlot]int32
+	var bonusArr [config.AGAttrMaxSlot]int32
+	accumPanelProp := func(dst *[config.AGAttrMaxSlot]int32, enum, val int32) {
+		if val == 0 || enum <= 0 || enum == 18 || enum == 19 || int(enum) >= len(dst) {
+			return
+		}
+		dst[enum] += val
+	}
+	accumAwakeProp := func(name string, nums []int32) {
+		name = strings.TrimSpace(name)
+		if name == "" || len(nums) == 0 || nums[0] == 0 {
+			return
+		}
+		if enum, ok := config.PropStringEnum[name]; ok {
+			accumPanelProp(&techArr, enum, nums[0])
+		}
 	}
 
 	var skillIDs []int32
@@ -543,21 +568,15 @@ func BuildTrialUnitSpec(customID, pos int32, rejectionEnabled bool) *TrialUnitSp
 						appendAuraFromSev(row.ID, sevID)
 					}
 				default:
-					if enum, ok := config.PropStringEnum[mainKind]; ok && len(row.MainNum) > 0 {
-						basicMap[enum] += float64(row.MainNum[0])
-					}
+					accumAwakeProp(mainKind, row.MainNum)
 				}
+				// 与 game/ag_awake_attr.go:68-73 对齐：附加属性 Extra1/Extra2 无条件累加进 tech 通道。
+				accumAwakeProp(row.Extra1, row.ExtraNum1)
+				accumAwakeProp(row.Extra2, row.ExtraNum2)
 			}
 		}
 	}
 
-	// CountBasicAttr (AGDataManager.lua:979-989): apply basic vary modifiers 14..17.
-	basicMap[1] *= 1 + basicMap[14]*0.001
-	basicMap[2] *= 1 + basicMap[15]*0.001
-	basicMap[3] *= 1 + basicMap[16]*0.001
-	basicMap[4] *= 1 + basicMap[17]*0.001
-
-	otherMap := make(map[int32]float64)
 	if rank > 0 {
 		// #26（Batch 6A / B6-T2 方案 A1）：试用/自定义单位与全仓其余 6 处消费点
 		// （出战快照 game/squad.go、4013/4015/4016 落盘 handler/growth.go、启动自愈与
@@ -575,7 +594,7 @@ func BuildTrialUnitSpec(customID, pos int32, rejectionEnabled bool) *TrialUnitSp
 				continue
 			}
 			if enum, ok := config.PropStringEnum[strings.TrimSpace(row.Main)]; ok && row.MainNum != 0 {
-				otherMap[enum] += float64(row.MainNum)
+				accumPanelProp(&bonusArr, enum, row.MainNum)
 			}
 			if strings.EqualFold(strings.TrimSpace(row.Extra1), "buff") {
 				for _, sevID := range row.ExtraNum1 {
@@ -607,46 +626,44 @@ func BuildTrialUnitSpec(customID, pos int32, rejectionEnabled bool) *TrialUnitSp
 	_ = suitAttrs
 	var equipsPropVals, suitPropVals []config.PropValue
 	if cfgMgr != nil {
-		// 体验关 47160xxx 试用装没有真实的强化实例（ItemshowEquipAttr.mainProp==0，
-		// BuildEquipAttrs 对 4~6 号位为 ran 池、对 7★ 兜底池取 option[0] 也只给 Lv0 值）。
-		// 试用关必须为这些装备补齐 Lv15 满级主属性与 extraNum 副词条，否则 Lv60 6★
-		// 试用队面板远低于同关 Lv68 Boss（14-14 曾因此必团灭）。只在本函数作用域内补齐，
-		// 绝不改 game/equip_*.go 的玩家真实背包装备口径。
+		// 体验关 47160xxx / 4105103x / 4103102x / 4100501x / 4141414x 试用装没有真实的强化实例，
+		// BuildEquipAttrs 对 4~6 号位为 ran 池、对 7★ 兜底池只给 Lv0 值、对 4141xxxx 返回空。
+		// 在 BuildTrialUnitSpec 作用域内按各族真实星级与命名套装语义补齐面板，
+		// 绝不改 game/equip_*.go 或 config.BuildEquipAttrs 的玩家真实背包装备口径。
 		equipsPropVals = buildTrialEquipAttrs(cfgMgr, equipIDs)
-		_, suitPropVals = cfgMgr.BuildEquipAttrs(equipIDs)
+		suitIDs := trialEffectiveSuitIDs(cfgMgr, equipIDs)
+		suitPropVals = cfgMgr.BuildSuitAttrsBySuitIDs(suitIDs)
 		for _, pv := range equipsPropVals {
-			otherMap[pv.PropEnum] += float64(pv.Value)
+			accumPanelProp(&bonusArr, pv.PropEnum, pv.Value)
 		}
 		for _, pv := range suitPropVals {
-			otherMap[pv.PropEnum] += float64(pv.Value)
-		}
-		suitIDs := make([]int32, 0, 6)
-		for _, eqID := range equipIDs {
-			if eqID <= 0 {
-				continue
-			}
-			if eqCfg, ok := cfgMgr.GetEquip(eqID); ok && eqCfg != nil && len(eqCfg.SuitID) > 0 && eqCfg.SuitID[0] > 0 {
-				suitIDs = append(suitIDs, eqCfg.SuitID[0])
-			}
+			accumPanelProp(&bonusArr, pv.PropEnum, pv.Value)
 		}
 		suitBuffs = CalcActiveSuitBuffs(suitIDs)
 	}
 
-	// CountLastAttr (AGDataManager.lua:992-1007)
-	lastMap := make(map[int32]int32, 10)
-	lastMap[1] = int32(math.Floor(basicMap[1]*(1+otherMap[14]*0.001) + otherMap[1]))
-	lastMap[2] = int32(math.Floor(basicMap[2]*(1+otherMap[15]*0.001) + otherMap[2]))
-	lastMap[3] = int32(math.Floor(basicMap[3]*(1+otherMap[16]*0.001) + otherMap[3]))
-	lastMap[4] = int32(math.Floor(basicMap[4]*(1+otherMap[17]*0.001) + otherMap[4]))
-	for enum := int32(5); enum <= 10; enum++ {
-		lastMap[enum] = int32(math.Floor(basicMap[enum] + otherMap[enum]))
-	}
+	// CG-08：与 game/ag_attr.go 共用 config.ComputeArmorGirlPanelFromInputs（含未取整乘区与 99900103/104/107 上限截断）。
+	panel := config.ComputeArmorGirlPanelFromInputs(config.AGPanelInputs{
+		BaseAtk:     atkF,
+		BaseDef:     defF,
+		BaseHP:      hpF,
+		BaseSpd:     float64(speed),
+		BaseCrit:    baseCrit,
+		BaseCritMul: baseCritMul,
+		BaseAcc:     baseAcc,
+		BaseRes:     baseRes,
+		BaseAppend:  baseAppend,
+		BaseCounter: baseCounter,
+		Tech:        techArr,
+		Bonus:       bonusArr,
+		CfgMgr:      cfgMgr,
+	})
 
 	basicPropVals := make([]config.PropValue, 0, 10)
 	lastPropVals := make([]config.PropValue, 0, 10)
 	for enum := int32(1); enum <= 10; enum++ {
-		basicPropVals = append(basicPropVals, config.PropValue{PropEnum: enum, Value: int32(math.Floor(basicMap[enum]))})
-		lastPropVals = append(lastPropVals, config.PropValue{PropEnum: enum, Value: lastMap[enum]})
+		basicPropVals = append(basicPropVals, config.PropValue{PropEnum: enum, Value: panel.Basic[enum]})
+		lastPropVals = append(lastPropVals, config.PropValue{PropEnum: enum, Value: panel.Last[enum]})
 	}
 
 	skillsMap := BuildAGSkillsFromIDs(skillIDs, customCfg.SkillLevel)
@@ -658,7 +675,7 @@ func BuildTrialUnitSpec(customID, pos int32, rejectionEnabled bool) *TrialUnitSp
 		}
 	}
 
-	hp := lastMap[3]
+	hp := panel.Last[3]
 	if hp <= 0 {
 		hp = 1
 	}
@@ -685,16 +702,16 @@ func BuildTrialUnitSpec(customID, pos int32, rejectionEnabled bool) *TrialUnitSp
 			Level:       level,
 			HP:          hp,
 			MaxHP:       hp,
-			Atk:         lastMap[1],
-			Def:         lastMap[2],
-			Speed:       lastMap[4],
-			Crit:        lastMap[5],
-			CritMul:     lastMap[6],
-			Acc:         lastMap[7],
-			Res:         lastMap[8],
-			Append:      lastMap[9],
+			Atk:         panel.Last[1],
+			Def:         panel.Last[2],
+			Speed:       panel.Last[4],
+			Crit:        panel.Last[5],
+			CritMul:     panel.Last[6],
+			Acc:         panel.Last[7],
+			Res:         panel.Last[8],
+			Append:      panel.Last[9],
 			AppendKnown: true,
-			Counter:     lastMap[10],
+			Counter:     panel.Last[10],
 			SuitBuffs:   suitBuffs,
 			Remould:     baseRemould,
 			Skills:      skillsMap,
@@ -751,8 +768,53 @@ func isTrialExperienceEquip(id int32) bool {
 	return id >= 47160000 && id < 47170000
 }
 
+// isSummerTrialEquip reports whether id is a 47160001..47160046 summer trial piece
+// whose EquiplistData suitId stores 6 distinct placeholder IDs instead of its named speed+2pc kit.
+func isSummerTrialEquip(id int32) bool {
+	return id >= 47160001 && id <= 47160046
+}
+
+// trialEffectiveSuitIDs resolves suit IDs for trial unit equips only:
+// summer trial equips 47160001..46 map slots 1..4 to Speed set (1210) and slots 5..6 to
+// Crit set (1202) when the equip name specifies 暴击 or HP set (1201) otherwise;
+// all other equips preserve EquiplistData.suitId[0].
+func trialEffectiveSuitIDs(cfgMgr *config.ConfigManager, equipIDs []int32) []int32 {
+	if cfgMgr == nil {
+		return nil
+	}
+	suitIDs := make([]int32, 0, len(equipIDs))
+	for _, eqID := range equipIDs {
+		if eqID <= 0 {
+			continue
+		}
+		eqCfg, ok := cfgMgr.GetEquip(eqID)
+		if !ok || eqCfg == nil {
+			continue
+		}
+		if isSummerTrialEquip(eqID) {
+			if eqCfg.Type >= 1 && eqCfg.Type <= 4 {
+				suitIDs = append(suitIDs, 1210)
+				continue
+			}
+			if eqCfg.Type == 5 || eqCfg.Type == 6 {
+				if strings.Contains(eqCfg.Name, "暴击") {
+					suitIDs = append(suitIDs, 1202)
+				} else {
+					suitIDs = append(suitIDs, 1201)
+				}
+				continue
+			}
+		}
+		if len(eqCfg.SuitID) > 0 && eqCfg.SuitID[0] > 0 {
+			suitIDs = append(suitIDs, eqCfg.SuitID[0])
+		}
+	}
+	return suitIDs
+}
+
 // buildTrialEquipAttrs 计算试用编队 6 件装备的主属性 + 副词条。
-// 非 47160xxx 装备保持原有配表口径（含 4105xxxx 5★ 试用装与 410050xx 首通件）。
+// 在 BuildTrialUnitSpec 作用域内覆盖 47160xxx、4105103x(5★)、4103102x(4★)、
+// 41414142..44(3★序章暴击/速度) 与 4100501x(1★制式)，其余走配表 BuildEquipAttrs。
 func buildTrialEquipAttrs(cfgMgr *config.ConfigManager, equipIDs []int32) []config.PropValue {
 	if cfgMgr == nil {
 		return nil
@@ -766,14 +828,76 @@ func buildTrialEquipAttrs(cfgMgr *config.ConfigManager, equipIDs []int32) []conf
 			if eq, ok := cfgMgr.GetEquip(id); ok && eq != nil {
 				if mains := trialEquipMainAttrs(eq); len(mains) > 0 {
 					out = append(out, mains...)
-					out = append(out, trialEquipSubAttrs(eq)...)
+					out = append(out, trialEquipSubAttrsExcludingMains(eq, mains)...)
 					continue
 				}
+			}
+		}
+		if eq, ok := cfgMgr.GetEquip(id); ok && eq != nil {
+			if custom := trialSpecialEquipAttrs(eq); len(custom) > 0 {
+				out = append(out, custom...)
+				continue
 			}
 		}
 		main, _ := cfgMgr.BuildEquipAttrs([]int32{id})
 		out = append(out, main...)
 	}
+	return out
+}
+
+// trialSpecialEquipAttrs resolves non-4716 trial equip families using their exact star-tier Lv15 growth.
+func trialSpecialEquipAttrs(eq *config.EquipConfig) []config.PropValue {
+	if eq == nil {
+		return nil
+	}
+	switch eq.ID {
+	case 41414142: // 序章速度暴击装备10速 (3★, slot 6, extraNum=[2,2])
+		return []config.PropValue{{PropEnum: 5, Value: 200}, {PropEnum: 4, Value: 10000}, {PropEnum: 6, Value: 100}}
+	case 41414143: // 序章暴击装备 (3★, slot 6, extraNum=[1,1])
+		return []config.PropValue{{PropEnum: 5, Value: 200}, {PropEnum: 6, Value: 100}}
+	case 41414144: // 序章速度暴击装备20速 (3★, slot 6, extraNum=[2,2])
+		return []config.PropValue{{PropEnum: 5, Value: 200}, {PropEnum: 4, Value: 20000}, {PropEnum: 6, Value: 100}}
+	}
+	switch {
+	case eq.ID >= 41051031 && eq.ID <= 41051036: // 5★ Lv15 (base*5)
+		return trialStarMainAndSubAttrs(eq, map[int32]config.PropValue{
+			1: {PropEnum: 1, Value: 545},
+			2: {PropEnum: 3, Value: 2685},
+			3: {PropEnum: 2, Value: 305},
+			4: {PropEnum: 14, Value: 400},
+			5: {PropEnum: 5, Value: 350},
+			6: {PropEnum: 6, Value: 450},
+		}, 850)
+	case eq.ID >= 41031021 && eq.ID <= 41031026: // 4★ Lv15 (base*5)
+		return trialStarMainAndSubAttrs(eq, map[int32]config.PropValue{
+			1: {PropEnum: 1, Value: 460},
+			2: {PropEnum: 3, Value: 2270},
+			3: {PropEnum: 2, Value: 250},
+			4: {PropEnum: 14, Value: 300},
+			5: {PropEnum: 5, Value: 250},
+			6: {PropEnum: 6, Value: 300},
+		}, 750)
+	case eq.ID >= 41005011 && eq.ID <= 41005016: // 1★ Lv15 (base*5)
+		return trialStarMainAndSubAttrs(eq, map[int32]config.PropValue{
+			1: {PropEnum: 1, Value: 100},
+			2: {PropEnum: 3, Value: 495},
+			3: {PropEnum: 2, Value: 50},
+			4: {PropEnum: 14, Value: 100},
+			5: {PropEnum: 5, Value: 50},
+			6: {PropEnum: 6, Value: 150},
+		}, 500)
+	}
+	return nil
+}
+
+func trialStarMainAndSubAttrs(eq *config.EquipConfig, mains map[int32]config.PropValue, subScale int64) []config.PropValue {
+	mv, ok := mains[eq.Type]
+	if !ok || mv.PropEnum <= 0 || mv.Value <= 0 {
+		return nil
+	}
+	out := make([]config.PropValue, 0, 4)
+	out = append(out, mv)
+	out = append(out, trialEquipSubAttrsWithScaleExcluding(eq, subScale, []config.PropValue{mv})...)
 	return out
 }
 
@@ -853,9 +977,9 @@ func trialRandomMainAttr(slot int32, name string) (prop, value int32) {
 	case 4:
 		return 14, 500 // 攻%
 	case 5:
-		return 5, 450 // 暴击
+		return 5, 450 // 暴击（5号位瞄准元件专属池含暴击/爆伤）
 	case 6:
-		return 6, 550 // 爆伤
+		return 14, 500 // 攻%（6号位增幅元件专属池为命中/抵抗，不得落非法爆伤）
 	}
 	return 0, 0
 }
@@ -881,24 +1005,44 @@ type trialTrialSubAttr struct {
 	value int32
 }
 
-// trialSubAttrPlan 按槽位给出 3 条互不重复的合理副词条。
+// trialSubAttrPlan 按槽位给出 4 条互不重复的候选副词条，确保过滤与主词条冲突的 PropEnum 后
+// 仍可满额产出 extraNum（最多 3 条）不与主词条重复的副词条（B1-2）。
 var trialSubAttrPlan = map[int32][]trialTrialSubAttr{
-	1: {{14, 50}, {5, 50}, {6, 100}},  // 攻% 5%、暴击 5%、爆伤 10%
-	2: {{16, 50}, {3, 400}, {15, 50}}, // 生命% 5%、生命 400、防御% 5%
-	3: {{15, 50}, {2, 40}, {8, 50}},   // 防御% 5%、防御 40、状态抵抗 5%
-	4: {{14, 50}, {5, 50}, {4, 5000}}, // 攻% 5%、暴击 5%、速度 5
-	5: {{5, 50}, {6, 100}, {14, 50}},  // 暴击 5%、爆伤 10%、攻% 5%
-	6: {{6, 100}, {14, 50}, {1, 40}},  // 爆伤 10%、攻% 5%、攻击 40
+	1: {{14, 50}, {5, 50}, {6, 100}, {4, 5000}}, // 攻% 5%、暴击 5%、爆伤 10%、速度 5
+	2: {{16, 50}, {15, 50}, {8, 50}, {4, 5000}}, // 生命% 5%、防御% 5%、状态抵抗 5%、速度 5（避开主词条平血 3）
+	3: {{15, 50}, {8, 50}, {16, 50}, {4, 5000}}, // 防御% 5%、状态抵抗 5%、生命% 5%、速度 5（避开主词条平防 2）
+	4: {{14, 50}, {5, 50}, {4, 5000}, {6, 100}}, // 攻% 5%、暴击 5%、速度 5、爆伤 10%
+	5: {{5, 50}, {6, 100}, {14, 50}, {4, 5000}}, // 暴击 5%、爆伤 10%、攻% 5%、速度 5
+	6: {{6, 100}, {14, 50}, {1, 40}, {5, 50}},   // 爆伤 10%、攻% 5%、攻击 40、暴击 5%
 }
 
 // trialEquipSubAttrs 按 EquiplistData.extraNum 补试用装副词条。
 // extraNum=[3,3] 表示 3 条；7★ 在 6★ 模板上 ×1.1（与槽位 1~3 的星级上浮同向）。
 func trialEquipSubAttrs(eq *config.EquipConfig) []config.PropValue {
+	return trialEquipSubAttrsExcludingMains(eq, nil)
+}
+
+func trialEquipSubAttrsExcludingMains(eq *config.EquipConfig, mains []config.PropValue) []config.PropValue {
 	if eq == nil {
 		return nil
 	}
+	scale := int64(1000)
+	if eq.Star >= 7 {
+		scale = 1100
+	}
+	return trialEquipSubAttrsWithScaleExcluding(eq, scale, mains)
+}
+
+func trialEquipSubAttrsWithScale(eq *config.EquipConfig, scale int64) []config.PropValue {
+	return trialEquipSubAttrsWithScaleExcluding(eq, scale, nil)
+}
+
+func trialEquipSubAttrsWithScaleExcluding(eq *config.EquipConfig, scale int64, mains []config.PropValue) []config.PropValue {
+	if eq == nil || scale <= 0 {
+		return nil
+	}
 	n := 3
-	if len(eq.ExtraNum) > 0 && eq.ExtraNum[0] > 0 {
+	if len(eq.ExtraNum) > 0 && eq.ExtraNum[0] >= 0 {
 		n = int(eq.ExtraNum[0])
 		if len(eq.ExtraNum) > 1 && eq.ExtraNum[1] > eq.ExtraNum[0] {
 			n = int(eq.ExtraNum[1])
@@ -908,23 +1052,32 @@ func trialEquipSubAttrs(eq *config.EquipConfig) []config.PropValue {
 		return nil
 	}
 	if n > 3 {
-		n = 3 // 试用装模板固定 3 条，避免与客户端词条条数契约漂移
+		n = 3 // 试用装模板最多 3 条，避免与客户端词条条数契约漂移
 	}
 	plan := trialSubAttrPlan[eq.Type]
 	if len(plan) == 0 {
 		return nil
 	}
-	scale := int64(1000)
-	if eq.Star >= 7 {
-		scale = 1100
+	excluded := make(map[int32]struct{}, len(mains)+n)
+	for _, m := range mains {
+		if m.PropEnum > 0 {
+			excluded[m.PropEnum] = struct{}{}
+		}
 	}
 	out := make([]config.PropValue, 0, n)
-	for i := 0; i < n && i < len(plan); i++ {
-		value := int32(int64(plan[i].value) * scale / 1000)
+	for _, cand := range plan {
+		if len(out) >= n {
+			break
+		}
+		if _, dup := excluded[cand.prop]; dup {
+			continue
+		}
+		value := int32(int64(cand.value) * scale / 1000)
 		if value <= 0 {
 			continue
 		}
-		out = append(out, config.PropValue{PropEnum: plan[i].prop, Value: value})
+		excluded[cand.prop] = struct{}{}
+		out = append(out, config.PropValue{PropEnum: cand.prop, Value: value})
 	}
 	return out
 }

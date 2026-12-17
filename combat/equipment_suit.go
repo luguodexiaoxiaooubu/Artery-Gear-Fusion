@@ -145,25 +145,23 @@ func (e *CombatEngine) applyEquipmentSuitPassivesCore() {
 	}
 	// 1. 幂等清理
 	for _, team := range []map[int32]*CombatFighter{e.Players, e.Enemies} {
-		for _, f := range team {
+		for _, pos := range combatPositions() {
+			f := team[pos]
 			if f == nil {
 				continue
 			}
-			kept := f.Buffs[:0]
-			for _, b := range f.Buffs {
-				if b != nil && strings.HasPrefix(b.Label, "equip_suit:") {
-					continue
-				}
-				kept = append(kept, b)
-			}
-			f.Buffs = kept
+			e.removeFighterBuffsLocked(f, "equip_suit_reset", func(b *CombatBuff) bool {
+				return strings.HasPrefix(b.Label, "equip_suit:")
+			})
 		}
 	}
 
 	// 2. 挂载机制型套装被动
 	for _, team := range []map[int32]*CombatFighter{e.Players, e.Enemies} {
-		for _, f := range team {
-			e.applyEquipmentSuitPassivesForFighterLocked(f, true)
+		for _, pos := range combatPositions() {
+			if f := team[pos]; f != nil {
+				e.applyEquipmentSuitPassivesForFighterLocked(f, true)
+			}
 		}
 	}
 }

@@ -321,36 +321,73 @@ func (s *Store) ensureWeeklyBossLocked(pve *model.PlayerPveState, now int64) boo
 	return changed
 }
 
-// recordWeeklyBossClearLocked 在周 BOSS 关卡胜利后记账。
-//
-// 只在 battleType==weeklyBossBattleType 时由 settleBattleLocked 调用（见
-// pve_settle.go 的分流），**不再**靠 sectionID 查表 —— 因为 1001-1005
-// 同时也是 SpireData 的塔层 id，查表必然串味。
-// 关卡必须真实存在于 WeeklybossData_Xls，否则返回 false（零副作用）。
-func (s *Store) recordWeeklyBossClearLocked(pve *model.PlayerPveState, sectionID int32, now int64) bool {
+// recordWeeklyBossClearWithStatusLocked 记账并返回：
+//   - valid：关卡是否存在于 WeeklybossData_Xls；
+//   - firstClear：本周是否首次通关该关（重复通关为 false，按 Help_content_100802 desc4 不重复发奖）；
+//   - completedGroup：若本次首通恰好补齐所在航点全部关卡，返回该航点组（每周每组至多触发一次）。
+func (s *Store) recordWeeklyBossClearWithStatusLocked(pve *model.PlayerPveState, sectionID int32, now int64) (valid bool, firstClear bool, completedGroup *config.WeeklyBossGroupConfig) {
 	if pve == nil || sectionID == 0 {
-		return false
+		return false, false, nil
 	}
 	cfg := config.GetConfigManager()
 	if cfg == nil {
-		return false
+		return false, false, nil
 	}
 	lv, ok := cfg.GetWeeklyBossLevel(sectionID)
 	if !ok || lv == nil {
-		return false
+		return false, false, nil
 	}
 	s.ensureWeeklyBossLocked(pve, now)
 	wb := pve.WeeklyBoss
 	if wb == nil {
-		return false
+		return false, false, nil
+	}
+	alreadyCleared := false
+	for _, id := range wb.ClearLevels {
+		if id == sectionID {
+			alreadyCleared = true
+			break
+		}
 	}
 	wb.ClearLevels = appendUniqueInt32(wb.ClearLevels, sectionID)
 	if wb.ClearedAt == nil {
 		wb.ClearedAt = map[int32]int64{}
 	}
-	wb.ClearedAt[sectionID] = now
+	if !alreadyCleared {
+		wb.ClearedAt[sectionID] = now
+	}
 	wb.UpdatedAt = now
-	return true
+	if alreadyCleared {
+		return true, false, nil
+	}
+	// 检查本次首通是否恰好完成了所在航点的全部关卡（leves）。
+	// 由于 alreadyCleared==false 且 sectionID 属于该组 leves，全通状态本周至多由 false 转为 true 一次。
+	if grp, gok := cfg.GetWeeklyBossGroup(lv.Group); gok && grp != nil && len(grp.Leves) > 0 {
+		inGroup := false
+		for _, lid := range grp.Leves {
+			if lid == sectionID {
+				inGroup = true
+				break
+			}
+		}
+		if inGroup {
+			clearedSet := make(map[int32]bool, len(wb.ClearLevels))
+			for _, id := range wb.ClearLevels {
+				clearedSet[id] = true
+			}
+			allCleared := true
+			for _, lid := range grp.Leves {
+				if !clearedSet[lid] {
+					allCleared = false
+					break
+				}
+			}
+			if allCleared {
+				completedGroup = grp
+			}
+		}
+	}
+	return true, true, completedGroup
 }
 
 // weeklyBossLadderPos 把「累计通关进度」折算成客户端 UI 要的
@@ -706,19 +743,50 @@ func (s *Store) settleWeeklyBossLocked(uid, sectionID int32, isWin bool) (*model
 		return chapter, rewards, nil, agExpList, granted, nil
 	}
 
-	if !s.recordWeeklyBossClearLocked(pve, sectionID, now) {
+	valid, firstClear, completedGroup := s.recordWeeklyBossClearWithStatusLocked(pve, sectionID, now)
+	if !valid {
 		// 配表没有这一关：不记假进度。仍返回成功骨架（客户端已打完，
 		// 服务端不认账时不能回错误码把玩家卡在结算面板）。
 		log.Printf("[WEEKLYBOSS] 2003 周BOSS关卡 %d 不在 WeeklybossData 配表：不记账、零掉落 uid=%d", sectionID, uid)
 		return chapter, rewards, nil, agExpList, granted, nil
 	}
 
-	lv, _ := cfg.GetWeeklyBossLevel(sectionID)
-	drops := s.weeklyBossSettleDropsLocked(uid, sectionID, lv, cfg, newDropRand())
-	s.GrantDropsIntoDetailLocked(uid, granted, drops.itemIDs, newDropRand())
-	granted.Equips = append(granted.Equips, drops.newEquips...)
-	granted.ArmorGirls = append(granted.ArmorGirls, drops.newAGs...)
-	rewards = append(rewards, drops.rewards...)
+	if firstClear {
+		lv, _ := cfg.GetWeeklyBossLevel(sectionID)
+		drops := s.weeklyBossSettleDropsLocked(uid, sectionID, lv, cfg, newDropRand())
+		if completedGroup != nil && len(completedGroup.PointRewardID) > 0 {
+			// Help_content_100802 desc4: 完成航点全部关卡获得额外航点奖励（每周每航点仅一次）。
+			// UIWeekBossCtrl.lua:102-112 展示 WeeklybossgroupData_Xls.pointRewardId。
+			for _, ra := range completedGroup.PointRewardID {
+				itemID64, err := strconv.ParseInt(strings.TrimSpace(ra.ItemID), 10, 32)
+				if err != nil || itemID64 <= 0 || ra.Num <= 0 {
+					continue
+				}
+				itemID := int32(itemID64)
+				if exists, loaded := cfg.HasItemShow(itemID); loaded && !exists {
+					log.Printf("[WEEKLYBOSS] uid=%d group=%d pointReward id=%d 无 Itemshow 行：已跳过", uid, completedGroup.ID, itemID)
+					continue
+				}
+				drops.rewards = append(drops.rewards, &pb.Reward{
+					DefId: proto.Int32(itemID),
+					Count: proto.Int32(ra.Num),
+					Type:  proto.Int32(2),
+				})
+				drops.itemIDs = append(drops.itemIDs, &pb.Reward{
+					DefId: proto.Int32(itemID),
+					Count: proto.Int32(ra.Num),
+				})
+			}
+			log.Printf("[WEEKLYBOSS] 2003 航点 %d 全通发放额外 pointRewardId uid=%d level=%d count=%d",
+				completedGroup.ID, uid, sectionID, len(completedGroup.PointRewardID))
+		}
+		s.GrantDropsIntoDetailLocked(uid, granted, drops.itemIDs, newDropRand())
+		granted.Equips = append(granted.Equips, drops.newEquips...)
+		granted.ArmorGirls = append(granted.ArmorGirls, drops.newAGs...)
+		rewards = append(rewards, drops.rewards...)
+	} else {
+		log.Printf("[WEEKLYBOSS] 2003 周BOSS关卡 %d 本周已通关：重复通关零奖励 uid=%d", sectionID, uid)
+	}
 
 	// 战姬经验：真源是 SectionData_Xls.girlExp，而周 BOSS 关卡不在该表 ⇒
 	// 配表口径即「不发经验」。这里显式查一次并记录，避免被误读为遗漏。
@@ -734,7 +802,7 @@ func (s *Store) settleWeeklyBossLocked(uid, sectionID int32, isWin bool) (*model
 		IsWin:      true,
 		EnemyKills: enemyKillsLocked(s, uid),
 		BossKills:  bossKillsLocked(s, uid),
-		FirstPass:  true,
+		FirstPass:  firstClear,
 	}
 	for _, ev := range TaskEventsForBattle(facts) {
 		s.recordTaskEventLocked(uid, ev.Key, ev.Delta)

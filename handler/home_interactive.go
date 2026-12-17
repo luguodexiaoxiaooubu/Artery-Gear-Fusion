@@ -11,6 +11,8 @@
 package handler
 
 import (
+	"log"
+
 	"server/pb"
 	"server/storage"
 )
@@ -34,7 +36,8 @@ func (h *HomeInteractiveHandler) BuildHomeInteractiveInitPush() []byte {
 //
 // 返回值：rsp、8010 NineTaskPush（无新可领任务时为 nil）、sync（本次无资源变更，恒 nil）。
 func (h *HomeInteractiveHandler) HandleHomeInteractiveNumUp(uid int32) ([]byte, []byte) {
-	_, newly := h.store.HomeInteractiveNumUp(uid)
+	total, newly := h.store.HomeInteractiveNumUp(uid)
+	log.Printf("[HOME][FLEET] 8011 uid=%d interactive num=%d newlyTasks=%d", uid, total, len(newly))
 	var push []byte
 	if len(newly) > 0 {
 		payloads := make([][]byte, 0, len(newly))

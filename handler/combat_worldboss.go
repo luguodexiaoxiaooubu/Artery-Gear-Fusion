@@ -173,10 +173,10 @@ func (h *WorldBossHandler) ensureWBDefaultsAndSettle(uid int32, season *config.W
 	var settledSeason int32
 	st, err := h.store.WithCombat(uid, func(c *model.CombatState, p *model.Player) error {
 		wb := storage.EnsureWorldBossLocked(p)
-		storage.ApplyWorldBossDailyResetLocked(wb, dailyCap, now)
 
 		if season != nil && wb.SeasonID != season.ID {
-			if wb.SeasonID != 0 {
+			hadPrevSeason := wb.SeasonID != 0
+			if hadPrevSeason {
 				h.store.ArchiveWorldBossPeriodLocked(wb.SeasonID, wb.BossID, wb.WeekStart, now, maxHistoryKeep)
 				log.Printf("[WB] uid=%d 赛季切换 %d -> %d（重开新赛季榜，prevScore=%d prevRank=%d）",
 					uid, wb.SeasonID, season.ID, wb.OwnSeasonScore, prevSeasonRank)
@@ -200,7 +200,13 @@ func (h *WorldBossHandler) ensureWBDefaultsAndSettle(uid int32, season *config.W
 			if boss != nil {
 				wb.BossID = boss.ID
 			}
+			if hadPrevSeason {
+				storage.ResetWorldBossWeeklyBattleCountLocked(wb, weekStart, dailyCap, now)
+			} else {
+				storage.ApplyWorldBossDailyResetLocked(wb, dailyCap, now)
+			}
 		} else if (wb.WeekStart != 0 && wb.WeekStart != weekStart) || (boss != nil && wb.BossID != 0 && wb.BossID != boss.ID) {
+			weekRolled := wb.WeekStart != 0 && wb.WeekStart != weekStart
 			// #4/#6: 跨周或同赛季轮换 Boss 前先幂等归档旧周期全服排行，再清周分与本周最强一击（保留赛季累计分/等级经验/上次阵容/Logs）。
 			h.store.ArchiveWorldBossPeriodLocked(wb.SeasonID, wb.BossID, wb.WeekStart, now, maxHistoryKeep)
 			wb.OwnWeekScore = 0
@@ -212,6 +218,12 @@ func (h *WorldBossHandler) ensureWBDefaultsAndSettle(uid int32, season *config.W
 			if boss != nil {
 				wb.BossID = boss.ID
 			}
+			if weekRolled {
+				// Help_content_100804 desc5：每周结算将未消耗次数清零，再按新周已跨过天数补每日 +1（上限 5）。
+				storage.ResetWorldBossWeeklyBattleCountLocked(wb, weekStart, dailyCap, now)
+			} else {
+				storage.ApplyWorldBossDailyResetLocked(wb, dailyCap, now)
+			}
 		} else {
 			if boss != nil && wb.BossID != boss.ID {
 				wb.BossID = boss.ID
@@ -219,6 +231,7 @@ func (h *WorldBossHandler) ensureWBDefaultsAndSettle(uid int32, season *config.W
 			if wb.WeekStart == 0 {
 				wb.WeekStart = weekStart
 			}
+			storage.ApplyWorldBossDailyResetLocked(wb, dailyCap, now)
 		}
 		return nil
 	})
@@ -331,8 +344,12 @@ func (h *WorldBossHandler) wbRankOfWeekScore(uid, seasonID int32) (rank, total i
 
 func (h *WorldBossHandler) playerHeadFrame(uid, fallback int32) int32 {
 	if h.store != nil && uid > 0 {
-		if pl, ok := h.store.GetPlayer(uid); ok && pl != nil && pl.HeadFrame > 0 {
-			return pl.HeadFrame
+		var headFrame int32
+		h.store.WithPlayerRLocked(uid, func(pl *model.Player) {
+			headFrame = pl.HeadFrame
+		})
+		if headFrame > 0 {
+			return headFrame
 		}
 	}
 	if fallback > 0 {
@@ -479,7 +496,7 @@ func (h *WorldBossHandler) buildMainInfo(uid int32, wb *model.WorldBossState) *p
 		guid := ag.GUID
 		if guid == 0 && h.store != nil {
 			if guidByTable == nil {
-				girls := h.store.GetPlayerArmorGirls(uid)
+				girls := h.store.SnapshotPlayerArmorGirls(uid)
 				guidByTable = make(map[int32]int32, len(girls))
 				for _, g := range girls {
 					if g != nil && g.GUID > 0 && guidByTable[g.TableID] == 0 {
@@ -745,10 +762,13 @@ func (h *WorldBossHandler) HandleChoiceSection(uid int32, body []byte) []byte {
 		return wbChoiceSectionS2C(int32(pb.Err_ParamError), "", 0, 0)
 	}
 
-	if pl, ok := h.store.GetPlayer(uid); !ok || pl == nil {
+	var plLevel int32
+	if !h.store.WithPlayerRLocked(uid, func(pl *model.Player) {
+		plLevel = pl.Level
+	}) {
 		return wbChoiceSectionS2C(int32(pb.Err_ParamError), "", 0, 0)
-	} else if openLv := h.wbOpenLevel(); pl.Level < openLv {
-		log.Printf("[WB] 220005 uid=%d 等级不足 level=%d < openLevel=%d", uid, pl.Level, openLv)
+	} else if openLv := h.wbOpenLevel(); plLevel < openLv {
+		log.Printf("[WB] 220005 uid=%d 等级不足 level=%d < openLevel=%d", uid, plLevel, openLv)
 		return wbChoiceSectionS2C(int32(pb.ErrorEnum_ErrorEnum_LIMIT_INSUFFICIENT_LEVEL), "", 0, 0)
 	}
 
@@ -806,6 +826,8 @@ func (h *WorldBossHandler) HandleChoiceSection(uid int32, body []byte) []byte {
 	host, port := config.PublicBattleEndpointForUID(uid)
 	h.store.ResetBattleChainTelemetry(uid, bossID)
 	sess := h.store.CreateBattleSession(uid, bossID, 0, wbBattleType, host, port)
+	_, weekStartLong, _ := config.WorldBossWeekWindow(now)
+	h.store.SetBattleSessionTypes(uid, sess.SessionID, season.ID, int32(weekStartLong), 0)
 	h.store.ClearMOHSessionForNonMOHEntry(uid, "220005_worldboss")
 	log.Printf("[WB] 220005 uid=%d 世界 Boss 进图 bossId=%d battle=%d teams=%d totalAG=%d session=%s",
 		uid, bossID, boss.BossBattleID, len(teams), len(flatTeam), sess.SessionID)
@@ -867,7 +889,7 @@ func (h *WorldBossHandler) wbTeamsFromSubmit(uid int32, set []*pb.ArmorGirlForma
 	if teamSize <= 0 {
 		teamSize = 4
 	}
-	girls := h.store.GetPlayerArmorGirls(uid)
+	girls := h.store.SnapshotPlayerArmorGirls(uid)
 	byGUID := make(map[int32]*model.ArmorGirl, len(girls))
 	byTable := make(map[int32]*model.ArmorGirl, len(girls))
 	for _, g := range girls {
@@ -1051,17 +1073,78 @@ func (h *WorldBossHandler) HandleLinkView(uid int32, body []byte) []byte {
 //  5. BattleCount 从 5 倒减 1，奖励池（450000/450005）真实展开并走 14 域分发 + 10011 同步；
 //  6. S2C exp 字段下发本次增量经验（对齐 UIWB_BattleSettlementCtrl 减算显示）。
 func (h *WorldBossHandler) HandleSettleAccounts(uid int32, body []byte) ([]byte, *HandlerSync) {
+	return h.handleSettleAccountsAt(uid, body, time.Now().Unix())
+}
+
+// handleSettleAccountsAt 支持指定时间戳（供测试确定性验证跨赛季/跨周在途战斗作废）。
+func (h *WorldBossHandler) handleSettleAccountsAt(uid int32, body []byte, now int64) ([]byte, *HandlerSync) {
 	isQuit, err := pb.WorldBossSettleReq(body)
 	if err != nil {
 		log.Printf("[WB] 220008 解码失败 uid=%d err=%v", uid, err)
 		return pb.BuildWorldBossSettleS2C(int32(pb.Err_ParamError), false, 0, 0, 0, nil, isQuit, nil, 0), nil
 	}
-	now := time.Now().Unix()
 	res, open := h.worldBossResolutionOrReport(now)
 	if !open {
+		// Help_content_100804 desc3：赛季结束时在途战斗全部作废，销毁残留会话防止下赛季误结算。
+		if actSess, hasAct := h.store.GetActiveBattleSessionByUID(uid); hasAct && actSess != nil &&
+			actSess.BattleType == wbBattleType && actSess.State != model.BattleSessionSettled {
+			staleBossID, _, _, _ := h.store.ClaimActiveBattleSessionForSettle(uid)
+			if staleBossID != 0 {
+				h.store.ResetBattleChainTelemetry(uid, staleBossID)
+				h.store.ConsumeLastWonBattleIf(uid, staleBossID, func(int32) bool { return true })
+			}
+		}
 		return pb.BuildWorldBossSettleS2C(int32(pb.ErrorEnum_ErrorEnum_WorldBossNotActive), false, 0, 0, 0, nil, isQuit, nil, 0), nil
 	}
 	season, boss := res.Season, res.Boss
+
+	// Help_content_100804 desc3：必须在 ensureWBDefaults 切换 SeasonID/WeekStart 之前检查在途 WB 会话是否属于过期赛季/旧周，
+	// 若已跨赛季或跨周，无论 isQuit 真假均立即作废旧会话且不调用 ensureWBDefaults（保留旧 SeasonID/SeasonSettledID，
+	// 待 220001 HandleMainWithPushes 正常推送 220010 赛季结算奖与 10011 增量，避免静默吞奖）。
+	_, curWeekStartLong, _ := config.WorldBossWeekWindow(now)
+	curWeekStart := int32(curWeekStartLong)
+	var prevWB *model.WorldBossState
+	if snap, okSnap := h.store.CombatSnapshot(uid); okSnap && snap != nil {
+		prevWB = snap.WorldBoss
+	}
+	actSess, hasAct := h.store.GetActiveBattleSessionByUID(uid)
+	hasActiveWBSess := hasAct && actSess != nil &&
+		actSess.BattleType == wbBattleType &&
+		actSess.State != model.BattleSessionSettled
+	var sessSeason, sessWeek int32
+	if hasActiveWBSess {
+		sessSeason = actSess.Type1
+		sessWeek = actSess.Type2
+	}
+	if sessSeason == 0 && prevWB != nil && prevWB.SeasonID != 0 {
+		sessSeason = prevWB.SeasonID
+	}
+	if sessWeek == 0 && prevWB != nil && prevWB.WeekStart != 0 {
+		sessWeek = prevWB.WeekStart
+	}
+	seasonExpired := (sessSeason != 0 && season != nil && sessSeason != season.ID) ||
+		(prevWB != nil && prevWB.SeasonID != 0 && season != nil && prevWB.SeasonID != season.ID) ||
+		(hasActiveWBSess && season != nil && season.StartTime > 0 && int64(season.StartTime) <= now && actSess.CreateTime > 0 && actSess.CreateTime < int64(season.StartTime))
+	weekExpired := (hasActiveWBSess && sessWeek != 0 && curWeekStart != 0 && sessWeek != curWeekStart) ||
+		(hasActiveWBSess && prevWB != nil && prevWB.WeekStart != 0 && curWeekStart != 0 && prevWB.WeekStart != curWeekStart) ||
+		(hasActiveWBSess && curWeekStart > 0 && actSess.CreateTime > 0 && actSess.CreateTime < int64(curWeekStart))
+	if seasonExpired || weekExpired {
+		if hasActiveWBSess {
+			staleBossID, _, _, _ := h.store.ClaimActiveBattleSessionForSettle(uid)
+			if staleBossID != 0 {
+				h.store.ResetBattleChainTelemetry(uid, staleBossID)
+				h.store.ConsumeLastWonBattleIf(uid, staleBossID, func(int32) bool { return true })
+			}
+		}
+		errCode := int32(pb.ErrorEnum_ErrorEnum_WorldBossWeekSettle)
+		if seasonExpired {
+			errCode = int32(pb.ErrorEnum_ErrorEnum_WorldBossSeasonSettle)
+		}
+		log.Printf("[WB] 220008 uid=%d 跨赛季/跨周在途战斗作废 isQuit=%v sessSeason=%d curSeason=%d sessWeek=%d curWeek=%d err=%d",
+			uid, isQuit, sessSeason, season.ID, sessWeek, curWeekStart, errCode)
+		return pb.BuildWorldBossSettleS2C(errCode, false, 0, 0, 0, nil, isQuit, nil, 0), nil
+	}
+
 	wb, err := h.ensureWBDefaults(uid, season, boss, now)
 	if err != nil {
 		log.Printf("[WB] 220008 uid=%d 存档不可用 err=%v", uid, err)

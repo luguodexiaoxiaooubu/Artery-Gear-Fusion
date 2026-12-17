@@ -9,14 +9,17 @@ import (
 func (d *CombatDomain) handlePvP(uid int32, cmd pb.CmdEnum, body []byte) (reply DomainReply, handled bool) {
 	switch cmd {
 	case pb.CmdEnum_CmdEnum_PvPMain:
-		return DomainReply{Rsp: d.PVP.HandlePvPMain(uid, body)}, true
+		rsp, sync, pushes := d.PVP.HandlePvPMainWithPushes(uid, body)
+		return DomainReply{Rsp: rsp, Sync: sync, Pushes: pushes}, true
 	case pb.CmdEnum_CmdEnum_SetDefendArmorGirlFormation:
-		return DomainReply{Rsp: d.PVP.HandleSetDefendFormation(uid, body)}, true
+		rsp, sync := d.PVP.HandleSetDefendFormationWithSync(uid, body)
+		return DomainReply{Rsp: rsp, Sync: sync}, true
 	case pb.CmdEnum_CmdEnum_PvPSettleAccounts:
 		rsp, sync, pushes := d.PVP.HandleSettleAccountsWithPushes(uid, body)
 		return DomainReply{Rsp: rsp, Sync: sync, Pushes: pushes}, true
 	case pb.CmdEnum_CmdEnum_PvPRefresh:
-		return DomainReply{Rsp: d.PVP.HandleRefresh(uid, body)}, true
+		rsp, sync, pushes := d.PVP.HandleRefreshWithPushes(uid, body)
+		return DomainReply{Rsp: rsp, Sync: sync, Pushes: pushes}, true
 	case pb.CmdEnum_CmdEnum_PvPRank:
 		return DomainReply{Rsp: d.PVP.HandleRank(uid, body)}, true
 	case pb.CmdEnum_CmdEnum_PvPAuto:
@@ -24,9 +27,18 @@ func (d *CombatDomain) handlePvP(uid int32, cmd pb.CmdEnum, body []byte) (reply 
 	case pb.CmdEnum_CmdEnum_PvPBattleHistory:
 		return DomainReply{Rsp: d.PVP.HandleBattleHistory(uid, body)}, true
 	case pb.CmdEnum_CmdEnum_PvPChallengeTimesBuy:
-		return DomainReply{Rsp: d.PVP.HandleChallengeTimesBuy(uid, body)}, true
+		rsp, sync := d.PVP.HandleChallengeTimesBuyWithSync(uid, body)
+		return DomainReply{Rsp: rsp, Sync: sync}, true
 	case pb.CmdEnum_CmdEnum_SetAttackArmorGirlFormation:
 		return DomainReply{Rsp: d.PVP.HandleSetAttackFormation(uid, body)}, true
 	}
 	return DomainReply{}, false
+}
+
+// BuildPVPLoginGroupPush 构造登录期 13010 PvPGroup_S2C_Push（正式演习分组）。
+func (d *CombatDomain) BuildPVPLoginGroupPush() []byte {
+	if d == nil || d.PVP == nil {
+		return nil
+	}
+	return d.PVP.BuildLoginGroupPush()
 }

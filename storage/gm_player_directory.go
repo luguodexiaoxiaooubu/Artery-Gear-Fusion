@@ -85,3 +85,30 @@ func (s *Store) gmPlayerDirectorySnapshot() []GMPlayerSummary {
 	}
 	return snapshot
 }
+
+// LookupGMPlayerBriefs 批量按 UID 只读查询玩家昵称/账号/等级，供 GM 按玩家日志列表快速关联展示。
+func (s *Store) LookupGMPlayerBriefs(uids []int32) map[int32]GMPlayerSummary {
+	out := make(map[int32]GMPlayerSummary, len(uids))
+	if s == nil || len(uids) == 0 {
+		return out
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, uid := range uids {
+		if uid <= 0 {
+			continue
+		}
+		if _, dup := out[uid]; dup {
+			continue
+		}
+		if p := s.players[uid]; p != nil {
+			out[uid] = GMPlayerSummary{
+				UID:      p.UID,
+				Account:  p.AccountID,
+				Nickname: p.Name,
+				Level:    p.Level,
+			}
+		}
+	}
+	return out
+}

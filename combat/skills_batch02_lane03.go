@@ -1323,7 +1323,8 @@ func (e *CombatEngine) l03MilvisPassiveOnTurnStartLocked(actor *CombatFighter) {
 			continue
 		}
 		holder.L03EmbeddedPassiveFired = true
-		for _, sk := range holder.Skills {
+		for _, slot := range skillFWLiveFighterSlots(holder) {
+			sk := holder.Skills[slot]
 			if sk != nil && l03EmbeddedPassiveSkills[sk.OverviewID] {
 				e.l03MilvisPassiveGrantLocked(holder, sk)
 				break
@@ -1341,7 +1342,8 @@ func (e *CombatEngine) l03MilvisPassiveOnTurnEndLocked(actor *CombatFighter) {
 		if holder != actor {
 			continue
 		}
-		for _, sk := range holder.Skills {
+		for _, slot := range skillFWLiveFighterSlots(holder) {
+			sk := holder.Skills[slot]
 			if sk == nil {
 				continue
 			}

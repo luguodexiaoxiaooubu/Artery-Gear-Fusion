@@ -39,22 +39,20 @@ type proceedDisplayEntry struct {
 func (e *CombatEngine) proceedDisplayLocked() map[string]float32 {
 	entries := make([]proceedDisplayEntry, 0, len(e.Players)+len(e.Enemies)+len(e.supportUnits))
 	seq := int32(0)
-	push := func(side UnitSide, pos int32, proc float32, spd int32, acted bool, isSupport bool) {
+	push := func(side UnitSide, pos int32, proc float32, spd int32, _ bool, isSupport bool) {
 		seq++
 		// 预计还要走多少步才能满 1.0：remaining / rate。
 		// 与 engine_timeline.go 的推进口径同源（每步 +Spd/100000*proceedingPerStep）。
-		remaining := 1.0 - float64(proc)
-		if remaining < 0 {
-			remaining = 0
-		}
-		rate := float64(spd) / 100000.0 * proceedingPerStep
-		steps := 0.0
-		if rate > 0 {
-			steps = remaining / rate
-		}
-		// 本回合已出手过的单位要等下一轮清零后才重新排队 ⇒ 排在所有未行动者之后。
-		if acted {
-			steps += 1e6
+		var steps float64
+		if proc >= 1.0 {
+			// #3：已达或超过 100% 时按真实溢出量降序排在最前（steps 越负越靠前）。
+			steps = -float64(proc)
+		} else {
+			remaining := 1.0 - float64(proc)
+			rate := float64(spd) / 100000.0 * proceedingPerStep
+			if rate > 0 {
+				steps = remaining / rate
+			}
 		}
 		if isSupport {
 			// 支援位没有回合，永远不占出手位：钉在最左端，避免它的卡片
@@ -113,6 +111,12 @@ func displayProceeding(disp map[string]float32, f *CombatFighter) float32 {
 	}
 	if v, ok := disp[actorKey(f)]; ok {
 		return v
+	}
+	if f.Proceeding > 1.0 {
+		return 1.0
+	}
+	if f.Proceeding < 0 {
+		return 0
 	}
 	return f.Proceeding
 }

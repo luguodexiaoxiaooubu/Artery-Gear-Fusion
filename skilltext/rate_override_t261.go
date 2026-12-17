@@ -62,17 +62,22 @@ const whyNoPrimaryClause = "no_primary_clause"
 //
 // 名单之外一行都不加（t259 R6：其它级冻结；其余 9 条含「攻击力」的拒用条目另立）。
 // 值 = 原文百分数（104.1 表示 104.1%），不是倍率小数。
-var rateOverridesT261 = map[int32]map[int32]float64{
-	15003703: {4: 104.1},
-}
+var (
+	rateOverridesT261Mu sync.RWMutex
+	rateOverridesT261   = map[int32]map[int32]float64{
+		15003703: {4: 104.1},
+	}
+)
 
 // rateOverrideT261Logged 让每条白名单命中只落一条日志（进程级去重）。
 var rateOverrideT261Logged sync.Map
 
 // rateOverrideT261 返回该 (id, level) 的白名单值。ok=false 表示不在名单里。
 //
-// 只读 map，不建缓存：热替换（测试/回滚）后立即生效。
+// 读锁保护：支持并发读取与测试期安全热替换。
 func rateOverrideT261(id, level int32) (float64, bool) {
+	rateOverridesT261Mu.RLock()
+	defer rateOverridesT261Mu.RUnlock()
 	levels, ok := rateOverridesT261[id]
 	if !ok {
 		return 0, false
@@ -97,6 +102,8 @@ func logRateOverrideT261(id, level int32, pct float64) {
 
 // RateOverrideT261Snapshot 返回白名单的深拷贝快照（审计/测试用，禁止用返回值改内部表）。
 func RateOverrideT261Snapshot() map[int32]map[int32]float64 {
+	rateOverridesT261Mu.RLock()
+	defer rateOverridesT261Mu.RUnlock()
 	out := make(map[int32]map[int32]float64, len(rateOverridesT261))
 	for id, levels := range rateOverridesT261 {
 		cp := make(map[int32]float64, len(levels))
@@ -112,14 +119,16 @@ func RateOverrideT261Snapshot() map[int32]map[int32]float64 {
 //
 // 只给测试/诊断用；生产路径不调用。恢复函数幂等（重复调用只还原一次原表）。
 func SetRateOverridesT261ForTest(repl map[int32]map[int32]float64) func() {
+	rateOverridesT261Mu.Lock()
 	saved := rateOverridesT261
 	rateOverridesT261 = repl
-	restored := false
+	rateOverridesT261Mu.Unlock()
+	var once sync.Once
 	return func() {
-		if restored {
-			return
-		}
-		restored = true
-		rateOverridesT261 = saved
+		once.Do(func() {
+			rateOverridesT261Mu.Lock()
+			rateOverridesT261 = saved
+			rateOverridesT261Mu.Unlock()
+		})
 	}
 }

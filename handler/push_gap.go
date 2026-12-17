@@ -95,6 +95,8 @@ func BuildGetHandbookPush(uid int32, store *storage.Store, cfg *config.ConfigMan
 // （DisplayType_CHAPTER_MAIN=1）；活动章/塔等其它 DisplayType 由各自模块在真实事件里推。
 // 没有任何已通关章节时返回 (nil, nil)。
 func BuildDisplayPush(uid int32, store *storage.Store) ([]byte, error) {
+	// 登录链路中 2012 DisplayPush 先于 2008 BuildChapterListInfo 构造（http_cmd_login.go:356 / tcp_server.go:1288）；
+	// 必须走 GetPlayerPveState 触发按需建档与老档章节/剧情回补，保证 2012 与紧随其后的 2008 严格同口径。
 	pve := store.GetPlayerPveState(uid)
 	if pve == nil || len(pve.Chapters) == 0 {
 		return nil, nil

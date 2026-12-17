@@ -57,11 +57,10 @@ func UnmarshalGetRandomGroupBean(data []byte) (int32, error) {
 
 // MarshalGetRandomGroupBeanS2C 编码 12006 响应：GetRandomGroupBean_S2C{errorCode=1, randGroup=2}
 func MarshalGetRandomGroupBeanS2C(errorCode int32, group *AjaxRandomGroupBean) []byte {
-	b, _ := proto.Marshal(&GetRandomGroupBean_S2C{
+	return marshalProtoOrLog("MarshalGetRandomGroupBeanS2C", &GetRandomGroupBean_S2C{
 		ErrorCode: proto.Int32(errorCode),
 		RandGroup: randomGroupBeanToProto(group),
 	})
-	return b
 }
 
 type BuyRandGoodsReq struct {
@@ -85,12 +84,11 @@ func UnmarshalBuyRandGoods(data []byte) (*BuyRandGoodsReq, error) {
 
 // MarshalGetRandPoolBeanS2C 编码 12007 / 12008 响应：GetRandPoolBean_S2C{errorCode=1, randGroup=2, rewards=3}
 func MarshalGetRandPoolBeanS2C(errorCode int32, group *AjaxRandomGroupBean, rewards []*Reward) []byte {
-	b, _ := proto.Marshal(&GetRandPoolBean_S2C{
+	return marshalProtoOrLog("MarshalGetRandPoolBeanS2C", &GetRandPoolBean_S2C{
 		ErrorCode: proto.Int32(errorCode),
 		RandGroup: randomGroupBeanToProto(group),
 		Rewards:   rewardsToREWARDs(rewards),
 	})
-	return b
 }
 
 // ---- 12009 EventStoreList ----
@@ -114,11 +112,10 @@ func UnmarshalStoreList(data []byte) (*EventStoreListReq, error) {
 
 // MarshalStoreListS2C 编码 12009 响应：StoreList_S2C{errorCode=1, store=2}
 func MarshalStoreListS2C(errorCode int32, store *Store) []byte {
-	b, _ := proto.Marshal(&StoreList_S2C{
+	return marshalProtoOrLog("MarshalStoreListS2C", &StoreList_S2C{
 		ErrorCode: proto.Int32(errorCode),
 		Store:     storeToProto(store),
 	})
-	return b
 }
 
 // ---- 12025 GetPointRankReward ----
@@ -142,11 +139,10 @@ func UnmarshalGetPointRankReward(data []byte) (*GetPointRankRewardReq, error) {
 
 // MarshalGetPointRankRewardS2C 编码 12025 响应：GetPointRankReward_S2C{errorCode=1, rewards=2}
 func MarshalGetPointRankRewardS2C(errorCode int32, rewards []*Reward) []byte {
-	b, _ := proto.Marshal(&GetPointRankReward_S2C{
+	return marshalProtoOrLog("MarshalGetPointRankRewardS2C", &GetPointRankReward_S2C{
 		ErrorCode: proto.Int32(errorCode),
 		Rewards:   rewardsToREWARDs(rewards),
 	})
-	return b
 }
 
 // ---- 12021 / 12022 / 12023 / 12024 莱莎炼金 ----
@@ -220,8 +216,7 @@ func MarshalAlchemyExploreS2C(errorCode int32, taskID int32, endTime uint32) []b
 			EndTime: proto.Uint32(endTime),
 		}
 	}
-	b, _ := proto.Marshal(out)
-	return b
+	return marshalProtoOrLog("MarshalAlchemyExploreS2C", out)
 }
 
 // UnmarshalAlchemyExploreCancel 解析 12022 请求：AlchemyExploreCancel{alchemyId=1}
@@ -235,8 +230,7 @@ func UnmarshalAlchemyExploreCancel(data []byte) (int32, error) {
 
 // MarshalAlchemyExploreCancelS2C 编码 12022 响应：AlchemyExploreCancel_S2C{errorCode=1}
 func MarshalAlchemyExploreCancelS2C(errorCode int32) []byte {
-	b, _ := proto.Marshal(&AlchemyExploreCancel_S2C{ErrorCode: proto.Int32(errorCode)})
-	return b
+	return marshalProtoOrLog("MarshalAlchemyExploreCancelS2C", &AlchemyExploreCancel_S2C{ErrorCode: proto.Int32(errorCode)})
 }
 
 // UnmarshalAlchemyExploreFinish 解析 12023 请求：AlchemyExploreFinish{alchemyId=1}
@@ -257,8 +251,7 @@ func MarshalAlchemyExploreFinishS2C(errorCode int32, items []AjaxAlchemyItem, ta
 	if taskID > 0 {
 		out.TaskId = proto.Int32(taskID)
 	}
-	b, _ := proto.Marshal(out)
-	return b
+	return marshalProtoOrLog("MarshalAlchemyExploreFinishS2C", out)
 }
 
 type AlchemyTaskFinishReq struct {
@@ -300,8 +293,7 @@ func MarshalAlchemyTaskFinishS2CFull(errorCode, taskID int32, rewards []AjaxAlch
 	if taskID > 0 {
 		out.TaskId = proto.Int32(taskID)
 	}
-	b, _ := proto.Marshal(out)
-	return b
+	return marshalProtoOrLog("MarshalAlchemyTaskFinishS2CFull", out)
 }
 
 // ---- M12 S2C 推送构建 ----
@@ -340,8 +332,7 @@ func MarshalNoticePush(notices []AjaxNotice) []byte {
 			Id:          proto.Int32(n.ID),
 		})
 	}
-	b, _ := proto.Marshal(&Notice_S2C_Push{Notice: list})
-	return b
+	return marshalProtoOrLog("MarshalNoticePush", &Notice_S2C_Push{Notice: list})
 }
 
 type AjaxSignMessage struct {
@@ -372,8 +363,7 @@ func MarshalSignPush(messages []AjaxSignMessage, refreshTime int32) []byte {
 	if refreshTime > 0 {
 		out.RefreshTime = proto.Int32(refreshTime)
 	}
-	b, _ := proto.Marshal(out)
-	return b
+	return marshalProtoOrLog("MarshalSignPush", out)
 }
 
 // MarshalActivityInfoPush 编码 12004 ActivityInfo{openTimeEventId=1 repeated}
@@ -395,25 +385,28 @@ func MarshalActivityGroupPush(id int32, chapters []*ActivityChapter) []byte {
 			list = append(list, pbCh)
 		}
 	}
-	b, _ := proto.Marshal(&ActivityGroup_S2C_Push{
+	return marshalProtoOrLog("MarshalActivityGroupPush", &ActivityGroup_S2C_Push{
 		Id:      proto.Int32(id),
 		Chapter: list,
 	})
-	return b
 }
 
 // MarshalSignRewardPush 编码 12012 Sign_Reward_Push{day=1, id=2, rewards=3 repeated}
 func MarshalSignRewardPush(day, id int32, rewards []*Reward) []byte {
-	b, _ := proto.Marshal(&Sign_Reward_Push{
+	return marshalProtoOrLog("MarshalSignRewardPush", &Sign_Reward_Push{
 		Day:     proto.Int32(day),
 		Id:      proto.Int32(id),
 		Rewards: rewardsToREWARDs(rewards),
 	})
-	return b
 }
 
-// MarshalAlchemyPush 编码 12020 AlchemyPush{alchemyInfo=1}
+// MarshalAlchemyPush 编码 12020 AlchemyPush{alchemyInfo=1}（兼容旧签名，不带仓库列表）。
 func MarshalAlchemyPush(alchemyID int32, finishTasks, unfinishedTasks []int32, areas []AjaxAlchemyExploreArea, curTaskID int32, curEndTime uint32) []byte {
+	return MarshalAlchemyPushWithRepo(alchemyID, nil, finishTasks, unfinishedTasks, areas, curTaskID, curEndTime)
+}
+
+// MarshalAlchemyPushWithRepo 编码 12020 AlchemyPush{alchemyInfo=1}（完整包含 repository.items）。
+func MarshalAlchemyPushWithRepo(alchemyID int32, repoItems []AjaxAlchemyItem, finishTasks, unfinishedTasks []int32, areas []AjaxAlchemyExploreArea, curTaskID int32, curEndTime uint32) []byte {
 	m := &AlchemyExploreMap{
 		Areas: alchemyAreasToProto(areas),
 	}
@@ -423,13 +416,14 @@ func MarshalAlchemyPush(alchemyID int32, finishTasks, unfinishedTasks []int32, a
 			EndTime: proto.Uint32(curEndTime),
 		}
 	}
-	b, _ := protoMarshalPartial.Marshal(&AlchemyPush{
-		AlchemyInfo: &AlchemyData{
-			Id:             proto.Int32(alchemyID),
-			ExploreMap:     m,
-			FinishTask:     finishTasks,
-			UnfinishedTask: unfinishedTasks,
-		},
+	data := &AlchemyData{
+		Id:             proto.Int32(alchemyID),
+		Repository:     &AlchemyRepository{Items: alchemyItemsToProto(repoItems)},
+		ExploreMap:     m,
+		FinishTask:     finishTasks,
+		UnfinishedTask: unfinishedTasks,
+	}
+	return marshalProtoPartialOrLog("MarshalAlchemyPush", &AlchemyPush{
+		AlchemyInfo: data,
 	})
-	return b
 }

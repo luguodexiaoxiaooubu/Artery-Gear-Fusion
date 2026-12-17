@@ -446,31 +446,11 @@ func (e *CombatEngine) wbFieldRuleHealSelfLocked(actor *CombatFighter, rawHeal i
 	if e == nil || actor == nil || actor.IsDead || rawHeal <= 0 {
 		return
 	}
-	if _, banned := e.buffStateInfluenceLocked(actor, IsBanHealInfluence); banned {
-		return
-	}
-	heal := e.applyHealReceivedModifiersLocked(actor, rawHeal)
-	if heal <= 0 {
-		return
-	}
-	maxHP := actor.EffectiveMaxHP()
-	if maxHP <= 0 {
-		maxHP = actor.MaxHP
-	}
-	before := actor.HP
-	actor.HP += heal
-	if maxHP > 0 && actor.HP > maxHP {
-		actor.HP = maxHP
-	}
-	actual := actor.HP - before
+	actual, _ := e.applyFighterHealLocked(actor, actor, nil, rawHeal, "heal")
 	if actual <= 0 {
 		return
 	}
 	e.ensureDamageTelLocked().RecordHeal(actor, actor, int64(actual))
-	damageTrace{
-		Engine: e, Source: "heal", Actor: actor, Target: actor, DmgType: 5,
-		Heal: true, HpBefore: before, HpAfter: actor.HP,
-	}.emit()
 	if res != nil {
 		hit := e.healHit(actor, actual)
 		hit.ViaPostbe = true
@@ -522,6 +502,22 @@ func (e *CombatEngine) wbFieldRulePostAttackResourceLocked(ctx *skillFWLiveCastC
 //   - 20421/20423/20425：出战战姬死亡时叠加提升 30% 攻击力（最多 3 层，复活后保留生效）。
 func (e *CombatEngine) wbFieldRuleOnDeathLocked(f *CombatFighter) {
 	if !e.wbIsPlayerFighterLocked(f) || !f.IsDead {
+		return
+	}
+	f.WBRuleDied = true
+	if e.wbHasRuleMatchLocked(wbRuleIs2042x) {
+		if f.WBRule2042xAtkStacks < 3 {
+			f.WBRule2042xAtkStacks++
+		}
+		e.wbFieldRuleSyncFighterLocked(f)
+	}
+}
+
+// wbFieldRuleOnEmergencyReviveLocked 处理 20421/20423/20425 应急装置(5002)免死复活路径（D2-11）：
+// resolveFatalOutcomeLocked 在进入 wbFieldRuleOnDeathLocked 之前即通过 5002 复活并将 f.IsDead 复原为 false，
+// 因此在此同步累计「自身死亡时叠加提升 30% 攻击力（最多 3 层）」。
+func (e *CombatEngine) wbFieldRuleOnEmergencyReviveLocked(f *CombatFighter) {
+	if !e.wbIsPlayerFighterLocked(f) {
 		return
 	}
 	f.WBRuleDied = true

@@ -20,7 +20,6 @@ const (
 	workshopBagCostSystemID    int32 = 99900055
 	workshopBagStepSystemID    int32 = 99900058
 	workshopBagMaximumDefault  int32 = 1400
-	workshopFullEnergyItem     int32 = 60000191
 	workshopMaxInt32           int64 = 1<<31 - 1
 )
 
@@ -113,18 +112,24 @@ func (h *EquipExtHandler) HandleEquipRemould(uid int32, req *pb.EquipRemouldReq)
 	if req == nil || equipID <= 0 {
 		return &pb.EquipRemouldRsp{ErrorCode: failureCode, EquipId: equipID, Energy: energy}, nil
 	}
+	cfg := config.GetConfigManager()
+	if !cfg.IsEquipRemouldEnabled() {
+		return &pb.EquipRemouldRsp{ErrorCode: workshopErrRemouldNotOpen, EquipId: equipID, Energy: energy}, nil
+	}
 	current, pending, energy, found := h.store.EquipRemouldState(uid, equipID)
 	if !found || current == nil {
 		return &pb.EquipRemouldRsp{ErrorCode: int32(pb.Err_EquipIsNull), EquipId: equipID, Energy: energy}, nil
 	}
-	if pending != nil {
+	if pending != nil || h.store.PendingRemouldSnapshot(uid) != nil {
 		return &pb.EquipRemouldRsp{ErrorCode: workshopErrRemouldChoice, EquipId: equipID, Energy: energy}, nil
 	}
 
-	cfg := config.GetConfigManager()
 	equipCfg, ok := cfg.GetEquip(current.TableID)
 	if !ok || equipCfg == nil {
 		return &pb.EquipRemouldRsp{ErrorCode: int32(pb.Err_EquipTableNull), EquipId: equipID, Energy: energy}, nil
+	}
+	if equipCfg.Star < cfg.EquipRemouldMinStar() {
+		return &pb.EquipRemouldRsp{ErrorCode: workshopErrRemouldStar, EquipId: equipID, Energy: energy}, nil
 	}
 	if energy >= workshopMaxRemouldEnergy {
 		return &pb.EquipRemouldRsp{ErrorCode: workshopErrRemouldNotOpen, EquipId: equipID, Energy: energy}, nil
@@ -156,7 +161,7 @@ func (h *EquipExtHandler) HandleEquipRemould(uid int32, req *pb.EquipRemouldReq)
 		}
 		lockIDs[propID] = struct{}{}
 	}
-	if len(lockIDs) > len(current.ExtraAttrs) || len(lockIDs) > 3 {
+	if len(lockIDs) >= len(current.ExtraAttrs) || len(lockIDs) > 3 {
 		return &pb.EquipRemouldRsp{ErrorCode: workshopErrRemouldChoice, EquipId: equipID, Energy: energy}, nil
 	}
 	if len(lockIDs) > 0 {
@@ -174,9 +179,6 @@ func (h *EquipExtHandler) HandleEquipRemould(uid int32, req *pb.EquipRemouldReq)
 	if !ok {
 		return &pb.EquipRemouldRsp{ErrorCode: int32(pb.Err_EquipTableNull), EquipId: equipID, Energy: energy}, nil
 	}
-	if remaining := workshopMaxRemouldEnergy - energy; energyGain > remaining {
-		energyGain = remaining
-	}
 
 	candidate := cloneWorkshopEquip(current)
 	allMax := true
@@ -188,31 +190,35 @@ func (h *EquipExtHandler) HandleEquipRemould(uid int32, req *pb.EquipRemouldReq)
 		}
 		propEnum, exists := cfg.SubAttrPropEnum(attr.PropID)
 		minRange, maxRange, rangeOK := cfg.GetSubAttrRange(attr.PropID, attr.Intensify)
-		if !exists || propEnum != attr.PropEnum || !rangeOK || minRange > maxRange || attr.Value < minRange || attr.Value > maxRange {
+		if !exists || propEnum != attr.PropEnum || !rangeOK || minRange > maxRange || maxRange <= 0 || attr.Value < minRange || attr.Value > maxRange {
 			return &pb.EquipRemouldRsp{ErrorCode: int32(pb.Err_EquipTableNull), EquipId: equipID, Energy: energy}, nil
 		}
 		if attr.Value < maxRange {
 			allMax = false
 		}
 		_, locked := lockIDs[attr.PropID]
-		attr.Lock = locked
+		// 严禁改写 attr.Lock：PropVal.lock 是强化解锁锁（+3/+6/+9/+12），并非重塑锁定；
+		// 锁定洗练仅跳过该词条重掷，保持原 attr.Lock 不变。
 		if locked {
 			matchedLocks[attr.PropID] = true
 			continue
-		}
-		minimum, hasMinimum := cfg.EquipRemouldMinValue(attr.PropEnum)
-		if !hasMinimum || minimum > maxRange {
-			return &pb.EquipRemouldRsp{ErrorCode: int32(pb.Err_EquipTableNull), EquipId: equipID, Energy: energy}, nil
 		}
 		value, rolled := game.RollSubAttrValue(attr.PropID, attr.Intensify)
 		if !rolled {
 			return &pb.EquipRemouldRsp{ErrorCode: int32(pb.Err_EquipTableNull), EquipId: equipID, Energy: energy}, nil
 		}
-		if value < minimum {
-			value = minimum
+		if value < minRange {
+			value = minRange
 		}
 		if value > maxRange {
 			value = maxRange
+		}
+		if value <= 0 {
+			if minRange > 0 {
+				value = minRange
+			} else {
+				value = 1
+			}
 		}
 		attr.Value = value
 	}
@@ -234,8 +240,9 @@ func (h *EquipExtHandler) HandleEquipRemouldChoice(uid int32, req *pb.EquipRemou
 	if req == nil || req.EquipId <= 0 || (req.KeepOrApply != 0 && req.KeepOrApply != 1) {
 		return &pb.EquipRemouldChoiceRsp{ErrorCode: workshopErrRemouldChoice}, nil
 	}
+	apply := req.KeepOrApply == 1
 	before := takeSyncSnapshot(h.store, uid)
-	failure, written := h.store.CommitEquipRemouldChoice(uid, req.EquipId, req.KeepOrApply == 1)
+	failure, written := h.store.CommitEquipRemouldChoice(uid, req.EquipId, apply)
 	if failure != storage.WorkshopOK {
 		rsp := &pb.EquipRemouldChoiceRsp{ErrorCode: workshopError(failure), KeepOrApply: req.KeepOrApply}
 		if current, found := h.store.EquipWorkshopSnapshot(uid, req.EquipId); found {
@@ -243,7 +250,13 @@ func (h *EquipExtHandler) HandleEquipRemouldChoice(uid int32, req *pb.EquipRemou
 		}
 		return rsp, nil
 	}
-	return &pb.EquipRemouldChoiceRsp{ErrorCode: int32(pb.Err_Success), Equip: equipToPb(written), KeepOrApply: req.KeepOrApply}, before.diff(h.store, uid)
+	sync := before.diff(h.store, uid)
+	if apply && written != nil && written.AgID != 0 {
+		if agInfo, ok := h.store.ArmorGirlInfoByGUID(uid, written.AgID); ok && agInfo != nil {
+			sync.ArmorGirls = append(sync.ArmorGirls, agInfo)
+		}
+	}
+	return &pb.EquipRemouldChoiceRsp{ErrorCode: int32(pb.Err_Success), Equip: equipToPb(written), KeepOrApply: req.KeepOrApply}, sync
 }
 
 func (h *EquipExtHandler) HandleEquipRemouldFullEnergy(uid int32, req *pb.EquipRemouldFullEnergyReq) (*pb.EquipRemouldFullEnergyRsp, *HandlerSync) {
@@ -255,19 +268,26 @@ func (h *EquipExtHandler) HandleEquipRemouldFullEnergy(uid int32, req *pb.EquipR
 	if req == nil || equipID <= 0 || propID <= 0 {
 		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: int32(pb.Err_ParamError), EquipId: equipID, Energy: currentEnergy}, nil
 	}
+	cfg := config.GetConfigManager()
+	if !cfg.IsEquipRemouldEnabled() {
+		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: workshopErrRemouldNotOpen, EquipId: equipID, Energy: currentEnergy}, nil
+	}
 	current, pending, currentEnergy, found := h.store.EquipRemouldState(uid, equipID)
 	if !found || current == nil {
 		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: int32(pb.Err_EquipIsNull), EquipId: equipID, Energy: currentEnergy}, nil
 	}
+	if pending != nil || h.store.PendingRemouldSnapshot(uid) != nil {
+		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: workshopErrRemouldChoice, EquipId: equipID, Energy: currentEnergy}, nil
+	}
+	equipCfg, ok := cfg.GetEquip(current.TableID)
+	if !ok || equipCfg == nil {
+		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: int32(pb.Err_EquipTableNull), EquipId: equipID, Energy: currentEnergy}, nil
+	}
+	if equipCfg.Star < cfg.EquipRemouldMinStar() {
+		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: workshopErrRemouldStar, EquipId: equipID, Energy: currentEnergy}, nil
+	}
 	if currentEnergy < workshopMaxRemouldEnergy {
 		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: workshopErrRemouldEnergy, EquipId: equipID, Energy: currentEnergy}, nil
-	}
-	cfg := config.GetConfigManager()
-	if _, ok := cfg.EquipRemouldEnergy(workshopFullEnergyItem); !ok {
-		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: workshopErrRemouldNotOpen, EquipId: equipID, Energy: currentEnergy}, nil
-	}
-	if pending != nil {
-		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: workshopErrRemouldChoice, EquipId: equipID, Energy: currentEnergy}, nil
 	}
 	candidate := cloneWorkshopEquip(current)
 	attrIndex := -1
@@ -280,34 +300,55 @@ func (h *EquipExtHandler) HandleEquipRemouldFullEnergy(uid int32, req *pb.EquipR
 	if attrIndex < 0 {
 		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: workshopErrRemouldChoice, EquipId: equipID, Energy: currentEnergy}, nil
 	}
+	// 原版满能重塑口径（UIEquipRemouldResultFullCtrl.lua:31-60、UIEquipmentSynthesisCtrl.lua:1503-1509）：
+	// 同品质必升（不调用 NextSubAttrIntensify 升色档，保持 Intensify 与 Lock 不变），
+	// 零道具/零金币消耗（仅扣 100 能量）；从 EquipremouldminvalueData_Xls 取最小提升步长 minStep，
+	// 在闭区间 [min(old+minStep, maxRange), maxRange] 均匀随机掷出新值。
 	attr := &candidate.ExtraAttrs[attrIndex]
-	nextTier, ok := cfg.NextSubAttrIntensify(attr.PropID, attr.Intensify)
-	if !ok {
+	if attr.Intensify < 2 || attr.Intensify > 5 {
+		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: workshopErrRemouldNotOpen, EquipId: equipID, Energy: currentEnergy}, nil
+	}
+	minRange, maxRange, rangeOK := cfg.GetSubAttrRange(attr.PropID, attr.Intensify)
+	if !rangeOK || minRange > maxRange || maxRange <= 0 {
+		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: workshopErrRemouldNotOpen, EquipId: equipID, Energy: currentEnergy}, nil
+	}
+	if attr.Value >= maxRange {
 		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: workshopErrRemouldAllMax, EquipId: equipID, Energy: currentEnergy}, nil
 	}
-	minimum, hasMinimum := cfg.EquipRemouldMinValue(attr.PropEnum)
-	minRange, maxRange, rangeOK := cfg.GetSubAttrRange(attr.PropID, nextTier)
-	if !hasMinimum || !rangeOK || minRange > maxRange || minimum > maxRange {
+	minStep, hasMinStep := cfg.EquipRemouldMinValue(attr.PropEnum)
+	if !hasMinStep || minStep <= 0 {
 		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: workshopErrRemouldNotOpen, EquipId: equipID, Energy: currentEnergy}, nil
 	}
-	value, rolled := game.RollSubAttrValue(attr.PropID, nextTier)
-	if !rolled {
-		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: workshopErrRemouldNotOpen, EquipId: equipID, Energy: currentEnergy}, nil
+	low := attr.Value + minStep
+	if low > maxRange {
+		low = maxRange
 	}
-	if value < minimum {
-		value = minimum
+	newVal := low
+	if span := maxRange - low + 1; span > 1 {
+		newVal = low + int32(rand.Intn(int(span)))
 	}
-	if value > maxRange {
-		value = maxRange
-	}
-	attr.Intensify, attr.Value = nextTier, value
-	costs := []storage.WorkshopCost{{ItemID: workshopFullEnergyItem, Count: 1}}
+	attr.Value = newVal
+
 	before := takeSyncSnapshot(h.store, uid)
-	failure, written, energy := h.store.CommitEquipFullEnergy(uid, equipID, current.UpdateTime, candidate, costs)
+	failure, written, energy := h.store.CommitEquipFullEnergy(uid, equipID, current.UpdateTime, candidate, nil)
 	if failure != storage.WorkshopOK {
 		return &pb.EquipRemouldFullEnergyRsp{ErrorCode: workshopError(failure), EquipId: equipID, Energy: energy}, nil
 	}
-	return &pb.EquipRemouldFullEnergyRsp{ErrorCode: int32(pb.Err_Success), EquipId: equipID, ExtraAttrs: workshopPropValues(written), Equip: equipToPb(written), Energy: energy}, before.diff(h.store, uid)
+	sync := before.diff(h.store, uid)
+	if written != nil && written.AgID != 0 {
+		if agInfo, ok := h.store.ArmorGirlInfoByGUID(uid, written.AgID); ok && agInfo != nil {
+			sync.ArmorGirls = append(sync.ArmorGirls, agInfo)
+		}
+	}
+	// 回包字段对齐 UIEquipRemouldResultFullCtrl.lua:31-60：
+	// ExtraAttrs 填重塑前旧词条，Equip 填重塑后新装备，Energy 填扣 100 后的剩余能量。
+	return &pb.EquipRemouldFullEnergyRsp{
+		ErrorCode:  int32(pb.Err_Success),
+		EquipId:    equipID,
+		ExtraAttrs: workshopPropValues(current),
+		Equip:      equipToPb(written),
+		Energy:     energy,
+	}, sync
 }
 
 func (h *EquipExtHandler) HandleEquipBackpackExpansion(uid int32, req *pb.EquipBackpackExpansionReq) (*pb.EquipBackpackExpansionRsp, *HandlerSync) {
@@ -368,8 +409,8 @@ type EquipCastingRsp struct {
 //
 // 业务纪律：
 //  1. 门控前置：若装备不存在或 ID<=0，直接拒绝（零改动），返回 Err_EquipIsNull 或 Err_ParamError；
-//  2. 装备状态校验：穿戴中装备不可熔铸（已锁定未穿戴装备允许熔铸且保留锁状态）；
-//  3. 铸造执行：调用原子提交写回副本与 UpdateTime 并触发事务落盘；
+//  2. 装备状态校验：允许穿戴中及已锁定装备熔铸并保留 AgID/IsLock/Mark；若装备处于未决重塑态则拒绝返回 4036；
+//  3. 铸造执行：调用原子提交写回副本与 UpdateTime 并触发事务落盘；穿戴中同步刷新战姬战力并推 ArmorGirls；
 //  4. 回包门控：返回 pb.Err_Success (9)。
 func (h *EquipExtHandler) HandleEquipCasting(uid int32, req *EquipCastingReq) (*EquipCastingRsp, *HandlerSync) {
 	fail := func(code int32) (*EquipCastingRsp, *HandlerSync) {
@@ -383,9 +424,8 @@ func (h *EquipExtHandler) HandleEquipCasting(uid int32, req *EquipCastingReq) (*
 	if !found || snapshot == nil {
 		return fail(int32(pb.Err_EquipIsNull))
 	}
-
-	if snapshot.AgID != 0 {
-		return fail(int32(pb.Err_EquipHasBeenWorn))
+	if pending := h.store.PendingRemouldSnapshot(uid); pending != nil && pending.ID == snapshot.ID {
+		return fail(workshopErrRemouldChoice)
 	}
 
 	cfg := config.GetConfigManager()
@@ -393,10 +433,14 @@ func (h *EquipExtHandler) HandleEquipCasting(uid int32, req *EquipCastingReq) (*
 	if !ok || equipCfg == nil {
 		return fail(int32(pb.Err_EquipTableNull))
 	}
-	if len(equipCfg.SuitID) == 0 {
+	suitID := snapshot.SuitID
+	if suitID <= 0 && len(equipCfg.SuitID) > 0 {
+		suitID = equipCfg.SuitID[0]
+	}
+	if suitID <= 0 {
 		return fail(int32(pb.Err_EquipTableNull))
 	}
-	suitCfg, sOk := cfg.GetEquipSuit(equipCfg.SuitID[0])
+	suitCfg, sOk := cfg.GetEquipSuit(suitID)
 	if !sOk || suitCfg == nil {
 		return fail(int32(pb.Err_EquipTableNull))
 	}
@@ -424,48 +468,72 @@ func (h *EquipExtHandler) HandleEquipCasting(uid int32, req *EquipCastingReq) (*
 		return fail(int32(pb.Err_EquipTableNull))
 	}
 
-	// 真实铸造/淬炼副词条提升：寻找未满金候选词条（Intensify < 5 且对应5档区间有效）
-	// 依据客户端 UIEquipCastSucceedCtrl.lua:63-78：
-	// 1. 只有一条候选副词条提升档位至 EquipAttrMaxQuality (5)；
-	// 2. 数值严格取自配表 EquipextrapropData 对应 propID 在 5 档的合法闭区间 [min, max]；
-	// 3. 依据队长裁定合法候选均匀随机兼容：在所有未满金候选词条中均匀随机选择一条进行5档提升。
-	var eligibleIndices []int
+	// 原版熔铸规则（I18nData_Xls_1.lua:9803-9807、UIEquipmentSynthesisCtrl.lua:1197-1211）：
+	// 1. 在所有未满金（Intensify < 5）且下一档区间合法的副词条中（不过滤 attr.Lock，支持 +0~+11 6★ 金装），
+	//    筛出当前品质最低（Intensify 最小）的候选；
+	// 2. 若多条并列最低，在并列最低候选中均匀随机选 1 条；
+	// 3. 仅提升一个品质等级（NextSubAttrIntensify: 2绿->3蓝->4紫->5金），数值按目标档合法闭区间 [minVal, maxVal] 重掷。
+	type castCandidate struct {
+		idx      int
+		nextTier int32
+		minVal   int32
+		maxVal   int32
+	}
+	var lowestTier int32
+	var eligible []castCandidate
 	for i := range snapshot.ExtraAttrs {
 		attr := &snapshot.ExtraAttrs[i]
-		if attr.Intensify < 5 {
-			if minVal, maxVal, hasRange := cfg.GetSubAttrRange(attr.PropID, 5); hasRange && minVal <= maxVal {
-				eligibleIndices = append(eligibleIndices, i)
-			}
+		if attr.Intensify >= 5 {
+			continue
+		}
+		nextTier, hasNext := cfg.NextSubAttrIntensify(attr.PropID, attr.Intensify)
+		if !hasNext || nextTier <= attr.Intensify {
+			continue
+		}
+		minVal, maxVal, hasRange := cfg.GetSubAttrRange(attr.PropID, nextTier)
+		if !hasRange || minVal > maxVal || maxVal <= 0 {
+			continue
+		}
+		cand := castCandidate{idx: i, nextTier: nextTier, minVal: minVal, maxVal: maxVal}
+		if len(eligible) == 0 || attr.Intensify < lowestTier {
+			lowestTier = attr.Intensify
+			eligible = eligible[:0]
+			eligible = append(eligible, cand)
+		} else if attr.Intensify == lowestTier {
+			eligible = append(eligible, cand)
 		}
 	}
-	if len(eligibleIndices) == 0 {
+	if len(eligible) == 0 {
 		return fail(int32(pb.Err_EquipTableNull))
 	}
 
 	newEquip := cloneWorkshopEquip(snapshot)
-	targetIdx := eligibleIndices[rand.Intn(len(eligibleIndices))]
-	targetAttr := &newEquip.ExtraAttrs[targetIdx]
-	minVal, maxVal, _ := cfg.GetSubAttrRange(targetAttr.PropID, 5)
-	targetAttr.Intensify = 5
-	if rolled, rOk := game.RollSubAttrValue(targetAttr.PropID, 5); rOk && rolled >= minVal && rolled <= maxVal {
+	chosen := eligible[rand.Intn(len(eligible))]
+	targetAttr := &newEquip.ExtraAttrs[chosen.idx]
+	targetAttr.Intensify = chosen.nextTier
+	if rolled, rOk := game.RollSubAttrValue(targetAttr.PropID, chosen.nextTier); rOk && rolled >= chosen.minVal && rolled <= chosen.maxVal && rolled > 0 {
 		if rolled > targetAttr.Value {
 			targetAttr.Value = rolled
+		} else if chosen.maxVal > targetAttr.Value {
+			targetAttr.Value = chosen.maxVal
 		} else {
-			targetAttr.Value = maxVal
+			targetAttr.Value = rolled
 		}
 	} else {
-		targetAttr.Value = maxVal
+		targetAttr.Value = chosen.maxVal
 	}
 
 	// 提交前采集资源快照（阶段 A 校验已全部通过），用于生成与 10011 同口径的资源终值增量。
 	syncSnap := takeSyncSnapshot(h.store, uid)
 
-	// 阶段 B：局部单锁原子提交（同锁复核归属、未穿戴未锁定、版本一致、全量费用充足，一次性扣除并写回落盘）
+	// 阶段 B：局部单锁原子提交（同锁复核归属、未处于待决重塑态、版本一致、全量费用充足，一次性扣除并写回落盘）
 	failure, updated := h.store.CommitEquipCasting(uid, req.EquipID, snapshot.UpdateTime, newEquip, costs)
 	if failure != storage.WorkshopOK || updated == nil {
 		switch failure {
 		case storage.WorkshopResourcesMissing:
-			return fail(int32(pb.Err_ParamError))
+			return fail(int32(pb.ErrorEnum_ErrorEnum_InsufficientToConsume))
+		case storage.WorkshopPendingChoice:
+			return fail(workshopErrRemouldChoice)
 		case storage.WorkshopEquipMissing:
 			return fail(int32(pb.Err_EquipIsNull))
 		case storage.WorkshopStaleEquip:
@@ -475,17 +543,24 @@ func (h *EquipExtHandler) HandleEquipCasting(uid int32, req *EquipCastingReq) (*
 		}
 	}
 
-	// 成功：增量同步 = 资源终值差分 + 实际提交的装备。
+	// 成功：增量同步 = 资源终值差分 + 实际提交的装备（穿戴中时附带战姬快照）。
 	// 客户端 EquipCasting_S2C 只有 errorCode，UI 读 EquipData，装备变更必须随
 	// 10011 PlayerChangeInfo.Equips(tag5) 下发，不能只回成功码。
-	// t59：熔铸成功 → 累加 equip_melt 计数器（funType=84 历练任务 1439
-	// 「进行1次装备熔铸」的唯一进度源）。常量 TaskCounterEquipMelt 早已存在，
-	// 但全仓非测试代码此前零写入点，任务进度恒为 0。
+	// t59：熔铸成功 → 累加 equip_melt 计数器（funType=84）；
+	// 升为金词条（chosen.nextTier == 5）→ 按熔铸后总金词条数记 funType=88 成就任务。
 	h.store.RecordEquipMelt(uid)
+	if chosen.nextTier == 5 {
+		h.store.RecordEquipMeltGold(uid, goldAttrNum+1)
+	}
 
 	sync := syncSnap.diff(h.store, uid)
 	if pbEquip := equipToPb(updated); pbEquip != nil {
 		sync.Equips = append(sync.Equips, pbEquip)
+	}
+	if updated.AgID != 0 {
+		if agInfo, ok := h.store.ArmorGirlInfoByGUID(uid, updated.AgID); ok && agInfo != nil {
+			sync.ArmorGirls = append(sync.ArmorGirls, agInfo)
+		}
 	}
 	return &EquipCastingRsp{ErrorCode: int32(pb.Err_Success)}, sync
 }
@@ -521,6 +596,9 @@ func (h *EquipExtHandler) HandleEquipAwake(uid int32, req *pb.EquipAwakeReq) (*p
 	snapshot, found := h.store.EquipWorkshopSnapshot(uid, req.EquipID)
 	if !found || snapshot == nil {
 		return fail(int32(pb.Err_EquipIsNull))
+	}
+	if pending := h.store.PendingRemouldSnapshot(uid); pending != nil && pending.ID == snapshot.ID {
+		return fail(workshopErrRemouldChoice)
 	}
 
 	equipCfg, ok := cfg.GetEquip(snapshot.TableID)
@@ -584,6 +662,8 @@ func (h *EquipExtHandler) HandleEquipAwake(uid int32, req *pb.EquipAwakeReq) (*p
 		switch failure {
 		case storage.WorkshopResourcesMissing:
 			return fail(int32(pb.Err_Insufficient))
+		case storage.WorkshopPendingChoice:
+			return fail(workshopErrRemouldChoice)
 		case storage.WorkshopLocked:
 			return fail(int32(pb.Err_Locked))
 		case storage.WorkshopEquipMissing:

@@ -44,6 +44,90 @@ type GuildWorld struct {
 	// t6 踢人冷却：uid -> 冷却截止 Unix 秒（被踢者在该时间前不能创建/加入公会）。
 	GuildJoinCd map[int32]int64
 	spentUIDs   []int32
+	store       *Store
+}
+
+// ActiveBattleSessionSettled 在已持有 GuildTx 写锁内只读检查 uid 当前活跃会话是否已结算。
+func (w *GuildWorld) ActiveBattleSessionSettled(uid int32) bool {
+	if w == nil || w.store == nil {
+		return false
+	}
+	pve, ok := w.store.playerPveStates[uid]
+	if !ok || pve == nil || pve.ActiveSession == nil {
+		return false
+	}
+	return pve.ActiveSession.State == model.BattleSessionSettled
+}
+
+// ClaimActiveBattleSession 在已持有 GuildTx 写锁内认领玩家当前活跃战斗会话为 BattleSessionSettled。
+func (w *GuildWorld) ClaimActiveBattleSession(uid int32) (sectionID int32, sessionID string, hasSession bool, alreadySettled bool) {
+	if w == nil || w.store == nil {
+		return 0, "", false, false
+	}
+	pve, ok := w.store.playerPveStates[uid]
+	if !ok || pve == nil || pve.ActiveSession == nil {
+		return 0, "", false, false
+	}
+	sess := pve.ActiveSession
+	if sess.State == model.BattleSessionSettled {
+		return sess.SectionID, sess.SessionID, true, true
+	}
+	sess.State = model.BattleSessionSettled
+	return sess.SectionID, sess.SessionID, true, false
+}
+
+// PeekBattleDamageRecords 在已持有 GuildTx 写锁内只读获取伤害遥测，不推进 SettledEpoch。
+func (w *GuildWorld) PeekBattleDamageRecords(uid, sectionID int32) []model.BattleDamageRecord {
+	if w == nil || w.store == nil {
+		return nil
+	}
+	tel := w.store.battleTelemetry[uid]
+	if tel == nil || tel.DamageEpoch == 0 {
+		return nil
+	}
+	if sectionID != 0 && tel.SectionID != 0 && tel.SectionID != sectionID {
+		return nil
+	}
+	if tel.DamageEpoch > tel.SettledEpoch {
+		return append([]model.BattleDamageRecord(nil), tel.DamageRecords...)
+	}
+	if len(tel.SettledRecords) > 0 {
+		return append([]model.BattleDamageRecord(nil), tel.SettledRecords...)
+	}
+	return nil
+}
+
+// ConsumeBattleDamageRecords 在已持有 GuildTx 写锁内消费伤害遥测并推进 SettledEpoch。
+func (w *GuildWorld) ConsumeBattleDamageRecords(uid, sectionID int32) []model.BattleDamageRecord {
+	if w == nil || w.store == nil {
+		return nil
+	}
+	tel := w.store.battleTelemetry[uid]
+	if tel == nil || tel.DamageEpoch == 0 {
+		return nil
+	}
+	if sectionID != 0 && tel.SectionID != 0 && tel.SectionID != sectionID {
+		return nil
+	}
+	if tel.DamageEpoch > tel.SettledEpoch {
+		tel.SettledEpoch = tel.DamageEpoch
+		records := append([]model.BattleDamageRecord(nil), tel.DamageRecords...)
+		tel.SettledRecords = records
+		tel.DamageRecords = nil
+		return records
+	}
+	if tel.DamageEpoch == tel.SettledEpoch && tel.DamageEpoch > 0 {
+		if len(tel.SettledRecords) > 0 {
+			return append([]model.BattleDamageRecord(nil), tel.SettledRecords...)
+		}
+		return nil
+	}
+	return nil
+}
+
+// PeekBattleDamageRecords 只读读取 uid 在指定关卡的战斗伤害遥测，不推进 SettledEpoch。
+func (s *Store) PeekBattleDamageRecords(uid, sectionID int32) []model.BattleDamageRecord {
+	return s.BattleDamageRecords(uid, sectionID)
 }
 
 // SpendGold 在公会事务内扣金币（建会消耗专用）。返回 false 表示余额不足且零改动。
@@ -183,7 +267,7 @@ func (s *Store) GuildTx(fn func(w *GuildWorld)) {
 	s.ensureGuildMapsLocked()
 	w := &GuildWorld{
 		Guilds: s.guilds, PlayerGuild: s.playerGuild, NextGuildID: s.loadNextGuildID(),
-		Players: s.players, GuildJoinCd: s.guildJoinCd,
+		Players: s.players, GuildJoinCd: s.guildJoinCd, store: s,
 	}
 	fn(w)
 	s.storeNextGuildID(w.NextGuildID)
@@ -427,10 +511,17 @@ func ensureGuildDailyLocked(g *model.GuildRecord, day int64) {
 		if m.CbRefreshTime < day {
 			m.CbVal = 0
 			m.CbRefreshTime = day
+			m.NowSupportNum = 0
+			m.TodaySupportInit = 0
 		}
 		if int64(m.BuildRefreshTime) < day {
 			m.BuildIDs = nil
 			m.BuildRefreshTime = int32(day)
+		}
+	}
+	for reqUID, st := range g.Supports {
+		if st == nil || (st.RefreshTime > 0 && st.RefreshTime < day) {
+			delete(g.Supports, reqUID)
 		}
 	}
 }
@@ -599,23 +690,25 @@ func (s *Store) GuildMembership(uid int32) (*model.GuildMember, int32) {
 
 // GuildSupportResult 承载一次公会支援（17024）的原子提交结果。
 type GuildSupportResult struct {
-	Code    int32
-	Rewards []*pb.Reward
+	Code      int32
+	TargetUID int32
+	Rewards   []*pb.Reward
 }
 
-// CommitGuildSupport 在单把写锁内原子完成 17024 公会道具支援：
-// 1) 校验 itemID 精确匹配 GuildsupportData_Xls 项；
-// 2) 校验公会归属与每日支援次数上限；
-// 3) 校验并扣除背包道具 itemID × 1（不足返回 errLackMaterial 且零改动）；
-// 4) 推进支援次数与成员/公会贡献及经验，并通过 14-domain 路由发放 supRewards；
-// 5) 标记玩家分片与全局库脏并调度防抖落盘。
+// CommitGuildSupport 在单把写锁内原子完成 17024 公会道具支援（GP-5）：
+//  1. 按 targetOrItemID 定位同盟其他成员的活跃支援请求（优先按请求者 UID 匹配，
+//     兼容按 itemID 匹配同盟内其他成员当日未满且本支援者未捐献过的请求）；
+//  2. 校验公会归属、禁止支援自己、单人单请求防重（15014）、请求上限与个人每日支援上限；
+//  3. 按 GuildsupportData_Xls.supNum（5/2/3/1）校验并扣除背包道具；
+//  4. 把本次捐献进度记在**请求者**的 GuildSupportState（SupportNum/ReceivedNum/Supporters），
+//     推进支援者 NowSupportNum++、贡献/公会经验并发放 supReward；
+//  5. 标记玩家分片与全局库脏并调度防抖落盘。
 func (s *Store) CommitGuildSupport(
-	uid, itemID int32,
-	supEntry config.GuildSupportEntry,
+	uid, targetOrItemID int32,
 	day int64,
-	defaultMaxNum, errNotInGuild, errOperationNotAllow, errGuildSupportTooLarge, errLackMaterial int32,
+	defaultMaxNum, errNotInGuild, errOperationNotAllow, errGuildSupportTooLarge, errGuildSupportRepeat, errLackMaterial int32,
 ) GuildSupportResult {
-	if s == nil || itemID <= 0 || supEntry.ID <= 0 || supEntry.Item != itemID {
+	if s == nil || targetOrItemID <= 0 {
 		return GuildSupportResult{Code: errOperationNotAllow}
 	}
 	s.mu.Lock()
@@ -638,43 +731,110 @@ func (s *Store) CommitGuildSupport(
 	if m.MaxSupportNum > 0 && m.NowSupportNum >= m.MaxSupportNum {
 		return GuildSupportResult{Code: errGuildSupportTooLarge}
 	}
+
+	// 定位请求者与目标 GuildSupportState。
+	var targetUID int32
+	var targetSt *model.GuildSupportState
+	if st, exists := g.Supports[targetOrItemID]; exists && st != nil {
+		targetUID = targetOrItemID
+		targetSt = st
+	} else {
+		// 兼容旧调用方直接传 itemID：挑选同盟内其他成员匹配该 itemID 的最小 uid 活跃请求。
+		otherUIDs := make([]int32, 0, len(g.Supports))
+		for otherUID := range g.Supports {
+			if otherUID != uid {
+				otherUIDs = append(otherUIDs, otherUID)
+			}
+		}
+		sort.Slice(otherUIDs, func(i, j int) bool { return otherUIDs[i] < otherUIDs[j] })
+		for _, otherUID := range otherUIDs {
+			ost := g.Supports[otherUID]
+			if ost == nil || ost.ItemID != targetOrItemID {
+				continue
+			}
+			// 优先选尚未捐献且未满的请求；若都已满/已捐献则命中第一条以便返回准确错误码。
+			if targetSt == nil {
+				targetUID = otherUID
+				targetSt = ost
+			}
+			alreadySupported := ost.Supporters != nil && ost.Supporters[uid]
+			notFull := ost.SupportMaxNum <= 0 || ost.SupportNum < ost.SupportMaxNum
+			if !alreadySupported && notFull {
+				targetUID = otherUID
+				targetSt = ost
+				break
+			}
+		}
+	}
+	if targetSt == nil || targetUID <= 0 {
+		return GuildSupportResult{Code: errOperationNotAllow}
+	}
+	if targetUID == uid {
+		return GuildSupportResult{Code: errOperationNotAllow}
+	}
+
+	var supEntry config.GuildSupportEntry
+	var hasEntry bool
+	if targetSt.ExclID > 0 {
+		supEntry, hasEntry = config.GetGuildSupport(targetSt.ExclID)
+	}
+	if !hasEntry && targetSt.ItemID > 0 {
+		for _, sr := range config.AllGuildSupports() {
+			if sr.Item == targetSt.ItemID {
+				supEntry = sr
+				hasEntry = true
+				break
+			}
+		}
+	}
+	if !hasEntry || supEntry.Item <= 0 {
+		return GuildSupportResult{Code: errOperationNotAllow}
+	}
+	itemID := supEntry.Item
+	supNum := supEntry.SupNum
+	if supNum <= 0 {
+		supNum = 1
+	}
+	supMax := supEntry.MaxNum
+	if supMax <= 0 {
+		supMax = defaultMaxNum
+	}
+	if targetSt.Supporters != nil && targetSt.Supporters[uid] {
+		return GuildSupportResult{Code: errGuildSupportRepeat}
+	}
+	if supMax > 0 && targetSt.SupportNum >= supMax {
+		return GuildSupportResult{Code: errGuildSupportTooLarge}
+	}
+
 	bucket := s.playerItems[uid]
-	if bucket == nil || bucket[itemID] == nil || bucket[itemID].Count < 1 {
+	if bucket == nil || bucket[itemID] == nil || bucket[itemID].Count < supNum {
 		return GuildSupportResult{Code: errLackMaterial}
 	}
 
-	// 所有前置校验通过，执行扣材 + 状态推进 + 发奖
-	bucket[itemID].Count--
+	// 所有前置校验通过，执行扣材（supNum）+ 请求者状态推进 + 发奖。
+	bucket[itemID].Count -= supNum
 	bucket[itemID].UpdateTime = s.nextItemUpdateTimeLocked()
 	if bucket[itemID].Count <= 0 {
 		delete(bucket, itemID)
 	}
 
-	supMax := defaultMaxNum
-	if supEntry.MaxNum > 0 {
-		supMax = supEntry.MaxNum
-	}
 	m.NowSupportNum++
-	st := g.SupportState(uid)
-	st.ItemID = itemID
-	st.ExclID = supEntry.ID
-	if st.SingleSupportNum <= 0 {
-		st.SingleSupportNum = 1
+	targetSt.RequesterUID = targetUID
+	targetSt.ItemID = itemID
+	targetSt.ExclID = supEntry.ID
+	targetSt.SingleSupportNum = supNum
+	targetSt.SupportMaxNum = supMax
+	targetSt.SupportNum += supNum
+	if supMax > 0 && targetSt.SupportNum > supMax {
+		targetSt.SupportNum = supMax
 	}
-	st.SupportNum++
-	st.SupportMaxNum = supMax
-
-	// 被支援者：优先按 itemID 匹配其它成员的助战单位（取最小 uid 保证确定性），否则记在自己名下。
-	target := uid
-	for otherUID, ost := range g.Supports {
-		if otherUID != uid && ost != nil && ost.ItemID == itemID {
-			if target == uid || otherUID < target {
-				target = otherUID
-			}
-		}
+	targetSt.ReceivedNum += supNum
+	if targetSt.Supporters == nil {
+		targetSt.Supporters = map[int32]bool{}
 	}
-	if target != uid {
-		g.SupportState(target).ReceivedNum++
+	targetSt.Supporters[uid] = true
+	if supMax > 0 && targetSt.SupportNum >= supMax {
+		targetSt.State = 1
 	}
 
 	var supRewards []*pb.Reward
@@ -687,9 +847,110 @@ func (s *Store) CommitGuildSupport(
 	s.markPlayerDirtyLocked(uid)
 	s.saveGlobalLocked()
 	return GuildSupportResult{
-		Code:    int32(pb.Err_Success),
-		Rewards: out.Rewards,
+		Code:      int32(pb.Err_Success),
+		TargetUID: targetUID,
+		Rewards:   out.Rewards,
 	}
+}
+
+// GuildBuffsSnapshot 返回玩家所在公会的全部有效公会增益（10002 登录 / 10011 增量用），
+// 始终返回非 nil 切片，按 BuffId 升序排列。
+func (s *Store) GuildBuffsSnapshot(uid int32) []*pb.GuildBuff {
+	out := []*pb.GuildBuff{}
+	if s == nil || uid <= 0 {
+		return out
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	gid := s.playerGuild[uid]
+	if gid <= 0 {
+		return out
+	}
+	g := s.guilds[gid]
+	if g == nil || len(g.Buffs) == 0 {
+		return out
+	}
+	ids := make([]int32, 0, len(g.Buffs))
+	for id, num := range g.Buffs {
+		if id > 0 && num > 0 {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		out = append(out, &pb.GuildBuff{
+			BuffId:  proto.Int32(id),
+			BuffNum: proto.Int32(g.Buffs[id]),
+		})
+	}
+	return out
+}
+
+// GuildBuffMapSnapshot 返回玩家所在公会的增益计数浅拷贝，供 HTTP PlayerDelta 差值同步 10011。
+func (s *Store) GuildBuffMapSnapshot(uid int32) map[int32]int32 {
+	out := map[int32]int32{}
+	if s == nil || uid <= 0 {
+		return out
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	gid := s.playerGuild[uid]
+	if gid <= 0 {
+		return out
+	}
+	g := s.guilds[gid]
+	if g == nil || len(g.Buffs) == 0 {
+		return out
+	}
+	for id, num := range g.Buffs {
+		if id > 0 && num > 0 {
+			out[id] = num
+		}
+	}
+	return out
+}
+
+// addGuildBuffLocked 在已持 s.mu 写锁下为玩家所在公会激活/叠加 GuildbuffData 增益次数（GP-8）。
+// 每次购买增加 entry.Time（10）次，上限为 entry.Limit（100）。
+func (s *Store) addGuildBuffLocked(uid, buffID, count int32) (int32, bool) {
+	if s == nil || uid <= 0 || buffID <= 0 || count <= 0 {
+		return 0, false
+	}
+	var entry config.GuildBuffEntry
+	var found bool
+	for _, r := range config.AllGuildBuffs() {
+		if r.ID == buffID {
+			entry = r
+			found = true
+			break
+		}
+	}
+	if !found {
+		return 0, false
+	}
+	s.ensureGuildMapsLocked()
+	gid := s.playerGuild[uid]
+	if gid <= 0 {
+		return 0, false
+	}
+	g := s.guilds[gid]
+	if g == nil {
+		return 0, false
+	}
+	if g.Buffs == nil {
+		g.Buffs = map[int32]int32{}
+	}
+	perUnit := entry.Time
+	if perUnit <= 0 {
+		perUnit = 1
+	}
+	next := g.Buffs[buffID] + count*perUnit
+	if entry.Limit > 0 && next > entry.Limit {
+		next = entry.Limit
+	}
+	g.Buffs[buffID] = next
+	s.saveGlobalLocked()
+	return next, true
 }
 
 // grantGuildContribAndRewardsLocked 在持有 s.mu 写锁下累加贡献/公会经验并经 14-domain 路由发奖。
@@ -757,10 +1018,10 @@ func (s *Store) GrantGuildContribAndRewards(uid, playerCb, guildCb, guildExp int
 
 // ---- W4-3 公会周常任务统一推进与变更队列 ----
 
-// guildWeekStart 返回北京时间本周一 00:00 的 Unix 秒（与 handler/guild.go ensureGuildTasks 同口径）。
+// guildWeekStart 返回北京时间本周一 05:00 的 Unix 秒（与 COMMON_REFRESH_HOUR=5 及 handler/guild.go 同口径）。
 func guildWeekStart(now int64) int64 {
-	tm := config.UnixCST(now)
-	day := time.Date(tm.Year(), tm.Month(), tm.Day(), 0, 0, 0, 0, config.CSTLocation()).Unix()
+	tm := config.UnixCST(now).Add(-5 * time.Hour)
+	day := time.Date(tm.Year(), tm.Month(), tm.Day(), 5, 0, 0, 0, config.CSTLocation()).Unix()
 	return day - int64((tm.Weekday()+6)%7)*86400
 }
 

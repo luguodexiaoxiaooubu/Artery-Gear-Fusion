@@ -19,16 +19,18 @@ import (
 )
 
 const (
-	passwordRecordVersion  = 1
-	passwordPBKDF2Iter     = 600_000
-	passwordSaltBytes      = 16
-	passwordDerivedBytes   = sha256.Size
-	passwordRecordMaxBytes = 4 << 10
+	passwordRecordVersion        = 1
+	passwordPBKDF2Iter           = 600_000
+	passwordSaltBytes            = 16
+	passwordDerivedBytes         = sha256.Size
+	passwordRecordMaxBytes       = 4 << 10
+	passwordVerifyMaxConcurrency = 4
 )
 
 var (
 	errPasswordAlreadySet = errors.New("GM password is already set")
 	errInvalidPassword    = errors.New("invalid GM password")
+	derivePasswordFn      = derivePassword
 )
 
 type passwordRecord struct {
@@ -42,6 +44,7 @@ type passwordStore struct {
 	path       string
 	salt       []byte
 	derivedKey []byte
+	deriveSem  chan struct{}
 }
 
 func newPasswordStore(path string) (*passwordStore, error) {
@@ -49,7 +52,10 @@ func newPasswordStore(path string) (*passwordStore, error) {
 		return nil, errors.New("GM credential path is required")
 	}
 
-	store := &passwordStore{path: path}
+	store := &passwordStore{
+		path:      path,
+		deriveSem: make(chan struct{}, passwordVerifyMaxConcurrency),
+	}
 	record, exists, err := readPasswordRecord(path)
 	if err != nil {
 		return nil, err
@@ -88,7 +94,7 @@ func (s *passwordStore) setup(password string) error {
 	if _, err := rand.Read(salt); err != nil {
 		return fmt.Errorf("generate GM password salt: %w", err)
 	}
-	derivedKey, err := derivePassword(password, salt)
+	derivedKey, err := derivePasswordFn(password, salt)
 	if err != nil {
 		return err
 	}
@@ -127,13 +133,51 @@ func (s *passwordStore) matches(password string) bool {
 	}
 	salt := append([]byte(nil), s.salt...)
 	expected := append([]byte(nil), s.derivedKey...)
+	sem := s.deriveSem
 	s.mu.RUnlock()
 
-	actual, err := derivePassword(password, salt)
+	if sem != nil {
+		sem <- struct{}{}
+		defer func() { <-sem }()
+	}
+
+	actual, err := derivePasswordFn(password, salt)
 	if err != nil {
 		return false
 	}
 	return subtle.ConstantTimeCompare(actual, expected) == 1
+}
+
+// verify validates password under a bounded PBKDF2 concurrency semaphore.
+// When all derivation slots are occupied, it fails fast with busy=true instead of queueing unbounded CPU work.
+func (s *passwordStore) verify(password string) (matched bool, busy bool) {
+	if !validPassword(password) {
+		return false, false
+	}
+	s.mu.RLock()
+	if s.needsSetupLocked() {
+		s.mu.RUnlock()
+		return false, false
+	}
+	salt := append([]byte(nil), s.salt...)
+	expected := append([]byte(nil), s.derivedKey...)
+	sem := s.deriveSem
+	s.mu.RUnlock()
+
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		default:
+			return false, true
+		}
+	}
+
+	actual, err := derivePasswordFn(password, salt)
+	if err != nil {
+		return false, false
+	}
+	return subtle.ConstantTimeCompare(actual, expected) == 1, false
 }
 
 func (s *passwordStore) reloadAfterContentionLocked() {

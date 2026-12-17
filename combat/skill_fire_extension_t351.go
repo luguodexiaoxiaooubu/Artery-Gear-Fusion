@@ -134,30 +134,21 @@ func t351AnyFoeDowntime(e *CombatEngine, actor *CombatFighter) bool {
 	return false
 }
 
-// T351ApplyStateLocked 单状态落点：概率门 → 抵抗门（无视抗性跳过）→ 配表规格施加。
+// T351ApplyStateLocked 单状态落点：概率门 → 统一抵抗门（无视抗性跳过；type1/3/护盾永不抵抗）→ 配表规格施加。
 func (e *CombatEngine) T351ApplyStateLocked(caster, target *CombatFighter, stateID int32, prob int32, ignoreResist bool) bool {
 	if e == nil || caster == nil || target == nil || target.IsDead {
 		return false
 	}
-	if !t52Roll(prob) {
+	if !e.rollT52PercentLocked(target, prob, "t351:"+itoa32(stateID)+":prob", uint16(target.Position)) {
 		return false
 	}
-	if !ignoreResist {
-		if e.t68FixedResistBlocks(caster, target) {
-			return false
-		}
-		if debuffResisted(caster, target, ActiveBuffSpec{StateID: stateID, Probability: prob, Duration: 1, IsDebuff: true}) {
-			return false
-		}
-	}
-	spec := BuffSpecFromConfig(stateID, 1)
-	if spec == nil {
-		return false
-	}
-	spec.Label = "t351:" + itoa32(stateID)
-	spec.SourceSide = caster.Side
-	spec.SourcePos = caster.Position
-	return e.applyBuffLocked(target.Side, target.Position, spec)
+	return e.applyStateWithResistGateLocked(caster, target, stateID, prob, 1, stateApplyOptions{
+		Cause:         "t351:" + itoa32(stateID) + ":resist",
+		Ordinal:       uint16(target.Position),
+		Label:         "t351:" + itoa32(stateID),
+		IgnoreResist:  ignoreResist,
+		LegacyHostile: true,
+	})
 }
 
 // T351ApplyExtensionStatesLocked hook C 完整句消费者（攻击段）：
@@ -205,23 +196,24 @@ func (e *CombatEngine) T351AfterAttackLocked(actor *CombatFighter, sk *CombatSki
 // HP/护盾/暴击/死亡/状态；三态由通用 Desc2 通道随 profile 施加，不再手算 t60）。
 // isExtra=true（追加/反击/援助域）直接返回：extra 不能递归触发主动 afterattack。
 // 追加可获得能量（CP，手动补：额外行动域不充能）；310 三条件成立则重置爆裂核心并推条 35%。
-func (e *CombatEngine) T351AfterActiveAttackLocked(actor *CombatFighter, sk *CombatSkill, mainTarget *CombatFighter, res *SkillExecutionResult, isExtra bool) {
+// 返回本次是否已执行过 310 核心重置，避免主施放 15019310 再触发一次双推 +70%（HERO-P1-10）。
+func (e *CombatEngine) T351AfterActiveAttackLocked(actor *CombatFighter, sk *CombatSkill, mainTarget *CombatFighter, res *SkillExecutionResult, isExtra bool) bool {
 	if isExtra {
-		return
+		return false
 	}
-	if e == nil || actor == nil || actor.IsDead || sk == nil || sk.IsPassive {
-		return
+	if e == nil || actor == nil || actor.IsDead || sk == nil || sk.IsPassive || e.passivesDisabled || e.fighterHasPassiveLockLocked(actor) {
+		return false
 	}
 	hs, ok := T351HoldsFireExtension(actor)
 	if !ok {
-		return
+		return false
 	}
 	if mainTarget == nil || mainTarget.IsDead || !T351HasDowntime(mainTarget) {
-		return
+		return false
 	}
 	profile, slot := T351ExtensionProfile(actor)
 	if profile == nil || slot == 0 {
-		return
+		return false
 	}
 	e.t35RunExtraLocked(t35ExtraReq{actor: actor.ID, actorRef: t35ActorRefForEngineLocked(e, actor), actorRefRequired: true, slot: slot, targetPos: mainTarget.Position,
 		skill: profile, key: t35EventKey("t351extra", actor.ID, mainTarget.ID)})
@@ -232,11 +224,12 @@ func (e *CombatEngine) T351AfterActiveAttackLocked(actor *CombatFighter, sk *Com
 			actor.CP = actor.BaseCP
 		}
 	}
-	// 310：追加攻击后三条件成立则重置爆裂核心 CD 并推自身 35%（主动句走
-	// T351OnActive310PostAttackLocked，两句各一次，见 report 双触发说明）。
+	// 310：追加攻击后三条件成立则重置爆裂核心 CD 并推自身 35%（HERO-P1-10：单次施放至多一次）。
 	if hs.OverviewID == t351SkillRank6 && e.t351TripleCondLocked(actor) {
 		e.t351ResetBurstCoreLocked(actor, res)
+		return true
 	}
+	return false
 }
 
 // t351TripleCondLocked 310 条件：存在宕机目标、敌方全体均有减益、有目标减益数≥3。
@@ -282,7 +275,7 @@ func (e *CombatEngine) t351ResetBurstCoreLocked(actor *CombatFighter, res *Skill
 
 // T351OnAllyPostAttackLocked 309/310：除自身外友方攻击后，若有宕机敌方则推自身 15%。
 func (e *CombatEngine) T351OnAllyPostAttackLocked(holder, attacker *CombatFighter) {
-	if e == nil || holder == nil || attacker == nil || holder.IsDead || holder == attacker {
+	if e == nil || holder == nil || attacker == nil || holder.IsDead || holder == attacker || e.passivesDisabled || e.fighterHasPassiveLockLocked(holder) {
 		return
 	}
 	if holder.Side != attacker.Side {
@@ -302,7 +295,7 @@ func (e *CombatEngine) T351OnAllyPostAttackLocked(holder, attacker *CombatFighte
 // 自身能量≥100 则清零，并赋予全体敌方攻击力下降 + 不可强化各 1 回合
 // （306+ 无视抗性；302/305 走抵抗门）。
 func (e *CombatEngine) T351ConsumeEnergyLocked(holder *CombatFighter) bool {
-	if e == nil || holder == nil || holder.IsDead {
+	if e == nil || holder == nil || holder.IsDead || e.passivesDisabled || e.fighterHasPassiveLockLocked(holder) {
 		return false
 	}
 	hs, ok := T351HoldsFireExtension(holder)

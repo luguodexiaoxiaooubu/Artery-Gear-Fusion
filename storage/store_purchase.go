@@ -266,7 +266,6 @@ func (s *Store) BuyStoreGoodsAtomicWithStagedCost(
 			outBuyNum, outCost, outResult = 0, 0, StorePurchaseNoPlayer
 			return nil
 		}
-		startNextAGUID := s.loadNextAGUID()
 
 		// 1-2. 获取有效购买计数并执行周期重置判定（与 TryAddPurchaseCountWithCycle 共用）
 		currentBuy, cycleKey, cycleReset := s.evalPurchaseCycleLocked(uid, storeID, goodsID, cycle)
@@ -313,7 +312,7 @@ func (s *Store) BuyStoreGoodsAtomicWithStagedCost(
 			stagedAGs := make([]*model.ArmorGirl, 0, len(s.playerArmorGirls[uid])+int(num))
 			for _, ag := range s.playerArmorGirls[uid] {
 				if ag != nil {
-					stagedAGs = append(stagedAGs, cloneArmorGirlShallowWithSkills(ag))
+					stagedAGs = append(stagedAGs, cloneArmorGirlDeep(ag))
 				}
 			}
 			ws.store.playerArmorGirls = map[int32][]*model.ArmorGirl{uid: stagedAGs}
@@ -357,11 +356,9 @@ func (s *Store) BuyStoreGoodsAtomicWithStagedCost(
 				ws.applyToSnapshot(uid, shard)
 				if hasAGReward {
 					shard.PlayerArmorGirls = map[int32][]*model.ArmorGirl{uid: ws.store.playerArmorGirls[uid]}
-					shard.NextAGUID = ws.store.loadNextAGUID()
+					shard.NextAGUID = s.loadNextAGUID()
+					shard.LastArmorGirlUpdateTime = ws.store.armorGirlUpdateTimeWatermark()
 				}
-			},
-			staleCheck: func() bool {
-				return hasAGReward && s.loadNextAGUID() != startNextAGUID
 			},
 			commitLocked: func() {
 				ws.publishLocked(s, uid, p)
@@ -370,9 +367,10 @@ func (s *Store) BuyStoreGoodsAtomicWithStagedCost(
 						s.playerArmorGirls = make(map[int32][]*model.ArmorGirl)
 					}
 					s.playerArmorGirls[uid] = ws.store.playerArmorGirls[uid]
-					s.storeNextAGUID(ws.store.loadNextAGUID())
-					if ws.store.lastArmorGirlUpdateTime > s.lastArmorGirlUpdateTime {
-						s.lastArmorGirlUpdateTime = ws.store.lastArmorGirlUpdateTime
+					for _, ag := range s.playerArmorGirls[uid] {
+						if ag != nil {
+							s.raiseArmorGirlUpdateTimeWatermark(parseUpdateTimeInt64(ag.UpdateTime))
+						}
 					}
 					for i, sr := range stagedRewards {
 						if sr != nil && rewards[i] != nil && sr.IsNew != nil {
@@ -385,9 +383,13 @@ func (s *Store) BuyStoreGoodsAtomicWithStagedCost(
 							hbAdded = true
 						}
 					}
+					// AG GUIDs are allocated atomically via s.allocAGUID(); mark global dirty
+					// so next_aguid and last_armor_girl_update_time persist to agf_save.db.
+					s.markGlobalDirtyLocked()
 					if hbAdded {
-						s.savePlayerLocked(uid)
+						s.markPlayerDirtyLocked(uid)
 					}
+					s.saveDirtyLocked()
 				}
 				// 注意：此处严禁递增 s.flushGen++，保留已排队的防抖定时器与代次。
 				outBuyNum = newBuyNum

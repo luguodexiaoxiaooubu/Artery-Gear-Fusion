@@ -102,12 +102,19 @@ func (m *ConfigManager) SupportHandbookGroupFor(supportID int32) (int32, bool) {
 	return gid, ok
 }
 
-// SupportHandbookGroupCount 返回已加载的支援图鉴组数量（0 表示表缺失/未加载）。
-func (m *ConfigManager) SupportHandbookGroupCount() int {
+// IsSupportHandbookGroupID 报告 groupID 是否为已加载的支援战姬图鉴组（unlockContentType5）。
+func (m *ConfigManager) IsSupportHandbookGroupID(groupID int32) bool {
+	if groupID <= 0 {
+		return false
+	}
+	if IsSupportHandbookGroupID(groupID) {
+		return true
+	}
 	if m == nil {
-		return 0
+		return false
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return len(m.supportHandbookGroups)
+	_, ok := m.supportHandbookGroups[groupID]
+	return ok
 }

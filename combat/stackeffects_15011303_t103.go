@@ -142,20 +142,14 @@ func (e *CombatEngine) t11303ApplyPierceModule(actor *CombatFighter, sk *CombatS
 	e.applyBuffLocked(actor.Side, actor.Position, buff)
 }
 
-// t11303PiercePctFor 持有〈贯穿模块〉时按原文给的无视防御百分比（20% / 30%）。
+// t11303PiercePctFor 持有〈贯穿模块〉(50113311 / Itemshow 50999509) 时的固定无视防御百分比：
+// HERO-P1-12: 原文 Itemshow_description_50999509 恒为「所有攻击无视目标20%的防御」（不随 EW 改 30%，
+// EW 的 30% 属于 6 层 S3 自身贯穿段，由 t126PiercedDefForTargetLocked 独立结算）。
 func t11303PiercePctFor(actor *CombatFighter) float64 {
 	if actor == nil || !actor.HasBuff(t11303PierceModuleState) {
 		return 0
 	}
-	ovID, lv, ok := t11303StackOwner(actor)
-	if !ok {
-		return 0
-	}
-	spec, ok := t11303SpecFor(ovID, lv)
-	if !ok {
-		return 0
-	}
-	return spec.PiercePct
+	return 20
 }
 
 // ---- 玛奇 S1（15011301）被动叠层条件：≥3层〈不可恢复〉概率 +25%，≥6层无视状态抗性 ----

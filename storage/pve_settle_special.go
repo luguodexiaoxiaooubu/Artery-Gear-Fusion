@@ -40,13 +40,19 @@ var ErrSpecialSectionLocked = fmt.Errorf("special section is locked")
 //
 // 返回：所属章节、首达奖励（重复结算恒为空）、累计已达成星 id、是否首达。
 func (s *Store) SettleSpecialSection(uid, sectionID int32) (*model.PlayerChapter, []*pb.Reward, []int32, bool, error) {
-	return s.settleSpecialSection(uid, sectionID, false)
+	return s.settleSpecialSectionWithEvent(uid, sectionID, false, 0)
+}
+
+// SettleSpecialSectionWithEvent 是带活动主 ID（req.Type1）的 2010 结算入口，
+// 用于在活动剧情首通时按 TimeeventData.isResident 隔离 firstRewardDisplay 与 residentFirstRewairdId。
+func (s *Store) SettleSpecialSectionWithEvent(uid, sectionID, type1 int32) (*model.PlayerChapter, []*pb.Reward, []int32, bool, error) {
+	return s.settleSpecialSectionWithEvent(uid, sectionID, false, type1)
 }
 
 // SettleStorySection 主线剧情 2010 的严格入口：允许 sectionType=2，以及
 // 已由原表 Chapterbreaklock/newsectioncheck 证实前置的四个困难 type=5 间章。
 func (s *Store) SettleStorySection(uid, sectionID int32) (*model.PlayerChapter, []*pb.Reward, []int32, bool, error) {
-	return s.settleSpecialSection(uid, sectionID, true)
+	return s.settleSpecialSectionWithEvent(uid, sectionID, true, 0)
 }
 
 func ordinaryStoryExplicitPrerequisitesLocked(target *config.SectionConfig) ([]int32, bool) {
@@ -141,6 +147,24 @@ func ordinaryStorySettlementEligibleLocked(chapter *model.PlayerChapter, section
 	if !ok || targetCfg == nil || targetCfg.Chapter != chapter.ChapterID {
 		return false
 	}
+	if isNormalMainStoryChapter(cfg, chapter.ChapterID) {
+		if entranceStory, _, hasEnt := mainStoryChapterEntrancePair(chapter.ChapterID); hasEnt && entranceStory == sectionID {
+			return chapter.Sections[sectionID] != nil
+		}
+		if unlockers := cfg.NormalMainlineSameChapterUnlockerBattles(sectionID); len(unlockers) > 0 {
+			for _, uID := range unlockers {
+				if uSec := chapter.Sections[uID]; uSec != nil && uSec.State == model.SectionStatePass {
+					return true
+				}
+			}
+			// Legacy Ch9 compatibility: old saves that cleared 9-10 (16100810) before
+			// 16100811 still satisfy 9-故事6 (16900806)'s SectionRoad=[16100810].
+			if sectionID == 16900806 && ordinaryStoryPrerequisitesPassedLocked(cfg, chapter, targetCfg) {
+				return true
+			}
+			return false
+		}
+	}
 	if _, explicit := ordinaryStoryExplicitPrerequisitesLocked(targetCfg); explicit {
 		return ordinaryStoryPrerequisitesPassedLocked(cfg, chapter, targetCfg)
 	}
@@ -190,10 +214,7 @@ func ordinaryStorySettlementEligibleLocked(chapter *model.PlayerChapter, section
 		if !ok || sectionCfg == nil || (sectionCfg.BranchType != 0 && !reqPlots[orderedSectionID]) {
 			return false
 		}
-		// Ordinary story progression requires main battles and story nodes.
-		// Optional experience nodes stay visible on the map but do not become
-		// mandatory predecessors for a later story settlement.
-		if sectionCfg.SectionType != 1 && sectionCfg.SectionType != 2 {
+		if sectionCfg.SectionType != 1 && sectionCfg.SectionType != 2 && sectionCfg.SectionType != 3 {
 			continue
 		}
 		predecessor := chapter.Sections[orderedSectionID]
@@ -235,6 +256,10 @@ func ordinaryStorySettlementGateLocked(pve *model.PlayerPveState, chapterID, sec
 }
 
 func (s *Store) settleSpecialSection(uid, sectionID int32, strictStory bool) (*model.PlayerChapter, []*pb.Reward, []int32, bool, error) {
+	return s.settleSpecialSectionWithEvent(uid, sectionID, strictStory, 0)
+}
+
+func (s *Store) settleSpecialSectionWithEvent(uid, sectionID int32, strictStory bool, type1 int32) (*model.PlayerChapter, []*pb.Reward, []int32, bool, error) {
 	cfgMgr := config.GetConfigManager()
 	secCfg, ok := cfgMgr.GetSection(sectionID)
 	if !ok || secCfg == nil {
@@ -368,43 +393,28 @@ func (s *Store) settleSpecialSection(uid, sectionID int32, strictStory bool) (*m
 	// residentFirstRewairdId 奖励池（如 90001 → 1002×10 钻石）。只有首次 2010
 	// （PassCount 从 0 变 1）发放；重复结算在函数早退处直接零发放。
 	if isStory && targetSection.PassCount == 1 {
-		if firstPoolID := cfgMgr.MainlineFirstClearPoolID(sectionID); firstPoolID > 0 {
-			covered := make(map[int32]bool)
-			if fixedRows, fixed := cfgMgr.FixedRewardPoolRows(firstPoolID); fixed {
-				for _, row := range fixedRows {
-					if row == nil || row.RewardID <= 0 || row.RewardValue <= 0 {
-						continue
-					}
-					covered[row.RewardID] = true
-					rewards = append(rewards, &pb.Reward{
-						DefId: proto.Int32(row.RewardID),
-						Count: proto.Int32(row.RewardValue),
-						Type:  proto.Int32(1),
-					})
-				}
+		renderable := func(rewardID int32) bool {
+			okShow, loaded := cfgMgr.HasItemShow(rewardID)
+			if !loaded || !okShow {
+				log.Printf("[SPECIAL] uid=%d section=%d id=%d 无 Itemshow 行（loaded=%v）：客户端无法渲染，已跳过", uid, sectionID, rewardID, loaded)
+				return false
 			}
-			for _, defID := range secCfg.FirstRewardDisplay {
-				if defID > 0 && !covered[defID] {
-					rewards = append(rewards, &pb.Reward{
-						DefId: proto.Int32(defID),
-						Count: proto.Int32(1),
-						Type:  proto.Int32(1),
-					})
-				}
-			}
-		} else {
-			for _, defID := range secCfg.FirstRewardDisplay {
-				if defID <= 0 {
-					continue
-				}
-				rewards = append(rewards, &pb.Reward{
-					DefId: proto.Int32(defID),
-					Count: proto.Int32(1),
-					Type:  proto.Int32(1),
-				})
-			}
+			return true
 		}
-		if len(secCfg.ResidentFirst) > 0 {
+		appendFirstClear := func(defID, count int32) {
+			if defID <= 0 || count <= 0 || !renderable(defID) {
+				return
+			}
+			rewards = append(rewards, &pb.Reward{
+				DefId: proto.Int32(defID),
+				Count: proto.Int32(count),
+				Type:  proto.Int32(1),
+			})
+		}
+		rollResidentFirst := func() {
+			if len(secCfg.ResidentFirst) == 0 {
+				return
+			}
 			rnd := newDropRand()
 			for _, poolID := range secCfg.ResidentFirst {
 				if fixedRows, fixed := cfgMgr.FixedRewardPoolRows(poolID); fixed {
@@ -412,30 +422,64 @@ func (s *Store) settleSpecialSection(uid, sectionID int32, strictStory bool) (*m
 						if row == nil || row.RewardID <= 0 || row.RewardValue <= 0 {
 							continue
 						}
-						rwType := row.Type
-						if rwType <= 0 {
-							rwType = 2
-						}
-						rewards = append(rewards, &pb.Reward{
-							DefId: proto.Int32(row.RewardID),
-							Count: proto.Int32(row.RewardValue),
-							Type:  proto.Int32(rwType),
-						})
+						appendFirstClear(row.RewardID, row.RewardValue)
 					}
 					continue
 				}
 				if row, rok := cfgMgr.RollRewardPool(poolID, rnd); rok && row != nil && row.RewardID > 0 && row.RewardValue > 0 {
-					rwType := row.Type
-					if rwType <= 0 {
-						rwType = 2
-					}
-					rewards = append(rewards, &pb.Reward{
-						DefId: proto.Int32(row.RewardID),
-						Count: proto.Int32(row.RewardValue),
-						Type:  proto.Int32(rwType),
-					})
+					appendFirstClear(row.RewardID, row.RewardValue)
 				}
 			}
+		}
+
+		if secCfg.Chapter < 30000000 {
+			var activeEv *config.ActivityEventConfig
+			if type1 > 0 {
+				if ev, eok := cfgMgr.GetActivityEvent(type1); eok && ev != nil {
+					activeEv = ev
+				}
+			}
+			// UILTChapterCtrl.lua:1738-1770: active (isResident==0) and resident replay (isResident==1)
+			// first-clear rewards are mutually exclusive.
+			switch {
+			case activeEv != nil && activeEv.IsResident == 1:
+				rollResidentFirst()
+			case activeEv != nil && activeEv.IsResident == 0:
+				for _, defID := range secCfg.FirstRewardDisplay {
+					appendFirstClear(defID, 1)
+				}
+			default:
+				if len(secCfg.ResidentFirst) > 0 {
+					rollResidentFirst()
+				} else {
+					for _, defID := range secCfg.FirstRewardDisplay {
+						appendFirstClear(defID, 1)
+					}
+				}
+			}
+		} else {
+			if firstPoolID := cfgMgr.MainlineFirstClearPoolID(sectionID); firstPoolID > 0 {
+				covered := make(map[int32]bool)
+				if fixedRows, fixed := cfgMgr.FixedRewardPoolRows(firstPoolID); fixed {
+					for _, row := range fixedRows {
+						if row == nil || row.RewardID <= 0 || row.RewardValue <= 0 {
+							continue
+						}
+						covered[row.RewardID] = true
+						appendFirstClear(row.RewardID, row.RewardValue)
+					}
+				}
+				for _, defID := range secCfg.FirstRewardDisplay {
+					if defID > 0 && !covered[defID] {
+						appendFirstClear(defID, 1)
+					}
+				}
+			} else {
+				for _, defID := range secCfg.FirstRewardDisplay {
+					appendFirstClear(defID, 1)
+				}
+			}
+			rollResidentFirst()
 		}
 	}
 	var starRewards []*pb.Reward
@@ -649,6 +693,246 @@ func ensureMainlinePlotLockUnlocked(cfgMgr *config.ConfigManager, ch *model.Play
 	return false
 }
 
+// isVisibleMainBattleSection reports whether sectionID is an always-rendered
+// non-branch mainline battle node (SectionType==1, or non-hidden trial
+// SectionType==3 && Hide==0 such as 14-14). Hidden trial battles (hide==1,
+// such as 16100811 and 10-特殊1..5), plot nodes, and branches return false so
+// they never corrupt LastSectionID.
+func isVisibleMainBattleSection(cfgMgr *config.ConfigManager, sectionID int32) bool {
+	if cfgMgr == nil || sectionID <= 0 {
+		return false
+	}
+	sec, ok := cfgMgr.GetSection(sectionID)
+	if !ok || sec == nil || sec.BranchType != 0 {
+		return false
+	}
+	return sec.SectionType == 1 || (sec.SectionType == 3 && sec.Hide == 0)
+}
+
+func normalPlotLockSatisfiedLocked(ch *model.PlayerChapter, secCfg *config.SectionConfig) bool {
+	if secCfg == nil || secCfg.PlotLock <= 0 {
+		return true
+	}
+	if ch == nil || ch.Sections == nil {
+		return false
+	}
+	pre := ch.Sections[secCfg.PlotLock]
+	return pre != nil && pre.State == model.SectionStatePass
+}
+
+func normalUnlockerBattleSatisfiedLocked(cfgMgr *config.ConfigManager, ch *model.PlayerChapter, targetID int32) bool {
+	if cfgMgr == nil || ch == nil || ch.Sections == nil {
+		return false
+	}
+	unlockers := cfgMgr.NormalMainlineSameChapterUnlockerBattles(targetID)
+	if len(unlockers) == 0 {
+		return true
+	}
+	for _, uID := range unlockers {
+		if u := ch.Sections[uID]; u != nil && u.State == model.SectionStatePass {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidNormalLastSectionID(cfgMgr *config.ConfigManager, ch *model.PlayerChapter, secID int32) bool {
+	if cfgMgr == nil || ch == nil || ch.Sections == nil || secID <= 0 {
+		return false
+	}
+	secCfg, ok := cfgMgr.GetSection(secID)
+	if !ok || secCfg == nil || secCfg.Chapter != ch.ChapterID {
+		return false
+	}
+	if !isVisibleMainBattleSection(cfgMgr, secID) {
+		return false
+	}
+	sec := ch.Sections[secID]
+	return sec != nil && sec.State != model.SectionStateLock
+}
+
+func advanceNormalLastSectionLocked(cfgMgr *config.ConfigManager, ch *model.PlayerChapter, order []int32, candidateID int32) {
+	if cfgMgr == nil || ch == nil || !isVisibleMainBattleSection(cfgMgr, candidateID) {
+		return
+	}
+	secCfg, ok := cfgMgr.GetSection(candidateID)
+	if !ok || secCfg == nil || secCfg.Chapter != ch.ChapterID {
+		return
+	}
+	if sec := ch.Sections[candidateID]; sec == nil || sec.State == model.SectionStateLock {
+		return
+	}
+	if isValidNormalLastSectionID(cfgMgr, ch, ch.LastSectionID) {
+		curIdx, candIdx := -1, -1
+		for idx, id := range order {
+			if id == ch.LastSectionID {
+				curIdx = idx
+			}
+			if id == candidateID {
+				candIdx = idx
+			}
+		}
+		// Do not regress LastSectionID backwards when replaying an earlier stage.
+		if curIdx >= 0 && candIdx >= 0 && candIdx < curIdx {
+			return
+		}
+	}
+	ch.LastSectionID = candidateID
+}
+
+func sanitizeNormalChapterLastSectionID(cfgMgr *config.ConfigManager, ch *model.PlayerChapter, order []int32) int32 {
+	if cfgMgr == nil || ch == nil || ch.Sections == nil {
+		return 0
+	}
+	var latestPlayableUnlock int32
+	var latestPass int32
+	var earliestUnlock int32
+	for _, id := range order {
+		if !isVisibleMainBattleSection(cfgMgr, id) {
+			continue
+		}
+		sec := ch.Sections[id]
+		if sec == nil || sec.State == model.SectionStateLock {
+			continue
+		}
+		secCfg, _ := cfgMgr.GetSection(id)
+		switch sec.State {
+		case model.SectionStatePass:
+			latestPass = id
+		case model.SectionStateUnlock:
+			if earliestUnlock == 0 {
+				earliestUnlock = id
+			}
+			if normalPlotLockSatisfiedLocked(ch, secCfg) {
+				latestPlayableUnlock = id
+			}
+		}
+	}
+	if latestPlayableUnlock != 0 {
+		return latestPlayableUnlock
+	}
+	if latestPass != 0 {
+		return latestPass
+	}
+	return earliestUnlock
+}
+
+func unlockNormalMainStoryNextLocked(cfgMgr *config.ConfigManager, ch *model.PlayerChapter, sectionID int32, now int64) {
+	if cfgMgr == nil || ch == nil {
+		return
+	}
+	if ch.Sections == nil {
+		ch.Sections = make(map[int32]*model.PlayerSection)
+	}
+	order, _ := chapterSectionOrder(ch.ChapterID)
+	if isVisibleMainBattleSection(cfgMgr, sectionID) {
+		advanceNormalLastSectionLocked(cfgMgr, ch, order, sectionID)
+	}
+
+	if isPlotSection(cfgMgr, sectionID) {
+		unlockOrdinaryStoryExplicitTargetsLocked(ch, sectionID, now)
+		// Any same-chapter node gated by plotlock == sectionID is now unpadlocked
+		// (ensure it is Unlock on legacy saves and advance LastSectionID if visible main battle).
+		for _, candID := range cfgMgr.GetChapterSectionIDs(ch.ChapterID) {
+			candCfg, ok := cfgMgr.GetSection(candID)
+			if !ok || candCfg == nil || candCfg.Chapter != ch.ChapterID || candCfg.PlotLock != sectionID {
+				continue
+			}
+			if candCfg.BranchType != 0 && !config.MainlineChapterHasRenderedSection(ch.ChapterID, candID) {
+				continue
+			}
+			cand := ch.Sections[candID]
+			if cand == nil {
+				if !normalUnlockerBattleSatisfiedLocked(cfgMgr, ch, candID) {
+					continue
+				}
+				cand = &model.PlayerSection{
+					SectionID: candID,
+					ChapterID: ch.ChapterID,
+					State:     model.SectionStateUnlock,
+					Stars:     initSectionStars(candID),
+					UpdatedAt: now,
+				}
+				ch.Sections[candID] = cand
+			} else if cand.State == model.SectionStateLock {
+				if !normalUnlockerBattleSatisfiedLocked(cfgMgr, ch, candID) {
+					continue
+				}
+				cand.State = model.SectionStateUnlock
+				cand.UpdatedAt = now
+			}
+			if isVisibleMainBattleSection(cfgMgr, candID) {
+				advanceNormalLastSectionLocked(cfgMgr, ch, order, candID)
+			}
+		}
+		repairOrdinaryBranchUnlocksLocked(ch, now)
+		return
+	}
+
+	// Battle / trial section clear: drive unlocks directly from MapeventData_Xls type=2 eventParam2.
+	if sameTargets, _, hasExit := cfgMgr.NormalMainlineExitUnlocks(sectionID); hasExit {
+		for _, targetID := range sameTargets {
+			targetCfg, ok := cfgMgr.GetSection(targetID)
+			if !ok || targetCfg == nil || targetCfg.Chapter != ch.ChapterID {
+				continue
+			}
+			target := ch.Sections[targetID]
+			if target == nil {
+				target = &model.PlayerSection{
+					SectionID: targetID,
+					ChapterID: ch.ChapterID,
+					State:     model.SectionStateUnlock,
+					Stars:     initSectionStars(targetID),
+					UpdatedAt: now,
+				}
+				ch.Sections[targetID] = target
+			} else if target.State == model.SectionStateLock {
+				target.State = model.SectionStateUnlock
+				target.UpdatedAt = now
+			}
+			ensureMainlinePlotLockUnlocked(cfgMgr, ch, targetID, now)
+			if isVisibleMainBattleSection(cfgMgr, targetID) && normalPlotLockSatisfiedLocked(ch, targetCfg) {
+				advanceNormalLastSectionLocked(cfgMgr, ch, order, targetID)
+			}
+		}
+		repairOrdinaryBranchUnlocksLocked(ch, now)
+		return
+	}
+
+	// Fallback when MapData is unavailable (e.g. synthetic unit tests): advance one node in order.
+	unlockOrdinaryStoryExplicitTargetsLocked(ch, sectionID, now)
+	for i, secID := range order {
+		if secID != sectionID {
+			continue
+		}
+		for j := i + 1; j < len(order); j++ {
+			nextSecID := order[j]
+			nextSec, ok := ch.Sections[nextSecID]
+			if !ok {
+				break
+			}
+			if nextSec.State != model.SectionStateLock {
+				if isPlotSection(cfgMgr, nextSecID) && nextSec.State == model.SectionStatePass {
+					continue
+				}
+				ensureMainlinePlotLockUnlocked(cfgMgr, ch, nextSecID, now)
+				break
+			}
+			nextSec.State = model.SectionStateUnlock
+			nextSec.UpdatedAt = now
+			ensureMainlinePlotLockUnlocked(cfgMgr, ch, nextSecID, now)
+			if isVisibleMainBattleSection(cfgMgr, nextSecID) {
+				if nextCfg, _ := cfgMgr.GetSection(nextSecID); normalPlotLockSatisfiedLocked(ch, nextCfg) {
+					advanceNormalLastSectionLocked(cfgMgr, ch, order, nextSecID)
+				}
+			}
+			break
+		}
+		break
+	}
+	repairOrdinaryBranchUnlocksLocked(ch, now)
+}
+
 func unlockNextSection(ch *model.PlayerChapter, sectionID int32) {
 	if ch == nil {
 		return
@@ -658,14 +942,19 @@ func unlockNextSection(ch *model.PlayerChapter, sectionID int32) {
 		unlockHardChapterNextSections(ch, sectionID, now)
 		return
 	}
+	cfgMgr := config.GetConfigManager()
+	if cfgMgr != nil && isNormalMainStoryChapter(cfgMgr, ch.ChapterID) {
+		unlockNormalMainStoryNextLocked(cfgMgr, ch, sectionID, now)
+		return
+	}
 	unlockOrdinaryStoryExplicitTargetsLocked(ch, sectionID, now)
 	order, ok := chapterSectionOrder(ch.ChapterID)
 	if !ok {
 		return
 	}
-	cfgMgr := config.GetConfigManager()
-	// 玩家刚刚通关的战斗关就是「当前作战前沿」的锚点；剧情关结算（2010）和支线关（branchType!=0）不写这里。
-	if !isPlotSection(cfgMgr, sectionID) && !isBranchSection(cfgMgr, sectionID) {
+	// 玩家刚刚通关的战斗关就是「当前作战前沿」的锚点；剧情关结算（2010）、支线关（branchType!=0）
+	// 以及隐藏体验战斗关（hide=1）不写这里。
+	if !isPlotSection(cfgMgr, sectionID) && !isBranchSection(cfgMgr, sectionID) && !isHiddenTrialBattleSection(cfgMgr, sectionID) {
 		ch.LastSectionID = sectionID
 	}
 	_, isActivity := activitySectionOrder(ch.ChapterID)
@@ -812,6 +1101,172 @@ func unlockNextSection(ch *model.PlayerChapter, sectionID int32) {
 //     置 Unlock 并停手（同样只点亮一格，把「可点的剧情节点」补出来）。
 //
 // 调用方必须已持 s.mu 写锁；返回 true 表示存档被改动（调用方负责 saveLocked）。
+func repairNormalMainStoryChapterLocked(cfgMgr *config.ConfigManager, ch *model.PlayerChapter, order []int32, now int64) bool {
+	if cfgMgr == nil || ch == nil || ch.Sections == nil {
+		return false
+	}
+	chChanged := false
+
+	// 1. Entrance pair repair (Ch 2..17): if entranceStory is non-Lock, ensure
+	//    entranceBattle (N-1, plotlock=N-故事1) is also at least Unlock so client
+	//    ChapterSectionDataManager.GetNewestSectionId() never returns nil.
+	if storyID, battleID, ok := mainStoryChapterEntrancePair(ch.ChapterID); ok {
+		if st := ch.Sections[storyID]; st != nil && st.State != model.SectionStateLock {
+			if bt := ch.Sections[battleID]; bt == nil {
+				ch.Sections[battleID] = &model.PlayerSection{
+					SectionID: battleID,
+					ChapterID: ch.ChapterID,
+					State:     model.SectionStateUnlock,
+					Stars:     initSectionStars(battleID),
+					UpdatedAt: now,
+				}
+				chChanged = true
+			} else if bt.State == model.SectionStateLock {
+				bt.State = model.SectionStateUnlock
+				bt.UpdatedAt = now
+				chChanged = true
+			}
+		}
+	}
+
+	// 2. MapeventData forward propagation from every real Pass battle/trial in this chapter.
+	secIDs := make([]int32, 0, len(ch.Sections))
+	for id := range ch.Sections {
+		secIDs = append(secIDs, id)
+	}
+	sort.Slice(secIDs, func(i, j int) bool { return secIDs[i] < secIDs[j] })
+	for _, secID := range secIDs {
+		sec := ch.Sections[secID]
+		if sec == nil || sec.State != model.SectionStatePass {
+			continue
+		}
+		secCfg, ok := cfgMgr.GetSection(secID)
+		if !ok || secCfg == nil || secCfg.Chapter != ch.ChapterID || secCfg.SectionType == 2 {
+			continue
+		}
+		sameTargets, _, hasExit := cfgMgr.NormalMainlineExitUnlocks(secID)
+		if !hasExit {
+			continue
+		}
+		for _, targetID := range sameTargets {
+			targetCfg, tok := cfgMgr.GetSection(targetID)
+			if !tok || targetCfg == nil || targetCfg.Chapter != ch.ChapterID {
+				continue
+			}
+			target := ch.Sections[targetID]
+			unlockedTarget := false
+			if target == nil {
+				ch.Sections[targetID] = &model.PlayerSection{
+					SectionID: targetID,
+					ChapterID: ch.ChapterID,
+					State:     model.SectionStateUnlock,
+					Stars:     initSectionStars(targetID),
+					UpdatedAt: now,
+				}
+				unlockedTarget = true
+				chChanged = true
+			} else if target.State == model.SectionStateLock {
+				target.State = model.SectionStateUnlock
+				target.UpdatedAt = now
+				unlockedTarget = true
+				chChanged = true
+			}
+			if ensureMainlinePlotLockUnlocked(cfgMgr, ch, targetID, now) {
+				chChanged = true
+			}
+			if unlockedTarget && isVisibleMainBattleSection(cfgMgr, targetID) && normalPlotLockSatisfiedLocked(ch, targetCfg) {
+				advanceNormalLastSectionLocked(cfgMgr, ch, order, targetID)
+			}
+		}
+	}
+
+	// 3. Legacy Ch9 rescue: if an old save already cleared 9-10 (16100810) under
+	//    the old inverted order, ensure 9-故事6 (16900806) is not stuck in Lock.
+	if ch.ChapterID == 30010009 {
+		if s910 := ch.Sections[16100810]; s910 != nil && s910.State == model.SectionStatePass {
+			if s9st6 := ch.Sections[16900806]; s9st6 != nil && s9st6.State == model.SectionStateLock {
+				s9st6.State = model.SectionStateUnlock
+				s9st6.UpdatedAt = now
+				chChanged = true
+			}
+		}
+	}
+
+	// 4. Ensure plotlocks of any non-Lock section (e.g. Ch5 16900452/481/483) exist & Unlock,
+	//    and any non-branch section whose plotlock story is already Pass is at least Unlock.
+	for _, secID := range secIDs {
+		sec := ch.Sections[secID]
+		if sec == nil || sec.State == model.SectionStateLock {
+			continue
+		}
+		if ensureMainlinePlotLockUnlocked(cfgMgr, ch, secID, now) {
+			chChanged = true
+		}
+		if sec.State == model.SectionStatePass && isPlotSection(cfgMgr, secID) {
+			for _, candID := range cfgMgr.GetChapterSectionIDs(ch.ChapterID) {
+				candCfg, cok := cfgMgr.GetSection(candID)
+				if !cok || candCfg == nil || candCfg.Chapter != ch.ChapterID || candCfg.BranchType != 0 || candCfg.PlotLock != secID {
+					continue
+				}
+				if cand := ch.Sections[candID]; cand != nil && cand.State == model.SectionStateLock {
+					if !normalUnlockerBattleSatisfiedLocked(cfgMgr, ch, candID) {
+						continue
+					}
+					cand.State = model.SectionStateUnlock
+					cand.UpdatedAt = now
+					chChanged = true
+					if isVisibleMainBattleSection(cfgMgr, candID) {
+						advanceNormalLastSectionLocked(cfgMgr, ch, order, candID)
+					}
+				}
+			}
+		}
+	}
+
+	if unlockOrdinaryStoryExplicitTargetsLocked(ch, 0, now) {
+		chChanged = true
+	}
+	if repairOrdinaryBranchUnlocksLocked(ch, now) {
+		chChanged = true
+	}
+
+	// 5. Monotone frontier scan along order (never auto-passes stories, never skips
+	//    sequential hidden trials like 16100811 or Ch10 10-特殊1..5).
+	for _, secID := range order {
+		sec := ch.Sections[secID]
+		if sec == nil {
+			break
+		}
+		if sec.State == model.SectionStatePass {
+			continue
+		}
+		if sec.State == model.SectionStateLock {
+			sec.State = model.SectionStateUnlock
+			sec.UpdatedAt = now
+			ensureMainlinePlotLockUnlocked(cfgMgr, ch, secID, now)
+			if secCfg, _ := cfgMgr.GetSection(secID); isVisibleMainBattleSection(cfgMgr, secID) && normalPlotLockSatisfiedLocked(ch, secCfg) {
+				advanceNormalLastSectionLocked(cfgMgr, ch, order, secID)
+			}
+			chChanged = true
+			log.Printf("[PVE] 存档修复：章节 %d 关卡 %d 解锁（解锁链回补）", ch.ChapterID, secID)
+		} else if ensureMainlinePlotLockUnlocked(cfgMgr, ch, secID, now) {
+			chChanged = true
+		}
+		break
+	}
+
+	// 6. Sanitize LastSectionID: replace missing, orphan (e.g. 10304), plot, branch,
+	//    or hidden-trial (hide=1) LastSectionID with a valid visible main battle.
+	if !isValidNormalLastSectionID(cfgMgr, ch, ch.LastSectionID) {
+		if wantLast := sanitizeNormalChapterLastSectionID(cfgMgr, ch, order); wantLast != 0 && wantLast != ch.LastSectionID {
+			log.Printf("[PVE] 存档修复：章节 %d LastSectionID 由 %d 修正为可见主线战斗关 %d", ch.ChapterID, ch.LastSectionID, wantLast)
+			ch.LastSectionID = wantLast
+			chChanged = true
+		}
+	}
+	return chChanged
+}
+
 func (s *Store) repairChapterUnlockChainLocked(pve *model.PlayerPveState, now int64) bool {
 	if pve == nil {
 		return false
@@ -828,6 +1283,13 @@ func (s *Store) repairChapterUnlockChainLocked(pve *model.PlayerPveState, now in
 		}
 		order, ok := chapterSectionOrder(chID)
 		if !ok {
+			continue
+		}
+		if cfgMgr != nil && isNormalMainStoryChapter(cfgMgr, chID) {
+			if repairNormalMainStoryChapterLocked(cfgMgr, ch, order, now) {
+				ch.UpdatedAt = now
+				changed = true
+			}
 			continue
 		}
 		chChanged := unlockOrdinaryStoryExplicitTargetsLocked(ch, 0, now)
@@ -1118,19 +1580,17 @@ func repairOrdinaryBranchUnlocksLocked(ch *model.PlayerChapter, now int64) bool 
 // （ChapterSectionDataManager.lua:214-216）。「1-故事6」(16900106) 在双源配表
 // 均不存在（query 返回 null），服务端禁止伪造（客户端 :224 nil 索引崩溃）。
 const (
-	chapter2ID           = 30010002
-	chapter1FinalSection = 16100110 // 1-10：第一章顺序表末关
-	chapter2FirstSection = 16910201 // 2-故事1：第二章顺序表首关
+	chapter2ID            = 30010002
+	chapter1FinalSection  = 16100110 // 1-10：第一章顺序表末关
+	chapter2FirstSection  = 16910201 // 2-故事1：第二章顺序表首关
+	chapter2FirstBattleID = 16110201 // 2-1：第二章首战斗关（plotlock=16910201）
 )
 
 // ensureChapter2UnlockLocked 在 1-10 已通关时播种第二章（t3 章节解锁核心）。
 //
-// 语义：第一章终关 16100110.State==Pass ⇒ 第二章记录存在且首节点 16910201
-// 处于 Unlock(1)（与章内 unlockNextSection 的解锁态一致）。只把 Lock 升级为
-// Unlock，绝不降级已 Pass 的首节点。
-//
-// 调用方必须已持 s.mu 写锁；返回 true 表示存档被改动（调用方负责 saveLocked）。
-// 幂等：重复调用零改动（未通关 1-10 / 已播种 / 首节点已通关均返回 false）。
+// 语义：第一章终关 16100110.State==Pass ⇒ 第二章记录存在且首剧情 16910201 与首战 16110201
+// 同步处于 Unlock(1)（对齐 MapeventData_Xls，避免 GetNewestSectionId() 为 nil）。
+// 只把 Lock 升级为 Unlock，绝不降级已 Pass 的节点。
 func (s *Store) ensureChapter2UnlockLocked(pve *model.PlayerPveState, now int64) bool {
 	if pve == nil {
 		return false
@@ -1151,16 +1611,13 @@ func (s *Store) ensureChapter2UnlockLocked(pve *model.PlayerPveState, now int64)
 			StarCount:     0,
 			Chests:        initChapterChests(chapter2ID),
 			Sections:      make(map[int32]*model.PlayerSection),
-			LastSectionID: chapter2FirstSection,
+			LastSectionID: chapter2FirstBattleID,
 			IsNew:         true,
 			UpdatedAt:     now,
 		}
 		pve.Chapters[chapter2ID] = ch2
 		changed = true
 	}
-	// 整表预填 Lock（与 initDefaultPveState 第一章播种同式）：unlockNextSection
-	// 只升级已在 map 中的下一关；不预填则第二章链在 2-故事1 之后就断掉。
-	// state==0 的预填项会被 2008 裁剪，不影响推送体积与客户端 open 判定。
 	for _, secID := range Chapter2SectionOrder {
 		if _, ok := ch2.Sections[secID]; !ok {
 			ch2.Sections[secID] = &model.PlayerSection{
@@ -1175,21 +1632,24 @@ func (s *Store) ensureChapter2UnlockLocked(pve *model.PlayerPveState, now int64)
 			changed = true
 		}
 	}
-	// 动态路径建出的残缺第二章（无宝箱/入口）补齐：BuildChapterInfoPB 与
-	// 合成首关逻辑依赖这两字段；正常播种路径下恒为非空，此处仅为兜底。
 	if ch2.Chests == nil {
 		ch2.Chests = initChapterChests(chapter2ID)
 		changed = true
 	}
-	if ch2.LastSectionID == 0 {
-		ch2.LastSectionID = chapter2FirstSection
-		changed = true
+	for _, openID := range []int32{chapter2FirstSection, chapter2FirstBattleID} {
+		if node := ch2.Sections[openID]; node != nil && node.State == model.SectionStateLock {
+			node.State = model.SectionStateUnlock
+			node.UpdatedAt = now
+			changed = true
+		}
 	}
-	// 首节点只升级不降级：Lock→Unlock；已 Pass 保持不动。
-	if first := ch2.Sections[chapter2FirstSection]; first != nil {
-		if first.State == model.SectionStateLock {
-			first.State = model.SectionStateUnlock
-			first.UpdatedAt = now
+	if ch2.LastSectionID == 0 || ch2.LastSectionID == chapter2FirstSection {
+		wantLast := sanitizeNormalChapterLastSectionID(config.GetConfigManager(), ch2, Chapter2SectionOrder)
+		if wantLast == 0 {
+			wantLast = chapter2FirstBattleID
+		}
+		if wantLast != ch2.LastSectionID {
+			ch2.LastSectionID = wantLast
 			changed = true
 		}
 	}
@@ -1199,26 +1659,14 @@ func (s *Store) ensureChapter2UnlockLocked(pve *model.PlayerPveState, now int64)
 	return changed
 }
 
-// 第三章解锁播种参数（t217，配表真源 SectionData_Xls）：
-//   - 第二章末关 = 16110210「2-10」（Chapter2SectionOrder 字面量末元素）；
-//   - 第三章首节点 = 16900201「3-ST1」（SectionData_Xls 16100201「3-1」的
-//     plotlock=16900201、sectionUnlock="完成3-ST1后开启" ⇒ 剧情关先于战斗关）。
 const (
-	chapter3ID           = 30010003
-	chapter2FinalSection = 16110210
+	chapter3ID            = 30010003
+	chapter2FinalSection  = 16110210
+	chapter3FirstBattleID = 16100201 // 3-1：第三章首战斗关（plotlock=16900201）
 )
 
 // ensureChapter3UnlockLocked 在 2-10 已通关时播种第三章（t217，第三章解锁链）。
-//
-// 与 ensureChapter2UnlockLocked 完全同构：第二章末关 Pass ⇒ 30010003 记录存在、
-// 顺序表（Chapter3SectionOrder，由 SectionData_Xls 运行时派生，见 pve_store.go）
-// 的每条主线关预填 Lock、首节点 16900201 处于 Unlock(1)。
-//
-// 只升不降：已 Pass 的首节点保持 Pass；配表未加载（顺序表为空）时不伪造关卡，
-// 直接返回 false 等下次调用重试。
-//
-// 调用方必须已持 s.mu 写锁；返回 true 表示存档被改动（调用方负责 saveLocked）。
-// 幂等：未通关 2-10 / 已播种 / 首节点已通关均返回 false。
+// 与 MapeventData_Xls 对齐：同时解锁 3-故事1(16900201) 与 3-1(16100201)。
 func (s *Store) ensureChapter3UnlockLocked(pve *model.PlayerPveState, now int64) bool {
 	if pve == nil {
 		return false
@@ -1244,14 +1692,13 @@ func (s *Store) ensureChapter3UnlockLocked(pve *model.PlayerPveState, now int64)
 			StarCount:     0,
 			Chests:        initChapterChests(chapter3ID),
 			Sections:      make(map[int32]*model.PlayerSection),
-			LastSectionID: first,
+			LastSectionID: chapter3FirstBattleID,
 			IsNew:         true,
 			UpdatedAt:     now,
 		}
 		pve.Chapters[chapter3ID] = ch3
 		changed = true
 	}
-	// 整表预填 Lock（同第二章）：unlockNextSection 只升级已在 map 中的下一关。
 	for _, secID := range order {
 		if _, ok := ch3.Sections[secID]; !ok {
 			ch3.Sections[secID] = &model.PlayerSection{
@@ -1270,15 +1717,22 @@ func (s *Store) ensureChapter3UnlockLocked(pve *model.PlayerPveState, now int64)
 		ch3.Chests = initChapterChests(chapter3ID)
 		changed = true
 	}
-	if ch3.LastSectionID == 0 {
-		ch3.LastSectionID = first
-		changed = true
+	for _, openID := range []int32{first, chapter3FirstBattleID} {
+		if node := ch3.Sections[openID]; node != nil && node.State == model.SectionStateLock {
+			node.State = model.SectionStateUnlock
+			node.UpdatedAt = now
+			changed = true
+		}
 	}
-	// 首节点只升级不降级：Lock→Unlock；已 Pass 保持不动。
-	if node := ch3.Sections[first]; node != nil && node.State == model.SectionStateLock {
-		node.State = model.SectionStateUnlock
-		node.UpdatedAt = now
-		changed = true
+	if ch3.LastSectionID == 0 || ch3.LastSectionID == first {
+		wantLast := sanitizeNormalChapterLastSectionID(config.GetConfigManager(), ch3, order)
+		if wantLast == 0 {
+			wantLast = chapter3FirstBattleID
+		}
+		if wantLast != ch3.LastSectionID {
+			ch3.LastSectionID = wantLast
+			changed = true
+		}
 	}
 	if changed {
 		ch3.UpdatedAt = now
@@ -1300,35 +1754,19 @@ func cumulativeAchievedStars(sec *model.PlayerSection) []int32 {
 	return out
 }
 
-// 第四章解锁播种参数（配表真源 SectionData_Xls 与 I18nData_Xls）：
-//   - 第三章末关战斗关 = 16100210「3-10」
-//   - 第三章收尾剧情关 = 16900209「3-故事9」（3-10 通关后解锁）
-//   - 第四章首节点 = 16900301「4-故事1」（SectionData_Xls 16100301「4-1」的
-//     plotlock=16900301、sectionUnlock="完成3-10后开启"）
-//   - 客户端锁定文案 Chapter_chapterUnlock_30010004 = "完成3-故事9解锁"
+// 第四章解锁播种参数（权威证据 MapeventData_Xls 与 I18nData_Xls）：
+//   - 3-10(16100210) exit 20021005 仅解锁 3-故事9(16900209)，不解锁第四章；
+//   - 客户端锁定文案 Chapter_chapterUnlock_30010004 = "完成3-故事9解锁"；
+//   - 第四章首剧情 = 16900301「4-故事1」，首战斗 = 16100301「4-1」（plotlock=16900301）。
 const (
-	chapter4ID                 = 30010004
-	chapter3FinalCombatSection = 16100210
-	chapter3FinalPlotSection   = 16900209
+	chapter4ID               = 30010004
+	chapter3FinalPlotSection = 16900209
+	chapter4FirstBattleID    = 16100301
 )
 
-// ensureChapter4UnlockLocked 在 3-10 或 3-故事9 已通关时播种第四章。
-//
-// 充分条件：第三章 3-10(16100210) 通关 或 3-故事9(16900209) 通关。
-// 配表与证据：
-//   - 4-故事1(16900301) 的 sectionUnlock 为 "完成3-10后开启"；
-//   - 第四章卡片锁定文案 Chapter_chapterUnlock_30010004 为 "完成3-故事9解锁"；
-//   - 3-故事9(16900209) 为 3-10 通关后的章末收尾剧情。
-//
-// 无论玩家在旧存档中仅通关了 3-10，还是通关了 3-故事9，均满足第四章解锁前置条件。
-//
-// 播种行为：30010004 记录存在，第四章顺序表（Chapter4SectionOrderIDs）的每条主线关预填 Lock，
-// 首节点 16900301（4-故事1）处于 Unlock(1)。
-//
-// 只升不降：已 Pass 的首节点保持 Pass；配表未加载（顺序表为空）时不伪造关卡。
-//
-// 调用方必须已持 s.mu 写锁；返回 true 表示存档被改动（调用方负责 saveLocked）。
-// 幂等：未通关 3-10/3-故事9、已播种且首节点已解锁/已通关均返回 false。
+// ensureChapter4UnlockLocked 在 3-故事9(16900209) 已通关时播种第四章。
+// 对齐 MapeventData_Xls 与 I18n 口径：3-10 不提前开启第四章；若老存档已经
+// 存在第四章记录，绝不删除或降级。
 func (s *Store) ensureChapter4UnlockLocked(pve *model.PlayerPveState, now int64) bool {
 	if pve == nil {
 		return false
@@ -1337,11 +1775,8 @@ func (s *Store) ensureChapter4UnlockLocked(pve *model.PlayerPveState, now int64)
 	if ch3 == nil {
 		return false
 	}
-	cFinal, hasCombat := ch3.Sections[chapter3FinalCombatSection]
 	pFinal, hasPlot := ch3.Sections[chapter3FinalPlotSection]
-	cPass := hasCombat && cFinal != nil && cFinal.State == model.SectionStatePass
-	pPass := hasPlot && pFinal != nil && pFinal.State == model.SectionStatePass
-	if !cPass && !pPass {
+	if !hasPlot || pFinal == nil || pFinal.State != model.SectionStatePass {
 		return false
 	}
 	order := Chapter4SectionOrderIDs()
@@ -1357,14 +1792,13 @@ func (s *Store) ensureChapter4UnlockLocked(pve *model.PlayerPveState, now int64)
 			StarCount:     0,
 			Chests:        initChapterChests(chapter4ID),
 			Sections:      make(map[int32]*model.PlayerSection),
-			LastSectionID: first,
+			LastSectionID: chapter4FirstBattleID,
 			IsNew:         true,
 			UpdatedAt:     now,
 		}
 		pve.Chapters[chapter4ID] = ch4
 		changed = true
 	}
-	// 整表预填 Lock（同第二/三章）：unlockNextSection 只升级已在 map 中的下一关。
 	for _, secID := range order {
 		if _, ok := ch4.Sections[secID]; !ok {
 			ch4.Sections[secID] = &model.PlayerSection{
@@ -1383,15 +1817,22 @@ func (s *Store) ensureChapter4UnlockLocked(pve *model.PlayerPveState, now int64)
 		ch4.Chests = initChapterChests(chapter4ID)
 		changed = true
 	}
-	if ch4.LastSectionID == 0 {
-		ch4.LastSectionID = first
-		changed = true
+	for _, openID := range []int32{first, chapter4FirstBattleID} {
+		if node := ch4.Sections[openID]; node != nil && node.State == model.SectionStateLock {
+			node.State = model.SectionStateUnlock
+			node.UpdatedAt = now
+			changed = true
+		}
 	}
-	// 首节点只升级不降级：Lock→Unlock；已 Pass 保持不动。
-	if node := ch4.Sections[first]; node != nil && node.State == model.SectionStateLock {
-		node.State = model.SectionStateUnlock
-		node.UpdatedAt = now
-		changed = true
+	if ch4.LastSectionID == 0 || ch4.LastSectionID == first {
+		wantLast := sanitizeNormalChapterLastSectionID(config.GetConfigManager(), ch4, order)
+		if wantLast == 0 {
+			wantLast = chapter4FirstBattleID
+		}
+		if wantLast != ch4.LastSectionID {
+			ch4.LastSectionID = wantLast
+			changed = true
+		}
 	}
 	if changed {
 		ch4.UpdatedAt = now

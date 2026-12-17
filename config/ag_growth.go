@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 )
 
@@ -166,6 +167,7 @@ type TechTreeConfig struct {
 	TeamName    string  `json:"TeamName"`
 	RootNode    []int32 `json:"rootNode"`
 	StarRewards []int32 `json:"starRewards"`
+	Open        int32   `json:"open"`
 }
 
 // TechTreeNodeConfig 是 TechtreenodeData_Xls 一行（节点解锁链）。
@@ -178,6 +180,8 @@ type TechTreeNodeConfig struct {
 	UnlockStarNum int32   `json:"unlockStarNum"`
 	Entry         int32   `json:"entry"`
 	Team          int32   `json:"team"`
+	UnLockAgID    []int32 `json:"UnLockAgId"`
+	UnLockAgNum   int32   `json:"UnLockAgNum"`
 }
 
 // TechTreeReward 按 techTreeRewardId 返回星级奖励行。
@@ -212,6 +216,25 @@ func (g *AGGrowth) TechTreeCount() int {
 		return 0
 	}
 	return len(g.techTrees)
+}
+
+// TechTrees 返回按 ID 升序排列的全部科技树配置（供 4035/4038/10002 稳定构建默认解锁文件）。
+func (g *AGGrowth) TechTrees() []*TechTreeConfig {
+	if g == nil || len(g.techTrees) == 0 {
+		return nil
+	}
+	ids := make([]int32, 0, len(g.techTrees))
+	for id := range g.techTrees {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	out := make([]*TechTreeConfig, 0, len(ids))
+	for _, id := range ids {
+		if row := g.techTrees[id]; row != nil {
+			out = append(out, row)
+		}
+	}
+	return out
 }
 
 // TechTreeNode 按 id 返回科技树节点行。
@@ -269,24 +292,66 @@ type AGGrowth struct {
 }
 
 var (
-	agGrowthOnce sync.Once
-	agGrowthCfg  *AGGrowth
-	agGrowthErr  error
+	agGrowthMu       sync.RWMutex
+	agGrowthMgr      *ConfigManager
+	agGrowthMgrEpoch uint64
+	agGrowthDir      string
+	agGrowthLoaded   bool
+	agGrowthCfg      *AGGrowth
+	agGrowthErr      error
 )
 
-// GetAGGrowth 返回 4001 养成配表单例；缺表或关键行缺失时返回 error。
-// 若全局 ConfigManager 已完成加载，优先复用其内存中的 SystemconfigData 与 ItemcostData，
-// 避免重复磁盘读取与 JSON 反序列化；独立单测未初始化 ConfigManager 时自动回退到按目录加载。
+func normalizeConfigDirKey(dir string) string {
+	if abs, err := filepath.Abs(dir); err == nil {
+		return abs
+	}
+	return filepath.Clean(dir)
+}
+
+func currentGlobalConfigReloadEpoch() uint64 {
+	if mgr := PeekLoadedConfigManager(); mgr != nil {
+		return mgr.reloadEpoch.Load()
+	}
+	return 0
+}
+
+// GetAGGrowth 返回 4001 养成配表只读快照；缺表或关键行缺失时返回 error。
+// 按 (PeekLoadedConfigManager, reloadEpoch, resolvedDir) 缓存：
+// 若全局 ConfigManager 已完成加载，复用其内存中的 SystemconfigData 与 ItemcostData；
+// 当 ConfigManager 首次加载完成、热重载或配表目录切换时自动刷新，避免首调快照冻结。
 func GetAGGrowth() (*AGGrowth, error) {
-	agGrowthOnce.Do(func() {
-		dir, err := resolveAGConfigDir()
-		if err != nil {
-			agGrowthErr = err
-			return
-		}
-		agGrowthCfg, agGrowthErr = loadAGGrowthWithManager(dir, globalConfigMgr)
-	})
-	return agGrowthCfg, agGrowthErr
+	dir, err := resolveAGConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	dirKey := normalizeConfigDirKey(dir)
+	mgr := PeekLoadedConfigManager()
+	var mgrEpoch uint64
+	if mgr != nil {
+		mgrEpoch = mgr.reloadEpoch.Load()
+	}
+
+	agGrowthMu.RLock()
+	if agGrowthLoaded && agGrowthMgr == mgr && agGrowthMgrEpoch == mgrEpoch && agGrowthDir == dirKey {
+		cfg, loadErr := agGrowthCfg, agGrowthErr
+		agGrowthMu.RUnlock()
+		return cfg, loadErr
+	}
+	agGrowthMu.RUnlock()
+
+	agGrowthMu.Lock()
+	defer agGrowthMu.Unlock()
+	if agGrowthLoaded && agGrowthMgr == mgr && agGrowthMgrEpoch == mgrEpoch && agGrowthDir == dirKey {
+		return agGrowthCfg, agGrowthErr
+	}
+	cfg, loadErr := loadAGGrowthWithManager(dir, mgr)
+	agGrowthMgr = mgr
+	agGrowthMgrEpoch = mgrEpoch
+	agGrowthDir = dirKey
+	agGrowthCfg = cfg
+	agGrowthErr = loadErr
+	agGrowthLoaded = true
+	return cfg, loadErr
 }
 
 // resolveAGConfigDir 复用 LoadAllConfigs 的目录探测顺序（不含 client_dump 回退）。

@@ -183,27 +183,24 @@ func (e *CombatEngine) trySayaPreludeLocked(holder *CombatFighter, passive *Comb
 }
 
 func (e *CombatEngine) applySayaPreludeLocked(actor *CombatFighter, skill *CombatSkill) int {
+	// HERO-P1-23: 15401512 与 15401513/14 同样已由 Part04Complex before-hit 独占清 2 减益，
+	// 此处仅保留基础/EW+1（15401502/15401511）清 1 减益，防止 15401512 双重净化（清 4 个）。
 	switch skill.OverviewID {
 	case b17SayaOverview, b22SayaWeaponOverview:
 		e.ExecuteDispelLocked(actor, 2, 1)
-	case 15401512:
-		e.ExecuteDispelLocked(actor, 2, 2)
 	}
-	// 15401513 and 15401514 already own their two removals in the before-hit phase.
+	// HERO-P2-08: 恰好 50% 血量（2*HP == MaxHP）归入「≥50%」分支，恒享防御上升 + 暴击伤害上升（不再 0 buff 漏掉）。
 	hp, maxHP := int64(actor.HP)*2, int64(actor.EffectiveMaxHP())
 	all := skill.OverviewID == 15401514
 	applied := 0
 	for _, spec := range ActiveBuffSpecsForSkill(skill.OverviewID, skill.SkillLevel) {
 		switch spec.ItemShowID {
-		case 50999002: // defense up
-			if !all && hp == maxHP {
+		case 50999002: // defense up (unconditional)
+		case 50999004: // critical damage up (>= 50% HP)
+			if !all && hp < maxHP {
 				continue
 			}
-		case 50999004: // critical damage up
-			if !all && hp <= maxHP {
-				continue
-			}
-		case 50999804: // heal over time
+		case 50999804: // heal over time (< 50% HP)
 			if !all && hp >= maxHP {
 				continue
 			}

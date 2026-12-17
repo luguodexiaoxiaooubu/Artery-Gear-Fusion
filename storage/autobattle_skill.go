@@ -11,7 +11,7 @@ import (
 //
 // 数据落点：AutoBattleConfig.SkillPlans（domainAutoBattleConfigs 的一行，dkey=uid），
 // 随 storeSnapshot 全量快照进 SQLite；不再写 data/autobattle_skill.json。
-// 旧 JSON 文件已彻底下线：运行期不读不写、不再导入（见 autobattle_paths.go）。
+// 旧 JSON 文件已彻底下线：运行期不读不写、不再导入。
 //
 // 数据形状 tableID -> planID -> change -> model.AutoSkillPlan，直接对应客户端
 // 1007 SetAgAutoSkillC2S（PlayerAndMall.proto:592，发包入口 UIAutoSettingCtrl.lua:1342）：
@@ -66,19 +66,6 @@ func ValidAutoSkillPlanForm(planID, change int32) bool {
 	}
 	return true
 }
-
-// SetAutoSkillPlanPathForTest 重定向旧版技能方案文件（只影响 Load 期一次性导入）。
-func SetAutoSkillPlanPathForTest(path string) {
-	setLegacyPathOverride(legacyAutoBattleSkillFile, path)
-}
-
-// AutoSkillPlanPathForTest 返回当前技能方案旧文件路径（单测断言隔离生效）。
-func AutoSkillPlanPathForTest() string {
-	return abLegacyPath(legacyAutoBattleSkillFile)
-}
-
-// ResetAutoSkillPlanCacheForTest 保留旧测试 API：方案已随快照入库，无缓存可清。
-func ResetAutoSkillPlanCacheForTest() {}
 
 // normalizeSkillPlan 去掉无法映射到战斗技能的槽位（skillPos<=0），并按 planID 归一。
 // 不做数值区间校验：客户端可配置的 skillPos 只有 1~3，越界槽位在选招时自然取不到技能。
@@ -507,6 +494,36 @@ func (s *Store) SelectedAutoSkillPlanIDs(uid, squadID int32) map[int32]int32 {
 			continue
 		}
 		if tid, ok := agTable[sl.ArmorGirlGUID]; ok && tid > 0 {
+			out[tid] = sl.AutoSkillIndex
+		}
+	}
+	return out
+}
+
+// SelectedPVPDefendAutoSkillPlanIDs 取玩家演习防守编队（PVP.DefendSet）各槽位已选自动技能方案序号（tableID→planID）。
+// 供演习真人镜像防守方 AI 消费 1007(squadId=-1) 保存的防守自动技能方案。
+func (s *Store) SelectedPVPDefendAutoSkillPlanIDs(uid int32) map[int32]int32 {
+	if s == nil || uid <= 0 {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[int32]int32)
+	p := s.players[uid]
+	if p == nil || p.Combat == nil || p.Combat.PVP == nil || len(p.Combat.PVP.DefendSet) == 0 {
+		return out
+	}
+	agTable := make(map[int32]int32, len(s.playerArmorGirls[uid]))
+	for _, ag := range s.playerArmorGirls[uid] {
+		if ag != nil {
+			agTable[ag.GUID] = ag.TableID
+		}
+	}
+	for _, sl := range p.Combat.PVP.DefendSet {
+		if sl == nil || !validAutoSkillPlanID(sl.AutoSkillIndex) {
+			continue
+		}
+		if tid, ok := agTable[sl.ArmorGirlID]; ok && tid > 0 {
 			out[tid] = sl.AutoSkillIndex
 		}
 	}

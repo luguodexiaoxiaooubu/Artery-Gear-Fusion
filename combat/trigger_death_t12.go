@@ -243,7 +243,7 @@ func t12ReduceAllCooldownsLocked(f *CombatFighter, n int32) int {
 	}
 	changed := 0
 	for _, sk := range f.Skills {
-		if sk == nil || sk.CurrentCD <= 0 {
+		if sk == nil || sk.IsPassive || sk.CurrentCD <= 0 {
 			continue
 		}
 		next := sk.CurrentCD - n
@@ -265,7 +265,7 @@ func t12ResetAllCooldownsLocked(f *CombatFighter) int {
 	}
 	changed := 0
 	for _, sk := range f.Skills {
-		if sk == nil || sk.CurrentCD == 0 {
+		if sk == nil || sk.IsPassive || sk.CurrentCD == 0 {
 			continue
 		}
 		sk.CurrentCD = 0
@@ -300,6 +300,13 @@ func (e *CombatEngine) eachFighterLocked(fn func(*CombatFighter)) {
 func (e *CombatEngine) onUnitDiedLocked(dying *CombatFighter) {
 	if e == nil || dying == nil || !dying.IsDead {
 		return
+	}
+	// BUG-SP-02：阵亡单位不再提供军衔光环，立即重算存活光环并钳位 HP <= EffectiveMaxHP()；
+	// 无 RankAura 的单位（如 PVE 敌怪）仅清自身 RankAuraMods，不产生多余日志或开销。
+	if len(dying.RankAura) > 0 {
+		e.applyRankAuraBuffsCore()
+	} else {
+		dying.RankAuraMods = nil
 	}
 	e.superCatOnAnyUnitDiedLocked()
 

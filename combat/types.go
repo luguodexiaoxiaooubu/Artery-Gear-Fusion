@@ -6,6 +6,7 @@ import (
 	"server/model"
 	"server/pb"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -399,6 +400,10 @@ type CombatFighter struct {
 	// 受击按自身能量档减伤（20/50/80 → 10%/15%/20%）；S3 吃能量倍率后清零。
 	// 纯战斗内存量，不进任何协议包（消费点见 combat/hero_b02g02.go，接线由总控合并期接入）。
 	B02ShuraEnergy int32
+	// SPSurielS2Charges = SP 苏利尔（10000220）S2「驱逐」（15022002/04/11..14）的可使用次数。
+	// I18nData_Xls_1.lua:2453-2562 原文：「该技能仅在触发过自身「驱逐」的被动效果后可使用 1 次」。
+	// 初始为 0；AllyLethalPrevent 真实触发救下友方时置 1；主动施放提交后消耗 1 次。
+	SPSurielS2Charges int32
 	// Acc/Res = AG_ATTR 7/8「效果命中 / 效果抵抗」（mt.lua:621-622 原文即
 	// 「ACC = 7, --效果命中」「RES = 8, --效果抵抗」），语义是**状态命中/状态抗性**
 	// ——只作用于 debuff 是否挂载，与「攻击是否打中/被闪避」无关。
@@ -445,6 +450,10 @@ type CombatFighter struct {
 	T139LastTriggerRound int32
 	// t103 / 15009302：装配期「最大生命值提高 N%」的当前生命同步标记（幂等，1=已同步）。
 	t103HPSynced int32
+	// spireBaseMaxHP records base MaxHP before ApplySpireStimulantBuff for idempotency.
+	spireBaseMaxHP int32
+	// RogueBasicOnly restricts active skill usage to basic attacks (Rogue core 106001).
+	RogueBasicOnly bool
 	// t103 / 15007902：待发偏斜（1=已生成，等下一次真正受击消费一次）与最近掷骰回合。
 	t103DeflectPending   int32
 	t103DeflectRollRound int32
@@ -457,9 +466,10 @@ type CombatFighter struct {
 	SkillListPb       []*pb.SkillInfoDataBag
 	Buffs             []*CombatBuff // t20：挂在身上的 buff 实例（属性修正层输入）
 	// SuperCatBall 战斗效果支持
-	SuperCatBallID  int32
-	SuperCatSkillLv int32
-	SuperCatCD      int32 // 51300003/50/51/54/63 冷却回合数
+	SuperCatBallID           int32
+	SuperCatSkillLv          int32
+	SuperCatUniqueSuppressed bool  // #11：同队出现多个唯一猫球时，非最靠前站位被抑制（原ID保留供幂等重算/追踪）
+	SuperCatCD               int32 // 51300003/50/51/54/63 冷却回合数
 	// 51300006/20/12/41/58 叠层计数
 	SuperCatReduceStacks int32
 	// 51300005「瞄准靶心！」首回合状态命中增益一次性标记：true=已施加（
@@ -549,6 +559,9 @@ type CombatFighter struct {
 	WBRuleDied            bool
 	WBRuleRevivePending   bool
 	WBRuleReviveAcked     bool
+	// phase3bDefZeroActive mirrors 15108711 DEF=0 state on the owning fighter for O(1) lookup
+	// from (*CombatFighter).EffectiveDef without scanning a global engine map.
+	phase3bDefZeroActive bool
 }
 
 type CombatSessionState int32
@@ -612,25 +625,41 @@ type CombatEngine struct {
 	skillFWLive *SkillFWLiveRuntime
 	// part02Runtime contains battle-local compatibility state reached from
 	// skill callbacks. Like skillFWLive, every access occurs while mu is held.
-	part02Runtime         *part02RuntimeState
-	part03Runtime         *part03RuntimeState
-	part04Runtime         *part04RuntimeState
-	mu                    sync.RWMutex
-	SessionID             string
-	UID                   int32
-	BattleID              int32
-	Wave                  int32
-	TotalWave             int32
-	Round                 int32
-	CycleRound            int32
-	State                 CombatSessionState
-	Players               map[int32]*CombatFighter // Pos -> Fighter
-	Enemies               map[int32]*CombatFighter // Pos -> Fighter
-	CurrentActor          *CombatFighter
-	LastSkillRes          *SkillExecutionResult
-	pendingExtraStages    []*pb.CombatStageDataBag
-	pendingExtraCooldowns []*pb.SkillInfoDataBag
-	extraStageAppliances  map[BuffApplicationKey]struct{}
+	part02Runtime *part02RuntimeState
+	part03Runtime *part03RuntimeState
+	part04Runtime *part04RuntimeState
+	// Per-battle lazy engine states owned directly by CombatEngine (atomic.Pointer preserves
+	// lock-free lazy init while allowing GC to reclaim CombatEngine and its states once the
+	// battle ends, replacing package-level sync.Map/map tables that pinned *CombatEngine forever).
+	wave2NpAState             atomic.Pointer[wave2NpAEngineState]
+	wave2NpBState             atomic.Pointer[wave2NpBEngineState]
+	wave2T1State              atomic.Pointer[wave2T1EngineState]
+	phase2aSmokoState         atomic.Pointer[phase2aSmokoState]
+	p2bPart01State            atomic.Pointer[p2bPart01EngineState]
+	phase3bS01State           atomic.Pointer[phase3bS01EngineState]
+	phase3bS02State           atomic.Pointer[phase3bS02EngineState]
+	phase3bS04NightWitchState atomic.Pointer[phase3bS04NightWitchState]
+	t84DRState                atomic.Pointer[t84DREngineState]
+	bossAuditState            atomic.Pointer[bossAuditEngineState]
+	heroAuditState            atomic.Pointer[heroAuditEngineState]
+	mu                        sync.RWMutex
+	aiTargetDrawSeq           atomic.Uint64 // #4：RLock 安全的加权 AI 选靶递增序列
+	SessionID                 string
+	UID                       int32
+	PeerUID                   int32 // 2P RTA 或 Bot 先手局的对侧真人玩家 UID（用于分用户战斗日志路由）
+	BattleID                  int32
+	Wave                      int32
+	TotalWave                 int32
+	Round                     int32
+	CycleRound                int32
+	State                     CombatSessionState
+	Players                   map[int32]*CombatFighter // Pos -> Fighter
+	Enemies                   map[int32]*CombatFighter // Pos -> Fighter
+	CurrentActor              *CombatFighter
+	LastSkillRes              *SkillExecutionResult
+	pendingExtraStages        []*pb.CombatStageDataBag
+	pendingExtraCooldowns     []*pb.SkillInfoDataBag
+	extraStageAppliances      map[BuffApplicationKey]struct{}
 	// reportedDeadUnits（#20）登记已随 6018 向客户端上报过死亡的单位（跨包持久；
 	// 复活经 clearRevived、换波/新战局经 AdvanceWave/LoadBattle 清理）。客户端收到
 	// 死亡即 Kill() 并把演员表置 nil；后续任何舞台都不得再把这类目标放进
@@ -678,15 +707,14 @@ type CombatEngine struct {
 	// 序章保持 0：序章的 6014 链路已实机验证通过，且序章 UI 不显示波次计数。
 	BattleType int32
 
-	// actedThisRound 记录本回合已行动过的单位 key（side 字符串 + pos）。
-	// AdvanceTimeline 不再选中它们，保证"一格一动"，避免同一单位被反复选中
-	// 或高进度单位长期饱和堵死整条行动队列（实机 round=5 死锁的根因之一）。
-	// 当全部存活单位都行动过后，AdvanceTimeline 会清空该表进入下一轮。
-	actedThisRound          map[string]bool
-	extraTurnQueue          []string // queued owner keys; consumed before normal round rollover
-	currentTurnIsExtra      bool     // true when CurrentActor was selected via popExtraTurnLocked; preserves actedThisRound and Proceeding
-	roundStartTurnID        uint64
-	roundStartAppliedTurnID uint64
+	// actedThisRound 记录本整巡（full cycle）已至少行动过一次的单位 key（side#pos），
+	// 用于推进 CycleRound 与义肢排异（Weary），不再锁定高速超车或满条推条再动。
+	actedThisRound            map[string]bool
+	currentActorGaugeConsumed bool     // true once CurrentActor's regular turn reset actor.Proceeding = 0
+	extraTurnQueue            []string // queued owner keys; consumed before normal round rollover
+	currentTurnIsExtra        bool     // true when CurrentActor was selected via popExtraTurnLocked; preserves actedThisRound and Proceeding
+	roundStartTurnID          uint64
+	roundStartAppliedTurnID   uint64
 	// t20 BUFF 内核：本轮累积的 buff 特效（6016 preparebelist 消费后清空）
 	pendingEffects []buffEffectWire
 	// Phase1C P1-13：回合边界/DOT 致死待在下一包 6016 Deathlist 同步的死者列表。
@@ -840,6 +868,56 @@ type CombatEngine struct {
 	wbEnrageStacks        int32
 	wbEnrageLastTurnID    uint64
 	wbEnrageFuseTriggered bool
+	// 热熔裂缝兴奋剂等级（spire_stimulant.go）
+	spireStimulantPower int32
+	// 竞技场场地规则「空袭反制」（BattleData[23999999].fieldRule=[1], CombatdiceData[1..14]）
+	arenaDiceInited     bool
+	arenaDiceActive     bool
+	arenaDiceStarted    bool
+	arenaDiceJustFired  bool
+	arenaDiceStage      int32
+	arenaDiceCD         int32
+	arenaDiceLastTurnID uint64
+	// 扩展场地规则引擎态（RTA 危险度上升 10101/10200 与竞技场赛季天气 20..120 / fieldRuleB 35..130）
+	fieldRuleExt *arenaFieldRuleExtState
+}
+
+// combatCastFrame 保存单次施法入口压栈的引擎瞬态字段，防止嵌套施法/受击同步追击
+// 踩穿外层施法的 β 盾列表、受击消耗标记、推条暂存、表现舞台窗口与各分区施法期快照。
+type combatCastFrame struct {
+	betaGrants            []h05BetaGrant
+	hit150124Consumed     map[*CombatFighter]bool
+	lastHitCrit           bool
+	b3L03AllyPushPending  bool
+	t216PostPushActor     *CombatFighter
+	t216PostPushAmount    float32
+	inStage               bool
+	t125SuppressAssist    bool
+	executingCounter      bool
+	executingAssist       bool
+	damageOnlyCast        bool
+	curTargetPos          int32
+	gospelChaseCastActive bool
+	meiyingNoCPGainActive bool
+	stagePreEffects       []buffEffectWire
+	stagePreStates        []*pb.UnitBuffStateDataBag
+	stagePostEffects      []buffEffectWire
+	stagePostStates       []*pb.UnitBuffStateDataBag
+	stageStateAppliances  map[BuffApplicationKey]struct{}
+	stageSpawned          []string
+	hasStageSnapshot      bool
+	hasPartSnapBackup     bool
+	p2HadBuffBeforeCast   map[SkillFWActorRef]bool
+	p2ShieldBeforeDamage  map[SkillFWActorRef]int32
+	p2Mod111PreSeq        map[SkillFWActorRef]uint64
+	p3Mod158UsingEnhanced map[part03BattleActorKey]bool
+	p3Mod17203Consumed    map[part03BattleActorKey]bool
+	p3Mod18301CounterWas  map[part03BattleActorKey]bool
+	p3Mod17401Snap        map[part03BattleActorKey]part03Mod17401Snap
+	p3Mod178Snap          map[part03BattleActorKey]part03Mod178Snap
+	p3Mod190HOTSnap       map[part03BattleActorKey]part03Mod190HOTSnap
+	p4S3WasReadyOnPreCast map[part04BattleActorKey]bool
+	p4S04PreCastBuffSeq   map[part04BattleActorKey]uint64
 }
 
 type actorPosKey struct {
@@ -850,10 +928,12 @@ type actorPosKey struct {
 type SkillExecutionResult struct {
 	// roundPushCastKey identifies this result's frozen projection in the battle ledger.
 	roundPushCastKey      string
+	nestedPreEffects      []buffEffectWire
 	nestedPreStates       []*pb.UnitBuffStateDataBag
 	nestedPostEffects     []buffEffectWire
 	nestedPostStates      []*pb.UnitBuffStateDataBag
 	nestedStateAppliances map[BuffApplicationKey]struct{}
+	nestedSpawned         []string
 	ActorPos              int32
 	ActorSide             UnitSide
 	SkillIdx              int32

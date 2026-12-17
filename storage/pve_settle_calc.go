@@ -13,20 +13,6 @@ import (
 	"server/pb"
 )
 
-func (s *Store) settlePowerCostForPlayerLocked(uid int32, player *model.Player, sectionID, activitySubID, battleType int32, isWin bool, now int64) int32 {
-	if !isWin || player == nil {
-		return 0
-	}
-	cost := s.requiredPowerCostForBattleLocked(uid, sectionID, activitySubID, battleType, false, now)
-	if player.Power < cost {
-		cost = player.Power
-	}
-	if cost < 0 {
-		return 0
-	}
-	return cost
-}
-
 func isTrialStageForSettle(pve *model.PlayerPveState, sectionID int32) bool {
 	cfgMgr := config.GetConfigManager()
 	if cfgMgr != nil && cfgMgr.IsTrialSection(sectionID) {
@@ -43,13 +29,14 @@ func isTrialStageForSettle(pve *model.PlayerPveState, sectionID int32) bool {
 	return false
 }
 
-func requiredPowerCostForBattle(sectionID, activitySubID, battleType int32, isTrial bool) int32 {
-	return (*Store)(nil).requiredPowerCostForBattleLocked(0, sectionID, activitySubID, battleType, isTrial, time.Now().Unix())
-}
-
 func (s *Store) requiredPowerCostForBattleLocked(uid, sectionID, activitySubID, battleType int32, isTrial bool, now int64) int32 {
 	if isTrial || battleType == weeklyBossBattleType || battleType == 7 || battleType == 19 || battleType == 20 {
 		return 0
+	}
+	if battleType == BattleTypeSpire {
+		if cost, ok := spireBaseEnergyCost(sectionID); ok {
+			return cost
+		}
 	}
 	cfg := config.GetConfigManager()
 	if _, _, isActivity := activityModeInfo(sectionID, activitySubID, battleType); isActivity {
@@ -60,8 +47,15 @@ func (s *Store) requiredPowerCostForBattleLocked(uid, sectionID, activitySubID, 
 		}
 	}
 	if cfg != nil {
-		if sec, ok := cfg.GetSection(sectionID); ok && sec != nil && sec.MapCost == 0 {
-			return 0
+		if sec, ok := cfg.GetSection(sectionID); ok && sec != nil {
+			if sec.MapCost == 0 {
+				return 0
+			}
+			if battleType == 0 || battleType == BattleTypeMain || battleType == BattleTypeMaze || battleType == BattleTypeTimeMain {
+				if cost, okCost := sectionBaseEnergyCost(sectionID); okCost {
+					return cost
+				}
+			}
 		}
 	}
 	if s != nil && uid > 0 {
@@ -118,11 +112,17 @@ func (s *Store) deductActivityEntryNonStaminaCostsLocked(uid, sectionID, activit
 		}
 		if s.currencyBalanceLocked(uid, mc.ItemID) >= mc.CostNum && s.deductCurrencyLocked(uid, mc.ItemID, mc.CostNum) {
 			if granted != nil {
-				granted.Currency = append(granted.Currency, &pb.PlayerChangeReward{
-					DefID:      mc.ItemID,
-					Count:      s.currencyBalanceLocked(uid, mc.ItemID),
-					UpdateTime: ts,
-				})
+				// 扣费只记录到 ConsumedCosts（供 MOH history.cost 与 10011 终值查表同步），
+				// 严禁把扣后剩余余额混入 granted.Currency（后者是纯正向奖励 delta，混入会导致
+				// BuildMOHSettleRewardList 把剩余门票当成本轮战报奖励）。
+				if !pb.AllowedCurrencyID(mc.ItemID) {
+					rem := s.itemCountLocked(uid, mc.ItemID)
+					granted.Items = append(granted.Items, &model.PlayerItem{
+						ID:         mc.ItemID,
+						Count:      rem,
+						UpdateTime: ts,
+					})
+				}
 				granted.ConsumedCosts = append(granted.ConsumedCosts, &pb.Reward{
 					DefId: proto.Int32(mc.ItemID),
 					Count: proto.Int32(mc.CostNum),
@@ -598,6 +598,7 @@ func (s *Store) grantBattleFavorabilityLocked(uid, sectionID, activeSubID, battl
 		}
 		if int32(next) > ag.Favorability {
 			ag.Favorability = int32(next)
+			s.ensureOathRippleSlotsLocked(ag, cfg)
 			ag.UpdateTime = s.nextArmorGirlUpdateTimeLocked()
 			s.unlockFavorVoiceHandbookLocked(uid, ag.TableID, ag.TableID, ag.Favorability, false)
 		}

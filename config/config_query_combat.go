@@ -81,20 +81,6 @@ func (m *ConfigManager) RejectionAvailableForBattleType(battleType int32) bool {
 // COMBAT 事件的 eventParam1[0] 就是 BattleData_Xls 的主键（battleId）。
 const MapEventTypeCombat int32 = 3
 
-// BattleIDForMapEvent 返回某个地图事件对应的 battleId（仅 COMBAT 事件有）。
-//
-// 这是 CmdID 6004 FightStart 的权威来源：battleId 由「玩家踩到的那个事件」
-// 决定，而不是由坐标推导。
-func (m *ConfigManager) BattleIDForMapEvent(eventID int32) (int32, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	me := m.mapEvents[eventID]
-	if me == nil || me.Type != MapEventTypeCombat || len(me.EventParam1) == 0 {
-		return 0, false
-	}
-	return me.EventParam1[0], true
-}
-
 // maxEventJumpHops 是 jumpId 解析的跳数上限。
 //
 // 真实数据里最长链是 1 跳（t64 实测：1582 张图里 multihop(>1) = 0），

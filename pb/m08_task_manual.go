@@ -163,8 +163,7 @@ func MarshalRenownLevelUpPush(renown []*Renown) []byte {
 			filtered = append(filtered, r)
 		}
 	}
-	b, _ := protoMarshalPartial.Marshal(&RenownLevelUp_S2C_Push{Renown: filtered})
-	return b
+	return marshalProtoPartialOrLog("MarshalRenownLevelUpPush", &RenownLevelUp_S2C_Push{Renown: filtered})
 }
 
 // MarshalFinishTaskPush 编码 8006 FinishTask_S2C_Push（repeated int32 ids=1，packed）。
@@ -206,6 +205,5 @@ func MarshalGetActivityPvpTaskRewardS2C(errorCode int32, taskPayload []byte, rew
 
 // MarshalRTATaskS2C 编码 8015 RTATask_S2C（委托 RTA.pb.go，纯 ack，客户端只读 errorCode）。
 func MarshalRTATaskS2C(errorCode int32) []byte {
-	b, _ := proto.Marshal(&RTATask_S2C{ErrorCode: proto.Int32(errorCode)})
-	return b
+	return marshalProtoOrLog("MarshalRTATaskS2C", &RTATask_S2C{ErrorCode: proto.Int32(errorCode)})
 }

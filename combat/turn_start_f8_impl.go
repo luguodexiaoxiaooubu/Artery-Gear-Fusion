@@ -207,7 +207,8 @@ func f8sSkillByName(holder *CombatFighter, name string) *CombatSkill {
 	if mgr == nil {
 		return nil
 	}
-	for _, sk := range holder.Skills {
+	for _, slot := range skillFWLiveFighterSlots(holder) {
+		sk := holder.Skills[slot]
 		if sk == nil {
 			continue
 		}
@@ -221,7 +222,7 @@ func f8sSkillByName(holder *CombatFighter, name string) *CombatSkill {
 
 // f8sApplyStateLocked 以该技能 Desc2 的指定 Itemshow 状态对目标施加，回合数按参数。
 func (e *CombatEngine) f8sApplyStateLocked(holder *CombatFighter, sk *CombatSkill, item int32, dur int32, targets ...*CombatFighter) {
-	if holder == nil || sk == nil || dur <= 0 || len(targets) == 0 {
+	if e == nil || holder == nil || sk == nil || dur <= 0 || len(targets) == 0 {
 		return
 	}
 	sp, ok := f8sSpecByItem(sk.OverviewID, sk.SkillLevel, item)
@@ -233,14 +234,14 @@ func (e *CombatEngine) f8sApplyStateLocked(holder *CombatFighter, sk *CombatSkil
 		if t == nil || t.IsDead {
 			continue
 		}
-		// 减益型 Desc2 状态（如「标记」）必须过抵抗门，与 t35/主动技能同一口径
-		// （13% 固定抵抗 + 命中率上限，见 effectHitResisted）。增益不掷骰。
-		if sp.IsDebuff && debuffResisted(holder, t, sp) {
-			continue
-		}
-		spec := BuffSpecFromConfig(sp.StateID, dur)
-		spec.Label = "f8s:" + itoa32(sk.OverviewID)
-		e.applyBuffLocked(t.Side, t.Position, spec)
+		// 减益/控制或标记型 Desc2 状态经统一抵抗门（补齐 t68 + type1/3/护盾防呆）；不补发 -2 飘字以保持原契约。
+		e.applyStateWithResistGateLocked(holder, t, sp.StateID, sp.Probability, dur, stateApplyOptions{
+			ItemShowID:    sp.ItemShowID,
+			Cause:         "f8s:" + itoa32(sk.OverviewID) + ":" + itoa32(sp.StateID),
+			Ordinal:       uint16(t.Position),
+			Label:         "f8s:" + itoa32(sk.OverviewID),
+			LegacyHostile: sp.IsDebuff,
+		})
 	}
 }
 
@@ -269,7 +270,8 @@ func f8sFoeStart(holder, actor *CombatFighter) bool  { return holder.Side != act
 
 // f8sApplyStartRulesLocked 逐 ID 分派（键 = 技能 OverviewID，与 F8 台账逐行对应）。
 func (e *CombatEngine) f8sApplyStartRulesLocked(holder *CombatFighter, actor *CombatFighter) {
-	for _, sk := range holder.Skills {
+	for _, slot := range skillFWLiveFighterSlots(holder) {
+		sk := holder.Skills[slot]
 		if sk == nil || holder.IsDead {
 			continue
 		}
@@ -315,10 +317,21 @@ func (e *CombatEngine) f8sApplyStartRulesLocked(holder *CombatFighter, actor *Co
 				continue
 			}
 			e.f8sStartCritUpIfCleanLocked(holder, sk)
-		case 15007884: // 自身回合开始：赋予自身防御力上升 2 回合（清除「防御力大幅上升」见台账真缺载体）
+		case 15007884: // 自身回合开始：若存在防御力大幅上升(50999102)，则清除之并赋予防御力上升 2 回合（D4-04）
 			if !f8sSelfStart(holder, actor) {
 				continue
 			}
+			if !bossAuditFighterHasItemShow(holder, 50999102) {
+				continue
+			}
+			mgr := config.GetConfigManager()
+			e.removeFighterBuffsLocked(holder, "f8s_15007884_clear_defupL", func(b *CombatBuff) bool {
+				if b.Duration <= 0 || mgr == nil {
+					return false
+				}
+				st, ok := mgr.GetBuffState(b.StateID)
+				return ok && st != nil && st.ItemShow == 50999102
+			})
 			if dur, ok := f8sClauseNum(sk.OverviewID, sk.SkillLevel, reF8sDur, "防御力上升"); ok {
 				e.f8sApplyStateLocked(holder, sk, f8sItemDefUp, dur, holder)
 			} else {

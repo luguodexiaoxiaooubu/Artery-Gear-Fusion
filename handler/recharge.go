@@ -3,7 +3,10 @@ package handler
 import (
 	"fmt"
 	"log"
+	"os"
 	"sort"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -63,7 +66,58 @@ func (h *RechargeHandler) Handle(uid int32, cmd pb.CmdEnum, body []byte) ([]byte
 	return nil, fmt.Errorf("RechargeHandler: 不支持的 CmdID %d", int32(cmd))
 }
 
-// checkRechargeOrderLimit 校验订单是否超过月卡上限或非月卡周期限购上限。
+// rechargeStoreOwnsGoods checks whether storeCfg legitimately owns goods according to
+// authoritative StoreData / GoodsData prefix & special-store bindings (HD-13(4)).
+func (h *RechargeHandler) rechargeStoreOwnsGoods(storeCfg *config.StoreConfig, goods *config.GoodsConfig) bool {
+	if storeCfg == nil || goods == nil || storeCfg.ID <= 0 || goods.ID <= 0 {
+		return false
+	}
+	prefix := goodsPrefixOf(goods.ID)
+	switch storeCfg.ID {
+	case config.PaymentDiamondStoreID: // 63002002 RMB diamond tiers
+		return prefix == config.PaymentDiamondGoodsBase/goodsPrefixDivisor
+	case config.PaymentMonthCardStoreID: // 64003001 MonthCard & 91251 hot gift packs
+		if prefix == 91251 {
+			return true
+		}
+		if h != nil && h.cfg != nil {
+			if mc, ok := h.cfg.GetMonthCardByGoodsID(goods.ID); ok && mc != nil {
+				return true
+			}
+		}
+		if mc, ok := config.GetMonthCardByGoodsID(goods.ID); ok && mc != nil {
+			return true
+		}
+		return false
+	case 66000001: // Pass store
+		return prefix == 91260
+	case 67000001: // Back-activity / regression store (91600xxx + refreshType∋6 daily packs)
+		return prefix == regressionGoodsPrefix || containsInt(goods.RefreshType, 6)
+	}
+	if prefixes, ok := storeGoodsPrefix[storeCfg.ID]; ok {
+		return containsInt(prefixes, prefix)
+	}
+	return false
+}
+
+// rechargeOwningStoreIDs returns every configured store ID that legitimately sells goods.
+// Summing PurchaseCountForCycle across owning stores prevents cross-store limit bypass
+// for goods appearing in more than one legitimate store (e.g. 91252001 in 64003002 & 67000001).
+func (h *RechargeHandler) rechargeOwningStoreIDs(goods *config.GoodsConfig) []int32 {
+	if h == nil || h.cfg == nil || goods == nil || goods.ID <= 0 {
+		return nil
+	}
+	stores := h.cfg.AllStores()
+	out := make([]int32, 0, 2)
+	for _, sc := range stores {
+		if sc != nil && h.rechargeStoreOwnsGoods(sc, goods) {
+			out = append(out, sc.ID)
+		}
+	}
+	return out
+}
+
+// checkRechargeOrderLimit 校验订单是否超过月卡上限、商店归属合法性或非月卡周期限购上限。
 func (h *RechargeHandler) checkRechargeOrderLimit(uid int32, order *model.RechargeOrder) int32 {
 	if order == nil {
 		return 0
@@ -74,10 +128,37 @@ func (h *RechargeHandler) checkRechargeOrderLimit(uid int32, order *model.Rechar
 		}
 		return 0
 	}
-	if order.GoodID > 0 && order.StoreID > 0 && h.cfg != nil {
+	if order.GoodID > 0 && h.cfg != nil {
 		if goods, gok := h.cfg.GetGoods(order.GoodID); gok && goods != nil && goods.Times > 0 {
+			if order.StoreID <= 0 {
+				log.Printf("[RECHARGE][SEC] uid=%d 限购商品缺少有效 storeId: goodId=%d storeId=%d -> 拒绝",
+					uid, order.GoodID, order.StoreID)
+				return int32(pb.ErrorEnum_ErrorEnum_FAIL)
+			}
+			storeCfg, sok := h.cfg.GetStore(order.StoreID)
+			if !sok || storeCfg == nil || !h.rechargeStoreOwnsGoods(storeCfg, goods) {
+				log.Printf("[RECHARGE][SEC] uid=%d 限购商品商店归属不匹配: goodId=%d storeId=%d -> 拒绝",
+					uid, order.GoodID, order.StoreID)
+				return int32(pb.ErrorEnum_ErrorEnum_FAIL)
+			}
 			cycle := storage.PurchaseCycleOf(goods.RefreshType)
-			if h.store.PurchaseCountForCycle(uid, order.StoreID, order.GoodID, cycle) >= goods.Times {
+			owningStores := h.rechargeOwningStoreIDs(goods)
+			totalBought := int32(0)
+			if len(owningStores) == 0 {
+				totalBought = h.store.PurchaseCountForCycle(uid, order.StoreID, order.GoodID, cycle)
+			} else {
+				seenOrderStore := false
+				for _, sid := range owningStores {
+					totalBought += h.store.PurchaseCountForCycle(uid, sid, order.GoodID, cycle)
+					if sid == order.StoreID {
+						seenOrderStore = true
+					}
+				}
+				if !seenOrderStore {
+					totalBought += h.store.PurchaseCountForCycle(uid, order.StoreID, order.GoodID, cycle)
+				}
+			}
+			if totalBought >= goods.Times {
 				return int32(pb.ErrorEnum_ErrorEnum_BuyCountLimit)
 			}
 		}
@@ -164,6 +245,34 @@ func (h *RechargeHandler) HandleGoogleExchange(uid int32, body []byte) ([]byte, 
 	return pb.MarshalGoogleExchangeRsp(rsp)
 }
 
+func isOnlineStrictEnv() bool {
+	raw := strings.TrimSpace(os.Getenv("AGF_ONLINE_STRICT"))
+	if raw == "" {
+		return false
+	}
+	v, err := strconv.ParseBool(raw)
+	return err == nil && v
+}
+
+// IsMockRechargeAllowed reports whether 10116 mock recharge fulfillment is permitted (HD-08).
+//
+// Policy:
+//   - AGF_ALLOW_MOCK_RECHARGE=0/false -> strictly denied.
+//   - AGF_ALLOW_MOCK_RECHARGE=1/true  -> explicitly allowed.
+//   - Unset/empty: denied (fail-closed) when AGF_ONLINE_STRICT=1, allowed otherwise (local/single-player compat).
+//   - Any unrecognized non-empty value -> denied (fail-closed).
+func IsMockRechargeAllowed() bool {
+	raw := strings.TrimSpace(os.Getenv("AGF_ALLOW_MOCK_RECHARGE"))
+	if raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return false
+		}
+		return v
+	}
+	return !isOnlineStrictEnv()
+}
+
 // HandleEndRecharge 处理 10116 EndRecharge：客户端支付流程结束后的「确认发货」。
 func (h *RechargeHandler) HandleEndRecharge(uid int32, body []byte) ([]byte, error) {
 	rsp, _, err := h.HandleEndRechargeWithPushes(uid, body)
@@ -173,6 +282,16 @@ func (h *RechargeHandler) HandleEndRecharge(uid int32, body []byte) ([]byte, err
 // HandleEndRechargeWithPushes 处理 10116 并返回需要伴随下发的推送（如激活月卡后的 3006 MonthCardPush）。
 func (h *RechargeHandler) HandleEndRechargeWithPushes(uid int32, body []byte) ([]byte, []DomainPush, error) {
 	req, err := pb.UnmarshalEndRechargeReq(body)
+	if !IsMockRechargeAllowed() {
+		outTradeNo := ""
+		if err == nil && req != nil {
+			outTradeNo = req.OutTradeNo
+		}
+		log.Printf("[RECHARGE][SEC] uid=%d 10116 模拟充值已禁用 (AGF_ALLOW_MOCK_RECHARGE=%q AGF_ONLINE_STRICT=%q) outTradeNo=%q -> 拒绝发货",
+			uid, os.Getenv("AGF_ALLOW_MOCK_RECHARGE"), os.Getenv("AGF_ONLINE_STRICT"), outTradeNo)
+		rsp, merr := pb.MarshalEndRechargeS2C(int32(pb.ErrorEnum_ErrorEnum_FAIL), "", 0, nil, emptyPlayerChangeInfo())
+		return rsp, nil, merr
+	}
 	if err != nil || req.OutTradeNo == "" {
 		log.Printf("[RECHARGE] uid=%d 10116 请求非法: err=%v outTradeNo=%q", uid, err, req.OutTradeNo)
 		rsp, merr := pb.MarshalEndRechargeS2C(int32(pb.ErrorEnum_ErrorEnum_FAIL), "", 0, nil, emptyPlayerChangeInfo())
@@ -185,15 +304,61 @@ func (h *RechargeHandler) HandleEndRechargeWithPushes(uid int32, body []byte) ([
 		return rsp, nil, merr
 	}
 
+	mc, isMC := h.resolveMonthCardForOrder(order)
+	var buyRw, dailyRw, nonMCRewards []*pb.Reward
+	if order.Status != 2 {
+		// HD-13(4)：结算前校验订单配置绑定与限购上限，未知商品、空奖励或超限多单严禁静默当成功发货。
+		if isMC && mc != nil {
+			buyRw, dailyRw = h.monthCardRewardSlices(mc)
+			if mc.ID <= 0 || mc.Time <= 0 || (len(buyRw) == 0 && len(dailyRw) == 0) {
+				log.Printf("[RECHARGE][SEC] uid=%d 10116 月卡配置非法或空奖励 outTradeNo=%q mcId=%d time=%d -> 拒绝发货",
+					uid, req.OutTradeNo, mc.ID, mc.Time)
+				rsp, merr := pb.MarshalEndRechargeS2C(int32(pb.ErrorEnum_ErrorEnum_FAIL), "", 0, nil, emptyPlayerChangeInfo())
+				return rsp, nil, merr
+			}
+			if limitErr := h.checkRechargeOrderLimit(uid, order); limitErr != 0 {
+				log.Printf("[RECHARGE][SEC] uid=%d 10116 月卡结算前触发上限 outTradeNo=%q mcId=%d code=%d -> 拒绝发货",
+					uid, req.OutTradeNo, mc.ID, limitErr)
+				rsp, merr := pb.MarshalEndRechargeS2C(limitErr, "", 0, nil, emptyPlayerChangeInfo())
+				return rsp, nil, merr
+			}
+		} else {
+			if order.GoodID <= 0 || h.cfg == nil {
+				log.Printf("[RECHARGE][SEC] uid=%d 10116 缺少商品配置绑定 outTradeNo=%q goodId=%d -> 拒绝发货",
+					uid, req.OutTradeNo, order.GoodID)
+				rsp, merr := pb.MarshalEndRechargeS2C(int32(pb.ErrorEnum_ErrorEnum_FAIL), "", 0, nil, emptyPlayerChangeInfo())
+				return rsp, nil, merr
+			}
+			goods, gok := h.cfg.GetGoods(order.GoodID)
+			if !gok || goods == nil {
+				log.Printf("[RECHARGE][SEC] uid=%d 10116 未知商品 goodId=%d outTradeNo=%q -> 拒绝发货",
+					uid, order.GoodID, req.OutTradeNo)
+				rsp, merr := pb.MarshalEndRechargeS2C(int32(pb.ErrorEnum_ErrorEnum_FAIL), "", 0, nil, emptyPlayerChangeInfo())
+				return rsp, nil, merr
+			}
+			if limitErr := h.checkRechargeOrderLimit(uid, order); limitErr != 0 {
+				log.Printf("[RECHARGE][SEC] uid=%d 10116 结算前触发限购上限 outTradeNo=%q store=%d goodId=%d code=%d -> 拒绝发货",
+					uid, req.OutTradeNo, order.StoreID, order.GoodID, limitErr)
+				rsp, merr := pb.MarshalEndRechargeS2C(limitErr, "", 0, nil, emptyPlayerChangeInfo())
+				return rsp, nil, merr
+			}
+			nonMCRewards = h.orderRewardsForPlayer(uid, order)
+			if len(nonMCRewards) == 0 {
+				log.Printf("[RECHARGE][SEC] uid=%d 10116 商品无有效奖励配置 outTradeNo=%q goodId=%d -> 拒绝发货",
+					uid, req.OutTradeNo, order.GoodID)
+				rsp, merr := pb.MarshalEndRechargeS2C(int32(pb.ErrorEnum_ErrorEnum_FAIL), "", 0, nil, emptyPlayerChangeInfo())
+				return rsp, nil, merr
+			}
+		}
+	}
+
 	before := h.snapshotRechargeState(uid)
 	var settled *model.RechargeOrder
 	var grantRes *storage.GrantResult
 	var res storage.RechargeSettleResult
 	var pushes []DomainPush
 
-	mc, isMC := h.resolveMonthCardForOrder(order)
 	if isMC && mc != nil {
-		buyRw, dailyRw := h.monthCardRewardSlices(mc)
 		var mcRec *storage.MonthCardRecord
 		settled, mcRec, grantRes, res = h.store.SettleMonthCardRechargeOrder(
 			uid, req.OutTradeNo, h.cfg,
@@ -212,20 +377,23 @@ func (h *RechargeHandler) HandleEndRechargeWithPushes(uid int32, body []byte) ([
 			}
 		}
 	} else {
-		rewards := h.orderRewardsForPlayer(uid, order)
-		settled, grantRes, res = h.store.SettleRechargeOrderRouted(uid, req.OutTradeNo, h.cfg, rewards, time.Now().Unix())
+		settled, grantRes, res = h.store.SettleRechargeOrderRouted(uid, req.OutTradeNo, h.cfg, nonMCRewards, time.Now().Unix())
+	}
+
+	settledOrder := order
+	if settled != nil {
+		settledOrder = settled
 	}
 
 	switch res {
-	case storage.RechargeSettleNotFound:
-		rsp, merr := pb.MarshalEndRechargeS2C(int32(pb.ErrorEnum_ErrorEnum_FAIL), "", 0, nil, emptyPlayerChangeInfo())
-		return rsp, nil, merr
+	case storage.RechargeSettleOK:
+		// First-time atomic transition 0 -> 2 succeeded; continue to purchase count & cum recharge.
 	case storage.RechargeSettleReplay:
-		log.Printf("[RECHARGE] uid=%d 10116 幂等回放: %q seq=%d", uid, req.OutTradeNo, settled.Seq)
-		goodsPb, itemID, payAmount, payNum, num := h.buildEndRechargeMeta(uid, order, mc, isMC, false)
+		log.Printf("[RECHARGE] uid=%d 10116 幂等回放: %q seq=%d", uid, req.OutTradeNo, settledOrder.Seq)
+		goodsPb, itemID, payAmount, payNum, num := h.buildEndRechargeMeta(uid, settledOrder, mc, isMC, false)
 		rsp, merr := pb.MarshalEndRechargeS2CFull(&pb.EndRechargeFullS2C{
 			ErrorCode:  int32(pb.ErrorEnum_ErrorEnum_Success),
-			StoreID:    order.StoreID,
+			StoreID:    settledOrder.StoreID,
 			Goods:      goodsPb,
 			Num:        num,
 			ItemID:     itemID,
@@ -236,6 +404,22 @@ func (h *RechargeHandler) HandleEndRechargeWithPushes(uid int32, body []byte) ([
 			PayNum:     payNum,
 		})
 		return rsp, nil, merr
+	default:
+		rsp, merr := pb.MarshalEndRechargeS2C(int32(pb.ErrorEnum_ErrorEnum_FAIL), "", 0, nil, emptyPlayerChangeInfo())
+		return rsp, nil, merr
+	}
+
+	// Only executed once per order after atomic RechargeSettleOK: record purchase count and
+	// cumulative recharge before emitting EndRecharge_S2C so replays never double-count.
+	goodsPb, itemID, payAmount, payNum, num := h.buildEndRechargeMeta(uid, settledOrder, mc, isMC, true)
+	cumAmount := int64(payAmount)
+	if cumAmount <= 0 && isMC && mc != nil && mc.PaymentID > 0 {
+		if payCfg, pok := h.paymentCfg(mc.PaymentID); pok && payCfg != nil {
+			cumAmount = int64(payCfg.FalseCost)
+		}
+	}
+	if cumAmount > 0 {
+		h.store.RecordCumRecharge(int64(uid), cumAmount, storage.ActExtNow())
 	}
 
 	infoBytes := h.buildRechargeChangeInfo(uid, before, grantRes)
@@ -243,24 +427,12 @@ func (h *RechargeHandler) HandleEndRechargeWithPushes(uid int32, body []byte) ([
 	if grantRes != nil {
 		outRewards = grantRes.Rewards
 	}
-	goodsPb, itemID, payAmount, payNum, num := h.buildEndRechargeMeta(uid, order, mc, isMC, true)
-	if res == storage.RechargeSettleOK {
-		cumAmount := int64(payAmount)
-		if cumAmount <= 0 && isMC && mc != nil && mc.PaymentID > 0 {
-			if payCfg, pok := h.paymentCfg(mc.PaymentID); pok && payCfg != nil {
-				cumAmount = int64(payCfg.FalseCost)
-			}
-		}
-		if cumAmount > 0 {
-			h.store.RecordCumRecharge(int64(uid), cumAmount, storage.ActExtNow())
-		}
-	}
 
-	log.Printf("[RECHARGE] uid=%d 10116 结算完成: %q kind=%d goodId=%d rewards=%d",
-		uid, req.OutTradeNo, order.Kind, order.GoodID, len(outRewards))
+	log.Printf("[RECHARGE] uid=%d 10116 结算完成: %q kind=%d goodId=%d rewards=%d cumAmount=%d",
+		uid, req.OutTradeNo, settledOrder.Kind, settledOrder.GoodID, len(outRewards), cumAmount)
 	rsp, merr := pb.MarshalEndRechargeS2CFull(&pb.EndRechargeFullS2C{
 		ErrorCode:  int32(pb.ErrorEnum_ErrorEnum_Success),
-		StoreID:    order.StoreID,
+		StoreID:    settledOrder.StoreID,
 		Goods:      goodsPb,
 		Num:        num,
 		ItemID:     itemID,

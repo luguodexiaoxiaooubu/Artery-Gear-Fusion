@@ -85,7 +85,8 @@ func (e *CombatEngine) b03MeiS1AfterCastLocked(actor *CombatFighter, sk *CombatS
 		if hpPct, okHP := b03ParseInt(hm[1]); okHP && actor.MaxHP > 0 && int64(actor.HP)*100 < int64(actor.MaxHP)*int64(hpPct) {
 			if m := reB03MeiCDCut.FindStringSubmatch(plain); m != nil {
 				if n, ok := b03ParseInt(m[1]); ok && n > 0 {
-					for _, s := range actor.Skills {
+					for _, slot := range skillFWLiveFighterSlots(actor) {
+						s := actor.Skills[slot]
 						if s != nil && b03MeiS3Family[s.OverviewID] && s.CurrentCD > 0 {
 							s.CurrentCD -= n
 							if s.CurrentCD < 0 {
@@ -249,21 +250,20 @@ func (e *CombatEngine) b03MeiLethalLocked(f *CombatFighter) bool {
 	f.IsDead = false
 	// 受到攻击后若自身生命值为 1（即本次被打到 1）：解除泡影 + 回 20% + 普攻追加。
 	f.B03MeiBubble = false
-	for i, b := range f.Buffs {
-		if b != nil && b.StateID == b03MeiBubbleState {
-			f.Buffs = append(f.Buffs[:i], f.Buffs[i+1:]...)
-			break
+	removedBubble := false
+	e.removeFighterBuffsLocked(f, "b03_mei_bubble_consume", func(b *CombatBuff) bool {
+		if !removedBubble && b.StateID == b03MeiBubbleState {
+			removedBubble = true
+			return true
 		}
-	}
+		return false
+	})
 	heal := f.MaxHP * 20 / 100
 	if heal < 1 {
 		heal = 1
 	}
-	if !f.IsBanHeal() {
-		f.HP += e.applyHealReceivedModifiersLocked(f, heal)
-	}
-	if f.HP > f.MaxHP {
-		f.HP = f.MaxHP
+	if actual, _ := e.applyFighterHealLocked(f, f, nil, heal, "b03_mei_bubble_heal"); actual > 0 {
+		e.ensureDamageTelLocked().RecordHeal(f, f, int64(actual))
 	}
 	if slot := b03MeiNormalSlot(f); slot > 0 {
 		if target := e.t35FirstLivingEnemyLocked(f); target != nil {
@@ -313,7 +313,7 @@ func (e *CombatEngine) b03MeiS3CDExtLocked(actor *CombatFighter, sk *CombatSkill
 		return
 	}
 	for i := int32(0); i < times; i++ {
-		if !t52Roll(int32(prob + 0.5)) {
+		if !e.rollT52PercentLocked(actor, int32(prob+0.5), "b03:mei:s3:cdext", uint16(i)) {
 			continue
 		}
 		foes := e.t47LivingFoesLocked(actor)

@@ -43,13 +43,7 @@ package config
 //	做待机动作），不是 AG_ATTR 面板属性，解析结果为空 —— 绝不臆造数值。
 
 import (
-	"bufio"
-	"crypto/sha256"
-	"encoding/hex"
-	"io"
 	"math"
-	"os"
-	"path/filepath"
 	"reflect"
 	"regexp"
 	"sort"
@@ -57,6 +51,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"server/skilltext"
 )
 
 // BuffModifier 一条从 buff 描述文本解析出来的属性修正。
@@ -105,6 +101,7 @@ const BuffAttrCritTaken int32 = 9101
 const BuffAttrHealReceived int32 = 9102
 const BuffAttrEvasion int32 = 9104
 const BuffAttrHitRate int32 = 9105
+const BuffAttrHealDone int32 = 9106
 
 // buffNounRules 中文属性词表（顺序无关，解析时按词长降序匹配）。
 //
@@ -126,6 +123,8 @@ var buffNounRules = []buffNounRule{
 	{Noun: "状态命中", VaryEnum: BuffAttrAcc, PerMille: 10},
 	{Noun: "命中率", VaryEnum: BuffAttrHitRate, PerMille: 10},
 	{Noun: "反击率", VaryEnum: BuffAttrCounter, PerMille: 100},
+	{Noun: "受到恢复效果", VaryEnum: BuffAttrHealReceived, PerMille: 10},
+	{Noun: "造成恢复效果", VaryEnum: BuffAttrHealDone, PerMille: 10},
 	{Noun: "受到治疗量", VaryEnum: BuffAttrHealReceived, PerMille: 10},
 	{Noun: "受治疗量", VaryEnum: BuffAttrHealReceived, PerMille: 10},
 	{Noun: "回避率", VaryEnum: BuffAttrEvasion, PerMille: 10},
@@ -239,190 +238,48 @@ func buffModifierValue(rule buffNounRule, raw, unit string, negative bool) (Buff
 	return BuffModifier{Enum: enum, Value: value}, true
 }
 
+const maxBuffDescModsCacheEntries = 4096
+
 var (
-	buffDescModsCache  sync.Map // string -> []BuffModifier
-	buffStateModsCache sync.Map // buffStateModKey -> []BuffModifier
+	buffDescModsCache      sync.Map // string -> []BuffModifier
+	buffDescModsCacheCount atomic.Int64
+	buffStateModsCache     sync.Map // buffStateModKey -> []BuffModifier
 )
 
 type buffStateModKey struct {
-	mgr       *ConfigManager
-	epoch     [4]uintptr
-	i18nEpoch uint64
-	stateID   int32
+	mgr             *ConfigManager
+	epoch           [4]uintptr
+	i18nEpoch       uint64
+	sharedI18nEpoch uint64
+	stateID         int32
 }
 
-const (
-	itemShowDescKeyPrefix = "Itemshow_description_"
-	itemShowDescValueMark = "value=\""
-)
+type itemShowDescOverrideCache struct {
+	paths []string
+	once  sync.Once
+	byID  map[int32]string
+}
 
 var (
-	itemShowDescMu                 sync.Mutex
-	itemShowDescLoaded             bool
-	itemShowDescByID               map[int32]string
-	itemShowDescEpoch              atomic.Uint64
-	itemShowDescCandidatesHasOver  bool
-	itemShowDescCandidatesOverride []string
+	itemShowDescEpoch    atomic.Uint64
+	itemShowDescOverride atomic.Pointer[itemShowDescOverrideCache]
 )
-
-func itemShowDescCandidates() []string {
-	itemShowDescMu.Lock()
-	hasOver := itemShowDescCandidatesHasOver
-	over := itemShowDescCandidatesOverride
-	itemShowDescMu.Unlock()
-	if hasOver {
-		return over
-	}
-	if p := strings.TrimSpace(os.Getenv("AGF_I18N_LUA")); p != "" {
-		return []string{p}
-	}
-	shards := []string{"I18nData_Xls.lua", "I18nData_Xls_1.lua", "I18nData_Xls_2.lua", "I18nData_Xls_3.lua", "I18nData_Xls_4.lua"}
-	roots := []string{"", "..", "../..", "../../.."}
-	out := make([]string, 0, len(shards)*4+len(roots)*len(shards)*2)
-	for _, s := range shards {
-		out = append(out, standaloneLuaCandidates("", s)...)
-	}
-	for _, r := range roots {
-		for _, s := range shards {
-			out = append(out, filepath.Join(r, "work/device_lua_all/"+s))
-		}
-	}
-	for _, r := range roots {
-		for _, s := range shards {
-			out = append(out, filepath.Join(r, "client_dump/configs_lua/"+s))
-		}
-	}
-	return out
-}
-
-func itemShowDescFileDigest(path string) (string, bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", false
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", false
-	}
-	return hex.EncodeToString(h.Sum(nil)), true
-}
-
-func parseItemShowDescLine(line string) (int32, string, bool) {
-	i := strings.Index(line, "[\""+itemShowDescKeyPrefix)
-	if i < 0 {
-		return 0, "", false
-	}
-	rest := line[i+2+len(itemShowDescKeyPrefix):]
-	end := strings.IndexByte(rest, '"')
-	if end <= 0 {
-		return 0, "", false
-	}
-	id64, err := strconv.ParseInt(rest[:end], 10, 32)
-	if err != nil || id64 <= 0 {
-		return 0, "", false
-	}
-	v := strings.Index(rest[end:], itemShowDescValueMark)
-	if v < 0 {
-		return 0, "", false
-	}
-	tail := rest[end+v+len(itemShowDescValueMark):]
-	var b strings.Builder
-	esc := false
-	closed := false
-	for _, ch := range tail {
-		if esc {
-			switch ch {
-			case 'n':
-				b.WriteByte('\n')
-			case 't':
-				b.WriteByte('\t')
-			default:
-				b.WriteRune(ch)
-			}
-			esc = false
-			continue
-		}
-		switch ch {
-		case '\\':
-			esc = true
-		case '"':
-			closed = true
-		default:
-			b.WriteRune(ch)
-		}
-		if closed {
-			break
-		}
-	}
-	if !closed {
-		return 0, "", false
-	}
-	return int32(id64), b.String(), true
-}
-
-func ensureItemShowDescFromI18n() map[int32]string {
-	itemShowDescMu.Lock()
-	if itemShowDescLoaded {
-		tbl := itemShowDescByID
-		itemShowDescMu.Unlock()
-		return tbl
-	}
-	itemShowDescMu.Unlock()
-
-	candidates := itemShowDescCandidates()
-	tbl := make(map[int32]string, 4096)
-	seenDigest := make(map[string]bool, 8)
-	for _, p := range candidates {
-		st, err := os.Stat(p)
-		if err != nil || st.IsDir() {
-			continue
-		}
-		if dig, ok := itemShowDescFileDigest(p); ok {
-			if seenDigest[dig] {
-				continue
-			}
-			seenDigest[dig] = true
-		}
-		f, err := os.Open(p)
-		if err != nil {
-			continue
-		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-		for sc.Scan() {
-			line := sc.Text()
-			if !strings.Contains(line, itemShowDescKeyPrefix) {
-				continue
-			}
-			id, val, ok := parseItemShowDescLine(line)
-			if !ok || val == "" {
-				continue
-			}
-			if _, dup := tbl[id]; dup {
-				continue // 首值保留：后片不得静默覆盖
-			}
-			tbl[id] = val
-		}
-		f.Close()
-	}
-
-	itemShowDescMu.Lock()
-	if !itemShowDescLoaded {
-		itemShowDescByID = tbl
-		itemShowDescLoaded = true
-	}
-	out := itemShowDescByID
-	itemShowDescMu.Unlock()
-	return out
-}
 
 func itemShowDescFromI18n(itemShowID int32) (string, bool) {
 	if itemShowID <= 0 {
 		return "", false
 	}
-	tbl := ensureItemShowDescFromI18n()
-	v, ok := tbl[itemShowID]
+	ov := itemShowDescOverride.Load()
+	if ov == nil {
+		return skilltext.ItemShowDescription(itemShowID)
+	}
+	if len(ov.paths) == 0 {
+		return "", false
+	}
+	ov.once.Do(func() {
+		ov.byID = skilltext.ScanItemShowDescsFromPaths(ov.paths)
+	})
+	v, ok := ov.byID[itemShowID]
 	if !ok || v == "" {
 		return "", false
 	}
@@ -430,21 +287,15 @@ func itemShowDescFromI18n(itemShowID int32) (string, bool) {
 }
 
 // SetItemShowDescI18nCandidatesForTest 注入 Itemshow_description I18n 候选路径并清空缓存；
-// 传 nil 恢复默认候选路径，传非 nil 空切片可模拟无外部 I18n 文件时的安全回退。
+// 传 nil 恢复默认共享 skilltext 通道，传非 nil 空切片可模拟无外部 I18n 文件时的安全回退。
 func SetItemShowDescI18nCandidatesForTest(paths []string) {
-	itemShowDescMu.Lock()
 	if paths == nil {
-		itemShowDescCandidatesHasOver = false
-		itemShowDescCandidatesOverride = nil
+		itemShowDescOverride.Store(nil)
 	} else {
-		itemShowDescCandidatesHasOver = true
 		cp := make([]string, len(paths))
 		copy(cp, paths)
-		itemShowDescCandidatesOverride = cp
+		itemShowDescOverride.Store(&itemShowDescOverrideCache{paths: cp})
 	}
-	itemShowDescLoaded = false
-	itemShowDescByID = nil
-	itemShowDescMu.Unlock()
 	itemShowDescEpoch.Add(1)
 	buffStateModsCache.Range(func(k, _ any) bool {
 		buffStateModsCache.Delete(k)
@@ -454,10 +305,12 @@ func SetItemShowDescI18nCandidatesForTest(paths []string) {
 
 // ResetItemShowDescI18nForTest 清空 Itemshow_description I18n 缓存与状态缓存（仅测试用）。
 func ResetItemShowDescI18nForTest() {
-	itemShowDescMu.Lock()
-	itemShowDescLoaded = false
-	itemShowDescByID = nil
-	itemShowDescMu.Unlock()
+	if ov := itemShowDescOverride.Load(); ov != nil {
+		cp := make([]string, len(ov.paths))
+		copy(cp, ov.paths)
+		itemShowDescOverride.Store(&itemShowDescOverrideCache{paths: cp})
+	}
+	skilltext.ResetItemShowNamesForTest()
 	itemShowDescEpoch.Add(1)
 	buffStateModsCache.Range(func(k, _ any) bool {
 		buffStateModsCache.Delete(k)
@@ -498,7 +351,11 @@ func BuffModifiersFromDescription(desc string) []BuffModifier {
 		return cached.([]BuffModifier)
 	}
 	res := parseBuffModifiersFromDescription(desc)
-	buffDescModsCache.Store(desc, res)
+	if buffDescModsCacheCount.Load() < maxBuffDescModsCacheEntries {
+		if _, loaded := buffDescModsCache.LoadOrStore(desc, res); !loaded {
+			buffDescModsCacheCount.Add(1)
+		}
+	}
 	return res
 }
 
@@ -612,7 +469,13 @@ func (m *ConfigManager) BuffModifiersForState(stateID int32) []BuffModifier {
 	loaded := m.IsLoaded()
 	var key buffStateModKey
 	if loaded {
-		key = buffStateModKey{mgr: m, epoch: m.BuffStateCacheEpoch(), i18nEpoch: itemShowDescEpoch.Load(), stateID: stateID}
+		key = buffStateModKey{
+			mgr:             m,
+			epoch:           m.BuffStateCacheEpoch(),
+			i18nEpoch:       itemShowDescEpoch.Load(),
+			sharedI18nEpoch: skilltext.SharedI18nEpoch(),
+			stateID:         stateID,
+		}
 		if cached, ok := buffStateModsCache.Load(key); ok {
 			return cached.([]BuffModifier)
 		}
@@ -636,14 +499,79 @@ func (m *ConfigManager) BuffModifiersForState(stateID int32) []BuffModifier {
 		desc = show.Description
 	}
 	mods := BuffModifiersFromDescription(desc)
+	if len(mods) == 0 {
+		if calMods, ok := CalibratedEnrageInfluenceMods(def); ok {
+			mods = calMods
+		}
+	}
 	if loaded {
 		buffStateModsCache.Store(key, mods)
 	}
 	return mods
 }
 
-// BuffNounRuleCount 返回中文属性词表条目数（守护测试用）。
-func BuffNounRuleCount() int { return len(buffNounRules) }
+// CalibratedEnrageInfluenceMods returns the user-authorized attribute modifiers for
+// bsInfluence==5 (狂暴/极度狂暴: 50166819, 50166820, 150100005, 150100006), whose
+// Itemshow descriptions carry no explicit numeric percentages ("进入狂暴状态，不能被解除" /
+// "进入极度狂暴状态，不能被解除").
+//
+// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-04:
+//   - 狂暴 (buffItemShow=50999900: 50166819 / 150100005): ATK +50% (+500‰), SPD +20% (+200‰)
+//   - 极度狂暴 (buffItemShow=50999950: 50166820 / 150100006): ATK +100% (+1000‰), SPD +30% (+300‰)
+func CalibratedEnrageInfluenceMods(def *BuffStateConfig) ([]BuffModifier, bool) {
+	if def == nil || def.Influence != 5 {
+		return nil, false
+	}
+	switch def.ItemShow {
+	case 50999950: // 极度狂暴 (50166820 / 150100006)
+		return []BuffModifier{
+			{Enum: BuffAttrAtkVary, Value: 1000},
+			{Enum: BuffAttrSpdVary, Value: 300},
+		}, true
+	case 50999900: // 狂暴 (50166819 / 150100005)
+		return []BuffModifier{
+			{Enum: BuffAttrAtkVary, Value: 500},
+			{Enum: BuffAttrSpdVary, Value: 200},
+		}, true
+	default:
+		return []BuffModifier{
+			{Enum: BuffAttrAtkVary, Value: 500},
+			{Enum: BuffAttrSpdVary, Value: 200},
+		}, true
+	}
+}
+
+// CalibratedHealReceivedInfluencePermille resolves the generic receive-side healing
+// modifier (permille: +200 = +20%, -200 = -20%) for bsInfluence==6 (受治疗量上升:
+// 50119130..32 / 50130240 / 150980206) and bsInfluence==106 (受治疗量下降: 50119120..22).
+//
+// Kept separate from BuffModifiersForState so skill-injected per-level modifiers
+// (e.g. 15011902 in combat/supercat_passives_20261118.go) are NEVER duplicated;
+// combat/heal.go consults this helper only when a live buff carries no explicit
+// BuffAttrHealReceived modifier in b.Mods.
+//
+// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-04.
+func (m *ConfigManager) CalibratedHealReceivedInfluencePermille(stateID int32) (int32, bool) {
+	if m == nil || stateID <= 0 {
+		return 0, false
+	}
+	def, ok := m.GetBuffState(stateID)
+	if !ok || def == nil {
+		return 0, false
+	}
+	if def.Influence != 6 && def.Influence != 106 {
+		return 0, false
+	}
+	for _, mod := range m.BuffModifiersForState(stateID) {
+		if mod.Enum == BuffAttrHealReceived && mod.Value != 0 {
+			return mod.Value, true
+		}
+	}
+	if def.Influence == 6 {
+		return 200, true // +20% received heal (matches official 50999106 "受治疗量上升20%")
+	}
+	return -200, true // -20% received heal (generic bsInfluence==106 counterpart)
+}
 
 // ── t13 反伤/反射数值真源 ──────────────────────────────────────────────────
 //

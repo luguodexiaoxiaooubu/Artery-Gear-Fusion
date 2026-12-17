@@ -197,7 +197,7 @@ func applyStagedEnvLocked() {
 //export agfJniStartServer
 func agfJniStartServer() C.int {
 	jniState.mu.Lock()
-	if jniState.running {
+	if jniState.running || jniState.done != nil {
 		jniState.mu.Unlock()
 		return -1
 	}
@@ -229,17 +229,23 @@ func agfJniStartServer() C.int {
 			if errMsg != "" {
 				cErr = C.CString(errMsg)
 			}
-			// Deliver onServerStopped BEFORE clearing running state and closing done so
-			// nativeStop()/nativeIsRunning()==false cannot race a subsequent restart's callback.
+			// Clear running/cancel BEFORE notifying Java so agfJniIsRunning()==0 inside
+			// onServerStopped, while keeping jniState.done non-nil until the callback returns
+			// so concurrent nativeStart() cannot overlap and nativeStop() still waits on <-done.
+			jniState.mu.Lock()
+			jniState.running = false
+			jniState.cancel = nil
+			jniState.mu.Unlock()
+
 			C.agf_jni_notify_stopped(exitCode, cErr, C.int(len(errMsg)))
 			if cErr != nil {
 				C.free(unsafe.Pointer(cErr))
 			}
 
 			jniState.mu.Lock()
-			jniState.running = false
-			jniState.cancel = nil
-			jniState.done = nil
+			if jniState.done == done {
+				jniState.done = nil
+			}
 			jniState.mu.Unlock()
 			close(done)
 		}()

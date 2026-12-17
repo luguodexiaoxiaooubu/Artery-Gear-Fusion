@@ -316,38 +316,50 @@ func (g *HTTPGateway) handleFallback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// For GET or other, check known routes
-	if strings.Contains(r.URL.Path, "api/get") {
+	lowerPath := strings.ToLower(r.URL.Path)
+	if strings.Contains(lowerPath, "api/get") {
 		g.handleApiGet(w, r)
 		return
 	}
-	if strings.Contains(r.URL.Path, "path/get") {
+	if lowerPath == "/api/health" {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"code":0,"status":1}`))
+		return
+	}
+	if strings.Contains(lowerPath, "path/get") {
 		g.handlePathGet(w, r)
 		return
 	}
-	if strings.Contains(r.URL.Path, "hotfix/get") || strings.Contains(r.URL.Path, "hotfix") {
+	if strings.Contains(lowerPath, "hotfix/get") || strings.Contains(lowerPath, "hotfix") {
 		g.handleHotfixGet(w, r)
 		return
 	}
 
-	// Route Bilibili Game SDK APIs
-	if strings.HasPrefix(r.URL.Path, "/api/") {
+	// Route Bilibili Game SDK APIs (case-insensitive /api/ guard)
+	if strings.HasPrefix(lowerPath, "/api/") {
+		if !IsMockSDKAllowed() {
+			log.Printf("[HTTP][SEC] mock SDK endpoint disabled: method=%s path=%s ip=%s", r.Method, r.URL.Path, clientIPFromRemoteAddr(r.RemoteAddr))
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 
 		switch {
-		case strings.Contains(r.URL.Path, "config/init"):
+		case strings.Contains(lowerPath, "config/init"):
 			w.Write([]byte(`{"code":0,"message":"success","status":1,"data":{"is_force_update":0,"config":{"notice_status":0,"agreement_status":1,"auth_status":0}}}`))
 			return
-		case strings.Contains(r.URL.Path, "agreement"):
+		case strings.Contains(lowerPath, "agreement"):
 			w.Write([]byte(`{"code":0,"message":"success","status":1,"data":{"status":1,"agreement_list":[]}}`))
 			return
-		case strings.Contains(r.URL.Path, "force_update"):
+		case strings.Contains(lowerPath, "force_update"):
 			w.Write([]byte(`{"code":0,"message":"success","status":1,"data":{"is_force_update":0}}`))
 			return
-		case strings.Contains(r.URL.Path, "login") || strings.Contains(r.URL.Path, "token"):
+		case strings.Contains(lowerPath, "login") || strings.Contains(lowerPath, "token"):
 			w.Write([]byte(`{"code":0,"message":"success","status":1,"data":{"uid":"10001","access_key":"agf_mock_token","username":"指挥官","token":"agf_mock_token"}}`))
 			return
-		case strings.Contains(r.URL.Path, "verify_channel") || strings.Contains(r.URL.Path, "client/config"):
+		case strings.Contains(lowerPath, "verify_channel") || strings.Contains(lowerPath, "client/config"):
 			w.Write([]byte(`{"code":0,"message":"success","status":1,"data":{"status":1}}`))
 			return
 		default:

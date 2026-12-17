@@ -108,9 +108,9 @@ var t47KillProceedSkills = map[int32]bool{
 	15007003: true, 15007004: true,
 }
 
-// #10 击杀目标时获得追加回合。
+// #10 击杀目标时获得追加回合（B-P1-06：15006603 为攻城形态 AoE，仅 15006606 特种形态具击杀追加回合）。
 var t47KillExtraTurnSkills = map[int32]bool{
-	15006603: true, 15006606: true,
+	15006606: true,
 }
 
 // #11 使用「炎锯惊魂」击杀敌人时赋予自身〈持续恢复〉。
@@ -239,7 +239,11 @@ func (e *CombatEngine) t47AddEnergyLocked(actor *CombatFighter, n int32) int32 {
 	if actor.CP > actor.BaseCP {
 		actor.CP = actor.BaseCP
 	}
-	return actor.CP - before
+	gained := actor.CP - before
+	if gained > 0 && e != nil && actor != e.CurrentActor {
+		e.queueNonActorCPSyncLocked(actor)
+	}
+	return gained
 }
 
 // t47LivingFoesLocked 取施法者的全部存活敌方，按站位升序（map 迭代随机，排序保证可复现）。
@@ -547,8 +551,8 @@ func (e *CombatEngine) t47KillInterfereLocked(actor *CombatFighter, sk *CombatSk
 	if len(recipients) == 0 {
 		return
 	}
-	for _, sp := range specs {
-		if sp.Probability <= 0 || !probabilityRoller(sp.Probability) {
+	for idx, sp := range specs {
+		if sp.Probability <= 0 || !e.rollActiveBuffProbabilityLocked(nil, sp.Probability, "t47:kill:"+itoa32(sk.OverviewID)+":"+itoa32(sp.StateID), uint16(idx)) {
 			continue
 		}
 		spec := BuffSpecFromConfig(sp.StateID, t47DurationFor(sk.OverviewID, sk.SkillLevel, sp.Duration))
@@ -562,13 +566,7 @@ func (e *CombatEngine) t47KillInterfereLocked(actor *CombatFighter, sk *CombatSk
 			if rc == nil || rc.IsDead {
 				continue
 			}
-			if e.t68FixedResistBlocks(actor, rc) {
-				e.queueBuffEffectLocked(buffEffectWire{
-					Side: string(rc.Side), Pos: rc.Position, EffectID: PseudoBuffEffectResist,
-				})
-				continue
-			}
-			if debuffResisted(actor, rc, sp) {
+			if e.stateResistBlockLocked(actor, rc, resistGateSpecFromActive(sp, true), "t47:kill:"+itoa32(sk.OverviewID)+":"+itoa32(sp.StateID)+":resist", uint16(rc.Position)) != resistNotBlocked {
 				e.queueBuffEffectLocked(buffEffectWire{
 					Side: string(rc.Side), Pos: rc.Position, EffectID: PseudoBuffEffectResist,
 				})
@@ -711,7 +709,7 @@ func (e *CombatEngine) t47KillAllCDReduceLocked(actor *CombatFighter, sk *Combat
 	}
 	for _, slot := range sortedSkillSlots(actor) {
 		one := actor.Skills[slot]
-		if one == nil || one.CurrentCD <= 0 {
+		if one == nil || one.IsPassive || one.CurrentCD <= 0 {
 			continue
 		}
 		next := one.CurrentCD - n

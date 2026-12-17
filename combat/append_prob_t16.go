@@ -170,7 +170,7 @@ func (e *CombatEngine) t16AppendOnPostCastLocked(actor *CombatFighter, sk *Comba
 		}
 	}
 	t16AppendUniquely++ // 到达掷骰即计数（唯一化成功后才走到这里）
-	if !t16Roll(spec.ProbPct) {
+	if !e.rollT16PercentLocked(actor, spec.ProbPct, "t16:append:"+itoa32(sk.OverviewID), uint16(actor.Position)) {
 		return
 	}
 	log.Printf("[Combat] t16 概率追加命中 skill=%d lv=%d prob=%.1f%% append=%d slot=%d",

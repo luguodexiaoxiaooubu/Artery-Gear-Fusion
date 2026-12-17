@@ -26,6 +26,9 @@ var t114BaiWuKillers = map[int32]bool{
 var t114KingSwordKillers = map[int32]bool{
 	15000203: true, 15000204: true,
 	15000211: true, 15000212: true, 15000213: true, 15000214: true,
+	// HERO-P0-08: 死亡苏利尔专武 S3（EW+10/+20/+30）「被该技能击败的目标无法复活」，
+	// 必须在 finishDeathLocked 之前置位 T114CoreBroken 阻断 5002 急救复活。
+	15010212: true, 15010213: true, 15010214: true,
 }
 
 // t114LethalReturnFamily carries every S2 variant whose unmasked text contains the
@@ -83,7 +86,11 @@ func (e *CombatEngine) currentCastResultLocked() *SkillExecutionResult {
 }
 
 func (e *CombatEngine) t114LethalReturnLocked(f *CombatFighter) bool {
-	if e == nil || f == nil || f.HP > 0 || !f.IsDead {
+	if e == nil || e.passivesDisabled || f == nil || f.HP > 0 || !f.IsDead {
+		return false
+	}
+	// HERO-P0-03: 致命「回归战场」属复活被动，受被动封禁(5114)、核心破坏与敌方〈复归禁止〉约束。
+	if e.fighterHasPassiveLockLocked(f) || f.T114CoreBroken || e.enemyHasReviveBanLocked(f.Side) {
 		return false
 	}
 	holder := t114HolderSkill(f, t114LethalReturnFamily)
@@ -110,6 +117,8 @@ func (e *CombatEngine) t114LethalReturnLocked(f *CombatFighter) bool {
 	}
 	f.HP = hp
 	f.IsDead = false
+	markUnitRevivedLocked(f)
+	e.wbFieldRuleOnReviveLocked(f)
 	if pct, ok := h2MatchIntExact(holder.OverviewID, holder.SkillLevel, reT114ReturnPush); ok && pct > 0 && pct <= 100 {
 		e.addProceedingLocked(f, float32(pct)/100.0)
 	}

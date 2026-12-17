@@ -190,6 +190,11 @@ func (e *CombatEngine) t35OnKillEnergyWithSkillLocked(killer *CombatFighter, act
 		if sk == nil || sk.SkillLevel <= 0 || sk.OverviewID <= 0 {
 			continue
 		}
+		// B-P1-05 / HERO-P1-25：主动技能的「每击杀一个目标…增加自身能量」只属于该技能自身施放的击杀，
+		// 不得串扰同角色其它主动技能（如 15400111..14 S3 击杀回能泄漏到 S1/S2 击杀）。
+		if acting != nil && !sk.IsPassive && sk != acting && sk.OverviewID != acting.OverviewID {
+			continue
+		}
 		if t47EnergyKillSkills[sk.OverviewID] {
 			continue
 		}
@@ -202,7 +207,7 @@ func (e *CombatEngine) t35OnKillEnergyWithSkillLocked(killer *CombatFighter, act
 		var added int32
 		misses := 0
 		for i := 0; i < kills; i++ {
-			if chance < 100 && !t35CounterRoll(chance) {
+			if chance < 100 && !e.rollT35CounterPercentLocked(killer, chance, "t35:killenergy:"+itoa32(sk.OverviewID), uint16(i)) {
 				misses++
 				continue
 			}

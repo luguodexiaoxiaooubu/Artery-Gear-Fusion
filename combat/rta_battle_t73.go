@@ -28,6 +28,12 @@ func NewRTACombatEngine(sessionID string, battleID int32, uid int32, self, opp *
 	return newRTACombatEngineWithType(sessionID, battleID, 0, uid, self, opp)
 }
 
+// NewRTACombatEngineWithType 构造显式指定 BattleType 的双阵容战斗引擎（供 Arena=6 / GVG=15 等在
+// AttachPassiveSkills 与 OnBattleStartPassivesLocked 阶段即获知真实玩法类型）。
+func NewRTACombatEngineWithType(sessionID string, battleID, battleType, uid int32, self, opp *SquadInput) *CombatEngine {
+	return newRTACombatEngineWithType(sessionID, battleID, battleType, uid, self, opp)
+}
+
 // NewRTALiveCombatEngine 构造双人实时 RTA 战斗引擎（BattleType=18，禁用支援与 PVE 波次）。
 func NewRTALiveCombatEngine(sessionID string, battleID int32, uid int32, self, opp *SquadInput) *CombatEngine {
 	e := newRTACombatEngineWithType(sessionID, battleID, 18, uid, self, opp)
@@ -62,30 +68,56 @@ func newRTACombatEngineWithType(sessionID string, battleID, battleType, uid int3
 	selfSide := self.Side
 	if selfSide == "" {
 		selfSide = e.playerSide
+	} else {
+		e.playerSide = selfSide
 	}
-	for i, u := range self.Units {
-		if u == nil {
-			continue
-		}
-		pos := int32(i + 1)
-		e.Players[pos] = buildSquadFighter(u, pos, selfSide)
-	}
-	for i, u := range opp.Units {
-		if u == nil {
-			continue
-		}
-		pos := int32(i + 1)
-		e.Enemies[pos] = buildSquadFighter(u, pos, SideEnemy)
-	}
+	placeRTASquadUnits(self.Units, selfSide, e.Players)
+	placeRTASquadUnits(opp.Units, SideEnemy, e.Enemies)
 	// 被动：一次调用把 Players 与 Enemies 双方都挂齐（t52 唯一权威通道 lvNPassive）。
 	e.AttachPassiveSkills()
 	e.mu.Lock()
+	e.arenaFieldRuleOnInitLocked(battleID)
+	e.initTeamProceedingLocked(selfSide)
+	e.initTeamProceedingLocked(SideEnemy)
 	e.SkillFWInstallLiveBattleLocked()
 	e.OnBattleStartPassivesLocked()
 	e.mu.Unlock()
 	e.RefreshSkillListPb()
 	e.logSkillLoadout()
 	return e
+}
+
+// placeRTASquadUnits 将编队单位按显式站位（1..4）填入阵营表；
+// 未指定站位（Position <= 0）、越界或发生冲突时，优先尝试按原切片索引 int32(i+1) 落位，
+// 若仍被占用则回退到首个空闲槽位（1..4，再依次递增），既保证稀疏站位（如 1/3/4）与
+// 6001 BattleSquad 严格一致，又对所有旧调用方（Position==0）保持逐位向后兼容。
+func placeRTASquadUnits(units []*SquadUnitInput, side UnitSide, dst map[int32]*CombatFighter) {
+	if len(units) == 0 || dst == nil {
+		return
+	}
+	placed := make([]bool, len(units))
+	for i, u := range units {
+		if u == nil {
+			continue
+		}
+		if u.Position >= 1 && u.Position <= 4 && dst[u.Position] == nil {
+			dst[u.Position] = buildSquadFighter(u, u.Position, side)
+			placed[i] = true
+		}
+	}
+	for i, u := range units {
+		if u == nil || placed[i] {
+			continue
+		}
+		pos := int32(i + 1)
+		if dst[pos] != nil {
+			pos = 1
+			for dst[pos] != nil {
+				pos++
+			}
+		}
+		dst[pos] = buildSquadFighter(u, pos, side)
+	}
 }
 
 // PlayerSideString 返回引擎内部我方阵营标识。

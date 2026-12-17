@@ -97,17 +97,6 @@ func RankAttrChannel(rowsByTable map[int32][]*config.AgRankConfig) func(*model.A
 // （UIAGRankUpgradeCtrl 的 m_MaxRank 同源），因此上限是**按战姬**的，
 // 不是全局常量。server/handler/growth.go 目前用常量 armorGirlRankMax=6 兜底，
 // 属阻断项（见 CONFIG_IMPLEMENTATION.md §2 B-1）。
-// rankAttrChannelLive 是 L3 的生产通道（t16 接线）：每次调用按 agId 现取配表行，
-// 因此配表重载后立刻生效，不会持有启动期快照。
-//
-// 与 RankAttrChannel(rowsByTable) 工厂的区别：工厂吃调用方预先过滤好的行（测试用），
-// 本函数自己走 config.AgRankRowsByTable。行为等价，公式仍只有 RankAttrValue 一份。
-func rankAttrChannelLive(ag *model.ArmorGirl) map[int32]int32 {
-	if ag == nil || ag.Rank <= 0 {
-		return nil
-	}
-	return RankAttrValue(config.AgRankRowsByTable(ag.TableID), ag.Rank)
-}
 
 // accumRankAttrs 把某战姬在 rankLv 下的军衔面板属性直接累加进固定数组（零 map 分配）。
 func accumRankAttrs(tableID, rankLv int32, dst *[agAttrMaxSlot]int32) bool {

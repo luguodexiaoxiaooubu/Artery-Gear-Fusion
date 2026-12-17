@@ -141,6 +141,26 @@ func b03L06StateID(itemShow int32, wantDebuff bool) (int32, bool) {
 	return 0, false
 }
 
+// b03L06HasSpdUp 判定单位是否带有任意来源的有效〈速度上升〉增益（HERO-P1-16：
+// 兼容 buffItemShow==50999009 或 bsInfluence==9，而非仅认单一 stateID 40102114）。
+func b03L06HasSpdUp(f *CombatFighter) bool {
+	if f == nil {
+		return false
+	}
+	mgr := config.GetConfigManager()
+	for _, b := range f.Buffs {
+		if b == nil || b.Duration <= 0 {
+			continue
+		}
+		if mgr != nil {
+			if st, ok := mgr.GetBuffState(b.StateID); ok && st != nil && (st.ItemShow == b03L06ItemSpdUp || st.Influence == 9) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // b03L06HasState 单位身上是否有该状态（仍在计时）。
 func b03L06HasState(f *CombatFighter, stateID int32) bool {
 	return fighterHasActiveState(f, stateID)
@@ -246,12 +266,11 @@ func b03L06NarrowSpecs(actor *CombatFighter, sk *CombatSkill, specs []ActiveBuff
 	if sk == nil || len(specs) == 0 || !b03L06OwnedSkills[sk.OverviewID] {
 		return specs
 	}
-	spdUpState, spdUpOK := b03L06StateID(b03L06ItemSpdUp, false)
 	out := make([]ActiveBuffSpec, 0, len(specs))
 	for _, sp := range specs {
 		switch sk.OverviewID {
 		case b03L06SiriusS1:
-			if sp.ItemShowID == b03L06ItemDefDown && !(spdUpOK && b03L06HasState(actor, spdUpState)) {
+			if sp.ItemShowID == b03L06ItemDefDown && !b03L06HasSpdUp(actor) {
 				continue
 			}
 		case b03L06AngelS2, b03L06AngelS2Awake:
@@ -313,27 +332,15 @@ func (e *CombatEngine) b03L06AllyWideHealLocked(actor *CombatFighter, sk *Combat
 		if t == nil || t.IsDead {
 			continue
 		}
-		if _, banned := e.buffStateInfluenceLocked(t, IsBanHealInfluence); banned {
-			continue
-		}
 		amt, ok := HealAmountForSkill(actor, t, sk)
 		if !ok || amt <= 0 {
 			continue
 		}
-		hpBefore := t.HP
-		t.HP += e.applyHealReceivedModifiersLocked(t, amt)
-		if t.MaxHP > 0 && t.HP > t.MaxHP {
-			t.HP = t.MaxHP
-		}
-		actual := t.HP - hpBefore
+		actual, _ := e.applyFighterHealLocked(actor, t, sk, amt, "heal")
 		if actual <= 0 {
 			continue
 		}
 		e.ensureDamageTelLocked().RecordHeal(actor, t, int64(actual))
-		damageTrace{
-			Engine: e, Source: "heal", Actor: actor, Target: t, Skill: sk, DmgType: 5,
-			Heal: true, HpBefore: hpBefore, HpAfter: t.HP,
-		}.emit()
 		res.TargetHits = append(res.TargetHits, e.healHit(t, actual))
 		healed++
 	}
@@ -462,7 +469,7 @@ func (e *CombatEngine) b03L06PerleFlameGuardOnAllyCastLocked(caster *CombatFight
 			if !ok {
 				continue
 			}
-			if !probabilityRoller(prob) {
+			if !e.rollActiveBuffProbabilityLocked(holder, prob, "b03L06:perle:flameguard", uint16(holder.Position)) {
 				continue
 			}
 			count, okc := b03L06MatchInt(sk, reB03L06PerleCount, 5)
@@ -589,7 +596,7 @@ func (e *CombatEngine) b03L06AngelicaS1DispelLocked(actor *CombatFighter, sk *Co
 		if t == nil || t.IsDead || t.Side == actor.Side {
 			continue
 		}
-		if !probabilityRoller(prob) {
+		if !e.rollActiveBuffProbabilityLocked(t, prob, "b03L06:angelica:s1:dispel", uint16(t.Position)) {
 			continue
 		}
 		if removed := e.ExecuteDispelLocked(t, 1, int(count)); len(removed) > 0 {
@@ -838,7 +845,7 @@ var b03L06HiddenPassiveSkills = map[int32]bool{
 // 触发：持有者任意攻击结束后、本次施放确有敌方目标死亡（directKills>0）；
 // 节流：t296EveryNRounds(holder, ov, "hidden", M) —— 与原文「每 M 回合可触发」同一语义。
 func (e *CombatEngine) b03L06HiddenPassiveLocked(actor *CombatFighter, directKills int) {
-	if e == nil || actor == nil || actor.IsDead || directKills <= 0 || e.passivesDisabled {
+	if e == nil || actor == nil || actor.IsDead || directKills <= 0 || e.passivesDisabled || e.fighterHasPassiveLockLocked(actor) {
 		return
 	}
 	hiddenState, okState := b03L06StateID(b03L06ItemHidden, false)

@@ -247,6 +247,7 @@ func (h *EquipExtHandler) HandleEquipSale(uid int32, req *pb.EquipSaleReq) (*pb.
 	factors := saleFactor(cfg)
 
 	// 阶段A：校验 + 纯计算。
+	pendingEquip := h.store.PendingRemouldSnapshot(uid)
 	seen := make(map[int32]bool, len(req.Equip))
 	var gold int64
 	materialSum := make(map[int32]int32)
@@ -259,6 +260,9 @@ func (h *EquipExtHandler) HandleEquipSale(uid int32, req *pb.EquipSaleReq) (*pb.
 		eq, found := h.store.FindEquip(uid, equipID)
 		if !found || eq == nil {
 			return &pb.EquipSaleRsp{ErrorCode: int32(pb.Err_EquipIsNull)}, nil
+		}
+		if pendingEquip != nil && pendingEquip.ID == eq.ID {
+			return &pb.EquipSaleRsp{ErrorCode: workshopErrRemouldChoice}, nil
 		}
 		if eq.AgID != 0 {
 			return &pb.EquipSaleRsp{ErrorCode: int32(pb.Err_EquipHasBeenWorn)}, nil
@@ -318,6 +322,8 @@ func (h *EquipExtHandler) HandleEquipSale(uid int32, req *pb.EquipSaleReq) (*pb.
 		return &pb.EquipSaleRsp{ErrorCode: int32(pb.Err_EquipHasBeenWorn)}, nil
 	case storage.SaleLockedEquip:
 		return &pb.EquipSaleRsp{ErrorCode: int32(pb.Err_Locked)}, nil
+	case storage.SalePendingRemould:
+		return &pb.EquipSaleRsp{ErrorCode: workshopErrRemouldChoice}, nil
 	default:
 		return &pb.EquipSaleRsp{ErrorCode: int32(pb.Err_EquipIsNull)}, nil
 	}
@@ -402,6 +408,9 @@ func (h *EquipExtHandler) HandleEquipRecast(uid int32, req *pb.EquipRecastReq) (
 	if !found || eq == nil {
 		return &pb.EquipRecastRsp{ErrorCode: int32(pb.Err_EquipIsNull)}, nil
 	}
+	if pending := h.store.PendingRemouldSnapshot(uid); pending != nil && pending.ID == eq.ID {
+		return &pb.EquipRecastRsp{ErrorCode: workshopErrRemouldChoice}, nil
+	}
 	equipCfg, ok := cfg.GetEquip(eq.TableID)
 	if !ok || equipCfg == nil {
 		return &pb.EquipRecastRsp{ErrorCode: int32(pb.Err_EquipTableNull)}, nil
@@ -438,6 +447,8 @@ func (h *EquipExtHandler) HandleEquipRecast(uid int32, req *pb.EquipRecastReq) (
 		return &pb.EquipRecastRsp{ErrorCode: int32(pb.Err_Locked)}, nil
 	case storage.RecastNoCost:
 		return &pb.EquipRecastRsp{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_InsufficientToConsume)}, nil
+	case storage.RecastPendingRemould:
+		return &pb.EquipRecastRsp{ErrorCode: workshopErrRemouldChoice}, nil
 	default:
 		return &pb.EquipRecastRsp{ErrorCode: int32(pb.Err_EquipIsNull)}, nil
 	}

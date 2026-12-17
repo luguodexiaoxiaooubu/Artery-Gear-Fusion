@@ -186,18 +186,14 @@ func (e *CombatEngine) applyBattleStartPassivesCore() {
 	defer e.exitTextDescScopeLocked()
 	// 幂等：清掉本函数挂过的所有 supercat: buff（属性层随之移除），再重挂。
 	for _, team := range []map[int32]*CombatFighter{e.Players, e.Enemies} {
-		for _, f := range team {
+		for _, pos := range combatPositions() {
+			f := team[pos]
 			if f == nil {
 				continue
 			}
-			kept := f.Buffs[:0]
-			for _, b := range f.Buffs {
-				if b != nil && strings.HasPrefix(b.Label, "supercat:") {
-					continue
-				}
-				kept = append(kept, b)
-			}
-			f.Buffs = kept
+			e.removeFighterBuffsLocked(f, "supercat_reset", func(b *CombatBuff) bool {
+				return strings.HasPrefix(b.Label, "supercat:")
+			})
 			e.superCatResetFighterState(f)
 		}
 	}
@@ -207,7 +203,8 @@ func (e *CombatEngine) applyBattleStartPassivesCore() {
 	e.b03W05BattleStartLocked()
 
 	for _, team := range []map[int32]*CombatFighter{e.Players, e.Enemies} {
-		for _, f := range team {
+		for _, pos := range combatPositions() {
+			f := team[pos]
 			if f == nil || f.IsDead || f.SuperCatBallID == 0 {
 				continue
 			}
@@ -269,6 +266,8 @@ func (e *CombatEngine) applyBattleStartPassivesCore() {
 	// t216 L-BATTLE：关卡开始基础能量 / 每场战斗开始额外能量 / 战斗开始推条 / 战斗开始减 CD。
 	// 自带 (施放者|技能|作用域|波次) 幂等门，ctor/LoadBattle/AdvanceWave 三处重放不会双发。
 	e.t216BattleStartLocked()
+	// t103 / 15007904 觉醒首句：每场战斗开始时，使自身受到的下次攻击发生偏斜（每波幂等一次，双侧对称）。
+	e.t103ApplyBattleStartDeflectLocked()
 	// SkillAll battle-start / wave-start typed passive rules (emits only if already installed).
 	e.applyBattleStartSkillAllLocked()
 	// 22000204 / 15700284 肉鸽乌鸦 Lv3 装备防词条（幂等重挂）。
@@ -303,11 +302,12 @@ func (e *CombatEngine) applyRoundStartStatusSkillsLocked() {
 	}
 	e.roundStartAppliedTurnID = e.roundStartTurnID
 	for _, team := range []map[int32]*CombatFighter{e.Players, e.Enemies} {
-		for _, actor := range team {
+		for _, actor := range skillFullSortedFightersLocked(team) {
 			if actor == nil || actor.IsDead || !e.hasLivingTeamDebuffLocked(actor.Side) {
 				continue
 			}
-			for _, skill := range actor.Skills {
+			for _, slot := range skillFWLiveFighterSlots(actor) {
+				skill := actor.Skills[slot]
 				if skill != nil && skill.OverviewID == 15405202 && !skill.IsPassive {
 					e.addProceedingLocked(actor, roundStartStatusPullRate(skill.SkillLevel))
 					break

@@ -198,18 +198,19 @@ func (e *CombatEngine) t247G8DispatchWithRateLocked(actor *CombatFighter, piece 
 		if tgt == nil || tgt.IsDead {
 			continue
 		}
-		dmg, _ := e.singleHitDamageLocked(actor, tgt, atk, rate)
-		if dmg <= 0 {
-			continue
+		if _, ok := e.queueSingleHitActionLocked(singleHitActionSpec{
+			Stageparam:    4,
+			Actor:         actor,
+			Target:        tgt,
+			Skill:         piece,
+			Atk:           atk,
+			Rate:          rate,
+			Kind:          oathAttackFollowup,
+			NoMinOneClamp: true,
+			BatchKey:      batchKey,
+		}); ok {
+			sent++
 		}
-		e.t60Actions = append(e.t60Actions, t60Action{
-			Stageparam: 4, ActorSide: actor.Side, ActorPos: actor.Position,
-			TargetSide: tgt.Side, TargetPos: tgt.Position,
-			DamageValue: dmg, FinalHp: tgt.HP, FinalShield: tgt.Shield,
-			SkillSumID: piece.SumID, SkillBranchID: piece.BranchID, SkillOvID: piece.OverviewID,
-			BatchKey: batchKey,
-		})
-		sent++
 	}
 	return sent
 }

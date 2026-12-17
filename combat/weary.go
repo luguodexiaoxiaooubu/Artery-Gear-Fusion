@@ -192,7 +192,8 @@ func (e *CombatEngine) SetRejectionEnabled(enabled bool) {
 	}
 	for _, f := range e.Enemies {
 		if f != nil {
-			f.Weary = WearyInitial(f.Remould, enabled)
+			// #6：敌方单位（傀儡/敌方机兵）不产生义肢排异反应，恒保持 -1。
+			f.Weary = -1
 		}
 	}
 }
@@ -339,6 +340,11 @@ func (e *CombatEngine) advanceWearyLocked() []WearyEvent {
 		}
 	}
 	advance(e.Players)
-	advance(e.Enemies)
+	// #6：敌方单位（傀儡/敌方机兵）与召唤物不产生义肢排异反应。
+	for _, pos := range combatPositions() {
+		if f := e.Enemies[pos]; f != nil && f.Weary >= 0 {
+			f.Weary = -1
+		}
+	}
 	return events
 }

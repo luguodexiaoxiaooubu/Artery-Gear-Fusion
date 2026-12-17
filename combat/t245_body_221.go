@@ -260,8 +260,14 @@ func (e *CombatEngine) t245BodyCostLocked(actor *CombatFighter, sk *CombatSkill,
 		if loss <= 0 {
 			continue
 		}
+		hpBefore := ally.HP
 		ally.HP -= loss
 		total += loss
+		damageTrace{
+			Engine: e, Source: "hp_cost", Actor: actor, Target: ally, Skill: sk,
+			HpBefore: hpBefore, HpAfter: ally.HP,
+		}.emit()
+		e.queuePreStageHPCostWireLocked(ally, loss)
 		// dmgType=5（客户端的「HP 变化」分支）+ FinalValue 取负：不吸盾、不出跳字、不做受击演出。
 		res.HpCostRows = append(res.HpCostRows, TargetHit{
 			PosIndex:    ally.Position,

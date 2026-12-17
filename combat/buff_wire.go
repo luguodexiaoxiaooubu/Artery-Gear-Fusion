@@ -16,8 +16,7 @@ const (
 	fRoundEndBE      = 8 // CombatRoundDataBag.roundendbe
 	fRoundEndBS      = 9 // CombatRoundDataBag.roundendbs
 
-	// t48 P1：CombatStageDataBag（Msg.proto:650-669）的四个表现字段。
-	// 服务端 pb 没有这四列，走 unknown-field 注入（与 roundendbe/roundendbs 同先例）。
+	// CombatStageDataBag（Msg.proto:650-669）的四个表现字段路由键（已直接写入正式 pb 字段）。
 	fStagePreBE  = 8  // repeated BUFFEFFECTDATABAG prebe
 	fStagePreBS  = 9  // repeated UNITBUFFSTATEDATABAG prebs
 	fStagePostBE = 10 // repeated BUFFEFFECTDATABAG postbe
@@ -35,7 +34,11 @@ type buffEffectWire struct {
 }
 
 func (w buffEffectWire) encode() []byte {
-	out, _ := proto.Marshal(w.message())
+	out, err := proto.Marshal(w.message())
+	if err != nil {
+		log.Printf("[COMBAT] buffEffectWire.encode marshal failed (side=%s pos=%d effectID=%d): %v", w.Side, w.Pos, w.EffectID, err)
+		return nil
+	}
 	return out
 }
 
@@ -46,7 +49,7 @@ func (w buffEffectWire) message() *pb.BuffEffectDatabag {
 	}
 }
 
-// attachBuffEffects 把 buff 特效列表注入到承载包（CombatActionDataBag / CombatRoundDataBag）。
+// attachBuffEffects 把 buff 特效列表写入承载包（CombatActionDataBag / CombatRoundDataBag / CombatStageDataBag）。
 func attachBuffEffects(m proto.Message, fieldNum int32, effects []buffEffectWire) {
 	if len(effects) == 0 {
 		return
@@ -101,7 +104,7 @@ func cloneUnitBuffStateDataBag(s *pb.UnitBuffStateDataBag) *pb.UnitBuffStateData
 	return cp
 }
 
-// attachBuffStates 把 buff 状态列表注入到承载包。
+// attachBuffStates 把 buff 状态列表写入承载包（CombatActionDataBag / CombatRoundDataBag / CombatStageDataBag）。
 func attachBuffStates(m proto.Message, fieldNum int32, states []*pb.UnitBuffStateDataBag) {
 	if len(states) == 0 {
 		return
@@ -208,8 +211,7 @@ func noteUndisplayableBuffState(stateID int32) {
 }
 
 // newBuffStateItem 构造客户端要求的 {buffstateid, buffduration, buffisnew}。
-// 服务端 pb 的 BuffStateDataBag 是 {id, val}：id 对应 buffstateid，val 对应 buffduration，
-// buffisnew 通过 unknown 注入（字段 3，varint）。
+// pb.BuffStateDataBag 字段语义：Id 对应 buffstateid，Val 对应 buffduration，Buffisnew 对应 buffisnew。
 func newBuffStateItem(stateID, duration int32, isNew bool) *pb.BuffStateDataBag {
 	return &pb.BuffStateDataBag{
 		Id: proto.Int32(stateID), Val: proto.Int32(duration), Buffisnew: proto.Bool(isNew),
@@ -224,6 +226,7 @@ func (f *CombatFighter) buffStateBagFor(includeNew bool, suppressNew map[BuffApp
 		return nil
 	}
 	items := make([]*pb.BuffStateDataBag, 0, len(f.Buffs))
+	nonDotIdx := make(map[int32]int, len(f.Buffs))
 	for _, b := range f.Buffs {
 		if b == nil {
 			continue
@@ -245,6 +248,19 @@ func (f *CombatFighter) buffStateBagFor(includeNew bool, suppressNew map[BuffApp
 		isNew := includeNew && b.IsNew
 		if _, alreadyShown := suppressNew[b.Application]; alreadyShown && b.Application.Seq != 0 {
 			isNew = false
+		}
+		if !isDOTBuffState(b.StateID) {
+			if prevIdx, exists := nonDotIdx[b.StateID]; exists {
+				prev := items[prevIdx]
+				if duration > 0 && (prev.GetVal() <= 0 || duration > prev.GetVal()) {
+					prev.Val = proto.Int32(duration)
+				}
+				if isNew {
+					prev.Buffisnew = proto.Bool(true)
+				}
+				continue
+			}
+			nonDotIdx[b.StateID] = len(items)
 		}
 		items = append(items, newBuffStateItem(b.StateID, duration, isNew))
 	}

@@ -545,10 +545,37 @@ func parseFastInt32(b []byte) (int32, bool) {
 	return int32(v), true
 }
 
-func decodeTolerantInt32(val json.RawMessage, dst *int32) {
+func isJSONEmptyObject(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return false
+	}
+	return len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) == 0
+}
+
+func isJSONEmptyString(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 2 && trimmed[0] == '"' && trimmed[1] == '"'
+}
+
+func decodeTolerantInt32(val json.RawMessage, dst *int32) error {
 	if v, ok := parseFastInt32(val); ok {
 		*dst = v
-		return
+		return nil
 	}
-	_ = json.Unmarshal(val, dst)
+	if isJSONNull(val) || isJSONEmptyObject(val) || isJSONEmptyString(val) {
+		return nil
+	}
+	if err := json.Unmarshal(val, dst); err == nil {
+		return nil
+	}
+	var f float64
+	if err := json.Unmarshal(val, &f); err == nil {
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && f >= math.MinInt32 && f <= math.MaxInt32 {
+			*dst = int32(f)
+			return nil
+		}
+		return fmt.Errorf("non-integral float for int32 field: %s", string(bytes.TrimSpace(val)))
+	}
+	return fmt.Errorf("invalid int32 field value: %s", string(bytes.TrimSpace(val)))
 }

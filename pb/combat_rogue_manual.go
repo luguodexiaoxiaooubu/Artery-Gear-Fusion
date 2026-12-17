@@ -250,32 +250,28 @@ func BuildGetChapterInfoS2C(v *GetChapterInfoS2C) []byte {
 		code = v.ErrorCode
 	}
 	if v != nil && code == int32(Err_Success) {
-		b, _ := proto.Marshal(chapterInfoToProto(code, v))
-		return b
+		return marshalProtoOrLog("BuildGetChapterInfoS2C", chapterInfoToProto(code, v))
 	}
-	b, _ := proto.Marshal(&GetChapterInfo_S2C{ErrorCode: proto.Int32(code)})
-	return b
+	return marshalProtoOrLog("BuildGetChapterInfoS2C", &GetChapterInfo_S2C{ErrorCode: proto.Int32(code)})
 }
 
 // BuildGetSectionInfoS2C 编码 350001（curSection=1, winSections=2, errorCode=3, supportAgEvent=4, enhancedIdList=10）。
 func BuildGetSectionInfoS2C(errCode int32, cur *RogueSection, winSections []*RogueSection, supportAgEvent bool, enhancedIDList []int32) []byte {
-	b, _ := proto.Marshal(&GetSectionInfo_S2C{
+	return marshalProtoOrLog("BuildGetSectionInfoS2C", &GetSectionInfo_S2C{
 		CurSection:     rogueSectionToProto(cur),
 		WinSections:    rogueSectionsToProto(winSections),
 		ErrorCode:      proto.Int32(errCode),
 		SupportAgEvent: proto.Bool(supportAgEvent),
 		EnhancedIdList: enhancedIDList,
 	})
-	return b
 }
 
 // BuildConfirmNodeS2C 编码 350002（required curSection=1 + errorCode=2）。
 func BuildConfirmNodeS2C(errCode int32, cur *RogueSection) []byte {
-	b, _ := protoMarshalPartial.Marshal(&ConfirmNode_S2C{
+	return marshalProtoPartialOrLog("BuildConfirmNodeS2C", &ConfirmNode_S2C{
 		CurSection: rogueSectionToProto(cur),
 		ErrorCode:  proto.Int32(errCode),
 	})
-	return b
 }
 
 // ConfirmNodeReq 解码 350002 请求（required nodeId = 3）。
@@ -356,8 +352,7 @@ func rogueSettleInfoToProto(info *RogueSettleInfo) *ChapterSettleInfo {
 // BuildConfirmEventFullS2C 编码 350003 完整回包（含 enhanced/blessList/settleInfo/rewardGroups）。
 func BuildConfirmEventFullS2C(v *ConfirmEventBody) []byte {
 	if v == nil {
-		b, _ := proto.Marshal(&ConfirmEvent_S2C{ErrorCode: proto.Int32(int32(Err_ParamError))})
-		return b
+		return marshalProtoOrLog("BuildConfirmEventFullS2C", &ConfirmEvent_S2C{ErrorCode: proto.Int32(int32(Err_ParamError))})
 	}
 	msg := &ConfirmEvent_S2C{
 		CurSection:     rogueSectionToProto(v.CurSection),
@@ -381,8 +376,7 @@ func BuildConfirmEventFullS2C(v *ConfirmEventBody) []byte {
 			Rewards: rewardsToREWARDs(g.Rewards),
 		})
 	}
-	b, _ := protoMarshalPartial.Marshal(msg)
-	return b
+	return marshalProtoPartialOrLog("BuildConfirmEventFullS2C", msg)
 }
 
 // ---- 其余请求解码 ----
@@ -475,52 +469,47 @@ func SetRogueAutoReq(data []byte) (auto bool, err error) {
 
 // BuildSetSupportAGS2C 编码 350004 回包（required errorCode = 1）。
 func BuildSetSupportAGS2C(errCode int32) []byte {
-	b, _ := proto.Marshal(&SetSupportAG_S2C{ErrorCode: proto.Int32(errCode)})
-	return b
+	return marshalProtoOrLog("BuildSetSupportAGS2C", &SetSupportAG_S2C{ErrorCode: proto.Int32(errCode)})
 }
 
 // BuildRogueRewardS2C 编码 350005 / 350006 共用回包（errorCode=1 + repeated REWARD reward=2）。
 func BuildRogueRewardS2C(errCode int32, rewards []*Reward) []byte {
-	b, _ := proto.Marshal(&GetRoguePointReward_S2C{
+	return marshalProtoOrLog("BuildRogueRewardS2C", &GetRoguePointReward_S2C{
 		ErrorCode: proto.Int32(errCode),
 		Reward:    rewardsToREWARDs(rewards),
 	})
-	return b
 }
 
 // BuildBlessEnhancedS2C 编码 350007 回包（errorCode=3 required）。
 func BuildBlessEnhancedS2C(errCode int32, bean *RogueBlessEnhancedBean, blessList []*RogueBless) []byte {
-	b, _ := proto.Marshal(&BlessEnhanced_S2C{
+	return marshalProtoOrLog("BuildBlessEnhancedS2C", &BlessEnhanced_S2C{
 		EnhancedBean: rogueBlessEnhancedToProto(bean),
 		BlessList:    rogueBlessListToProto(blessList),
 		ErrorCode:    proto.Int32(errCode),
 	})
-	return b
 }
 
 // BuildGetRogueHandBookS2C 编码 350010 回包。
 func BuildGetRogueHandBookS2C(errCode int32, supportAgs, buffs, cores []int32) []byte {
-	b, _ := proto.Marshal(&GetRogueHandBook_S2C{
+	return marshalProtoOrLog("BuildGetRogueHandBookS2C", &GetRogueHandBook_S2C{
 		ErrorCode:  proto.Int32(errCode),
 		SupportAgs: supportAgs,
 		Buffs:      buffs,
 		Cores:      cores,
 	})
-	return b
 }
 
 // BuildRecoverStoreS2C 编码 350011/350014/350015/350017 共用回包。
 func BuildRecoverStoreS2C(errCode int32, store []*RogueAGBean) []byte {
-	b, _ := proto.Marshal(&RecoverRogueAG_S2C{
+	return marshalProtoOrLog("BuildRecoverStoreS2C", &RecoverRogueAG_S2C{
 		ErrorCode:    proto.Int32(errCode),
 		RecoverStore: rogueAGBeansToProto(store),
 	})
-	return b
 }
 
 // BuildRogueBattleSettleS2C 编码 350012（required errorCode = 6）。
 func BuildRogueBattleSettleS2C(errCode int32, cur *RogueSection, winSections []*RogueSection, ags []*RogueAGBean, isWin bool, demage []*DemageInfo, rogueCoin int32) []byte {
-	b, _ := protoMarshalPartial.Marshal(&RogueBattleSettle_S2C{
+	return marshalProtoPartialOrLog("BuildRogueBattleSettleS2C", &RogueBattleSettle_S2C{
 		CurSection:  rogueSectionToProto(cur),
 		WinSections: rogueSectionsToProto(winSections),
 		ErrorCode:   proto.Int32(errCode),
@@ -529,36 +518,32 @@ func BuildRogueBattleSettleS2C(errCode int32, cur *RogueSection, winSections []*
 		DemageInfo:  demage,
 		RogueCoin:   proto.Int32(rogueCoin),
 	})
-	return b
 }
 
 // BuildGetExploreInfoS2C 编码 350013（errorCode=1 + supportId=4 皆 required）。
 func BuildGetExploreInfoS2C(errCode int32, blessList []*RogueBless, increaseCores []int32, supportID int32) []byte {
-	b, _ := proto.Marshal(&GetExploreInfo_S2C{
+	return marshalProtoOrLog("BuildGetExploreInfoS2C", &GetExploreInfo_S2C{
 		ErrorCode:     proto.Int32(errCode),
 		BlessList:     rogueBlessListToProto(blessList),
 		IncreaseCores: increaseCores,
 		SupportId:     proto.Int32(supportID),
 	})
-	return b
 }
 
 // BuildQuitChapterSettleS2C 编码 350018（required errorCode=1 + settleInfo=2，两者都是 required）。
 func BuildQuitChapterSettleS2C(errCode int32, info *RogueSettleInfo) []byte {
-	b, _ := protoMarshalPartial.Marshal(&QuitChapterSettle_S2C{
+	return marshalProtoPartialOrLog("BuildQuitChapterSettleS2C", &QuitChapterSettle_S2C{
 		ErrorCode:  proto.Int32(errCode),
 		SettleInfo: rogueSettleInfoToProto(info),
 	})
-	return b
 }
 
 // BuildSetRogueAutoS2C 编码 350019（required errorCode=1 + auto=2）。
 func BuildSetRogueAutoS2C(errCode int32, auto bool) []byte {
-	b, _ := proto.Marshal(&SetRogueAuto_S2C{
+	return marshalProtoOrLog("BuildSetRogueAutoS2C", &SetRogueAuto_S2C{
 		ErrorCode: proto.Int32(errCode),
 		Auto:      proto.Bool(auto),
 	})
-	return b
 }
 
 // BuildRogueRedDotPush 编码 350009（消息无字段，空体即可）。

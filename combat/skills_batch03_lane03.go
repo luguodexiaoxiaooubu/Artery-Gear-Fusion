@@ -486,8 +486,11 @@ func b3L03SelfLostHPMul(actor *CombatFighter, sk *CombatSkill) float64 {
 //
 // 【口径（工程约定，与原文分开登记）】
 //   - 触发条件 = 该目标本次施放真实偏斜（复用段内那次唯一偏斜判定，绝不二次掷骰）；
+//   - 追加目标 = 仅追本次 `res.DeflectedUnits` 中仍存活且与施法者异阵营的偏斜目标（按 (Side, Pos) 去重；
+//     地狱变相为单体技能，绝不遍历全体存活敌方，偏斜目标已死亡时不改追其他敌人）；
 //   - 「且不会再进行追加攻击」⇒ 每次施放**至多一次**追加段（深度门）；
-//   - 追加段是 ADDITION（Stageparam=4），预算值 = floor(EffectiveAtk × 首段倍率)，
+//   - 追加段是 ADDITION（Stageparam=4），倍率 = 首段倍率 × b3L03SelfLostHPMul(actor, sk)
+//     （与主施放共用同一「自身每损失生命增伤」乘区，`singleHitDamageWithKindLocked` 自身不重复乘该项），
 //     下限 1；由 t60 结算处唯一扣血，本函数不写 HP（与 t182/t125 同口径）；
 //   - 「命中率额外提高 100%」**不是**「无落地口径」，此前这里的注释写错了，已按 t13 裁决纠正：
 //     t13 §1.1/§5 用一级原证证伪了「命中=偏斜判定」这一等价说法 —— 原句是**同一句内的两个
@@ -523,9 +526,9 @@ func b3L03HasDeflectChase(ovID, level int32) bool {
 	return found
 }
 
-// b3L03DeflectChaseLocked 15006003 偏斜追加段派发（每次施放至多一次）。
-func (e *CombatEngine) b3L03DeflectChaseLocked(actor *CombatFighter, sk *CombatSkill) bool {
-	if e == nil || actor == nil || sk == nil || actor.IsDead || e.passivesDisabled {
+// b3L03DeflectChaseLocked 15006003/04/11..14 偏斜追加段派发（仅追 res.DeflectedUnits 中的存活敌方，每次施放至多一次）。
+func (e *CombatEngine) b3L03DeflectChaseLocked(actor *CombatFighter, sk *CombatSkill, res *SkillExecutionResult) bool {
+	if e == nil || actor == nil || sk == nil || res == nil || actor.IsDead || e.passivesDisabled {
 		return false
 	}
 	if sk.IsPassive || !b3L03HasDeflectChase(sk.OverviewID, sk.SkillLevel) {
@@ -534,35 +537,53 @@ func (e *CombatEngine) b3L03DeflectChaseLocked(actor *CombatFighter, sk *CombatS
 	if e.b3L03ChaseDepth > 0 {
 		return false // 「且不会再进行追加攻击」
 	}
-	foes := e.t182AliveFoes(actor)
+	if len(res.DeflectedUnits) == 0 {
+		return false
+	}
+	type unitKey struct {
+		side UnitSide
+		pos  int32
+	}
+	seen := make(map[unitKey]struct{}, len(res.DeflectedUnits))
+	foes := make([]*CombatFighter, 0, len(res.DeflectedUnits))
+	for _, d := range res.DeflectedUnits {
+		k := unitKey{side: d.Side, pos: d.Pos}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		target := e.fighterLocked(d.Side, d.Pos)
+		if target == nil || target.IsDead || target.Side == actor.Side {
+			continue
+		}
+		foes = append(foes, target)
+	}
 	if len(foes) == 0 {
 		return false
 	}
 	ratePct, ok := b3L03FirstDamagePct(sk.OverviewID, sk.SkillLevel)
 	if !ok || ratePct <= 0 {
-		log.Printf("[B03L03] 15006003 lv=%d 首段倍率解析失败 ⇒ 不追加", sk.SkillLevel)
+		log.Printf("[B03L03] %d lv=%d 首段倍率解析失败 ⇒ 不追加", sk.OverviewID, sk.SkillLevel)
 		return false
 	}
-	rate := ratePct / 100.0
+	rate := (ratePct / 100.0) * b3L03SelfLostHPMul(actor, sk)
 	e.b3L03ChaseDepth++
 	defer func() { e.b3L03ChaseDepth-- }()
 	for _, foe := range foes {
 		if foe == nil || foe.IsDead {
 			continue
 		}
-		dmg, _ := e.singleHitDamageLocked(actor, foe, actor.EffectiveAtk(), rate)
-		if dmg < 1 {
-			dmg = 1
-		}
-		e.t60Actions = append(e.t60Actions, t60Action{
-			Stageparam: 4, ActorSide: actor.Side, ActorPos: actor.Position,
-			TargetSide: foe.Side, TargetPos: foe.Position,
-			DamageValue: dmg, FinalHp: foe.HP, FinalShield: foe.Shield,
-			SkillSumID: sk.SumID, SkillBranchID: sk.BranchID, SkillOvID: sk.OverviewID,
+		e.queueSingleHitActionLocked(singleHitActionSpec{
+			Stageparam:       4,
+			Actor:            actor,
+			Target:           foe,
+			Skill:            sk,
+			Rate:             rate,
+			Kind:             oathAttackFollowup,
+			NotifySpecialHit: true,
 		})
-		e.t114OnSpecialHitLocked(foe, 4)
 	}
-	log.Printf("[B03L03] 15006003 lv=%d 偏斜追加「地狱变相」（自指，1 次）targets=%d", sk.SkillLevel, len(foes))
+	log.Printf("[B03L03] %d lv=%d 偏斜追加「地狱变相」（自指，1 次）targets=%d", sk.OverviewID, sk.SkillLevel, len(foes))
 	return true
 }
 

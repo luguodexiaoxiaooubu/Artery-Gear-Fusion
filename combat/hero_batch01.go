@@ -67,10 +67,16 @@ func (e *CombatEngine) HeroBatch01RoyceTurnStartLocked(holder *CombatFighter, sk
 		return
 	}
 	if cost := holder.HP * HeroBatch01RoyceCostPct / 100; cost > 0 {
+		hpBefore := holder.HP
 		holder.HP -= cost
 		if holder.HP < 0 {
 			holder.HP = 0
 		}
+		damageTrace{
+			Engine: e, Source: "hp_cost", Actor: holder, Target: holder, Skill: sk,
+			HpBefore: hpBefore, HpAfter: holder.HP,
+		}.emit()
+		e.queueHPCostWireLocked(holder, hpBefore-holder.HP)
 	}
 	e.t311ShieldGrantLocked(holder, sk, float64(HeroBatch01RoyceShieldPct(sk.SkillLevel)), 2, lowest)
 }
@@ -110,16 +116,21 @@ func (e *CombatEngine) HeroBatch01RoyceAwakeTurnStartLocked(holder *CombatFighte
 		return
 	}
 	if cost := holder.HP * HeroBatch01RoyceCostPct / 100; cost > 0 {
+		hpBefore := holder.HP
 		holder.HP -= cost
 		if holder.HP < 0 {
 			holder.HP = 0
 		}
+		damageTrace{
+			Engine: e, Source: "hp_cost", Actor: holder, Target: holder, Skill: sk,
+			HpBefore: hpBefore, HpAfter: holder.HP,
+		}.emit()
+		e.queueHPCostWireLocked(holder, hpBefore-holder.HP)
 	}
-	// 治疗句：其=被上盾者；量=持有者 MaxHP×10%，不过顶。
-	if heal := holder.MaxHP * 10 / 100; heal > 0 && lowest.HP < lowest.MaxHP && !lowest.IsBanHeal() {
-		lowest.HP += e.applyHealReceivedModifiersLocked(lowest, heal)
-		if lowest.HP > lowest.MaxHP {
-			lowest.HP = lowest.MaxHP
+	// 治疗句：其=被上盾者；量=持有者 MaxHP×10%，按 EffectiveMaxHP 封顶。
+	if heal := holder.MaxHP * 10 / 100; heal > 0 {
+		if actual, _ := e.applyFighterHealLocked(holder, lowest, sk, heal, "b01_royce_heal"); actual > 0 {
+			e.ensureDamageTelLocked().RecordHeal(holder, lowest, int64(actual))
 		}
 	}
 	e.t311ShieldGrantLocked(holder, sk, float64(HeroBatch01RoyceShieldPct(sk.SkillLevel)), 2, lowest)
@@ -411,7 +422,8 @@ func (e *CombatEngine) HeroBatch01ChloeS2FollowupLocked(holder *CombatFighter, t
 		return
 	}
 	var idx int32 = -1
-	for i, sk := range holder.Skills {
+	for _, i := range skillFWLiveFighterSlots(holder) {
+		sk := holder.Skills[i]
 		if sk != nil && sk.OverviewID == 15003601 {
 			idx = i
 			break

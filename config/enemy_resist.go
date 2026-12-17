@@ -85,22 +85,6 @@ var enemyResistCodeToBit = func() map[rune]EnemyResistMask {
 	return m
 }()
 
-// EnemyResistBitForCode 将单个 resist 字符（'a'..'p'、'1'、'2'）转换为对应位掩码。
-func EnemyResistBitForCode(code rune) (EnemyResistMask, bool) {
-	bit, ok := enemyResistCodeToBit[code]
-	return bit, ok
-}
-
-// EnemyResistCodeForBit 将单个位掩码还原为 resist 配置字符。
-func EnemyResistCodeForBit(bit EnemyResistMask) (rune, bool) {
-	for _, entry := range enemyResistTable {
-		if entry.Bit == bit {
-			return entry.Code, true
-		}
-	}
-	return 0, false
-}
-
 // ParseEnemyResist 解析 EnemyData_Xls.resist 字符串为 EnemyResistMask。
 // 仅识别 'a'..'p'、'1'、'2'（区分大小写，与原表一致），忽略空白与未知字符。
 func ParseEnemyResist(resist string) EnemyResistMask {
@@ -116,37 +100,9 @@ func ParseEnemyResist(resist string) EnemyResistMask {
 	return mask
 }
 
-// UnknownResistChars 返回 resist 中未被 18 种免疫代码识别的非空白字符（用于配置校验）。
-func UnknownResistChars(resist string) string {
-	if resist == "" {
-		return ""
-	}
-	var b strings.Builder
-	for _, ch := range resist {
-		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
-			continue
-		}
-		if _, ok := enemyResistCodeToBit[ch]; !ok {
-			b.WriteRune(ch)
-		}
-	}
-	return b.String()
-}
-
 // Has 判断当前掩码是否包含指定免疫位（支持多 bit 组合全部命中）。
 func (m EnemyResistMask) Has(flag EnemyResistMask) bool {
 	return flag != 0 && (m&flag) == flag
-}
-
-// HasAny 判断是否至少包含一种免疫。
-func (m EnemyResistMask) HasAny() bool {
-	return m != 0
-}
-
-// HasCode 判断是否包含指定字符代码对应的免疫。
-func (m EnemyResistMask) HasCode(code rune) bool {
-	bit, ok := enemyResistCodeToBit[code]
-	return ok && (m&bit) != 0
 }
 
 // ImmuneGaugeReduce 判断是否免疫行动条减少（resist 含 '1'）。
@@ -157,11 +113,6 @@ func (m EnemyResistMask) ImmuneGaugeReduce() bool {
 // ImmuneCooldownExtend 判断是否免疫冷却时间延长（resist 含 '2'）。
 func (m EnemyResistMask) ImmuneCooldownExtend() bool {
 	return (m & ResistCooldownExtend) != 0
-}
-
-// ImmuneCoreBreak 判断是否免疫核心破坏（resist 含 'i'）。
-func (m EnemyResistMask) ImmuneCoreBreak() bool {
-	return (m & ResistCoreBreak) != 0
 }
 
 // Canonical 返回规范排序后的 resist 字符串（a..p 接 1、2）。

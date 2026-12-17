@@ -11,16 +11,55 @@ import (
 	"server/config"
 	"server/handler"
 	"server/pb"
+	"server/storage"
 
 	"google.golang.org/protobuf/proto"
 )
 
+func (g *HTTPGateway) checkLoginRateLimit(call *httpCall, action string) bool {
+	if g == nil || call == nil {
+		return true
+	}
+	allowed, rpm := g.loginRateLimiter.Allow(call.rRemoteAddr, time.Now())
+	if allowed {
+		return true
+	}
+	account := ""
+	if call != nil && call.req != nil {
+		account = call.req.Account
+	}
+	log.Printf("[HTTP][AUTH][RATE_LIMIT] %s rejected: ip=%s account=%q rpm=%d",
+		action, clientIPFromRemoteAddr(call.rRemoteAddr), account, rpm)
+	g.sendError(call.w, int32(pb.ErrorEnum_ErrorEnum_Frequentoperation))
+	return false
+}
+
+func (g *HTTPGateway) checkLoginGate(call *httpCall, action, rawAccount, channelID, deviceID, deviceModel string) bool {
+	if g.loginGate == nil {
+		return true
+	}
+	allowed, reason := g.loginGate.Authorize(rawAccount, channelID, deviceID, deviceModel, call.rRemoteAddr)
+	if allowed {
+		return true
+	}
+	log.Printf("[HTTP][AUTH] %s rejected: account=%q channel=%q device_id=%q model=%q ip=%s reason=%s",
+		action, rawAccount, channelID, deviceID, deviceModel, extractClientIP(call.rRemoteAddr), reason)
+	g.sendError(call.w, int32(pb.ErrorEnum_ErrorEnum_NoWhitelist))
+	return false
+}
+
 // servePlayerLogin 处理 CmdID 10000。
 func (g *HTTPGateway) servePlayerLogin(call *httpCall) {
+	if !g.checkLoginRateLimit(call, "PlayerLogin") {
+		return
+	}
 	loginReq := &pb.PlayerLogin{}
 	if err := proto.Unmarshal(call.req.BodyBytes, loginReq); err != nil {
 		call.logBodyDecodeFail("PlayerLogin", err)
 		g.sendError(call.w, 9998)
+		return
+	}
+	if !g.checkLoginGate(call, "PlayerLogin", loginReq.GetAppUid(), loginReq.GetChannelId(), loginReq.GetDeviceInfo().GetDeviceId(), loginReq.GetDeviceInfo().GetDeviceModel()) {
 		return
 	}
 	resp, err := g.loginHandler.HandlePlayerLoginWithHost(loginReq, call.rHost)
@@ -31,7 +70,12 @@ func (g *HTTPGateway) servePlayerLogin(call *httpCall) {
 	}
 	call.uid = resp.GetUid()
 	recordCallEndpoint(call.uid, call)
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal PlayerLogin_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }
@@ -47,7 +91,13 @@ func (g *HTTPGateway) serveCmd10025(call *httpCall) {
 		}
 	}
 	resp, _ := g.loginHandler.HandleCDKEYCheck(cdkReq)
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	var err error
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal CDKEYCheck_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }
@@ -61,7 +111,13 @@ func (g *HTTPGateway) serveCmd10024(call *httpCall) {
 		return
 	}
 	resp, _ := g.loginHandler.HandleCDKEYSet(cdkSetReq)
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	var err error
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal CDKEYSet_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }
@@ -75,7 +131,13 @@ func (g *HTTPGateway) serveRandomName(call *httpCall) {
 		return
 	}
 	resp, _ := g.loginHandler.HandleRandomName(rnReq)
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	var err error
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal RandomName_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }
@@ -89,13 +151,22 @@ func (g *HTTPGateway) serveCheckName(call *httpCall) {
 		return
 	}
 	resp, _ := g.loginHandler.HandleCheckName(cnReq)
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	var err error
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal CheckName_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }
 
 // servePlayerRegist 处理 CmdID 10001。
 func (g *HTTPGateway) servePlayerRegist(call *httpCall) {
+	if !g.checkLoginRateLimit(call, "PlayerRegist") {
+		return
+	}
 	regReq := &pb.PlayerRegist{}
 	if err := proto.Unmarshal(call.req.BodyBytes, regReq); err != nil {
 		call.logBodyDecodeFail("PlayerRegist", err)
@@ -110,6 +181,19 @@ func (g *HTTPGateway) servePlayerRegist(call *httpCall) {
 		g.sendError(call.w, int32(pb.Err_TokenError))
 		return
 	}
+	if !g.checkLoginGate(call, "PlayerRegist", accountID, regReq.GetChannelId(), regReq.GetDeviceInfo().GetDeviceId(), regReq.GetDeviceInfo().GetDeviceModel()) {
+		return
+	}
+	if g.store != nil {
+		nowUnix := time.Now().Unix()
+		canonicalAcct := storage.CanonicalAccountID(accountID, regReq.GetChannelId())
+		if g.store.IsAccountBanned(accountID, nowUnix) || (canonicalAcct != "" && canonicalAcct != accountID && g.store.IsAccountBanned(canonicalAcct, nowUnix)) {
+			log.Printf("[HTTP][AUTH] PlayerRegist rejected: account=%q ip=%s reason=account_banned err=%d",
+				accountID, extractClientIP(call.rRemoteAddr), int32(pb.Err_BlackList))
+			g.sendError(call.w, int32(pb.Err_BlackList))
+			return
+		}
+	}
 	resp, err := g.loginHandler.HandlePlayerRegist(accountID, regReq)
 	if err != nil {
 		log.Printf("[HTTP] PlayerRegist error: %v", err)
@@ -118,7 +202,12 @@ func (g *HTTPGateway) servePlayerRegist(call *httpCall) {
 	}
 	call.uid = resp.GetUid()
 	recordCallEndpoint(call.uid, call)
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal PlayerRegist_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }
@@ -142,6 +231,9 @@ func (g *HTTPGateway) servePlayerLoginGetInfo(call *httpCall) {
 		return
 	}
 	call.uid = uid
+	if !g.checkAccountAccessGate(call, "PlayerLoginGetInfo", uid) {
+		return
+	}
 	recordCallEndpoint(uid, call)
 	defer g.lockUID(call, uid)()
 
@@ -185,34 +277,51 @@ func (g *HTTPGateway) servePlayerLoginGetInfo(call *httpCall) {
 	}
 
 	// Main ACK
-	call.mainMsgBody, _ = proto.Marshal(infoRes.MainACK)
+	call.mainMsgBody, err = proto.Marshal(infoRes.MainACK)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal PlayerLoginGetInfo_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 	call.getInfoServedUID = uid // 响应真正写出后才登记（见本函数末尾）
 
 	// RedPointPush (10016)
 	if infoRes.RedPointPush != nil {
-		rpBytes, _ := proto.Marshal(infoRes.RedPointPush)
-		call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
-			Header:    proto.Int32(int32(pb.Cmd_RedPointPush)),
-			BodyBytes: rpBytes,
-		})
+		rpBytes, mErr := proto.Marshal(infoRes.RedPointPush)
+		if mErr != nil {
+			log.Printf("[HTTP] Failed to marshal RedPointPush(10016): %v", mErr)
+		} else {
+			call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+				Header:    proto.Int32(int32(pb.Cmd_RedPointPush)),
+				BodyBytes: rpBytes,
+			})
+		}
 	}
 
 	// FunctionPush (10023)
 	if infoRes.FunctionPush != nil {
-		fpBytes, _ := proto.Marshal(infoRes.FunctionPush)
-		call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
-			Header:    proto.Int32(10023),
-			BodyBytes: fpBytes,
-		})
+		fpBytes, mErr := proto.Marshal(infoRes.FunctionPush)
+		if mErr != nil {
+			log.Printf("[HTTP] Failed to marshal FunctionPush(10023): %v", mErr)
+		} else {
+			call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+				Header:    proto.Int32(10023),
+				BodyBytes: fpBytes,
+			})
+		}
 	}
 
 	// ModuleRefreshPush (10112)
 	if infoRes.ModuleRefreshPush != nil {
-		mrpBytes, _ := proto.Marshal(infoRes.ModuleRefreshPush)
-		call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
-			Header:    proto.Int32(10112),
-			BodyBytes: mrpBytes,
-		})
+		mrpBytes, mErr := proto.Marshal(infoRes.ModuleRefreshPush)
+		if mErr != nil {
+			log.Printf("[HTTP] Failed to marshal ModuleRefreshPush(10112): %v", mErr)
+		} else {
+			call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+				Header:    proto.Int32(10112),
+				BodyBytes: mrpBytes,
+			})
+		}
 	}
 
 	// RequestUrlPush (10118) - 恒等占位（t104；url/开关真源待配表）。
@@ -234,12 +343,24 @@ func (g *HTTPGateway) servePlayerLoginGetInfo(call *httpCall) {
 		})
 	}
 
+	// PvPGroupPush (13010) - 演习分组推送（UIMainCtrl.OnPracticeBtnClick / JumpUI_JJCMain 入口唯一数据源）。
+	// 缺此推包客户端 m_JJCGroupList 恒空，点击主界面演习必提示「演习场准备中」且不发 13000；
+	// OnPvPGroupPushCallBack 无功能开放前置守卫，登录期无条件推一次可保证局内通关 6-3 后免重登即刻进入。
+	if g.mCombatHandler != nil {
+		if pvpGroupBytes := g.mCombatHandler.BuildPVPLoginGroupPush(); len(pvpGroupBytes) > 0 {
+			call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+				Header:    proto.Int32(int32(pb.CmdEnum_CmdEnum_PvPGroupPush)),
+				BodyBytes: pvpGroupBytes,
+			})
+		}
+	}
+
 	// DisplayPush (2012) —— 必须排在 2008 之前，且每次都是全量快照。
 	//
-	// 客户端 APK 运行版给节点建格前先问
+	// 客户端给关卡建格前先问
 	// ChapterSectionConfigDataManager.CheckIsDisplay(MainChapter, sectionId)
-	// （work/_apk_uisection.lua:694）：display==0 ⇒ 连格子都不建；查不到条目 ⇒
-	// 默认可见（ChapterSectionConfigDataManager.lua:74-101 / :108-156）。
+	// （ChapterSectionConfigDataManager.lua:74-101 / :108-156）：display==0 ⇒
+	// 连格子都不建；查不到条目 ⇒ 默认可见。
 	// 而 SetUnDisplayData 是整表替换（:12-17）⇒ 2012 必须全量、不能增量。
 	// 顺序固定 2012 → 2008：先更新可见性表，再由 2008 触发章节图重建，
 	// 已解锁的下一关才会当场出现（2003/2010/2007 的 trailing 同此顺序）。
@@ -257,11 +378,15 @@ func (g *HTTPGateway) servePlayerLoginGetInfo(call *httpCall) {
 	// 30010001 一章，选关面板等于空）。登录期推一次即可；
 	// 空章节树不推 —— 客户端 ParseFromString(nil) 会直接抛错。
 	if clPush := g.pveHandler.BuildChapterListInfo(uid); len(clPush) > 0 {
-		clBytes, _ := proto.Marshal(&pb.ChapterListPush_S2C{Info: clPush})
-		call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
-			Header:    proto.Int32(int32(pb.Cmd_ChapterListPush)),
-			BodyBytes: clBytes,
-		})
+		clBytes, mErr := proto.Marshal(&pb.ChapterListPush_S2C{Info: clPush})
+		if mErr != nil {
+			log.Printf("[HTTP] Failed to marshal ChapterListPush(2008): %v", mErr)
+		} else if len(clBytes) > 0 {
+			call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+				Header:    proto.Int32(int32(pb.Cmd_ChapterListPush)),
+				BodyBytes: clBytes,
+			})
+		}
 	}
 
 	// TaskList_S2C_Push (8003) - 推送初始任务列表
@@ -287,6 +412,16 @@ func (g *HTTPGateway) servePlayerLoginGetInfo(call *httpCall) {
 			Header:    proto.Int32(int32(pb.CmdEnum_CmdEnum_ExperiencePush)),
 			BodyBytes: expBytes,
 		})
+	}
+
+	// AlchemyPush (12020) - 莱莎炼金小游戏初始状态推送（活动 36 开放时下发，防 UIRyzaTravel 空表崩）。
+	if g.m12Handler != nil && g.store != nil && config.GetConfigManager().ActivityOpenAt(36, time.Now().Unix()) {
+		if alchBytes := g.m12Handler.BuildAlchemyPush(uid, 1); len(alchBytes) > 0 {
+			call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+				Header:    proto.Int32(int32(pb.CmdEnum_CmdEnum_AlchemyPush)),
+				BodyBytes: alchBytes,
+			})
+		}
 	}
 
 	// t99 friend login first-push: four tables (9013/9014/9015/9016).

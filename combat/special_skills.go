@@ -148,14 +148,38 @@ func (e *CombatEngine) morphLocked(actor *CombatFighter, sk *CombatSkill, res *S
 			log.Printf("[COMBAT] 变身自净 battleId=%d side=%s pos=%d skillOv=%d 解除弱化=%d", e.BattleID, actor.Side, actor.Position, sk.OverviewID, len(removed))
 		}
 	}
-	if amount, ok := t286MorphSelfHeal(actor, sk); sk.OverviewID != 15902005 && ok && amount > 0 && !actor.IsDead {
-		amount = e.applyHealReceivedModifiersLocked(actor, amount)
-		actor.HP += amount
-		if actor.MaxHP > 0 && actor.HP > actor.MaxHP {
-			actor.HP = actor.MaxHP
+	// B24：莱莎克拉肯 4 层变身技 15017687 原文（I18nData_Xls_1.lua:790）：
+	// 「解除自身全部减益状态，根据自身生命值为自身赋予不可解除的防护罩状态后，为自身恢复 70% 最大生命值，使自身形态改变」。
+	// 严格使用 BuffstateData[50176911]（bsType=0, bsInfluence=5099, bsIcon=buff_shield_unchanging），
+	// 盾量经统一通道 ShieldAmountForSkill（配表与 I18n 无百分比列时为 0，零伪造系数）。
+	if sk.OverviewID == 15017687 && !actor.IsDead {
+		if mgr := config.GetConfigManager(); mgr != nil {
+			if _, ok := mgr.GetBuffState(50176911); ok {
+				shieldAmt := ShieldAmountForSkill(actor, sk)
+				e.applyBuffLocked(actor.Side, actor.Position, ShieldBuffSpec(50176911, 0, shieldAmt, "morph_shield_50176911"))
+			}
 		}
-		e.ensureDamageTelLocked().RecordHeal(actor, actor, int64(amount))
-		log.Printf("[COMBAT] 变身自愈 battleId=%d side=%s pos=%d skillOv=%d heal=%d hp=%d/%d", e.BattleID, actor.Side, actor.Position, sk.OverviewID, amount, actor.HP, actor.MaxHP)
+	}
+	if amount, ok := t286MorphSelfHeal(actor, sk); sk.OverviewID != 15902005 && ok && amount > 0 && !actor.IsDead {
+		healed, _ := e.applyFighterHealLocked(actor, actor, sk, amount, "morph_heal")
+		e.ensureDamageTelLocked().RecordHeal(actor, actor, int64(healed))
+		if healed > 0 {
+			// B24：13017683/13017687 等纯变身分支 SkillsSeg 为空，必须走 Postbe/Preparebelist
+			// 51999998 (beInfluence=3) 同步治疗飘字与最新血量至客户端。
+			e.queueBuffEffectLocked(buffEffectWire{
+				Side:     string(actor.Side),
+				Pos:      actor.Position,
+				EffectID: genericHealBuffEffectID,
+				Param1:   float32(healed),
+				Param2:   float32(actor.HP),
+				Param3:   float32(actor.Shield),
+			})
+		}
+		maxHP := actor.EffectiveMaxHP()
+		if maxHP <= 0 {
+			maxHP = actor.MaxHP
+		}
+		log.Printf("[COMBAT] 变身自愈 battleId=%d side=%s pos=%d skillOv=%d heal=%d hp=%d/%d", e.BattleID, actor.Side, actor.Position, sk.OverviewID, healed, actor.HP, maxHP)
 	}
 	castSkill := sk.OverviewID
 	next, carriedPassives := buildFormSkillsWithExtraActionLocked(actor, sk, extraAction)
@@ -201,12 +225,37 @@ func (e *CombatEngine) morphLocked(actor *CombatFighter, sk *CombatSkill, res *S
 		log.Printf("[COMBAT] 变身 evolSkill 为空，回退 stParam 形态列表 skillOv=%d castSkill=%d extra=%v ids=%v",
 			sk.OverviewID, castSkill, extraAction, sk.FormSkillIDs)
 	}
-	// t21 组06：记录变形前技能表（仅首次），供修罗「修罗模式」在 CP=0 时按原槽恢复。
-	// 二次变形（模式内再放变身技）不覆盖首次快照，否则会以形态表当原表，退不出模式。
-	if actor.MorphOriginSkills == nil {
-		actor.MorphOriginSkills = b06SnapshotSkills(actor.Skills)
+	oldPassiveIDs := make(map[int32]bool)
+	for _, oldSk := range actor.Skills {
+		if oldSk != nil && oldSk.IsPassive && oldSk.OverviewID > 0 {
+			oldPassiveIDs[oldSk.OverviewID] = true
+		}
+	}
+	// t21 组06 + B6 + B8：
+	// - 首次进入变身形态时快照原技能表供退变身/复活恢复，并按 ShowagData/ShowenemyData.hensinForm 切换 ShowID；
+	// - 双向切换形态（如辛迪 15006624->15006614、十章双子黑白互切）切回原技能表时清除 MorphOriginSkills
+	//   并还原基础 ShowID，避免重连或状态判断滞留变身态。
+	returnedToBase := actor.MorphOriginSkills != nil && morphSkillsMatchOrigin(next, actor.MorphOriginSkills)
+	if returnedToBase {
+		actor.MorphOriginSkills = nil
+		if baseShow := e.resolveBaseShowIDLocked(actor); baseShow > 0 {
+			actor.ShowID = baseShow
+		}
+	} else {
+		if actor.MorphOriginSkills == nil {
+			actor.MorphOriginSkills = b06SnapshotSkills(actor.Skills)
+		}
+		if !e.isMorphedShowIDLocked(actor) {
+			if cfgMgr := config.GetConfigManager(); cfgMgr != nil {
+				isAG := actor.Side == e.playerSide || actor.skillsFromPlayerSquad
+				if nextShow := cfgMgr.GetShowHensinForm(actor.ShowID, isAG); nextShow > 0 {
+					actor.ShowID = nextShow
+				}
+			}
+		}
 	}
 	actor.Skills = next
+	e.syncMorphPassiveBuffsLocked(actor, oldPassiveIDs)
 	// 6018 的 fightlist/skilllist 与下一回合 6016 的 skilllist 都读 SkillListPb，
 	// 不重建会让客户端继续显示旧形态的技能槽。
 	actor.SkillListPb = BuildSkillListPb(actor, e.Players, e.Enemies)
@@ -216,12 +265,185 @@ func (e *CombatEngine) morphLocked(actor *CombatFighter, sk *CombatSkill, res *S
 		rt.RefreshBindingLocked(actor)
 		e.SkillFWInstallLiveBattleLocked()
 	}
+	// B23：若本次变身发生在回合边界结算（AdvanceTimeline，如夜魔女回合末 HP==1 变身），
+	// 登记 6016.Patchlist 补丁，避免变身滞留跨帧 pendingExtraStages 导致客户端不同步。
+	if e.inBoundarySettlement {
+		e.recordTransformPatchLocked(actor)
+	}
 	e.b04TwinWhiteToBlackAfterMorphLocked(actor, sk)
-	log.Printf("[COMBAT] 变身 battleId=%d side=%s pos=%d skillOv=%d castSkill=%d extra=%v -> %d 个形态技能 保留被动=%d slots=%v",
-		e.BattleID, actor.Side, actor.Position, sk.OverviewID, castSkill, extraAction,
+	log.Printf("[COMBAT] 变身 battleId=%d side=%s pos=%d skillOv=%d castSkill=%d extra=%v showID=%d returnedBase=%v -> %d 个形态技能 保留被动=%d slots=%v",
+		e.BattleID, actor.Side, actor.Position, sk.OverviewID, castSkill, extraAction, actor.ShowID, returnedToBase,
 		len(next), carriedPassives, skillSlotsOf(next))
 	// 变身本身不产生伤害/治疗：res.TargetHits 保持空，客户端按表现层播变形动画。
 	return true
+}
+
+func morphSkillsMatchOrigin(next, origin map[int32]*CombatSkill) bool {
+	if len(origin) == 0 || len(next) == 0 {
+		return false
+	}
+	originCount := 0
+	for slot, origSk := range origin {
+		if origSk == nil {
+			continue
+		}
+		originCount++
+		cur := next[slot]
+		if cur == nil || cur.OverviewID != origSk.OverviewID {
+			return false
+		}
+	}
+	nextCount := 0
+	for _, sk := range next {
+		if sk != nil {
+			nextCount++
+		}
+	}
+	return originCount > 0 && originCount == nextCount
+}
+
+func (e *CombatEngine) isMorphedShowIDLocked(f *CombatFighter) bool {
+	if e == nil || f == nil || f.ShowID <= 0 {
+		return false
+	}
+	cfgMgr := config.GetConfigManager()
+	if cfgMgr == nil {
+		return false
+	}
+	isAG := f.Side == e.playerSide || f.skillsFromPlayerSquad
+	if isAG {
+		if agCfg, ok := cfgMgr.GetArmorGirl(f.ID); ok && agCfg != nil && f.ShowID == agCfg.ShowAG {
+			return false
+		}
+		if cfgMgr.GetShowAGBaseFromHensin(f.ShowID) > 0 {
+			return true
+		}
+		if back := cfgMgr.GetShowAGHensinForm(f.ShowID); back > 0 && cfgMgr.GetShowAGHensinForm(back) == f.ShowID && f.ShowID > back {
+			return true
+		}
+		return false
+	}
+	if enCfg, ok := cfgMgr.GetEnemy(f.ID); ok && enCfg != nil && enCfg.ShowEnemy > 0 {
+		return f.ShowID != enCfg.ShowEnemy
+	}
+	if cfgMgr.GetShowEnemyBaseFromHensin(f.ShowID) > 0 {
+		return true
+	}
+	if back := cfgMgr.GetShowEnemyHensinForm(f.ShowID); back > 0 && cfgMgr.GetShowEnemyHensinForm(back) == f.ShowID && f.ShowID > back {
+		return true
+	}
+	return false
+}
+
+func (e *CombatEngine) resolveBaseShowIDLocked(f *CombatFighter) int32 {
+	if e == nil || f == nil || f.ShowID <= 0 {
+		return 0
+	}
+	cfgMgr := config.GetConfigManager()
+	if cfgMgr == nil {
+		return f.ShowID
+	}
+	isAG := f.Side == e.playerSide || f.skillsFromPlayerSquad
+	if isAG {
+		if !e.isMorphedShowIDLocked(f) {
+			return f.ShowID
+		}
+		if back := cfgMgr.GetShowAGHensinForm(f.ShowID); back > 0 {
+			return back
+		}
+		if back := cfgMgr.GetShowAGBaseFromHensin(f.ShowID); back > 0 {
+			return back
+		}
+		return f.ShowID
+	}
+	if enCfg, ok := cfgMgr.GetEnemy(f.ID); ok && enCfg != nil && enCfg.ShowEnemy > 0 {
+		return enCfg.ShowEnemy
+	}
+	if !e.isMorphedShowIDLocked(f) {
+		return f.ShowID
+	}
+	if back := cfgMgr.GetShowEnemyBaseFromHensin(f.ShowID); back > 0 {
+		return back
+	}
+	if back := cfgMgr.GetShowEnemyHensinForm(f.ShowID); back > 0 {
+		return back
+	}
+	return f.ShowID
+}
+
+// revertFighterMorphToBaseLocked 将处于变身形态的单位还原回基础技能表与基础 ShowID：
+// 从 f.MorphOriginSkills 恢复各槽技能（冷却随槽位保留）、清空 MorphOriginSkills、
+// 还原基础 ShowID、同步形态被动载荷、重建 SkillListPb 并刷新 SkillFW 实时绑定。
+// 供修罗退模式、菲蒂护卫模式退出（B2）与死亡复活形态重置（B7）统一复用；调用方须已持有 e.mu。
+func (e *CombatEngine) revertFighterMorphToBaseLocked(f *CombatFighter) bool {
+	if e == nil || f == nil || len(f.MorphOriginSkills) == 0 {
+		return false
+	}
+	oldPassiveIDs := make(map[int32]bool)
+	for _, oldSk := range f.Skills {
+		if oldSk != nil && oldSk.IsPassive && oldSk.OverviewID > 0 {
+			oldPassiveIDs[oldSk.OverviewID] = true
+		}
+	}
+	restored := make(map[int32]*CombatSkill, len(f.MorphOriginSkills))
+	for slot, sk := range f.MorphOriginSkills {
+		if sk == nil {
+			continue
+		}
+		cp := *sk
+		if cur := f.Skills[slot]; cur != nil {
+			cp.CurrentCD = cur.CurrentCD
+		}
+		restored[slot] = &cp
+	}
+	if len(restored) == 0 {
+		return false
+	}
+	f.Skills = restored
+	f.MorphOriginSkills = nil
+	if baseShow := e.resolveBaseShowIDLocked(f); baseShow > 0 {
+		f.ShowID = baseShow
+	}
+	e.syncMorphPassiveBuffsLocked(f, oldPassiveIDs)
+	f.SkillListPb = BuildSkillListPb(f, e.Players, e.Enemies)
+	if rt := e.skillFWLive; rt != nil && rt.Definitions != nil {
+		rt.RefreshBindingLocked(f)
+		e.SkillFWInstallLiveBattleLocked()
+	}
+	return true
+}
+
+// syncMorphPassiveBuffsLocked reconciles passive.* permanent buffs after actor.Skills
+// has been replaced by morphLocked: removes passive buffs owned by replaced passives
+// (preserving 15902005/15902007 whose Phase-2 form keeps 150902006 Immortal until minions die)
+// and mounts any newly acquired passive skills' lvNPassive payloads.
+func (e *CombatEngine) syncMorphPassiveBuffsLocked(actor *CombatFighter, oldPassiveIDs map[int32]bool) {
+	if e == nil || actor == nil {
+		return
+	}
+	newPassiveIDs := make(map[int32]bool, len(actor.Skills))
+	for _, sk := range actor.Skills {
+		if sk != nil && sk.IsPassive && sk.OverviewID > 0 {
+			newPassiveIDs[sk.OverviewID] = true
+		}
+	}
+	if len(oldPassiveIDs) > 0 && len(actor.Buffs) > 0 {
+		dropLabels := make(map[string]bool)
+		for ovID := range oldPassiveIDs {
+			if newPassiveIDs[ovID] || ovID == 15902005 || ovID == 15902007 {
+				continue
+			}
+			dropLabels["passive:"+itoa32(ovID)] = true
+		}
+		if len(dropLabels) > 0 {
+			e.removeFighterBuffsLocked(actor, "morph_sync_passive", func(b *CombatBuff) bool {
+				return dropLabels[b.Label]
+			})
+		}
+	}
+	if !e.passivesDisabled {
+		e.attachPassivesForLocked(actor)
+	}
 }
 
 // morphExtraActionLocked 是 t15/P2-2 的只读额外行动探测，不修改 engine_skill.go。
@@ -275,10 +497,19 @@ func buildFormSkillsWithExtraActionLocked(actor *CombatFighter, castSkill *Comba
 			continue
 		}
 		for _, evolID := range cur.EvolSkillIDs {
-			// t15/P2-2：15006696 这类 evolSkill=[self] 是配表占位/不变形态。
-			// 直接跳过，既防止把自身当新形态重写槽位，也避免重算 CurrentCD。
+			// B25 / t15/P2-2：15006696 这类 evolSkill=[self] 是配表声明「变身后保持不变的技能」。
+			// - 若本次施放技能是另一个变身技（如 15006692），必须保留该自指技能原实例（不重算 CurrentCD、不丢弃被动载荷）；
+			// - 若本次施放技能就是该自指技能本身（castSkill == cur，TestMorphSelfReferenceNoop），短路不改写技能表。
 			if evolID == cur.OverviewID {
-				log.Printf("[COMBAT] 变身自指形态短路 castSkill=%d fromOv=%d evolID=%d extra=%v slot=%d cd=%d：不改写技能表",
+				if castSkill == nil || (cur != castSkill && cur.OverviewID != castSkill.OverviewID) {
+					if prev, dup := next[slot]; !dup || prev == nil {
+						next[slot] = cur
+						if cur.IsPassive {
+							carried++
+						}
+					}
+				}
+				log.Printf("[COMBAT] 变身自指形态处理 castSkill=%d fromOv=%d evolID=%d extra=%v slot=%d cd=%d",
 					castSkillID(castSkill), cur.OverviewID, evolID, extraAction, slot, cur.CurrentCD)
 				continue
 			}
@@ -604,9 +835,10 @@ func (e *CombatEngine) buildSummonFighter(caster *CombatFighter, summonID, pos i
 	if cfgMgr == nil || caster == nil {
 		return nil
 	}
-	weary := int32(0)
-	if !e.wearyFrozen {
-		weary = WearyInitial(0, e.rejectionEnabled)
+	// #6：作战机兵/召唤物与敌方单位不产生义肢排异反应（初始 Weary=-1，序章 wearyFrozen 保持 0）。
+	weary := int32(-1)
+	if e.wearyFrozen {
+		weary = 0
 	}
 	if ag, ok := cfgMgr.GetArmorGirl(summonID); ok && ag != nil {
 		// 实测 55 个召唤 id 中 0 个命中 ArmorgirlData（全部来自敌方侧），
@@ -620,28 +852,29 @@ func (e *CombatEngine) buildSummonFighter(caster *CombatFighter, summonID, pos i
 			critMul = 1500
 		}
 		return &CombatFighter{
-			ID:         summonID,
-			ShowID:     ag.ShowAG,
-			Element:    ag.Element,
-			GUID:       summonID,
-			Side:       caster.Side,
-			Position:   pos,
-			Name:       ag.Note,
-			Level:      60, // 与 engine.go:145 的缺省一致：ArmorgirlData 无逐单位等级列
-			HP:         ag.BaseHP,
-			MaxHP:      ag.BaseHP,
-			Atk:        ag.BaseAtk,
-			Def:        ag.BaseDef,
-			Speed:      ag.Speed,
-			Crit:       critPermille * 10, // ArmorgirlData.baseCrit 为千分比，引擎内部统一万分比
-			CritMul:    critMul,
-			BaseCP:     ag.BaseCP,
-			CP:         ag.BaseCP,
-			Proceeding: float32(pos) * 0.1,
-			IsDead:     false,
-			Remould:    0,
-			Weary:      weary,
-			Skills:     BuildAGSkills(summonID, nil),
+			ID:                    summonID,
+			skillsFromPlayerSquad: true,
+			ShowID:                ag.ShowAG,
+			Element:               ag.Element,
+			GUID:                  summonID,
+			Side:                  caster.Side,
+			Position:              pos,
+			Name:                  ag.Note,
+			Level:                 60, // 与 engine.go:145 的缺省一致：ArmorgirlData 无逐单位等级列
+			HP:                    ag.BaseHP,
+			MaxHP:                 ag.BaseHP,
+			Atk:                   ag.BaseAtk,
+			Def:                   ag.BaseDef,
+			Speed:                 ag.Speed,
+			Crit:                  critPermille * 10, // ArmorgirlData.baseCrit 为千分比，引擎内部统一万分比
+			CritMul:               critMul,
+			BaseCP:                ag.BaseCP,
+			CP:                    ag.BaseCP,
+			Proceeding:            float32(pos) * 0.1,
+			IsDead:                false,
+			Remould:               0,
+			Weary:                 weary,
+			Skills:                BuildAGSkills(summonID, nil),
 		}
 	}
 	if en, ok := cfgMgr.GetEnemy(summonID); ok && en != nil {
@@ -717,18 +950,12 @@ func (e *CombatEngine) bossChaseLocked(actor *CombatFighter, sk *CombatSkill, re
 		rate = 1.0
 	}
 	for _, t := range targets {
-		dmg, dmgType := e.singleHitDamageLocked(actor, t, atk, rate)
+		out := e.singleHitDamageWithKindLocked(actor, t, atk, rate, sk, e.oathAttackKindLocked(false))
+		dmg, dmgType := out.Dmg, out.DmgType
 		// t54：Boss 追击也是「受到攻击」，先应用 15007482 的单次伤害上限，
 		// 再做下面的「追击不致死」钳制（两条限幅互不替代：上限管幅度、不致死管结局）。
 		if capped, applied := e.t54CapIncomingHitLocked(t, dmg); applied {
 			dmg = capped
-		}
-		// 不致死：最多打到 1 点血。
-		if t.HP-dmg <= 0 {
-			dmg = t.HP - 1
-			if dmg < 1 {
-				dmg = 1
-			}
 		}
 		// t10：无敌（5001）或限次无敌（5051）目标不受追击伤害。
 		// t71：设备型支援免伤立场同判（追击也是伤害，原文无类型排除）。
@@ -739,8 +966,20 @@ func (e *CombatEngine) bossChaseLocked(actor *CombatFighter, sk *CombatSkill, re
 		if inv {
 			dmg = 0
 		}
+		shieldAbsorb, hpDmg := e.absorbShieldLocked(t, dmg, "boss_chase")
+		// 不致死：最多打到 1 点血。
+		if hpDmg > 0 && t.HP-hpDmg <= 0 {
+			hpDmg = t.HP - 1
+			if hpDmg < 0 {
+				hpDmg = 0
+			}
+		}
+		reportedDmg := shieldAbsorb + hpDmg
+		if !inv && reportedDmg < 1 && shieldAbsorb == 0 && t.HP <= 1 {
+			reportedDmg = 1
+		}
 		hpBeforeSpecial := t.HP
-		t.HP -= dmg
+		t.HP -= hpDmg
 		if t.HP <= 0 {
 			// 追击本身不致死（钳 1），但若目标已带不屈/急救，死亡语义归
 			// resolveFatalOutcomeLocked 口径：HP=1 或 30% 复活，均视为存活。
@@ -749,17 +988,17 @@ func (e *CombatEngine) bossChaseLocked(actor *CombatFighter, sk *CombatSkill, re
 		// t225：Boss 追击/特殊技伤害单独成行（组成 = atk × rate × 暴击 × 减免）。
 		damageTrace{
 			Engine: e, Source: "special", Actor: actor, Target: t, DmgType: dmgType,
-			BaseAtk: int64(atk), SkillMul: rate, Raw: dmg,
+			BaseAtk: int64(atk), SkillMul: rate, Raw: reportedDmg, ShieldAbsorb: shieldAbsorb,
 			HpBefore: hpBeforeSpecial, HpAfter: t.HP,
 		}.emit()
 		res.TargetHits = append(res.TargetHits, TargetHit{
 			PosIndex:    t.Position,
 			DmgType:     dmgType,
-			DamageValue: dmg,
+			DamageValue: reportedDmg,
 			FinalHp:     t.HP,
 			FinalShield: t.Shield,
 			SegCount:    1,
-			SegValues:   []int32{dmg},
+			SegValues:   []int32{reportedDmg},
 			MainTarget:  true,
 			Side:        t.Side,
 			IsDead:      false,
@@ -810,12 +1049,19 @@ func (e *CombatEngine) randomTargetsLocked(pool map[int32]*CombatFighter, n int3
 	return out
 }
 
+// singleHitOutcome 单段伤害结果：把伤害值与 DmgType（1=普通, 3=暴击）绑定在结构体中，
+// 在编译期杜绝 `dmg, _` 丢弃暴击展示类型。
+type singleHitOutcome struct {
+	Dmg     int32
+	DmgType int32
+}
+
 // singleHitDamageLocked 单段伤害（与 executeSkill 的段公式同源：atk*rate*暴击*减免）。
-func (e *CombatEngine) singleHitDamageLocked(actor, target *CombatFighter, atk int32, rate float64) (int32, int32) {
+func (e *CombatEngine) singleHitDamageLocked(actor, target *CombatFighter, atk int32, rate float64) singleHitOutcome {
 	return e.singleHitDamageWithKindLocked(actor, target, atk, rate, nil, e.oathAttackKindLocked(false))
 }
 
-func (e *CombatEngine) singleHitDamageWithKindLocked(actor, target *CombatFighter, atk int32, rate float64, sk *CombatSkill, kind oathAttackKind) (int32, int32) {
+func (e *CombatEngine) singleHitDamageWithKindLocked(actor, target *CombatFighter, atk int32, rate float64, sk *CombatSkill, kind oathAttackKind) singleHitOutcome {
 	crit := false
 	// t7 + 单段暴击规则对齐：禁暴击门控（actor.CritForbidden）、被暴击率（EffectiveCritTaken，宕机+100%）、
 	// 属性克制 +15% 暴击率（elemRel==1）均与主链路保持同源万分比口径。
@@ -838,16 +1084,20 @@ func (e *CombatEngine) singleHitDamageWithKindLocked(actor, target *CombatFighte
 // 是否暴击（要用 t39CritRoll 注入 + 原文「每次追击降低自身暴击几率N%」的递减），
 // 同时又必须复用同一份减免/易伤/穿透乘区，不能复制第二份公式。
 // singleHitDamageLocked 的行为与随机序列消费完全不变（仍是「一次命中一次 rollCrit」）。
-func (e *CombatEngine) singleHitDamageWithCritLocked(actor, target *CombatFighter, atk int32, rate float64, crit bool) (int32, int32) {
+func (e *CombatEngine) singleHitDamageWithCritLocked(actor, target *CombatFighter, atk int32, rate float64, crit bool) singleHitOutcome {
 	return e.singleHitDamageWithCritAndKindLocked(actor, target, atk, rate, crit, nil, e.oathAttackKindLocked(false))
 }
 
-func (e *CombatEngine) singleHitDamageWithCritAndKindLocked(actor, target *CombatFighter, atk int32, rate float64, crit bool, sk *CombatSkill, kind oathAttackKind) (int32, int32) {
-	eDef := target.EffectiveDef()
-	eDef = t61PiercedDef(actor, nil, eDef)
-	mitigation := 1.0 - float64(eDef)/(float64(eDef)+500.0)
-	if mitigation < 0 {
-		mitigation = 0
+func (e *CombatEngine) singleHitDamageWithCritAndKindLocked(actor, target *CombatFighter, atk int32, rate float64, crit bool, sk *CombatSkill, kind oathAttackKind) singleHitOutcome {
+	baseDef := target.EffectiveDef()
+	eDef := t61PiercedDef(actor, nil, baseDef)
+	if e.rogueMod != nil {
+		e.rogueConsume40304PreHitLocked(actor, target)
+		eDef = e.rogue40304PiercedDefLocked(actor, target, eDef)
+	}
+	mitigation := DefenseMitigation(float64(eDef))
+	if eDef < baseDef {
+		mitigation *= e.arenaFieldRulePiercedAtkMulLocked()
 	}
 	// t10：标记（5104）同主循环：受到伤害增加15%。
 	if _, marked := e.buffStateInfluenceLocked(target, IsMarkInfluence); marked {
@@ -863,38 +1113,52 @@ func (e *CombatEngine) singleHitDamageWithCritAndKindLocked(actor, target *Comba
 	// t114 G3：过载充能档位减伤（与主循环同口径；反击/追击/协战单段伤害同为「受到攻击」）。
 	mitigation *= t114OverchargeDRMul(target)
 	mitigation *= oathDefenseDamageMultiplier(actor, target, false)
+	mitigation *= t261HiddenDamageMultiplier(target, sk, 0)
 	oathIsGroup := sk != nil && (sk.TargetAmount == -1 || sk.TargetAmount > 1)
 	oathIsSingle := !oathIsGroup && (sk != nil || kind == oathAttackCounter || kind == oathAttackAssist)
 	mitigation *= oathOffenseDamageMultiplier(actor, target, sk, oathIsSingle, oathIsGroup, kind)
+	fieldAmount := int32(-1)
+	if oathIsSingle {
+		fieldAmount = 1
+	}
+	mitigation *= e.arenaFieldRuleDamageAmpWithCounterLocked(actor, target, sk, fieldAmount, kind == oathAttackCounter || e.executingCounter)
 	critMul := 1.0
-	dmgType := int32(1)
+	dmgType := DmgTypeOrdinary
 	if actor != nil && actor.CritForbidden {
 		crit = false
 	}
 	if crit {
-		critMul = float64(actor.EffectiveCritMul()) / 1000.0
-		if critMul <= 1.0 {
-			critMul = 1.5
-		}
-		if critMit := superCatCritMitPermille(target) + oathCritMitPermille(target); critMit > 0 {
-			critMul -= float64(critMit) / 1000.0
-			if critMul < 1.0 {
-				critMul = 1.0
-			}
-		}
-		dmgType = 3
+		critMul = BaseCritMultiplier(actor, target)
+		dmgType = DmgTypeCrit
 		// t50 组 5：被暴击时受到的伤害减少（15006502 持有者在场，见 trigger_crit_t50.go）。
 		critDRMul := e.t50CritReceivedDamageMultiplierLocked(target)
 		mitigation *= t67CritDamageAdjustment(target, guardMul, critDRMul)
 	}
+	isCounter := kind == oathAttackCounter || e.executingCounter
+	isAssist := kind == oathAttackAssist || e.executingAssist
+	isExtra := isCounter || isAssist || kind == oathAttackFollowup
+	var rogueFlatBonus int32
+	if e.rogueMod != nil {
+		rMul, rFlat := e.rogueDamageAmpWithModeLocked(actor, target, sk, isExtra, isCounter, isAssist, dmgType)
+		mitigation *= rMul
+		rogueFlatBonus = rFlat
+	}
 	if rate <= 0 {
 		rate = 1.0
 	}
-	dmg := int32(float64(atk) * rate * critMul * mitigation)
-	if dmg < 1 {
-		dmg = 1
+	dmg := FinalizeMitigatedDamage(float64(atk)*rate*critMul*mitigation, RoundTrunc, true)
+	if rogueFlatBonus > 0 {
+		dmg += rogueFlatBonus
 	}
-	return dmg, dmgType
+	if e.rogueMod != nil {
+		if rdr := e.rogueIncomingDRLocked(target, actor); rdr > 0 {
+			dmg = max(int32(float64(dmg)*(1.0-rdr)), 1)
+		}
+		if isExtra {
+			e.rogueOnSingleHitExtraLocked(actor, target, sk, dmg, isCounter, isAssist, dmgType == DmgTypeCrit, e.currentCastResultLocked())
+		}
+	}
+	return singleHitOutcome{Dmg: dmg, DmgType: dmgType}
 }
 
 // ---------------------------------------------------------------------------
@@ -921,21 +1185,25 @@ func (e *CombatEngine) healRatioLocked(actor *CombatFighter, sk *CombatSkill, ta
 		if heal < 1 {
 			heal = 1
 		}
-		// t10：禁疗（5106「无法恢复生命值」）拦截比例回血：HP 不动，hit 照发。
-		if _, banned := e.buffStateInfluenceLocked(t, IsBanHealInfluence); banned {
-			heal = 0
+		heal = applyHealDoneModifiers(actor, heal)
+		// t10：禁疗（5106「无法恢复生命值」）与受疗修正统一走 applyFighterHealLocked；
+		// 禁疗时 hit 照发 0，非禁疗时 TargetHit 保持经受疗修正后的数值口径。
+		adjustedHeal := int32(0)
+		actual, banned := e.applyFighterHealLocked(actor, t, sk, heal, "heal")
+		if !banned {
+			adjustedHeal = e.applyHealReceivedModifiersLocked(t, heal)
+			if actual == 0 {
+				damageTrace{
+					Engine: e, Source: "heal", Actor: actor, Target: t, Skill: sk, DmgType: 5,
+					Heal: true, HpBefore: t.HP, HpAfter: t.HP,
+				}.emit()
+			}
+		} else {
+			damageTrace{
+				Engine: e, Source: "heal", Actor: actor, Target: t, Skill: sk, DmgType: 5,
+				Heal: true, HpBefore: t.HP, HpAfter: t.HP,
+			}.emit()
 		}
-		hpBeforeHeal := t.HP
-		adjustedHeal := e.applyHealReceivedModifiersLocked(t, heal)
-		t.HP += adjustedHeal
-		if maxHP > 0 && t.HP > maxHP {
-			t.HP = maxHP
-		}
-		// t225：比例回血落一行（src=heal）。
-		damageTrace{
-			Engine: e, Source: "heal", Actor: actor, Target: t, Skill: sk, DmgType: 5,
-			Heal: true, HpBefore: hpBeforeHeal, HpAfter: t.HP,
-		}.emit()
 		// Phase1C P1-15：TargetHit 写入经治疗接收修正后的数值，与血条变化一致。
 		res.TargetHits = append(res.TargetHits, e.healHit(t, adjustedHeal))
 	}
@@ -949,25 +1217,13 @@ func (e *CombatEngine) selfHealLocked(actor *CombatFighter, ratio float64) int32
 	if actor == nil || ratio <= 0 || actor.IsDead {
 		return 0
 	}
-	// t10：禁疗（5106）拦截自身回血（boss 追击 reviveHP 路径）。
-	if _, banned := e.buffStateInfluenceLocked(actor, IsBanHealInfluence); banned {
-		return 0
-	}
 	heal := int32(float64(actor.MaxHP) * ratio)
 	if heal < 1 {
 		heal = 1
 	}
-	before := actor.HP
-	actor.HP += e.applyHealReceivedModifiersLocked(actor, heal)
-	if actor.MaxHP > 0 && actor.HP > actor.MaxHP {
-		actor.HP = actor.MaxHP
-	}
-	// t225：自身回血落一行（src=heal）。
-	damageTrace{
-		Engine: e, Source: "heal", Actor: actor, Target: actor, DmgType: 5,
-		Heal: true, HpBefore: before, HpAfter: actor.HP,
-	}.emit()
-	return actor.HP - before
+	heal = applyHealDoneModifiers(actor, heal)
+	actual, _ := e.applyFighterHealLocked(actor, actor, nil, heal, "heal")
+	return actual
 }
 
 // healHit 构造一条 dmgtype=5 的治疗 TargetHit（t43 口径）。

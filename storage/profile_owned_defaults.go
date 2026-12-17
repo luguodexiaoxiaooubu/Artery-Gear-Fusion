@@ -107,13 +107,18 @@ func normalizeLegacyProfileOwned(p *model.Player) bool {
 	return patched
 }
 
-// normalizeAllLegacyProfileOwned 对整份玩家表做补齐，返回补齐账号数。
-func normalizeAllLegacyProfileOwned(players map[int32]*model.Player) int {
-	n := 0
-	for _, p := range players {
+// normalizeAllLegacyProfileOwnedUIDs 对整份玩家表做补齐，返回实际发生补齐的 uid 列表。
+func normalizeAllLegacyProfileOwnedUIDs(players map[int32]*model.Player) []int32 {
+	var changed []int32
+	for uid, p := range players {
 		if normalizeLegacyProfileOwned(p) {
-			n++
+			changed = append(changed, uid)
 		}
 	}
-	return n
+	return changed
+}
+
+// normalizeAllLegacyProfileOwned 对整份玩家表做补齐，返回补齐账号数。
+func normalizeAllLegacyProfileOwned(players map[int32]*model.Player) int {
+	return len(normalizeAllLegacyProfileOwnedUIDs(players))
 }

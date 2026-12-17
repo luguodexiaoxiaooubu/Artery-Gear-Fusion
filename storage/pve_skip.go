@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -16,6 +17,47 @@ import (
 // 客户端 UIMultipleOnHookSettingCtrl 的次数滑条上限即 30；超过视为非法请求
 // （P1/P2 用例断言 times=0 与 times=31 都必须拒绝），故在此 fail-closed。
 const maxSkipTimesPerReq = 30
+
+// ErrCounterfeitLevelLow 表示指挥官等级未满足 CounterfeitcopiesData_Xls.unlockLevel 门槛
+// （对齐客户端 UICrusadeCtrl.lua:168,181,485 及 UICrusadeLevelCell.lua:62,92,156）。
+var ErrCounterfeitLevelLow = errors.New("counterfeit unlock level not met")
+
+// 2013 SkipReward 业务错误哨兵，供 handler/pve.go 映射为原版 ErrorEnum（而非笼统 9998）。
+var (
+	ErrSkipInvalidParam     = errors.New("invalid skip request")
+	ErrSkipNotSkippable     = errors.New("section not skippable")
+	ErrSkipNotCleared       = errors.New("section not cleared for skip")
+	ErrSkipNoPower          = errors.New("insufficient power for skip")
+	ErrSkipInsufficientCost = errors.New("insufficient consume item for skip")
+)
+
+// CheckCounterfeitUnlockLevel 检查玩家指挥官等级是否满足目标歼灭关卡 CounterfeitcopiesData_Xls.unlockLevel。
+// 返回 (reqLv, curLv, ok)：
+//   - 非目标歼灭关卡或 unlockLevel <= 0：返回 (0, curLv, true)；
+//   - 目标歼灭关卡且 unlockLevel > 0：仅当玩家存在且 Level >= unlockLevel 返回 ok=true。
+func (s *Store) CheckCounterfeitUnlockLevel(uid, sectionID int32) (reqLv, curLv int32, ok bool) {
+	if s == nil {
+		return 0, 0, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if p := s.players[uid]; p != nil {
+		curLv = p.Level
+	}
+	cfg := config.GetConfigManager()
+	if cfg == nil {
+		return 0, curLv, true
+	}
+	cf, exists := cfg.GetCounterfeitCopy(sectionID)
+	if !exists || cf == nil || cf.UnlockLevel <= 0 {
+		return 0, curLv, true
+	}
+	reqLv = cf.UnlockLevel
+	if curLv < reqLv {
+		return reqLv, curLv, false
+	}
+	return reqLv, curLv, true
+}
 
 // counterfeitEquipReward 把一次 mint 出来的装备实例转成 2013 回包条目。
 //
@@ -45,10 +87,18 @@ type skipCostItem struct {
 }
 
 type skipStagePlan struct {
-	costs         []skipCostItem
-	poolIDs       []int32
-	useNormalPool bool
-	expPerRun     int32
+	costs          []skipCostItem
+	poolIDs        []int32
+	useNormalPool  bool
+	expPerRun      int32
+	eventCoinID    int32
+	eventCoinCount int32
+	// 目标歼灭定向减能凭证（1060）元数据：allowVoucher=true 时前
+	// min(times, owned/voucherCount) 轮将 1009 体力按 voucherRateBps 折减并扣券。
+	allowVoucher   bool
+	voucherID      int32
+	voucherCount   int32
+	voucherRateBps int32
 }
 
 func findClearedSectionLocked(pve *model.PlayerPveState, sectionID int32) *model.PlayerSection {
@@ -69,7 +119,7 @@ func findClearedSectionLocked(pve *model.PlayerPveState, sectionID int32) *model
 	return nil
 }
 
-func resolveSkipPlanLocked(pve *model.PlayerPveState, sectionID int32, battleType int32, isUseCoupon bool, cfg *config.ConfigManager) (*skipStagePlan, error) {
+func resolveSkipPlanLocked(pve *model.PlayerPveState, playerLevel int32, sectionID int32, battleType int32, type1 int32, isUseCoupon bool, cfg *config.ConfigManager, now time.Time) (*skipStagePlan, error) {
 	growth, err := config.GetAGGrowth()
 	if err != nil || growth == nil {
 		return nil, fmt.Errorf("growth config unavailable: %v", err)
@@ -80,58 +130,81 @@ func resolveSkipPlanLocked(pve *model.PlayerPveState, sectionID int32, battleTyp
 	// sectionID 查表，误以 type=3 请求 2013 时会被当成讨伐扫荡并扣券发装备。
 	// 这里按客户端上报的玩法类型显式拒绝，先于任何配表查询与扣款。
 	if battleType == BattleTypeMaterial {
-		return nil, fmt.Errorf("section %d material(battleType=3) cannot be skipped", sectionID)
+		return nil, fmt.Errorf("%w: section %d material(battleType=3) cannot be skipped", ErrSkipInvalidParam, sectionID)
 	}
 
 	if cf, ok := cfg.GetCounterfeitCopy(sectionID); ok && cf != nil {
+		if cf.UnlockLevel > 0 && playerLevel < cf.UnlockLevel {
+			return nil, fmt.Errorf("%w: section %d requires commander level %d (have %d)",
+				ErrCounterfeitLevelLow, sectionID, cf.UnlockLevel, playerLevel)
+		}
 		if cf.SkipBattle != 1 {
-			return nil, fmt.Errorf("section %d not skippable: SkipBattle=%d", sectionID, cf.SkipBattle)
+			return nil, fmt.Errorf("%w: section %d not skippable: SkipBattle=%d", ErrSkipNotSkippable, sectionID, cf.SkipBattle)
 		}
 		if len(cf.SkipConsume) == 0 {
-			return nil, fmt.Errorf("section %d has empty SkipConsume", sectionID)
+			return nil, fmt.Errorf("%w: section %d has empty SkipConsume", ErrSkipNotSkippable, sectionID)
 		}
 		if len(cf.ServerRewardID) == 0 {
 			return nil, fmt.Errorf("section %d has empty ServerRewardid", sectionID)
 		}
 		// 资格：只读 2003/2004 域已结算的今日通关记录（本函数绝不写回）。
 		if st := pve.Counterfeits[sectionID]; st == nil || (!st.ClearedToday && st.DailyPassCount <= 0) {
-			return nil, fmt.Errorf("section %d not cleared today", sectionID)
+			return nil, fmt.Errorf("%w: section %d not cleared today", ErrSkipNotCleared, sectionID)
 		}
 		costRow, found := growth.ItemCost(cf.SkipConsume[0])
 		if !found || costRow == nil {
 			return nil, fmt.Errorf("ItemcostData %d missing", cf.SkipConsume[0])
 		}
 		if len(costRow.MoneyCost) < 2 {
-			return nil, fmt.Errorf("ItemcostData %d moneyCost has %d entries, want 2 (energy+coupon)",
+			return nil, fmt.Errorf("ItemcostData %d moneyCost has %d entries, want 2 (energy+skipTicket)",
 				cf.SkipConsume[0], len(costRow.MoneyCost))
 		}
-		costIdx := 0 // 能源
-		if isUseCoupon {
-			costIdx = 1 // 跳过券
+		// 原版客户端 UIMultipleOnHookSettingCtrl.lua:221-251,470-566,1043-1190 &
+		// Utility.lua:7719-7742,10081-10142：讨伐扫荡同时消耗 SkipConsume[0] 的全部成本项
+		// （[{1009 能源, N}, {1602..1606 跳过券, 1}]），而 SkipReward.isUseCoupon 对应
+		// GetIsUseTicketType()==USE（是否使用 1060 定向减能凭证使 1009 体力减半）。
+		costs := make([]skipCostItem, 0, len(costRow.MoneyCost)+len(costRow.ItemCost))
+		for idx, c := range costRow.MoneyCost {
+			if c.ItemID <= 0 || c.CostNum <= 0 {
+				return nil, fmt.Errorf("ItemcostData %d moneyCost[%d] invalid: %+v",
+					cf.SkipConsume[0], idx, c)
+			}
+			costs = append(costs, skipCostItem{ItemID: c.ItemID, Count: c.CostNum})
 		}
-		cost := costRow.MoneyCost[costIdx]
-		if cost.ItemID == 0 || cost.CostNum <= 0 {
-			return nil, fmt.Errorf("ItemcostData %d moneyCost[%d] invalid: %+v",
-				cf.SkipConsume[0], costIdx, cost)
+		for idx, c := range costRow.ItemCost {
+			if c.ItemID <= 0 || c.CostNum <= 0 {
+				return nil, fmt.Errorf("ItemcostData %d itemCost[%d] invalid: %+v",
+					cf.SkipConsume[0], idx, c)
+			}
+			costs = append(costs, skipCostItem{ItemID: c.ItemID, Count: c.CostNum})
 		}
-		return &skipStagePlan{
-			costs:         []skipCostItem{{ItemID: cost.ItemID, Count: cost.CostNum}},
+		plan := &skipStagePlan{
+			costs:         costs,
 			poolIDs:       cf.ServerRewardID,
 			useNormalPool: true,
 			expPerRun:     PlayerExpForSection(sectionID),
-		}, nil
+		}
+		if isUseCoupon && cfg.IsHalfEnergyVoucherEnabledAt(now) {
+			if vID, vCnt, rateBps, vok := cfg.CounterfeitHalfEnergySpec(sectionID); vok {
+				plan.allowVoucher = true
+				plan.voucherID = vID
+				plan.voucherCount = vCnt
+				plan.voucherRateBps = rateBps
+			}
+		}
+		return plan, nil
 	}
 
 	ss, sok := config.GetSectionSkip(sectionID)
 	if !sok || ss == nil || ss.SkipBattle != 1 {
-		return nil, fmt.Errorf("section %d is not skippable", sectionID)
+		return nil, fmt.Errorf("%w: section %d is not skippable", ErrSkipNotSkippable, sectionID)
 	}
 	if len(ss.SkipConsume) == 0 {
-		return nil, fmt.Errorf("section %d has empty SkipConsume", sectionID)
+		return nil, fmt.Errorf("%w: section %d has empty SkipConsume", ErrSkipNotSkippable, sectionID)
 	}
 	sec := findClearedSectionLocked(pve, sectionID)
 	if sec == nil || (sec.State != model.SectionStatePass && sec.PassCount <= 0) {
-		return nil, fmt.Errorf("section %d not cleared", sectionID)
+		return nil, fmt.Errorf("%w: section %d not cleared", ErrSkipNotCleared, sectionID)
 	}
 	if len(ss.SectionStar) > 0 {
 		achieved := 0
@@ -141,7 +214,7 @@ func resolveSkipPlanLocked(pve *model.PlayerPveState, sectionID int32, battleTyp
 			}
 		}
 		if achieved < len(ss.SectionStar) {
-			return nil, fmt.Errorf("section %d stars %d < required %d for skip", sectionID, achieved, len(ss.SectionStar))
+			return nil, fmt.Errorf("%w: section %d stars %d < required %d for skip", ErrSkipNotCleared, sectionID, achieved, len(ss.SectionStar))
 		}
 	}
 
@@ -185,40 +258,74 @@ func resolveSkipPlanLocked(pve *model.PlayerPveState, sectionID int32, battleTyp
 		return nil, fmt.Errorf("section %d resolved empty skip costs", sectionID)
 	}
 
+	var activeEv *config.ActivityEventConfig
+	if type1 > 0 {
+		if ev, ok := cfg.GetActivityEvent(type1); ok && ev != nil {
+			activeEv = ev
+		}
+	}
+
 	var pools []int32
-	switch {
-	case len(ss.ResidentSkipReward) > 0:
-		pools = ss.ResidentSkipReward
-	case len(ss.SkipRewardID) > 0:
-		pools = ss.SkipRewardID
-	case len(ss.ResidentReward) > 0:
-		pools = ss.ResidentReward
-	default:
-		return nil, fmt.Errorf("section %d has no skip reward pools", sectionID)
+	if activeEv != nil && activeEv.IsResident == 0 {
+		// Active event (isResident==0): prefer SkipRewardid (carries active event ticket/coin pools
+		// on 328 dual-pool stages and 120 non-resident stages); fallback to ResidentSkipReward/ResidentReward
+		// only when SkipRewardid is empty.
+		switch {
+		case len(ss.SkipRewardID) > 0:
+			pools = ss.SkipRewardID
+		case len(ss.ResidentSkipReward) > 0:
+			pools = ss.ResidentSkipReward
+		case len(ss.ResidentReward) > 0:
+			pools = ss.ResidentReward
+		default:
+			return nil, fmt.Errorf("section %d has no skip reward pools", sectionID)
+		}
+	} else {
+		switch {
+		case len(ss.ResidentSkipReward) > 0:
+			pools = ss.ResidentSkipReward
+		case len(ss.SkipRewardID) > 0:
+			pools = ss.SkipRewardID
+		case len(ss.ResidentReward) > 0:
+			pools = ss.ResidentReward
+		default:
+			return nil, fmt.Errorf("section %d has no skip reward pools", sectionID)
+		}
+	}
+	var eventCoinID, eventCoinCount int32
+	if activeEv != nil && activeEv.IsResident == 0 && activeEv.CoinID > 0 {
+		if secCfg, ok := cfg.GetSection(sectionID); ok && secCfg != nil && secCfg.EventCoin > 0 {
+			eventCoinID = activeEv.CoinID
+			eventCoinCount = secCfg.EventCoin
+		}
 	}
 	expPerRun := ss.Exp
 	if expPerRun <= 0 {
 		expPerRun = 100
 	}
 	return &skipStagePlan{
-		costs:         costs,
-		poolIDs:       pools,
-		useNormalPool: false,
-		expPerRun:     expPerRun,
+		costs:          costs,
+		poolIDs:        pools,
+		useNormalPool:  false,
+		expPerRun:      expPerRun,
+		eventCoinID:    eventCoinID,
+		eventCoinCount: eventCoinCount,
 	}, nil
 }
 
 // SkipReward 处理 2013 跳过战斗/扫荡（支持 Counterfeit 讨伐与 SectionData SkipBattle==1 活动关卡）。
 //
-// 【客户端合同】见本任务《客户端逻辑完整精读核对单》：
-//   - 请求 SkipReward.isUseCoupon（PveAndTask.proto:571-580）语义为「使用跳过券」：
-//     UIMultipleOnHookSettingCtrl.lua:250 把 ClientConst.MOH_IS_USE_TICKET_TYPE
-//     (NO=1 / USE=2) 折算成 bool 上送；
-//   - 成本真源 CounterfeitcopiesData_Xls.SkipConsume[0] -> ItemcostData_Xls.moneyCost，
-//     讨伐关恒为两项：[{1009 能源, N}, {1602 跳过券, 1}]（Utility.lua:7719-7793）。
-//     两项互斥：勾券只扣券，不勾只扣能源；任何分支都 ×times。
-//   - history[].cost 是「本轮实际花掉的东西」，因此每轮只允许 1 条（互斥计费），
-//     客户端 UIMultipleOnHookReportCtrl 按条数渲染消耗行。
+// 【客户端合同】已逐函数精读 work/device_lua_all/UIMultipleOnHookSettingCtrl.lua:52-265,470-566,957-1192、
+// Utility.lua:7719-7793,10021-10142、MultipleOnHookDataManager.lua:809-827,1335-1368、UIMultipleOnHookEndCtrl.lua:603-646：
+//   - 2013 仅在勾选「跳过战斗」（m_isJumpBattle=="1"）时发送，讨伐关每轮同时消耗
+//     CounterfeitcopiesData_Xls.SkipConsume[0] -> ItemcostData_Xls.moneyCost 的全部两项
+//     （[{1009 能源, N}, {1602..1606 讨伐跳过券, 1}]）；
+//   - SkipReward.isUseCoupon（PveAndTask.proto:571-580）语义为「是否使用 1060 定向减能凭证」
+//     （UIMultipleOnHookSettingCtrl.lua:250 GetIsUseTicketType()==USE）：
+//     开启时前 min(times, floor(owned1060/need)) 轮按 floor(N*halfenergynum/10000)（保底1）扣 1009 并扣 1060×1，
+//     余轮回退全价 1009；每轮均扣跳过券×1；
+//   - history[].cost 记录每轮真实消耗（1009 + [1060] + 1602..1606），客户端 GetCostTotalCount(1009)
+//     统计能源消耗、SetTicketTotalCount 按 defId==1060 统计减能凭证总数；
 //   - history[].reward 是结算面板展示真源；装备条目必须带 extral=实例 id。
 //
 // 【服务端权威】掉落只按 CounterfeitcopiesData.ServerRewardID 逐池 RollRewardPoolNormal
@@ -241,7 +348,7 @@ func (s *Store) SkipReward(uid int32, req *pb.SkipReward) ([]*pb.OfflineBattleHi
 	defer s.mu.Unlock()
 
 	if req == nil {
-		return nil, nil, nil, nil, fmt.Errorf("nil skip request")
+		return nil, nil, nil, nil, fmt.Errorf("%w: nil skip request", ErrSkipInvalidParam)
 	}
 	sectionID := req.GetSectionId()
 	times := req.GetTimes()
@@ -250,7 +357,7 @@ func (s *Store) SkipReward(uid int32, req *pb.SkipReward) ([]*pb.OfflineBattleHi
 
 	// ---- 1. 参数与配置闸门（全部在副作用之前）----
 	if times <= 0 || times > maxSkipTimesPerReq {
-		return nil, nil, nil, nil, fmt.Errorf("skip times %d out of range [1,%d]", times, maxSkipTimesPerReq)
+		return nil, nil, nil, nil, fmt.Errorf("%w: skip times %d out of range [1,%d]", ErrSkipInvalidParam, times, maxSkipTimesPerReq)
 	}
 	pve := s.playerPveStates[uid]
 	if pve == nil {
@@ -264,36 +371,76 @@ func (s *Store) SkipReward(uid int32, req *pb.SkipReward) ([]*pb.OfflineBattleHi
 	if cfg == nil {
 		return nil, nil, nil, nil, fmt.Errorf("config manager not loaded")
 	}
-	plan, err := resolveSkipPlanLocked(pve, sectionID, req.GetType(), isUseCoupon, cfg)
+	nowTime := time.Now()
+	nowUnix := nowTime.Unix()
+	plan, err := resolveSkipPlanLocked(pve, player.Level, sectionID, req.GetType(), req.GetType1(), isUseCoupon, cfg, nowTime)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
 
-	// ---- 2. 全量验资（多成本项原子前置检查，失败零副作用）----
-	costByID := make(map[int32]int32, len(plan.costs))
-	for _, c := range plan.costs {
-		costByID[c.ItemID] += c.Count * times
+	// ---- 2. 逐轮排布成本（含 1060 凭证部分覆盖自动回退全价）并全量验资（失败零副作用）----
+	voucherRuns := int32(0)
+	if plan.allowVoucher && plan.voucherID > 0 && plan.voucherCount > 0 {
+		owned := s.currencyBalanceAtLocked(uid, plan.voucherID, nowUnix)
+		if owned >= int64(plan.voucherCount) {
+			vr := owned / int64(plan.voucherCount)
+			if vr > int64(times) {
+				vr = int64(times)
+			}
+			voucherRuns = int32(vr)
+		}
 	}
-	for itemID, need := range costByID {
-		if have := s.currencyBalanceLocked(uid, itemID); have < need {
-			return nil, nil, nil, nil, fmt.Errorf("insufficient %d: have %d need %d", itemID, have, need)
+	perRoundCosts := make([][]skipCostItem, times)
+	costByID := make(map[int32]int32, len(plan.costs)+1)
+	costOrder := make([]int32, 0, len(plan.costs)+1)
+	addTotalCost := func(itemID, amt int32) {
+		if _, exists := costByID[itemID]; !exists {
+			costOrder = append(costOrder, itemID)
+		}
+		costByID[itemID] += amt
+	}
+	for r := int32(0); r < times; r++ {
+		useVoucher := r < voucherRuns
+		rc := make([]skipCostItem, 0, len(plan.costs)+1)
+		discountedPower := false
+		for _, c := range plan.costs {
+			amt := c.Count
+			if useVoucher && c.ItemID == pb.CoinStrength && amt > 0 {
+				amt = config.ApplyHalfEnergyDiscount(amt, plan.voucherRateBps)
+				discountedPower = true
+			}
+			rc = append(rc, skipCostItem{ItemID: c.ItemID, Count: amt})
+			addTotalCost(c.ItemID, amt)
+		}
+		if useVoucher && discountedPower {
+			rc = append(rc, skipCostItem{ItemID: plan.voucherID, Count: plan.voucherCount})
+			addTotalCost(plan.voucherID, plan.voucherCount)
+		}
+		perRoundCosts[r] = rc
+	}
+	for _, itemID := range costOrder {
+		need := costByID[itemID]
+		if have := s.currencyBalanceAtLocked(uid, itemID, nowUnix); have < int64(need) {
+			if itemID == pb.CoinStrength {
+				return nil, nil, nil, nil, fmt.Errorf("%w: insufficient %d: have %d need %d", ErrSkipNoPower, itemID, have, need)
+			}
+			return nil, nil, nil, nil, fmt.Errorf("%w: insufficient %d: have %d need %d", ErrSkipInsufficientCost, itemID, have, need)
 		}
 	}
 
 	// ---- 3. 验资通过后才开始副作用（扣费 -> 抽奖 -> 入包，单锁单次落盘）----
-	settlePlayerPowerLocked(player, time.Now().Unix())
-	for _, c := range plan.costs {
-		if !s.deductCurrencyLocked(uid, c.ItemID, c.Count*times) {
-			return nil, nil, nil, nil, fmt.Errorf("deduct %d x%d failed", c.ItemID, c.Count*times)
+	settlePlayerPowerLocked(player, nowUnix)
+	for _, itemID := range costOrder {
+		need := costByID[itemID]
+		if need <= 0 {
+			continue
 		}
-	}
-	roundCosts := make([]*pb.Reward, 0, len(plan.costs))
-	for _, c := range plan.costs {
-		roundCosts = append(roundCosts, &pb.Reward{
-			DefId: proto.Int32(c.ItemID),
-			Count: proto.Int32(c.Count),
-			Type:  proto.Int32(rewardTypeOf(c.ItemID)),
-		})
+		if !s.deductCurrencyAtLocked(uid, itemID, int64(need), nowUnix) {
+			if itemID == pb.CoinStrength {
+				return nil, nil, nil, nil, fmt.Errorf("%w: deduct %d x%d failed", ErrSkipNoPower, itemID, need)
+			}
+			return nil, nil, nil, nil, fmt.Errorf("%w: deduct %d x%d failed", ErrSkipInsufficientCost, itemID, need)
+		}
 	}
 
 	rnd := newDropRand()
@@ -409,9 +556,26 @@ func (s *Store) SkipReward(uid int32, req *pb.SkipReward) ([]*pb.OfflineBattleHi
 			}
 			appendSkipRow(row, &rewards)
 		}
+		if plan.eventCoinID > 0 && plan.eventCoinCount > 0 && renderable(plan.eventCoinID) {
+			rw := &pb.Reward{
+				DefId: proto.Int32(plan.eventCoinID),
+				Count: proto.Int32(plan.eventCoinCount),
+				Type:  proto.Int32(rewardTypeOf(plan.eventCoinID)),
+			}
+			rewards = append(rewards, rw)
+			grantList = append(grantList, rw)
+		}
+		roundCostsPb := make([]*pb.Reward, 0, len(perRoundCosts[round]))
+		for _, c := range perRoundCosts[round] {
+			roundCostsPb = append(roundCostsPb, &pb.Reward{
+				DefId: proto.Int32(c.ItemID),
+				Count: proto.Int32(c.Count),
+				Type:  proto.Int32(rewardTypeOf(c.ItemID)),
+			})
+		}
 		history = append(history, &pb.OfflineBattleHistory{
 			Num:             proto.Int32(round + 1),
-			Cost:            roundCosts,
+			Cost:            roundCostsPb,
 			Reward:          rewards,
 			IsWin:           proto.Bool(true),
 			AgExp:           skipRoundAgExp,
@@ -422,12 +586,14 @@ func (s *Store) SkipReward(uid int32, req *pb.SkipReward) ([]*pb.OfflineBattleHi
 		})
 	}
 
-	s.applyPrestigeBattleGoldBonusLocked(uid, grantList)
+	prestigeLists := make([][]*pb.Reward, 0, 1+len(history))
+	prestigeLists = append(prestigeLists, grantList)
 	for _, h := range history {
 		if h != nil {
-			s.applyPrestigeBattleGoldBonusLocked(uid, h.Reward)
+			prestigeLists = append(prestigeLists, h.Reward)
 		}
 	}
+	s.applyPrestigeBattleGoldBonusLocked(uid, prestigeLists...)
 
 	s.addCommanderExpLocked(player, plan.expPerRun*times)
 	if len(grantList) > 0 {

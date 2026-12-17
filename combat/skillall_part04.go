@@ -44,6 +44,20 @@ func SkillAllPart04Rules(key SkillFWSkillKey, sk CombatSkill) (SkillAllRule, boo
 		}}}, true
 	}
 	rule, ok := skillAllPart04RuleFor(key.ID, key.Level, &sk)
+	if ok && key.ID == 15009704 && len(rule.Effects) > 0 {
+		// B-P0-08：15009704「百武轰箭」的〈攻击力下降〉(40901302) 原文仅在击杀目标时对全体敌方生效
+		// （I18nData_Xls.lua:27018），已由 t114KillNamedLocked 独占；此处剔除无条件 selected 施加条，
+		// 保留自挂〈隐匿〉(50000180)。
+		filtered := make([]SkillAllEffect, 0, len(rule.Effects))
+		for _, eff := range rule.Effects {
+			if eff.Action == SkillFWOpApplyStatus && eff.StateID == 40901302 && eff.Audience == "selected" {
+				continue
+			}
+			filtered = append(filtered, eff)
+		}
+		rule.Effects = filtered
+		ok = len(rule.Effects) > 0
+	}
 	if gauge, gaugeOK := skillAllPart04GaugeBatchRuleFor(key.ID, key.Level); gaugeOK && !sk.IsPassive {
 		duplicate := false
 		for _, effect := range rule.Effects {

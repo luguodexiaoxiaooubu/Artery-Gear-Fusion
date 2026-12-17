@@ -1,5 +1,7 @@
 package pb
 
+import "fmt"
+
 // Wire helpers added for systems_combat_20261118 (s1_shop_fashion).
 // Matches client_dump/protos/Activity.proto:471-488 and PlayerAndMall.proto:380-392.
 
@@ -23,7 +25,10 @@ func MarshalBeginPackRspWithRecharge(errorCode int32, gifts []*PushGiftWire, sto
 	b := NewWireBuf(64 + 128*len(stores) + 32*len(items))
 	b.Varint(1, int64(errorCode))
 	for _, g := range gifts {
-		raw := marshalPushGift(g)
+		raw, err := marshalPushGift(g)
+		if err != nil {
+			return nil, fmt.Errorf("marshal pushGift: %w", err)
+		}
 		if len(raw) == 0 {
 			continue
 		}
@@ -33,7 +38,10 @@ func MarshalBeginPackRspWithRecharge(errorCode int32, gifts []*PushGiftWire, sto
 		if s == nil {
 			continue
 		}
-		raw := MarshalStore(s)
+		raw, err := TryMarshalStore(s)
+		if err != nil {
+			return nil, fmt.Errorf("marshal store %d: %w", s.ID, err)
+		}
 		if len(raw) == 0 {
 			continue
 		}
@@ -80,7 +88,11 @@ func MarshalEndRechargeS2CFull(rsp *EndRechargeFullS2C) ([]byte, error) {
 		b = appendVarintField(b, 2, rsp.StoreID)
 	}
 	if rsp.Goods != nil {
-		b = appendMessageField(b, 3, marshalGoods(rsp.Goods))
+		raw, err := marshalGoods(rsp.Goods)
+		if err != nil {
+			return nil, fmt.Errorf("marshal goods: %w", err)
+		}
+		b = appendMessageField(b, 3, raw)
 	}
 	if rsp.Num > 0 {
 		b = appendVarintField(b, 4, rsp.Num)

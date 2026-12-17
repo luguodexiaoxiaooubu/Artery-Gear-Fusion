@@ -45,14 +45,3 @@ func (m *ConfigManager) GetGuildBuildConfig(id int32) (*GuildBuildConfig, bool) 
 	cfg, ok := m.guildBuilds[id]
 	return cfg, ok
 }
-
-// GuildBuildConfigs 返回全部公会建设配置副本。
-func (m *ConfigManager) GuildBuildConfigs() map[int32]*GuildBuildConfig {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make(map[int32]*GuildBuildConfig, len(m.guildBuilds))
-	for k, v := range m.guildBuilds {
-		out[k] = v
-	}
-	return out
-}

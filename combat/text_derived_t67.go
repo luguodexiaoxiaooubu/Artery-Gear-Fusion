@@ -7,11 +7,16 @@ package combat
 import (
 	"regexp"
 
+	"google.golang.org/protobuf/proto"
+
 	"server/config"
+	"server/pb"
 )
 
 const (
 	T67GuardStateID          int32 = 50016310 // 50016310/11/12 族，bsInfluence=20001（文本事实）
+	T67GuardDisplayStateID   int32 = 50016330 // 防卫模式展示态（bsType=0, bsInfluence=20001, buffItemShow=50016310, bsIcon=buff_spider_unchanging）
+	T67GuardExitOverviewID   int32 = 15001606 // AG03_绿蜘蛛机甲状态_变回人形状态（skillType=2, sum=11001631, branch=13001631）
 	T67GuardOpenEnergy       int32 = 100      // 开启能量 100
 	T67GuardSelfHitCost      int32 = 20       // 自身被击 -20
 	T67GuardAllyHitCost      int32 = 10       // 其他己方受单体攻击 -10
@@ -48,7 +53,7 @@ func t67HasGuard(f *CombatFighter) bool {
 	if f.GuardEnergy > 0 {
 		return true
 	}
-	for _, id := range []int32{50016310, 50016311, 50016312} {
+	for _, id := range []int32{T67GuardDisplayStateID, 50016310, 50016311, 50016312} {
 		if t67BuffInfluence(f, id) {
 			return true
 		}
@@ -164,20 +169,62 @@ func (e *CombatEngine) t67OnHitLocked(target *CombatFighter, sk *CombatSkill) {
 		return // 其他己方只有“单体攻击”扣 10
 	}
 	carrier.GuardEnergy -= cost
+	if carrier.GuardEnergy < 0 {
+		carrier.GuardEnergy = 0
+	}
+	// B2：保持防卫模式能量与 carrier.CP 同步，并通过 51999019 下发非行动者 CP 变更。
+	if carrier.BaseCP > 0 {
+		nextCP := carrier.GuardEnergy
+		if nextCP > carrier.BaseCP {
+			nextCP = carrier.BaseCP
+		}
+		if carrier.CP != nextCP {
+			carrier.CP = nextCP
+			e.queueNonActorCPSyncLocked(carrier)
+		}
+	}
 	if carrier.GuardEnergy <= 0 {
 		carrier.GuardEnergy = 0
-		kept := carrier.Buffs[:0]
-		for _, b := range carrier.Buffs {
-			if b == nil {
-				continue
-			}
-			if b.StateID == 50016310 || b.StateID == 50016311 || b.StateID == 50016312 {
-				continue
-			}
-			kept = append(kept, b)
+		e.removeFighterBuffsLocked(carrier, "t67_guard_depleted", func(b *CombatBuff) bool {
+			return b.StateID == T67GuardDisplayStateID || b.StateID == 50016310 || b.StateID == 50016311 || b.StateID == 50016312
+		})
+		if e.revertFighterMorphToBaseLocked(carrier) {
+			e.queueT67GuardExitStageLocked(carrier)
 		}
-		carrier.Buffs = kept
 	}
+}
+
+// queueT67GuardExitStageLocked 在防卫模式能量归零并切回人形技能表后，
+// 向 6018 Fightlist 追加 15001606（sum=11001631, skillType=2, SPSKILL=5）解除变身段，
+// 驱动真机 CombatActorBase:SetRoundSkillData -> ChangeFormSkill() 切回人形模型与基础技能栏。
+func (e *CombatEngine) queueT67GuardExitStageLocked(carrier *CombatFighter) {
+	if e == nil || carrier == nil || carrier.IsDead {
+		return
+	}
+	cfgMgr := config.GetConfigManager()
+	if cfgMgr == nil {
+		return
+	}
+	exitResolved := cfgMgr.ResolveSkill(T67GuardExitOverviewID, 1)
+	if exitResolved == nil || exitResolved.SumID <= 0 || exitResolved.BranchID <= 0 {
+		return
+	}
+	e.pendingExtraStages = append(e.pendingExtraStages, &pb.CombatStageDataBag{
+		Stageparam:    proto.Int32(5), // CONST.ROUNDSTAGE.SPSKILL
+		Actside:       proto.String(string(carrier.Side)),
+		Actpos:        proto.Int32(carrier.Position),
+		Skillsumid:    proto.Int32(exitResolved.SumID),
+		Skillbranchid: proto.Int32(exitResolved.BranchID),
+		Skillovid:     proto.Int32(T67GuardExitOverviewID),
+		Targetlist:    []*pb.TargetUnitDataBag{},
+		Deathlist:     []*pb.CombatDeathDataBag{},
+		Alivelist:     []*pb.CombatUnitDataBag{},
+		Battleid:      proto.Int32(e.BattleID),
+		Waveindex:     proto.Int32(e.Wave),
+		Supportparam:  proto.Int32(0),
+		Supportpt:     proto.Int32(e.supportPt),
+		Actorcp:       proto.Int32(carrier.CP),
+	})
 }
 
 func (e *CombatEngine) t67OpenDefenseLocked(actor *CombatFighter) {
@@ -192,11 +239,25 @@ func (e *CombatEngine) t67OpenDefenseLocked(actor *CombatFighter) {
 			e.ExecuteDispelLocked(f, 2, 0) // 清除己方全体减益
 		}
 	}
+	// B2/B3：挂载可展示防卫模式态 50016330（bsType=0, buffItemShow=50016310, bsIcon=buff_spider_unchanging），
+	// 同时满足客户端 6018.Roundendbs 图标展示与觉醒 S2 15001607/15001608 part01Complex 的 has-state:50016330；
+	// 保留不可见内部标记 50016310（buffItemShow=0，已由 buff_query.go B1 隔离）兼容旧单测断言。
+	e.applyBuffLocked(actor.Side, actor.Position, &BuffSpec{
+		StateID: T67GuardDisplayStateID, Duration: 0, Label: "text:t67:defense_display",
+		SourceSide: actor.Side, SourcePos: actor.Position,
+	})
 	e.applyBuffLocked(actor.Side, actor.Position, &BuffSpec{
 		StateID: T67GuardStateID, Duration: 0, Label: "text:t67:defense",
 		SourceSide: actor.Side, SourcePos: actor.Position,
 	})
 	actor.GuardEnergy = T67GuardOpenEnergy
+	if actor.BaseCP > 0 {
+		nextCP := T67GuardOpenEnergy
+		if nextCP > actor.BaseCP {
+			nextCP = actor.BaseCP
+		}
+		actor.CP = nextCP
+	}
 }
 
 func t67ProbabilityFor(sk *CombatSkill) int32 {
@@ -349,31 +410,10 @@ func t67TeamHasShieldLocked(team map[int32]*CombatFighter) bool {
 }
 
 func (e *CombatEngine) t67RemoveShieldsLocked(team map[int32]*CombatFighter) {
-	mgr := config.GetConfigManager()
 	// t15：位置空间统一走 combatPositions()（1..9）。旧写法 1..4 会漏掉
 	// 5/6 号敌人 —— 它们同样在 teamForSideLocked 返回的 map 里，能被打、能计胜负。
 	for _, pos := range combatPositions() {
-		f := team[pos]
-		if f == nil || f.IsDead {
-			continue
-		}
-		kept := f.Buffs[:0]
-		removed := false
-		for _, b := range f.Buffs {
-			if b == nil {
-				continue
-			}
-			cfg, ok := mgr.GetBuffState(b.StateID)
-			if ok && cfg != nil && cfg.Influence == 5099 && b.StateID != T67ShieldImmuneStateID {
-				removed = true
-				continue
-			}
-			kept = append(kept, b)
-		}
-		f.Buffs = kept
-		if removed {
-			e.syncShieldAfterBuffLossLocked(f)
-		}
+		e.stripShieldsLocked(team[pos], "t67_shield_strip")
 	}
 }
 
@@ -383,7 +423,7 @@ func (e *CombatEngine) t67PostSkillEffectsLocked(actor *CombatFighter, sk *Comba
 		return
 	}
 	switch sk.OverviewID {
-	case 15001603, 15001606:
+	case 15001603:
 		e.t67OpenDefenseLocked(actor)
 	case 15001601, 15001604:
 		if !t67HasGuard(actor) {

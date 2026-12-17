@@ -21,6 +21,23 @@ import (
 // 5944B 并污染客户端章节 open/lastSectionId 逻辑。
 const enableSectionExpansion = false
 
+var (
+	// ErrSettleWinNotVerified 表示客户端显式声称胜利（IsWin=true）但服务端胜利账本
+	// 未命中该关终战 battleID（无胜场或仅赢了前序波次/非终战），拒绝发奖结算。
+	ErrSettleWinNotVerified = errors.New("settle accounts win not verified by server battle ledger")
+	// ErrSettleSectionMismatch 表示客户端显式传入的 sectionId 与当前活跃战斗会话关卡不符，
+	// 防止串关借用他关会话类型或绕过同关收据幂等刷奖。
+	ErrSettleSectionMismatch = errors.New("settle accounts section mismatch with active battle session")
+
+	pvePublicBattleEndpointForUID   = config.PublicBattleEndpointForUID
+	pveCreateBattleSessionForChoice = func(s *storage.Store, uid, sectionID, squadID, battleType int32, host string, port int32, acceptedMultipleReward ...int32) *model.BattleSession {
+		if s == nil {
+			return nil
+		}
+		return s.CreateBattleSessionForChoice(uid, sectionID, squadID, battleType, host, port, acceptedMultipleReward...)
+	}
+)
+
 // PveHandler handles PVE stages, battles, chests and sweeps
 type PveHandler struct {
 	store *storage.Store
@@ -123,6 +140,89 @@ func (h *PveHandler) HandlePve(uid int32, req *pb.Pve) (*pb.Pve_S2C, error) {
 
 // HandleChoiceSection (MsgID: 2002) - Validate section, allocate BattleSession, return battle host/port
 func (h *PveHandler) HandleChoiceSection(uid int32, req *pb.ChoiceSection) (*pb.ChoiceSection_S2C, error) {
+	return h.handleChoiceSectionAt(uid, req, time.Now().Unix())
+}
+
+// cstBusinessWeekday 返回以北京时间 05:00 为日切线的星期几（1=周一…7=周日），
+// 严格对齐客户端 TimeCenter.Week()（work/device_lua_all/TimeCenter.lua:128-140）。
+func cstBusinessWeekday(now int64) int32 {
+	t := config.UnixCST(now).Add(-5 * time.Hour)
+	w := int32(t.Weekday())
+	if w == 0 {
+		return 7
+	}
+	return w
+}
+
+// validateSpireEntryAt 校验热熔裂缝 / 三色塔（bType=5）的开放状态、周开放日（unlockDay）与三色塔每日次数（Times）。
+func validateSpireEntryAt(store *storage.Store, cfg *config.ConfigManager, uid, sectionID int32, now int64) int32 {
+	if cfg == nil || sectionID <= 0 {
+		return 0
+	}
+	spireCfg, ok := cfg.GetSpireData(sectionID)
+	if !ok || spireCfg == nil {
+		return 0
+	}
+	grp, gok := cfg.GetSpireGroup(spireCfg.Group)
+	if !gok || grp == nil {
+		return 0
+	}
+	if grp.SpireType != config.SpireTypeThreeColor && grp.FloorLimit <= 0 {
+		return 0
+	}
+	if grp.Open == 0 {
+		return int32(pb.ErrorEnum_ErrorEnum_NotOpenTime)
+	}
+	if len(grp.UnlockDay) > 0 {
+		weekday := cstBusinessWeekday(now)
+		openToday := false
+		for _, d := range grp.UnlockDay {
+			if d == weekday {
+				openToday = true
+				break
+			}
+		}
+		if !openToday {
+			return int32(pb.ErrorEnum_ErrorEnum_NotOpenTime)
+		}
+	}
+	if grp.FloorLimit > 0 && store != nil {
+		store.EnsureT5PveAt(uid, now)
+		pve := store.PeekPlayerPveState(uid)
+		var tw *model.PlayerThreeColorTower
+		if pve != nil && pve.ThreeColorTowers != nil {
+			tw = pve.ThreeColorTowers[grp.ID]
+		}
+		if tw == nil || tw.Times <= 0 {
+			return int32(pb.ErrorEnum_ErrorEnum_InsufficientTimes)
+		}
+	}
+	return 0
+}
+
+// validateSpireStimulantCost 校验热熔裂缝刺激剂档位（ChoiceSection.power）并返回所需金币（SpireData.strengthenCost[power-1]）。
+func validateSpireStimulantCost(cfg *config.ConfigManager, sectionID, power int32) (int32, int32) {
+	if power < 0 {
+		return 0, int32(pb.Err_ParamError)
+	}
+	if power == 0 {
+		return 0, 0
+	}
+	if cfg == nil {
+		return 0, int32(pb.Err_ParamError)
+	}
+	spireCfg, ok := cfg.GetSpireData(sectionID)
+	if !ok || spireCfg == nil || int(power) > len(spireCfg.StrengthenCost) {
+		return 0, int32(pb.Err_ParamError)
+	}
+	cost := spireCfg.StrengthenCost[power-1]
+	if cost < 0 {
+		return 0, int32(pb.Err_ParamError)
+	}
+	return cost, 0
+}
+
+func (h *PveHandler) handleChoiceSectionAt(uid int32, req *pb.ChoiceSection, now int64) (*pb.ChoiceSection_S2C, error) {
 	sectionID := req.GetSectionId()
 	squadID := req.GetSquadId()
 	bType := req.GetType()
@@ -139,27 +239,42 @@ func (h *PveHandler) HandleChoiceSection(uid int32, req *pb.ChoiceSection) (*pb.
 			SectionId: proto.Int32(sectionID),
 		}, nil
 	}
+	if sectionID == 0 || (sectionID < 0 && bType != 6) {
+		log.Printf("[PVE] 2002 rejected: uid=%d invalid sectionId=%d bType=%d", uid, sectionID, bType)
+		return rejectChoice(int32(pb.Err_ParamError))
+	}
 
 	cfg := config.GetConfigManager()
-	isNonActivityType := bType == storage.WeeklyBossBattleType || bType == 2 || bType == 3 || bType == 4 || bType == 5 || bType == 7 || bType == 12 || bType == 15 || bType == 19 || bType == 20
+	isNonActivityType := bType == storage.WeeklyBossBattleType || bType == 2 || bType == 3 || bType == 4 || bType == storage.BattleTypeSpire || bType == 6 || bType == 7 || bType == 12 || bType == 13 || bType == 15 || bType == 19 || bType == 20
 	var actMeta *config.ActivitySectionMeta
 	var hasActMeta bool
 	if cfg != nil && !isNonActivityType {
 		actMeta, hasActMeta = cfg.ResolveActivitySectionMeta(sectionID, type2)
 	}
+	reqType1 := type1
 	isActivity := bType == 9 || (hasActMeta && actMeta != nil && actMeta.SourceTable != "SectionData") || (cfg != nil && !isNonActivityType && func() bool { _, ok := cfg.ActivityChapterOfSection(sectionID); return ok }())
 	if isActivity && cfg != nil {
 		type1, type2 = resolveActivityTypes(cfg, sectionID, type1, type2, type3)
+		if reqType1 == 0 && !cfg.ActivityOpenAt(type1, now) {
+			for _, openEventID := range storage.ActivityIDsForSection(cfg, sectionID) {
+				if cfg.ActivityOpenAt(openEventID, now) {
+					type1, type2 = resolveActivityTypes(cfg, sectionID, openEventID, req.GetType2(), type3)
+					break
+				}
+			}
+		}
 	}
 
-	if known, open := storage.ActivitySectionAccessAt(
-		cfg,
-		sectionID,
-		type1,
-		time.Now().Unix(),
-	); known && !open {
-		log.Printf("[PVE] 2002 rejected: uid=%d section=%d 所属活动已关闭", uid, sectionID)
-		return rejectChoice(int32(pb.ErrorEnum_ErrorEnum_NotOpenTime))
+	if bType != 6 && bType != 13 {
+		if known, open := storage.ActivitySectionAccessAt(
+			cfg,
+			sectionID,
+			reqType1,
+			now,
+		); known && !open {
+			log.Printf("[PVE] 2002 rejected: uid=%d section=%d 所属活动已关闭", uid, sectionID)
+			return rejectChoice(int32(pb.ErrorEnum_ErrorEnum_NotOpenTime))
+		}
 	}
 
 	if h.store != nil {
@@ -175,9 +290,31 @@ func (h *PveHandler) HandleChoiceSection(uid int32, req *pb.ChoiceSection) (*pb.
 			log.Printf("[PVE] 2002 rejected: uid=%d section=%d 普通主线支线前置未达成", uid, sectionID)
 			return rejectChoice(int32(pb.Err_Locked))
 		}
+		if err := h.store.NormalMainStorySectionEntryError(uid, sectionID); errors.Is(err, storage.ErrNormalMainStorySectionLocked) {
+			log.Printf("[PVE] 2002 rejected: uid=%d section=%d 普通主线关卡尚未解锁", uid, sectionID)
+			return rejectChoice(int32(pb.Err_Locked))
+		}
 		if bType == storage.BattleTypeDarkArea && !h.store.IsDarkAreaFloorUnlocked(uid, sectionID) {
 			log.Printf("[PVE] 2002 rejected: uid=%d section=%d 压制暗区前置层未通关", uid, sectionID)
 			return rejectChoice(int32(pb.Err_Locked))
+		}
+		if bType == storage.BattleTypeSpire {
+			if errCode := validateSpireEntryAt(h.store, cfg, uid, sectionID, now); errCode != 0 {
+				log.Printf("[PVE] 2002 rejected: uid=%d section=%d 塔/三色塔入口门控未通过 err=%d", uid, sectionID, errCode)
+				return rejectChoice(errCode)
+			}
+		}
+		if bType == 6 {
+			if errCode := validateArenaChoiceSection(h.store, uid, sectionID, req.GetRevenge(), req.GetBattleHistoryId()); errCode != 0 {
+				log.Printf("[PVE] 2002 rejected Arena: uid=%d target=%d revenge=%v hist=%q err=%d", uid, sectionID, req.GetRevenge(), req.GetBattleHistoryId(), errCode)
+				return rejectChoice(errCode)
+			}
+		}
+		if bType == 13 {
+			if errCode := validateGuildBossSimulateChoiceSection(h.store, uid, sectionID); errCode != 0 {
+				log.Printf("[PVE] 2002 rejected GuildBossSimulate: uid=%d section=%d err=%d", uid, sectionID, errCode)
+				return rejectChoice(errCode)
+			}
 		}
 		if isActivity {
 			if errCode := h.store.CheckActivityModeEntry(uid, sectionID, type2, bType); errCode != 0 {
@@ -185,6 +322,24 @@ func (h *PveHandler) HandleChoiceSection(uid int32, req *pb.ChoiceSection) (*pb.
 				return rejectChoice(errCode)
 			}
 		}
+		if bType != storage.BattleTypeMaterial && !isActivity && bType != 6 && bType != 12 && bType != 13 && bType != 15 && bType != 19 && bType != 20 && bType != storage.BattleTypeDarkArea && bType != storage.BattleTypeSpire && bType != storage.WeeklyBossBattleType {
+			if reqLv, curLv, ok := h.store.CheckCounterfeitUnlockLevel(uid, sectionID); !ok {
+				log.Printf("[PVE] 2002 rejected: uid=%d section=%d bType=%d 目标歼灭指挥官等级不足 need=%d have=%d",
+					uid, sectionID, bType, reqLv, curLv)
+				return rejectChoice(int32(pb.ErrorEnum_ErrorEnum_InsufficientLevel)) // 5021
+			}
+		}
+	}
+
+	var acceptedSpirePower, spireStimulantCost int32
+	if bType == storage.BattleTypeSpire && req.GetPower() != 0 {
+		cost, errCode := validateSpireStimulantCost(cfg, sectionID, req.GetPower())
+		if errCode != 0 {
+			log.Printf("[PVE] 2002 rejected: uid=%d section=%d 非法热熔刺激剂档位 power=%d err=%d", uid, sectionID, req.GetPower(), errCode)
+			return rejectChoice(errCode)
+		}
+		acceptedSpirePower = req.GetPower()
+		spireStimulantCost = cost
 	}
 
 	var trialCustomIDs []int32
@@ -237,6 +392,10 @@ func (h *PveHandler) HandleChoiceSection(uid int32, req *pb.ChoiceSection) (*pb.
 			log.Printf("[PVE] 2002 rejected Rogue: uid=%d 71号编队全员已阵亡", uid)
 			return rejectChoice(int32(pb.Err_ParamError))
 		}
+	}
+	if !isTrial && req.GetIsOfflineBattle() && h.store != nil && !h.store.IsMOHSectionUnlocked(uid, sectionID, bType) {
+		log.Printf("[PVE] 2002 rejected MOH: uid=%d section=%d bType=%d 未达成代理作战三星/通关门槛", uid, sectionID, bType)
+		return rejectChoice(int32(pb.ErrorEnum_ErrorEnum_SectionNotCompleted))
 	}
 	if !isTrial && bType != 7 && h.store != nil {
 		resolvedSquadID, squadErr := h.store.ResolveChoiceSquadForEntry(uid, squadID, bType, type2)
@@ -305,13 +464,20 @@ func (h *PveHandler) HandleChoiceSection(uid int32, req *pb.ChoiceSection) (*pb.
 	}
 
 	// Check stamina for non-activity/non-trial/non-boss modes using the same uid-aware resolver as 2003 settlement.
-	if bType == storage.BattleTypeDarkArea {
+	acceptedUsePowerItem := false
+	isSpireSection := false
+	if bType == storage.BattleTypeSpire && cfg != nil {
+		if sp, okSp := cfg.GetSpireData(sectionID); okSp && sp != nil {
+			isSpireSection = true
+		}
+	}
+	if bType == storage.BattleTypeDarkArea || isSpireSection {
 		if cost := storage.BaseEnergyCost(sectionID, bType); cost > 0 && h.store != nil && h.store.CurrencyBalance(uid, pb.CoinStrength) < cost {
-			log.Printf("[PVE] 2002 rejected: uid=%d section=%d 暗区体力不足 need=%d have=%d",
-				uid, sectionID, cost, h.store.CurrencyBalance(uid, pb.CoinStrength))
+			log.Printf("[PVE] 2002 rejected: uid=%d section=%d bType=%d 体力不足 need=%d have=%d",
+				uid, sectionID, bType, cost, h.store.CurrencyBalance(uid, pb.CoinStrength))
 			return rejectChoice(int32(pb.ErrorEnum_ErrorEnum_NoPower)) // 5013
 		}
-	} else if !isTrial && !isActivity && bType != storage.WeeklyBossBattleType && bType != 7 && bType != 12 && bType != 15 && bType != 19 && bType != 20 && h.store != nil {
+	} else if !isTrial && !isActivity && bType != storage.WeeklyBossBattleType && bType != 6 && bType != 7 && bType != 12 && bType != 13 && bType != 15 && bType != 19 && bType != 20 && h.store != nil {
 		zeroCost := false
 		if cfg != nil {
 			if sec, sok := cfg.GetSection(sectionID); sok && sec != nil && sec.MapCost == 0 {
@@ -319,31 +485,75 @@ func (h *PveHandler) HandleChoiceSection(uid int32, req *pb.ChoiceSection) (*pb.
 			}
 		}
 		if !zeroCost {
-			cost := h.store.BattleEnergyCost(uid, sectionID, bType)
+			energyCharge := h.store.ResolveChoiceEnergyCharge(uid, sectionID, bType, req.GetIsUseCoupon(), acceptedMultipleReward)
+			acceptedUsePowerItem = energyCharge.UseVoucher
+			cost := energyCharge.PowerCost
 			totalCost := int64(cost)
 			if acceptedMultipleReward > 1 {
 				totalCost *= int64(acceptedMultipleReward)
 			}
 			if cost > 0 && totalCost > int64(h.store.CurrencyBalance(uid, pb.CoinStrength)) {
-				log.Printf("[PVE] 2002 rejected: uid=%d section=%d bType=%d 体力不足 need=%d have=%d",
-					uid, sectionID, bType, totalCost, h.store.CurrencyBalance(uid, pb.CoinStrength))
+				log.Printf("[PVE] 2002 rejected: uid=%d section=%d bType=%d usePowerItem=%v 体力不足 need=%d have=%d",
+					uid, sectionID, bType, acceptedUsePowerItem, totalCost, h.store.CurrencyBalance(uid, pb.CoinStrength))
 				return rejectChoice(int32(pb.ErrorEnum_ErrorEnum_NoPower)) // 5013
 			}
 		}
 	}
 
-	// Host and port for battle TCP server
-	host, port := config.PublicBattleEndpointForUID(uid)
+	// Host and port for battle TCP server — 提前到扣金币之前校验，避免端点不可用时白扣热熔刺激剂金币。
+	host, port := pvePublicBattleEndpointForUID(uid)
+	if host == "" || port <= 0 {
+		log.Printf("[PVE] 2002 rejected: uid=%d section=%d battle endpoint unavailable host=%q port=%d",
+			uid, sectionID, host, port)
+		return rejectChoice(int32(pb.Err_ParamError))
+	}
 
-	sess := h.store.CreateBattleSessionForChoice(uid, sectionID, squadID, bType, host, port, acceptedMultipleReward)
+	// 热熔裂缝刺激剂（PVE-4）：所有门控均通过后再原子扣除金币，确保拒绝分支零扣费；
+	// 依据 Help_content_100802 desc4/desc5：单次作战生效，通关或战败退出均消耗资金且效果消失。
+	stimulantCharged := false
+	if bType == storage.BattleTypeSpire && acceptedSpirePower > 0 && spireStimulantCost > 0 && h.store != nil {
+		if !h.store.DeductCurrency(uid, pb.CoinGold, spireStimulantCost) {
+			log.Printf("[PVE] 2002 rejected: uid=%d section=%d 热熔刺激剂资金不足 power=%d cost=%d have=%d",
+				uid, sectionID, acceptedSpirePower, spireStimulantCost, h.store.CurrencyBalance(uid, pb.CoinGold))
+			return rejectChoice(int32(pb.ErrorEnum_ErrorEnum_NoGold)) // 7005
+		}
+		stimulantCharged = true
+	}
+
+	sess := pveCreateBattleSessionForChoice(h.store, uid, sectionID, squadID, bType, host, port, acceptedMultipleReward)
+	if sess == nil {
+		if stimulantCharged && h.store != nil {
+			h.store.GrantRoutedRewards(uid, cfg, []*pb.Reward{{
+				DefId: proto.Int32(pb.CoinGold),
+				Count: proto.Int32(spireStimulantCost),
+				Type:  proto.Int32(2),
+			}})
+		}
+		log.Printf("[PVE] 2002 rejected: uid=%d section=%d failed to create battle session (stimulantRefunded=%v)",
+			uid, sectionID, stimulantCharged)
+		return rejectChoice(int32(pb.Err_ParamError))
+	}
+	if h.store != nil {
+		h.store.ClearBattleSessionSpirePowerForUID(uid)
+		if bType == storage.BattleTypeSpire && acceptedSpirePower > 0 {
+			h.store.SetBattleSessionSpirePower(uid, sess.SessionID, acceptedSpirePower)
+		}
+		if bType == 6 {
+			setArenaChoiceRevenge(h.store, uid, sectionID, req.GetRevenge(), req.GetBattleHistoryId())
+			SetArenaChoiceAuto(h.store, uid, req.GetPower() != 0)
+		}
+	}
+	if acceptedUsePowerItem {
+		h.store.SetBattleSessionUsePowerItem(uid, sess.SessionID, true)
+	}
 	if type1 != 0 || type2 != 0 || type3 != 0 {
 		h.store.SetBattleSessionTypes(uid, sess.SessionID, type1, type2, type3)
 	}
 	if isTrial {
 		h.store.SetBattleSessionTrial(uid, sess.SessionID, true, trialCustomIDs)
 	}
-	log.Printf("[PVE] Allocated BattleSession %s for uid %d, section %d, squad %d type=%d types=(%d,%d,%d) isTrial=%v",
-		sess.SessionID, uid, sectionID, squadID, bType, type1, type2, type3, isTrial)
+	log.Printf("[PVE] Allocated BattleSession %s for uid %d, section %d, squad %d type=%d types=(%d,%d,%d) isTrial=%v usePowerItem=%v",
+		sess.SessionID, uid, sectionID, squadID, bType, type1, type2, type3, isTrial, acceptedUsePowerItem)
 	// 新建合法 PVE 会话后解除该玩家的「刚结算 RTA 防误发 2003」守卫，确保 RTA 结束后立刻转打 PVE 不受影响。
 	rtaClearSettleGuardUID(uid)
 	// 2002 ChoiceSection 按 req.IsOfflineBattle 三态原子对齐代理作战会话与 Options[3008]。
@@ -359,6 +569,7 @@ func (h *PveHandler) HandleChoiceSection(uid int32, req *pb.ChoiceSection) (*pb.
 			type3,
 			sess.SessionID,
 			isTrial,
+			acceptedUsePowerItem,
 		)
 	}
 
@@ -370,10 +581,112 @@ func (h *PveHandler) HandleChoiceSection(uid int32, req *pb.ChoiceSection) (*pb.
 	}, nil
 }
 
+// resolveRequiredFinalBattleID 按玩法类型与配表解析某关卡权威通关所需的最终战斗 battleID，
+// 以及是否必须命中服务端战斗胜利账本（LastWonBattle(uid, sectionID) == finalBattleID）。
+//
+// 返回值语义（严格 fail-closed）：
+//   - finalBattleID > 0, requiresCombatWin == true：该关存在战斗终战 ID。
+//     真实客户端空包 2003（isWin=false）凭 LastWonBattle == finalBattleID 权威提升为 isWin=true；
+//     显式 IsWin=true 同样必须命中 LastWonBattle == finalBattleID（含 SkipBattle==1 关：
+//     配表 SkipBattle==1 语义为满星后走 2013 SkipReward 消耗跳过券扫荡，而非 2003 免战白嫖）。
+//   - finalBattleID == 0, requiresCombatWin == true：未解析到任何合法 2003 战斗终战
+//     （未知/非法关卡、归属 2010 SettleSpecialSection 的纯剧情节点、伪造 req.Type 或非 2003 玩法），
+//     一律 fail-closed 拦截任何 IsWin=true，杜绝零体力刷任务与绕过 2010 剧情锁。
+func resolveRequiredFinalBattleID(cfg *config.ConfigManager, sectionID, settleBattleType, settleType2 int32) (finalBattleID int32, requiresCombatWin bool) {
+	if cfg == nil || sectionID <= 0 {
+		return 0, true
+	}
+
+	switch settleBattleType {
+	case storage.BattleTypeMaterial: // 3: 数据采集 / 觉醒材料本
+		if row, ok := cfg.GetMaterialCopy(sectionID); ok && row != nil && row.BattleID > 0 {
+			return row.BattleID, true
+		}
+		return 0, true
+	case storage.BattleTypeCounterfeit: // 4: 目标歼灭 / 讨伐本
+		if row, ok := cfg.GetCounterfeitCopy(sectionID); ok && row != nil && row.BattleID > 0 {
+			return row.BattleID, true
+		}
+		return 0, true
+	case storage.BattleTypeSpire: // 5: 热熔裂缝 / 三色塔
+		if row, ok := cfg.GetSpireData(sectionID); ok && row != nil && row.BattleID > 0 {
+			return row.BattleID, true
+		}
+		return 0, true
+	case storage.BattleTypeEventQuest: // 8: 资源本 / 专武本
+		if row, ok := cfg.GetEventQuest(sectionID); ok && row != nil && row.BattleID > 0 {
+			return row.BattleID, true
+		}
+		return 0, true
+	case storage.BattleTypeDarkArea: // 11: 压制暗区
+		if row, ok := cfg.GetDarkArea(sectionID); ok && row != nil && row.BattleID > 0 {
+			return row.BattleID, true
+		}
+		return 0, true
+	case storage.WeeklyBossBattleType: // 10: 异化航点 / 周 Boss
+		if wlv, ok := cfg.GetWeeklyBossLevel(sectionID); ok && wlv != nil && wlv.BattleID > 0 {
+			return wlv.BattleID, true
+		}
+		return 0, true
+	case storage.BattleTypeMain, storage.BattleTypeMaze: // 1: 主线/困难/支线, 2: 区域探索迷宫
+		if final, ok := cfg.FinalBattleForSection(sectionID); ok && final > 0 {
+			return final, true
+		}
+		// 未命中任何地图战斗链（包括纯剧情节点 sectionType==2、未知关或伪造 type=1 的非主线关）：
+		// 纯剧情关原版客户端统一走 2010 SettleSpecialSection，2003 一律 fail-closed。
+		return 0, true
+	case storage.BattleTypeTimeMain: // 9: 限时活动 / 常驻活动
+		// 与 tcp_section_content.go buildTimeMainSectionContent 保持同序：
+		// 单战活动子玩法表（TicketBoss / Unchained / ActivityBoss / ActivitySpire）优先，
+		// 其余走 MapData 战斗链（SectionData / TimeeventsectionData）。
+		if actMeta, aok := cfg.ResolveActivitySectionMeta(sectionID, settleType2); aok && actMeta != nil && actMeta.BattleID > 0 {
+			return actMeta.BattleID, true
+		}
+		if final, fok := cfg.FinalBattleForSection(sectionID); fok && final > 0 {
+			return final, true
+		}
+		return 0, true
+	case 0:
+		// 未指定玩法类型（序章 / 旧直连 / 测试），按权威查表序覆盖全部战斗玩法表；未命中一律 fail-closed。
+		if final, fok := cfg.FinalBattleForSection(sectionID); fok && final > 0 {
+			return final, true
+		}
+		if spire, sok := cfg.GetSpireData(sectionID); sok && spire != nil && spire.BattleID > 0 {
+			return spire.BattleID, true
+		}
+		if allowDarkAreaFallback(settleBattleType) {
+			if dark, dok := cfg.GetDarkArea(sectionID); dok && dark != nil && dark.BattleID > 0 {
+				return dark.BattleID, true
+			}
+		}
+		if eq, eok := cfg.GetEventQuest(sectionID); eok && eq != nil && eq.BattleID > 0 {
+			return eq.BattleID, true
+		}
+		if mat, mok := cfg.GetMaterialCopy(sectionID); mok && mat != nil && mat.BattleID > 0 {
+			return mat.BattleID, true
+		}
+		if cf, cok := cfg.GetCounterfeitCopy(sectionID); cok && cf != nil && cf.BattleID > 0 {
+			return cf.BattleID, true
+		}
+		if actMeta, aok := cfg.ResolveActivitySectionMeta(sectionID, settleType2); aok && actMeta != nil && actMeta.BattleID > 0 {
+			return actMeta.BattleID, true
+		}
+		if wlv, wok := cfg.GetWeeklyBossLevel(sectionID); wok && wlv != nil && wlv.BattleID > 0 {
+			return wlv.BattleID, true
+		}
+		return 0, true
+	default:
+		// 非 2003 玩法（如 6=PVP、12..17=公会/世界/全服Boss、18=RTA、19=猫球、20=肉鸽，或客户端伪造的
+		// 无服务端试用会话 type=7 / 未知 type）一律 fail-closed，绝不放行免战发奖。
+		return 0, true
+	}
+}
+
 // HandleSettleAccounts (MsgID: 2003) - Settle battle outcome, update section/chapter, deduct stamina
 // granted 透出本次实际入包的道具/装备快照（网关拼 10011 用）；失败时为 nil。
 func (h *PveHandler) HandleSettleAccounts(uid int32, req *pb.SettleAccounts) (*pb.SettleAccounts_S2C, *pb.ChapterListPush_S2C, *storage.SettleGrantDetail, error) {
-	sectionID := req.GetSectionId()
+	reqSectionID := req.GetSectionId()
+	sectionID := reqSectionID
 	isWin := req.GetIsWin()
 	tasks := req.GetTasks()
 	agExp := req.GetAgExp()
@@ -395,28 +708,36 @@ func (h *PveHandler) HandleSettleAccounts(uid int32, req *pb.SettleAccounts) (*p
 		}
 	}
 
-	// ★服务端权威补正（1-1「战斗失败」事故的第二个根因）
+	// ★服务端权威判胜与会话绑定（HD-07 彻底封堵客户端伪造 SectionId!=0 && IsWin=true 刷通关奖励）
 	//
-	// 客户端 RequestCenter.SendMsg_SettleAccounts 打的是一个**空 protobuf**
-	// （section/isWin 都不在包体里，通关状态走 WriteBuffer 第 3 参，不进 pb），
-	// 所以服务端收到的恒是 sectionId=0、isWin=false。旧代码直接信任它，
-	// 于是主线终战刚打赢也会回 isWin=false，客户端
-	// MapUIControl.OnSettleAccountsCallBack 走 else 分支 -> UIBattleSettlement
-	// -> OpenLosePanel，实机表现为「战斗失败」（截图 work/shots/b40.png）。
-	//
-	// 正确来源是服务端自己的战斗会话与胜利账本：
-	//   - section：本次通过 ChoiceSection 建立的 BattleSession.SectionID；
-	//   - isWin  ：LastWonBattle(uid, section) == FinalBattleForSection(section)，
-	//              即该关卡战斗链上最后一场确实由 6019 清场分支记账过。
-	// 只有在请求里**明确带了** section/isWin（脚本、测试、旧客户端）时，
-	// 才保留请求值，保证 server/tests/pve_test.go 这类直连用例不受影响。
-	// t12：本次结算的玩法类型（BattleSession.BattleType）必须一起带走。
-	// 异化航点（周BOSS，battleType=10，客户端 Common/Utility.lua:33 weeklyBoss=10）
-	// 的关卡 id 1001-1005 / 11001-15005 与 SpireData_Xls 的塔层 id **完全重叠**，
-	// 只凭 sectionID 查表会串味 —— 下面所有配置分支都会把它当成塔层/主线关。
-	// 0 表示没有活跃会话（脚本/测试直连），此时保持 t12 之前的全部行为。
+	// 真实客户端 RequestCenter.SendMsg_SettleAccounts 发送的是**空 protobuf**
+	// （client_dump/protos/PveAndTask.proto:117 `message SettleAccounts {}`，sectionId=0, isWin=false）。
+	// 服务端唯一权威来源是 BattleSession + 6021 胜利账本 LastWonBattle(uid, sectionID)：
+	//   - 若存在活跃会话且客户端显式传入与活跃会话不符的 req.SectionId != 0，一律拒绝（防止串关伪造与跨关复用旧账本）；
+	//   - 战姬试用（autSess.BattleType == 7）走独立零写档短路；
+	//   - 同一活跃会话已结算过的幂等重放（HasSettledReceiptForActiveSession）直接交给 SettleBattleWithReceipt 回放原收据；
+	//   - 其余所有 requiresCombatWin==true 的战斗关卡，无论客户端是否传 SectionId!=0 / IsWin=true，
+	//     都必须命中 LastWonBattle(uid, sectionID) == finalBattleID 才允许胜利结算；未赢终战伪造 IsWin=true 一律拒绝。
+	autSess, hasAutSess := h.store.GetActiveBattleSessionByUID(uid)
+	if !hasAutSess {
+		autSess = nil
+	}
+	if autSess != nil {
+		if reqSectionID == 0 {
+			if autSess.SectionID != 0 {
+				log.Printf("[PVE] 2003 settle: request carried section=0 (empty body), using authoritative session section=%d", autSess.SectionID)
+				sectionID = autSess.SectionID
+			}
+		} else if reqSectionID != autSess.SectionID {
+			log.Printf("[PVE] 2003 cross-section rejected uid=%d reqSection=%d activeSession=%s activeSection=%d activeState=%d",
+				uid, reqSectionID, autSess.SessionID, autSess.SectionID, autSess.State)
+			return nil, nil, nil, fmt.Errorf("%w: req section %d != active session section %d",
+				ErrSettleSectionMismatch, reqSectionID, autSess.SectionID)
+		}
+	}
+
 	var settleBattleType, settleType1, settleType2, settleType3, settleSquadID int32
-	if autSess, ok := h.store.GetActiveBattleSessionByUID(uid); ok && autSess != nil {
+	if autSess != nil && autSess.SectionID != 0 {
 		settleBattleType = autSess.BattleType
 		settleType1 = autSess.Type1
 		settleType2 = autSess.Type2
@@ -429,147 +750,16 @@ func (h *PveHandler) HandleSettleAccounts(uid int32, req *pb.SettleAccounts) (*p
 	// 20261130：10110 双表同号且会话未定类型（旧直连/冷启动）时，先按服务端
 	// 6019 胜利账本的 battleId 归属定类型，再判断胜与记账；没有可信归属就保留
 	// type=0 的历史兜底，绝不按表序猜（否则材料/讨伐会同时记账）。
-	// 注意：空 2003 的 sectionID 要到下面才从会话补全，这里先取会话关卡。
-	if settleBattleType == 0 {
-		resolvedSection := sectionID
-		if resolvedSection == 0 {
-			if autSess, ok := h.store.GetActiveBattleSessionByUID(uid); ok && autSess != nil {
-				resolvedSection = autSess.SectionID
-			}
-		}
-		if resolved := h.store.LedgerResolvedDualBattleType(uid, resolvedSection); resolved != 0 {
-			log.Printf("[PVE] 2003 settle: section=%d 双表同号，按胜利账本判定 battleType=%d", resolvedSection, resolved)
+	if settleBattleType == 0 && sectionID > 0 {
+		if resolved := h.store.LedgerResolvedDualBattleType(uid, sectionID); resolved != 0 {
+			log.Printf("[PVE] 2003 settle: section=%d 双表同号，按胜利账本判定 battleType=%d", sectionID, resolved)
 			settleBattleType = resolved
 		}
 	}
 
-	if autSess, ok := h.store.GetActiveBattleSessionByUID(uid); ok && autSess != nil && autSess.SectionID != 0 {
-		if sectionID == 0 {
-			log.Printf("[PVE] 2003 settle: request carried section=0 (empty body), using authoritative session section=%d", autSess.SectionID)
-			sectionID = autSess.SectionID
-		}
-		if !isWin {
-			cfg := config.GetConfigManager()
-			// t12 异化航点优先判胜：battleType=10 时关卡 id 由 WeeklybossData_Xls.battleId 唯一确定。
-			if settleBattleType == 3 || settleBattleType == storage.BattleTypeCounterfeit || settleBattleType == 5 || settleBattleType == storage.BattleTypeEventQuest || settleBattleType == storage.BattleTypeDarkArea {
-				var final int32
-				switch settleBattleType {
-				case 3:
-					if row, ok := cfg.GetMaterialCopy(sectionID); ok && row != nil {
-						final = row.BattleID
-					}
-				case storage.BattleTypeCounterfeit:
-					if row, ok := cfg.GetCounterfeitCopy(sectionID); ok && row != nil {
-						final = row.BattleID
-					}
-				case 5:
-					if row, ok := cfg.GetSpireData(sectionID); ok && row != nil {
-						final = row.BattleID
-					}
-				case storage.BattleTypeEventQuest:
-					if row, ok := cfg.GetEventQuest(sectionID); ok && row != nil {
-						final = row.BattleID
-					}
-				case storage.BattleTypeDarkArea:
-					if row, ok := cfg.GetDarkArea(sectionID); ok && row != nil {
-						final = row.BattleID
-					}
-				}
-				if last, ok := h.store.LastWonBattle(uid, sectionID); final > 0 && ok && last == final {
-					isWin = true
-				}
-			} else if settleBattleType == storage.WeeklyBossBattleType {
-				wlv, wok := cfg.GetWeeklyBossLevel(sectionID)
-				if last, rok := h.store.LastWonBattle(uid, sectionID); wok && wlv != nil && wlv.BattleID > 0 && rok && last == wlv.BattleID {
-					log.Printf("[PVE] 2003 settle: weekly boss waypoint %d (group=%d battle=%d) cleared by server ledger -> treat as WIN", sectionID, wlv.Group, wlv.BattleID)
-					isWin = true
-				}
-			} else if settleBattleType == 1 || settleBattleType == 2 {
-				if final, ok := cfg.FinalBattleForSection(sectionID); ok {
-					if last, won := h.store.LastWonBattle(uid, sectionID); won && last == final {
-						isWin = true
-					}
-				}
-			} else if settleBattleType == 9 {
-				if final, fok := cfg.FinalBattleForSection(sectionID); fok {
-					if last, rok := h.store.LastWonBattle(uid, sectionID); rok && last == final {
-						log.Printf("[PVE] 2003 settle: activity section %d cleared by server ledger battle %d -> treat as WIN", sectionID, last)
-						isWin = true
-					}
-				} else if actMeta, aok := cfg.ResolveActivitySectionMeta(sectionID, settleType2); aok && actMeta != nil && actMeta.BattleID > 0 {
-					if last, rok := h.store.LastWonBattle(uid, sectionID); rok && last == actMeta.BattleID {
-						log.Printf("[PVE] 2003 settle: activity %s stage %d (battle=%d) cleared by server ledger -> treat as WIN", actMeta.SourceTable, sectionID, actMeta.BattleID)
-						isWin = true
-					}
-				}
-			} else if final, fok := cfg.FinalBattleForSection(sectionID); fok && settleBattleType == 0 {
-				if last, rok := h.store.LastWonBattle(uid, sectionID); rok && last == final {
-					log.Printf("[PVE] 2003 settle: request isWin=false but server ledger shows final battle %d cleared for section %d -> treat as WIN", last, sectionID)
-					isWin = true
-				}
-			} else if spire, sok := cfg.GetSpireData(sectionID); settleBattleType == 0 && sok && spire != nil && spire.BattleID > 0 {
-				// t5 日常作战：热熔裂缝 / 属性塔的层 id（1001..、101001..）不在
-				// MapData_Xls 里，FinalBattleForSection 必然未命中，上面的主线
-				// 权威判胜不会执行。而客户端 2003 打的是空 protobuf（isWin 恒
-				// false），若不管，塔层无论胜负都会记成失败。这里改以配表
-				// SpireData.battleId 为唯一真源，比对服务端战斗胜利账本
-				// （6019 清场时由 tcp_server 记账），与主线同一机制。
-				if last, rok := h.store.LastWonBattle(uid, sectionID); rok && last == spire.BattleID {
-					log.Printf("[PVE] 2003 settle: spire floor %d (group battle=%d) cleared by server ledger -> treat as WIN", sectionID, spire.BattleID)
-					isWin = true
-				}
-			} else if settleBattleType == 0 && allowDarkAreaFallback(settleBattleType) && func() bool {
-				dark, dok := cfg.GetDarkArea(sectionID)
-				return dok && dark != nil && dark.BattleID > 0
-			}() {
-				dark, _ := cfg.GetDarkArea(sectionID)
-				// t72 日常作战：压制暗区的层 id（1..8）既不在 MapData_Xls
-				// 也不在 SpireData_Xls，前两条分支都必然未命中。客户端 2003
-				// 请求体是空 protobuf（isWin 恒 false），若不补判胜，暗区每层
-				// 无论胜负都会被记成失败、进度永远推不动。这里以配表
-				// DarkareaData.battleId 为唯一真源，比对服务端战斗胜利账本
-				// （6019 清场时由 tcp_server 记账），与主线/塔层同一机制。
-				if last, rok := h.store.LastWonBattle(uid, sectionID); rok && last == dark.BattleID {
-					log.Printf("[PVE] 2003 settle: dark area floor %d (battle=%d) cleared by server ledger -> treat as WIN", sectionID, dark.BattleID)
-					isWin = true
-				}
-			} else if eq, eok := cfg.GetEventQuest(sectionID); settleBattleType == 0 && eok && eq != nil && eq.BattleID > 0 {
-				// t2 资源本（前往作战 -> 资源页签 / 活动资源关）：sectionId 11000100 /
-				// 22000100 / 33000100 / 44000100 既不在 MapData_Xls 也不在
-				// SectionData_Xls，进图内容走 EventquestData 的 scene+battleId，因此
-				// FinalBattleForSection 必然未命中、上面的主线权威判胜不会执行。
-				// 客户端 2003 发的是空 protobuf（isWin 恒 false），若不管，资源本每次
-				// 结算都会被记成失败、首通与扫荡永远推不动。真源取配表 battleId，
-				// 与服务端 6019 记账的胜利账本比对，机制与主线/塔层/暗区一致。
-				if last, rok := h.store.LastWonBattle(uid, sectionID); rok && last == eq.BattleID {
-					log.Printf("[PVE] 2003 settle: event quest %d (group=%d battle=%d) cleared by server ledger -> treat as WIN", sectionID, eq.EventQuestGroup, eq.BattleID)
-					isWin = true
-				}
-			} else if mat, mok := cfg.GetMaterialCopy(sectionID); settleBattleType == 0 && mok && mat != nil && mat.BattleID > 0 {
-				// t166 数据采集（觉醒材料本 10010..10046）：同样不在 MapData_Xls / SectionData_Xls，
-				// 进图走 MaterialData.scene + battleId，以服务端 6019 记账的胜利账本比对判胜。
-				if last, rok := h.store.LastWonBattle(uid, sectionID); rok && last == mat.BattleID {
-					log.Printf("[PVE] 2003 settle: material copy %d (group=%d battle=%d) cleared by server ledger -> treat as WIN", sectionID, mat.Group, mat.BattleID)
-					isWin = true
-				}
-			} else if cf, cok := cfg.GetCounterfeitCopy(sectionID); settleBattleType == 0 && cok && cf != nil && cf.BattleID > 0 {
-				if last, rok := h.store.LastWonBattle(uid, sectionID); rok && last == cf.BattleID {
-					log.Printf("[PVE] 2003 settle: counterfeit copy %d (group=%d battle=%d) cleared by server ledger -> treat as WIN", sectionID, cf.Group, cf.BattleID)
-					isWin = true
-				}
-			} else if actMeta, aok := cfg.ResolveActivitySectionMeta(sectionID, settleType2); settleBattleType == 0 && aok && actMeta != nil && actMeta.BattleID > 0 {
-				if last, rok := h.store.LastWonBattle(uid, sectionID); rok && last == actMeta.BattleID {
-					log.Printf("[PVE] 2003 settle: activity %s stage %d (battle=%d) cleared by server ledger -> treat as WIN", actMeta.SourceTable, sectionID, actMeta.BattleID)
-					isWin = true
-				}
-			}
-		}
-	}
-
-	// t3 战姬试用（trail=7）结算短路：试用战斗不写任何存档（pve_states/章节/掉落/支援解锁/任务计数）。
-	// 客户端 2003 是空 protobuf（section=0/isWin=false），服务端自动补正取活跃会话 section(1..8) 时
-	// 会命中 DarkareaData 造成暗区污染（junk 状态/假失败），因此 trail 会话必须在 SettleBattle 之前短路。
-	if autSess, ok := h.store.GetActiveBattleSessionByUID(uid); ok && autSess != nil && autSess.BattleType == 7 {
+	// t3 战姬试用（trail=7）结算短路：仅认服务端活跃会话 BattleType==7，试用战斗不写任何存档
+	// （pve_states/章节/掉落/支援解锁/任务计数），防止 section(1..8) 污染暗区。
+	if autSess != nil && autSess.BattleType == 7 {
 		log.Printf("[PVE] 2003 trail settle short-circuit: uid=%d section=%d isWin=%v (no SettleBattle)", uid, sectionID, isWin)
 		h.store.UpdateBattleSessionState(autSess.SessionID, model.BattleSessionSettled)
 		resp := &pb.SettleAccounts_S2C{
@@ -581,24 +771,40 @@ func (h *PveHandler) HandleSettleAccounts(uid int32, req *pb.SettleAccounts) (*p
 		return resp, nil, nil, nil
 	}
 
-	// Premature-win 守卫：链式地图关（有 MapData 战斗链、且不允许跳过战斗）
-	// 上报胜利时，必须赢下的是链上最后一场战斗。否则说明客户端在打完
-	// 整条链之前就结算了（如 1-1 只打完第一波就 2003），直接拒绝，避免
-	// 把未通关的关卡记成胜利。只有「有胜利记录且与终战不符」时才拒绝；
-	// 无记录（进程重启后、非战斗关）一律放行。
-	if isWin && (settleBattleType == 0 || settleBattleType == 1 || settleBattleType == 2 || settleBattleType == 9) {
+	hasSettledReceipt := h.store.HasSettledReceiptForActiveSession(uid, sectionID)
+	var verifiedFinalBattleID int32
+	if !hasSettledReceipt {
 		cfg := config.GetConfigManager()
-		if final, ok := cfg.FinalBattleForSection(sectionID); ok {
-			if sec, sok := cfg.GetSection(sectionID); sok && sec.SkipBattle == 0 {
-				if last, rok := h.store.LastWonBattle(uid, sectionID); rok && last != final {
-					log.Printf("[PVE] 2003 premature win rejected uid=%d section=%d lastWon=%d final=%d", uid, sectionID, last, final)
-					return nil, nil, nil, fmt.Errorf("section %d not cleared: last won battle %d, final battle %d", sectionID, last, final)
-				}
+		finalBattleID, requiresCombatWin := resolveRequiredFinalBattleID(cfg, sectionID, settleBattleType, settleType2)
+		lastWon, hasWon := h.store.LastWonBattle(uid, sectionID)
+		ledgerVerifiedWin := finalBattleID > 0 && hasWon && lastWon == finalBattleID
+
+		if !isWin {
+			// 真实客户端 2003 为空包（isWin=false）；活跃会话 + 服务端胜利账本命中终战时权威提升为胜利。
+			if autSess != nil && autSess.SectionID != 0 && ledgerVerifiedWin {
+				log.Printf("[PVE] 2003 settle: uid=%d section=%d type=%d cleared by server ledger battle=%d -> treat as WIN",
+					uid, sectionID, settleBattleType, lastWon)
+				isWin = true
+				verifiedFinalBattleID = finalBattleID
+			}
+		} else {
+			if sectionID <= 0 {
+				log.Printf("[PVE] 2003 forged win rejected (invalid section): uid=%d section=%d", uid, sectionID)
+				return nil, nil, nil, fmt.Errorf("%w: invalid section %d", ErrSettleWinNotVerified, sectionID)
+			}
+			if requiresCombatWin && !ledgerVerifiedWin {
+				log.Printf("[PVE] 2003 unverified win rejected uid=%d section=%d type=%d hasWon=%v lastWon=%d final=%d",
+					uid, sectionID, settleBattleType, hasWon, lastWon, finalBattleID)
+				return nil, nil, nil, fmt.Errorf("%w: section %d not cleared (type=%d, hasWon=%v, lastWon=%d, final=%d)",
+					ErrSettleWinNotVerified, sectionID, settleBattleType, hasWon, lastWon, finalBattleID)
+			}
+			if ledgerVerifiedWin {
+				verifiedFinalBattleID = finalBattleID
 			}
 		}
 	}
 
-	if isWin && !h.store.HasSettledReceiptForActiveSession(uid, sectionID) {
+	if isWin && !hasSettledReceipt {
 		if _, isEQ, ok := h.store.HasEventQuestRemainTimes(uid, sectionID); isEQ && !ok {
 			log.Printf("[PVE] 2003 rejected: uid=%d section=%d 资源本当日次数已用尽", uid, sectionID)
 			return &pb.SettleAccounts_S2C{
@@ -634,7 +840,10 @@ func (h *PveHandler) HandleSettleAccounts(uid int32, req *pb.SettleAccounts) (*p
 				IsWin:     proto.Bool(false),
 			}, nil, nil, nil
 		}
-		if errors.Is(err, storage.ErrHardChapterSectionLocked) || errors.Is(err, storage.ErrNormalMainStoryPlotLocked) || errors.Is(err, storage.ErrNormalMainStoryBranchLocked) {
+		if errors.Is(err, storage.ErrHardChapterSectionLocked) ||
+			errors.Is(err, storage.ErrNormalMainStoryPlotLocked) ||
+			errors.Is(err, storage.ErrNormalMainStoryBranchLocked) ||
+			errors.Is(err, storage.ErrNormalMainStorySectionLocked) {
 			log.Printf("[PVE] 2003 rejected: uid=%d section=%d 入口门槛未满足", uid, sectionID)
 			return &pb.SettleAccounts_S2C{
 				ErrorCode: proto.Int32(int32(pb.Err_Locked)),
@@ -647,6 +856,13 @@ func (h *PveHandler) HandleSettleAccounts(uid int32, req *pb.SettleAccounts) (*p
 	}
 	if outcome == nil {
 		return nil, nil, nil, errors.New("SettleBattleWithReceipt returned nil outcome")
+	}
+	// 首次真实胜利结算提交完成后原子核销单次胜场账本，防止脱离活跃会话/切换会话后重复复用旧胜场刷奖；
+	// 同会话幂等重放由 HasSettledReceiptForActiveSession 短路返回收据，不受核销影响。
+	if !outcome.Replayed && outcome.IsWin && verifiedFinalBattleID > 0 {
+		h.store.ConsumeLastWonBattleIf(uid, sectionID, func(bid int32) bool {
+			return bid == verifiedFinalBattleID
+		})
 	}
 	ch := outcome.Chapter
 	rewards := outcome.Rewards
@@ -690,9 +906,13 @@ func (h *PveHandler) HandleSettleAccounts(uid int32, req *pb.SettleAccounts) (*p
 	// exact BattleSessionID captured under the same lock as settlement. Never
 	// re-read ActiveSession here: it may already point at a replacement.
 	if !outcome.Replayed && outcome.SessionID != "" {
+		// 热熔刺激剂仅维持单场作战，胜负结算后立即清除。
+		h.store.ClearBattleSessionSpirePower(uid, outcome.SessionID)
 		var mohCurrency []*pb.PlayerChangeReward
+		var mohExtraCosts []*pb.Reward
 		if granted != nil {
 			mohCurrency = granted.Currency
+			mohExtraCosts = granted.ConsumedCosts
 		}
 		supportList := outcome.SupportIDs
 		if len(supportList) == 0 && h.store.SupportsEnabledForBattle(uid, sectionID, settleBattleType) {
@@ -701,7 +921,7 @@ func (h *PveHandler) HandleSettleAccounts(uid int32, req *pb.SettleAccounts) (*p
 		_ = h.store.RecordMOHSettle(
 			uid, outcome.SessionID, sectionID, isWin,
 			storage.PlayerExpForSection(sectionID), outcome.Heart,
-			storage.BuildMOHSettleCost(settlePowerCost),
+			storage.BuildMOHSettleCosts(settlePowerCost, mohExtraCosts),
 			storage.BuildMOHSettleRewardList(rewards, mohCurrency),
 			agExpList, supportList,
 		)
@@ -711,7 +931,7 @@ func (h *PveHandler) HandleSettleAccounts(uid int32, req *pb.SettleAccounts) (*p
 	// t12：异化航点不属于任何章节，settleWeeklyBossLocked 只回只读章节视图
 	// （不打标记、不算星、不解锁下一关），这里照旧透传即可；客户端
 	// UIBattleSettlement 对 weeklyBoss（BattleType=10）不消费 chapters。
-	pbChapters := buildSettleChapters(config.GetConfigManager(), h.store.GetPlayerPveState(uid), ch, sectionID)
+	pbChapters := buildSettleChapters(config.GetConfigManager(), h.store.PeekPlayerPveState(uid), ch, sectionID)
 
 	// Replay uses the legal empty fallback and never consumes telemetry for a
 	// different gameplay instance.
@@ -809,7 +1029,7 @@ func isDarkAreaSettlement(cfg *config.ConfigManager, sectionID, battleType int32
 
 func allowDarkAreaFallback(battleType int32) bool {
 	switch battleType {
-	case 3, storage.BattleTypeCounterfeit, 5, 7, 8, 9, storage.WeeklyBossBattleType, 19, 20:
+	case 3, storage.BattleTypeCounterfeit, storage.BattleTypeSpire, 6, 7, 8, 9, storage.WeeklyBossBattleType, 12, 13, 15, 19, 20:
 		return false
 	default:
 		return true
@@ -916,7 +1136,7 @@ func (h *PveHandler) HandleGetChestReward(uid int32, req *pb.GetChestReward) (*p
 	if ch != nil {
 		cfg := config.GetConfigManager()
 		if _, ok := cfg.GetChapter(ch.ChapterID); ok {
-			pushInfo = append(pushInfo, buildChapterInfo(cfg, h.store.GetPlayerPveState(uid), ch.ChapterID))
+			pushInfo = append(pushInfo, buildChapterInfo(cfg, h.store.PeekPlayerPveState(uid), ch.ChapterID))
 		} else if info := storage.BuildChapterInfoPB(ch); info != nil {
 			pushInfo = append(pushInfo, info)
 		}
@@ -962,13 +1182,13 @@ func (h *PveHandler) HandleSkipReward(uid int32, req *pb.SkipReward) (*pb.SkipRe
 		}
 	}
 
-	// times 缺省按 1 处理（客户端空包/旧版请求）；显式非法次数（0/超上限）
-	// 由 storage 严格拒绝（p1 用例钉死 times<=0 必须报错，不得默认成 1）。
+	// 仅在 Times 字段未传（nil，旧版/空包兼容）时缺省按 1 处理；
+	// 客户端显式传 Times<=0（如 0 或负数）必须透传给 storage 严格拒绝，不得改写成 1。
 	eff := req
 	if eff == nil {
 		eff = &pb.SkipReward{}
 	}
-	if eff.GetTimes() <= 0 {
+	if eff.Times == nil {
 		clone := proto.Clone(eff).(*pb.SkipReward)
 		clone.Times = proto.Int32(1)
 		eff = clone
@@ -976,7 +1196,7 @@ func (h *PveHandler) HandleSkipReward(uid int32, req *pb.SkipReward) (*pb.SkipRe
 	history, offHistory, offReport, equips, err := h.store.SkipReward(uid, eff)
 	if err != nil {
 		return &pb.SkipReward_S2C{
-			ErrorCode: proto.Int32(9998),
+			ErrorCode: proto.Int32(mapSkipRewardErrorCode(err)),
 			History:   []*pb.OfflineBattleHistory{},
 		}, nil
 	}
@@ -992,6 +1212,25 @@ func (h *PveHandler) HandleSkipReward(uid int32, req *pb.SkipReward) (*pb.SkipRe
 		OfflineReport:  offReport,
 		PromotionId:    proto.Int32(0),
 	}, nil
+}
+
+func mapSkipRewardErrorCode(err error) int32 {
+	switch {
+	case errors.Is(err, storage.ErrCounterfeitLevelLow):
+		return int32(pb.ErrorEnum_ErrorEnum_InsufficientLevel) // 5021
+	case errors.Is(err, storage.ErrSkipNoPower), errors.Is(err, storage.ErrNoPower):
+		return int32(pb.ErrorEnum_ErrorEnum_NoPower) // 5013
+	case errors.Is(err, storage.ErrSkipInsufficientCost):
+		return int32(pb.ErrorEnum_ErrorEnum_InsufficientToConsume) // 1008
+	case errors.Is(err, storage.ErrSkipNotCleared):
+		return int32(pb.ErrorEnum_ErrorEnum_SectionNotCompleted) // 5014
+	case errors.Is(err, storage.ErrSkipNotSkippable):
+		return int32(pb.ErrorEnum_ErrorEnum_Locked) // 1006
+	case errors.Is(err, storage.ErrSkipInvalidParam):
+		return int32(pb.Err_ParamError)
+	default:
+		return 9998
+	}
 }
 
 // HandleGetMopUpReward (MsgID: 16001) - 异化航点自动扫荡（t12）。

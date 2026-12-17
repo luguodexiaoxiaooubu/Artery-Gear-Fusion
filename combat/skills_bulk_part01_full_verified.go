@@ -10,10 +10,10 @@ func init() {
 	for _, id := range []int32{15004804, 15004811, 15004812, 15004813, 15004814} {
 		skillsFullPart01VerifiedTable.registerIfAbsent(SkillFWSpaceSkillOverview, id, 1, 7, dispelAll)
 	}
-	// 天青之翼洛贝莉亚专武 S3（15004211..14）：skills_bulk_part01_complex 已在 before-hit 下发 50000049（速度下降），
+	// 天青之翼洛贝莉亚 S3（15004203 与专武 15004211..14）：skills_bulk_part01_complex 已在 before-hit 下发 50000049（速度下降），
 	// 但 active_buffs.go 会按 Desc2 50999209 解析出 21000031 并再次挂一层速度下降；在此屏蔽 active-state:21000031 避免双速降。
 	suppressSpdDown := SkillAllEffect{Source: skillsFullExactTemplate("屏蔽 Desc2 重复〈速度下降〉载体 21000031"), Phase: "after-state", Audience: "enemies", Condition: SkillAllCondition{Subject: "self", Kind: "always"}, Chance: 0, Action: SkillFWOpApplyStatus, StateID: 21000031, Duration: 2, Debuff: true, Replaces: "active-state:21000031"}
-	for _, id := range []int32{15004211, 15004212, 15004213, 15004214} {
+	for _, id := range []int32{15004203, 15004211, 15004212, 15004213, 15004214} {
 		skillsFullPart01VerifiedTable.appendRange(SkillFWSpaceSkillOverview, id, 1, 6, suppressSpdDown)
 	}
 	SkillAllRegisterPartition("full_skills_20261118_part01", skillsFullPart01Rules)

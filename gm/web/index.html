@@ -8,8 +8,8 @@
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#121216">
   <title>AGFNEW GM</title>
-  <link rel="stylesheet" href="styles.css?v=20261204-runtime-metrics">
-  <script src="app.js?v=20261204-runtime-metrics" defer></script>
+  <link rel="stylesheet" href="styles.css?v=20261206-gm-ops-bulk">
+  <script src="app.js?v=20261206-gm-ops-bulk" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -133,12 +133,12 @@
 
       <div class="sidebar-shortcut-hint" aria-hidden="true">
         <span>快捷键</span>
-        <div><kbd>1-6</kbd> 切页 · <kbd>Ctrl+K</kbd> 搜索 · <kbd>R</kbd> 刷新</div>
+        <div><kbd>1-6</kbd> 切页 · <kbd>/</kbd> 搜索 · <kbd>Esc</kbd> 关闭 · <kbd>R</kbd> 刷新</div>
       </div>
 
       <div class="sidebar-footer">
-        <span class="loopback-label">TCP :40007 · HTTP :40080</span>
-        <span class="loopback-label">GM 127.0.0.1:40090</span>
+        <span id="sidebar-endpoints-game" class="loopback-label">TCP :40007 · HTTP :40080</span>
+        <span id="sidebar-endpoints-gm" class="loopback-label">GM 127.0.0.1:40090</span>
         <button id="logout-button" class="button button-sidebar" type="button">退出会话</button>
       </div>
     </aside>
@@ -201,11 +201,20 @@
 
           <div class="compact-strip overview-status-strip">
             <div class="runtime-meta-pills">
+              <span id="overview-health-pill" class="status-pill status-positive status-with-dot">服务正常</span>
               <span class="meta-pill">运行时长 <strong id="metric-uptime" class="mono">—</strong></span>
               <span class="meta-pill">服务端时间 <strong id="overview-server-time" class="mono">—</strong></span>
+              <span id="overview-endpoints-pill" class="meta-pill">监听端口 <strong id="overview-endpoints-text" class="mono">—</strong></span>
             </div>
             <div class="section-actions">
               <span id="overview-updated" class="muted-text">尚未读取</span>
+              <label class="sr-only" for="overview-poll-interval">自动刷新频率</label>
+              <select id="overview-poll-interval" class="compact-select" aria-label="自动刷新频率" title="配置总览面板自动刷新频率">
+                <option value="5000" selected>每 5 秒刷新</option>
+                <option value="15000">每 15 秒刷新</option>
+                <option value="30000">每 30 秒刷新</option>
+                <option value="0">暂停自动刷新</option>
+              </select>
               <button id="refresh-overview-button" class="button button-quiet button-small" type="button">刷新指标</button>
             </div>
           </div>
@@ -234,7 +243,10 @@
                   </svg>
                 </span>
               </div>
-              <strong id="metric-online-count">—</strong>
+              <div class="metric-card-value-row">
+                <strong id="metric-online-count">—</strong>
+                <button id="overview-metric-online-jump" class="card-inline-link" type="button" title="打开具体在线玩家列表">查看明细 →</button>
+              </div>
               <div id="spark-online" class="metric-sparkline" aria-hidden="true"></div>
             </article>
             <article class="metric-card">
@@ -247,6 +259,7 @@
                 </span>
               </div>
               <strong id="metric-active-battles">—</strong>
+              <span id="metric-battles-breakdown" class="metric-sub-note mono">PVE 0 · RTA 0 · 代理 0</span>
             </article>
             <article class="metric-card">
               <div class="metric-card-top">
@@ -304,6 +317,57 @@
             </article>
           </div>
 
+          <div id="overview-storage-strip" class="storage-summary-grid" aria-label="存档数据库与磁盘概况">
+            <article class="runtime-kpi-card">
+              <span class="runtime-kpi-label">全局存档库大小</span>
+              <strong id="storage-global-db" class="mono">—</strong>
+              <span id="storage-global-db-name" class="muted-text mono">—</span>
+            </article>
+            <article class="runtime-kpi-card">
+              <span class="runtime-kpi-label">玩家分片数 / 分片总占用</span>
+              <strong id="storage-shards-summary" class="mono">—</strong>
+              <span id="storage-shards-bytes" class="muted-text mono">—</span>
+            </article>
+            <article class="runtime-kpi-card">
+              <span class="runtime-kpi-label">存档总磁盘 / 在线备份</span>
+              <strong id="storage-disk-total" class="mono">—</strong>
+              <span id="storage-backups-summary" class="muted-text mono">—</span>
+            </article>
+          </div>
+
+          <section id="overview-online-panel" class="panel overview-online-panel" aria-labelledby="overview-online-heading">
+            <div class="panel-heading">
+              <div class="panel-heading-with-badges">
+                <div>
+                  <h2 id="overview-online-heading">实时在线玩家</h2>
+                  <p>实时展示当前在线指挥官与战斗状态，支持一键查看或发信。</p>
+                </div>
+                <div class="inline-badges">
+                  <span id="overview-online-badge" class="status-pill status-positive status-with-dot mono">0 在线</span>
+                  <span id="overview-online-battle-badge" class="status-pill status-warning mono">0 战斗中</span>
+                </div>
+              </div>
+              <button id="overview-open-online-button" class="button button-quiet button-small" type="button">全部在线玩家与管理 →</button>
+            </div>
+            <div class="table-scroll overview-online-scroll" tabindex="0" aria-label="总览在线玩家速览表">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">UID</th>
+                    <th scope="col">指挥官昵称</th>
+                    <th scope="col">等级</th>
+                    <th scope="col">IP 地址</th>
+                    <th scope="col">在线时长</th>
+                    <th scope="col">当前状态</th>
+                    <th scope="col">快捷操作</th>
+                  </tr>
+                </thead>
+                <tbody id="overview-online-body"></tbody>
+              </table>
+            </div>
+            <div id="overview-online-empty" class="empty-state compact">当前暂无在线玩家。客户端登录 TCP 会话后会在此实时展示。</div>
+          </section>
+
           <div class="overview-lower-grid">
             <section class="panel" aria-labelledby="quick-ops-heading">
               <div class="panel-heading">
@@ -358,9 +422,15 @@
             <div class="panel-heading">
               <div>
                 <h2 id="runtime-metrics-heading">运行监控</h2>
-                <p>Go 内存与 GC、网关吞吐、慢包告警及热点协议 P95 耗时。</p>
+                <p>Go 内存与 GC、网关吞吐、慢包告警及热点协议耗时与频次统计。</p>
               </div>
-              <span id="runtime-metrics-meta" class="muted-text mono">—</span>
+              <div class="runtime-heading-controls">
+                <div class="segmented-mini" role="group" aria-label="热点协议排序方式">
+                  <button id="rt-cmd-sort-latency" class="button button-quiet button-xs is-active" type="button" aria-pressed="true">按耗时</button>
+                  <button id="rt-cmd-sort-count" class="button button-quiet button-xs" type="button" aria-pressed="false">按调用数</button>
+                </div>
+                <span id="runtime-metrics-meta" class="muted-text mono">—</span>
+              </div>
             </div>
 
             <div class="runtime-kpi-grid" aria-label="运行时监控摘要">
@@ -412,11 +482,78 @@
         <section class="page-panel" data-page-panel="players" aria-labelledby="players-heading" hidden>
           <h2 id="players-heading" class="sr-only">玩家目录</h2>
 
+          <div class="subview-bar players-subview-bar" role="tablist" aria-label="玩家视图切换">
+            <button id="players-view-directory" class="operations-view-button is-active" type="button" role="tab" aria-selected="true" aria-controls="players-directory-view">全部玩家目录</button>
+            <button id="players-view-online" class="operations-view-button" type="button" role="tab" aria-selected="false" aria-controls="online-players-panel">
+              <span>在线玩家监控</span>
+              <span id="players-online-tab-count" class="tab-count-badge mono">0</span>
+            </button>
+          </div>
+
+          <section id="online-players-panel" class="panel online-players-panel" aria-labelledby="online-players-heading" hidden>
+            <div class="panel-heading">
+              <div>
+                <h2 id="online-players-heading">具体在线玩家实时监控</h2>
+                <p id="online-players-summary">实时追踪在线指挥官、连接 IP、在线时长、最近协议号与战斗状态。</p>
+              </div>
+              <div class="section-actions">
+                <label class="inline-check-pill" for="online-players-autorefresh">
+                  <input id="online-players-autorefresh" type="checkbox" checked>
+                  <span>自动刷新 (5s)</span>
+                </label>
+                <button id="online-players-refresh-btn" class="button button-quiet button-small" type="button">立即刷新</button>
+              </div>
+            </div>
+
+            <div class="online-filter-toolbar">
+              <div class="online-search-box">
+                <label class="sr-only" for="online-players-search">筛选在线玩家</label>
+                <input id="online-players-search" type="search" placeholder="搜索 UID / 昵称 / IP / 公会 / 状态…" autocomplete="off">
+                <button id="online-players-clear-btn" class="button button-quiet button-small" type="button">清空</button>
+              </div>
+              <div id="online-players-state-pills" class="event-level-pills" role="group" aria-label="在线状态筛选">
+                <button class="status-filter-pill is-active" type="button" data-online-state="all">全部在线</button>
+                <button class="status-filter-pill" type="button" data-online-state="battle">仅看战斗中</button>
+                <button class="status-filter-pill" type="button" data-online-state="lobby">仅看大厅</button>
+              </div>
+            </div>
+
+            <p id="online-players-feedback" class="feedback" role="status" aria-live="polite" hidden></p>
+
+            <div class="table-scroll online-players-table-scroll" tabindex="0" aria-label="在线玩家详细列表">
+              <table class="online-players-table">
+                <thead>
+                  <tr>
+                    <th scope="col">UID</th>
+                    <th scope="col">指挥官昵称</th>
+                    <th scope="col">等级</th>
+                    <th scope="col">IP 地址</th>
+                    <th scope="col">在线时长</th>
+                    <th scope="col">最近活跃</th>
+                    <th scope="col">最近协议</th>
+                    <th scope="col">当前状态</th>
+                    <th scope="col">快捷操作</th>
+                  </tr>
+                </thead>
+                <tbody id="online-players-body"></tbody>
+              </table>
+            </div>
+            <div id="online-players-empty" class="empty-state">当前暂无符合条件的在线玩家。</div>
+          </section>
+
+          <div id="players-directory-view">
           <div class="player-layout">
             <section class="panel player-search-panel" aria-labelledby="player-search-heading">
               <div class="panel-heading compact player-list-head">
                 <h2 id="player-search-heading">玩家列表</h2>
-                <span id="player-directory-total" class="player-directory-count">—</span>
+                <div class="player-list-head-meta">
+                  <button id="player-online-only-toggle" class="chip-button online-filter-chip" type="button" aria-pressed="false" title="仅显示当前在线玩家">
+                    <span class="online-dot" aria-hidden="true"></span>
+                    <span>仅看在线</span>
+                    <span id="player-online-only-count" class="mono">0</span>
+                  </button>
+                  <span id="player-directory-total" class="player-directory-count">—</span>
+                </div>
               </div>
               <form id="player-search-form" class="player-search-controls" role="search" novalidate>
                 <label class="sr-only" for="player-query">UID / 昵称 / 登录账号</label>
@@ -455,7 +592,10 @@
                 <div class="player-summary">
                   <div class="player-summary-top">
                     <div class="player-summary-main">
-                      <h2 id="player-detail-heading">玩家资料</h2>
+                      <div class="player-heading-row">
+                        <h2 id="player-detail-heading">玩家资料</h2>
+                        <span id="player-online-badge" class="status-pill status-neutral status-with-dot">离线</span>
+                      </div>
                       <p id="player-identity" class="player-identity"></p>
                     </div>
                     <div class="player-quick-actions">
@@ -472,6 +612,9 @@
                           <path d="M3 11V3h8"></path>
                         </svg>
                         <span>复制账号</span>
+                      </button>
+                      <button id="player-copy-json-button" class="button button-quiet button-xs" type="button" title="复制当前玩家关键信息 JSON 摘要">
+                        <span>复制摘要</span>
                       </button>
                       <button id="player-jump-reward-button" class="button button-quiet button-xs" type="button">
                         <svg class="btn-glyph" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
@@ -492,11 +635,20 @@
                         </svg>
                         <span>发邮件</span>
                       </button>
+                      <button id="player-jump-logs-button" class="button button-quiet button-xs" type="button" title="直接查看该玩家的独立运行日志">
+                        <svg class="btn-glyph" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                          <path d="M3 3h10v10H3zM5.5 6h5M5.5 8.5h5M5.5 11h3"></path>
+                        </svg>
+                        <span>查看日志</span>
+                      </button>
                       <button id="player-open-transfer-button" class="button button-quiet button-xs" type="button">
                         <svg class="btn-glyph" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
                           <path d="M5 3v8M5 3 2.8 5.2M5 3l2.2 2.2M11 13V5M11 13l-2.2-2.2M11 13l2.2-2.2"></path>
                         </svg>
                         <span>存档迁移</span>
+                      </button>
+                      <button id="player-kick-button" class="button button-danger-quiet button-xs" type="button" hidden title="安全断开当前玩家的在线会话">
+                        <span>安全踢下线</span>
                       </button>
                     </div>
                   </div>
@@ -535,11 +687,40 @@
                       <div class="player-stat-body"><span>邮件</span><strong id="player-mail-count">—</strong></div>
                     </div>
                   </div>
+
+                  <div id="player-quick-grant-bar" class="player-quick-grant-bar" aria-label="快捷资源补给">
+                    <div class="quick-grant-chips" role="group" aria-label="常用资源一键发放">
+                      <span class="field-hint">快捷补给：</span>
+                      <button class="chip-button" type="button" data-quick-grant-id="1001" data-quick-grant-count="100000" data-quick-grant-label="资金">+10万 资金</button>
+                      <button class="chip-button" type="button" data-quick-grant-id="1001" data-quick-grant-count="1000000" data-quick-grant-label="资金">+100万 资金</button>
+                      <button class="chip-button" type="button" data-quick-grant-id="1002" data-quick-grant-count="1000" data-quick-grant-label="锻素结晶">+1,000 结晶</button>
+                      <button class="chip-button" type="button" data-quick-grant-id="1002" data-quick-grant-count="10000" data-quick-grant-label="锻素结晶">+10,000 结晶</button>
+                      <button class="chip-button" type="button" data-quick-grant-id="1009" data-quick-grant-count="200" data-quick-grant-label="能源">+200 能源</button>
+                      <button class="chip-button" type="button" data-quick-grant-id="1020" data-quick-grant-count="10" data-quick-grant-label="特殊任用许可">+10 特招券</button>
+                    </div>
+                    <div class="quick-grant-custom" role="group" aria-label="自定义数值快捷补给">
+                      <label class="sr-only" for="player-quick-grant-select">快捷补给资源类型</label>
+                      <select id="player-quick-grant-select" class="compact-select">
+                        <option value="1001">资金 (1001)</option>
+                        <option value="1002">锻素结晶 (1002)</option>
+                        <option value="1003">锻素纯体 (1003)</option>
+                        <option value="1009">能源 (1009)</option>
+                        <option value="1018">常规任用许可 (1018)</option>
+                        <option value="1020">特殊任用许可 (1020)</option>
+                      </select>
+                      <button id="player-quick-grant-dec" class="button button-quiet button-xs" type="button" aria-label="减少数量">−</button>
+                      <input id="player-quick-grant-amount" class="compact-number-input mono" type="number" min="1" max="1000000" step="100" value="1000" aria-label="自定义补给数量">
+                      <button id="player-quick-grant-inc" class="button button-quiet button-xs" type="button" aria-label="增加数量">+</button>
+                      <button id="player-quick-grant-submit" class="button button-primary button-xs" type="button">发放</button>
+                      <button id="player-quick-reclaim-currency" class="button button-danger-quiet button-xs" type="button" title="按数量扣减或清零当前选中货币">回收货币</button>
+                    </div>
+                  </div>
                 </div>
 
                 <div class="player-detail-toolbar">
                   <div class="detail-tab-bar" role="tablist" aria-label="玩家数据分区">
                     <button class="detail-tab is-active" type="button" role="tab" aria-selected="true" data-player-tab="items">背包资产</button>
+                    <button class="detail-tab" type="button" role="tab" aria-selected="false" data-player-tab="equips">装备背包</button>
                     <button class="detail-tab" type="button" role="tab" aria-selected="false" data-player-tab="girls">战姬编队</button>
                     <button class="detail-tab" type="button" role="tab" aria-selected="false" data-player-tab="gacha">卡池保底</button>
                     <button class="detail-tab" type="button" role="tab" aria-selected="false" data-player-tab="chapters">章节进度</button>
@@ -555,15 +736,21 @@
                   <section class="subpanel" data-player-section="items" aria-labelledby="player-items-heading">
                     <div class="subpanel-heading">
                       <h3 id="player-items-heading">背包资产</h3>
-                      <span id="player-items-count" class="muted-text">0 项</span>
+                      <div class="reclaim-subpanel-actions">
+                        <span id="player-items-count" class="muted-text">0 项</span>
+                        <button id="player-items-select-huge" class="chip-button" type="button" title="一键勾选堆叠数量大于 9,999 的物品">勾选超大堆叠(&gt;9,999)</button>
+                        <button id="player-items-clear-sel" class="button button-quiet button-xs" type="button" hidden>清空勾选</button>
+                        <button id="player-items-reclaim-btn" class="button button-danger-quiet button-xs" type="button" disabled>回收已选 (0)</button>
+                      </div>
                     </div>
                     <div class="table-scroll subpanel-table-scroll" tabindex="0" aria-label="背包资产表">
                       <table>
                         <thead>
                           <tr>
+                            <th scope="col" class="reclaim-check-col"><input id="player-items-select-all" type="checkbox" aria-label="全选当前筛选背包物品"></th>
                             <th scope="col"><button class="sort-header" type="button" data-sort-table="items" data-sort-key="id">物品 <span>↕</span></button></th>
                             <th scope="col"><button class="sort-header" type="button" data-sort-table="items" data-sort-key="count">数量 <span>↕</span></button></th>
-                            <th scope="col">快捷</th>
+                            <th scope="col">操作</th>
                           </tr>
                         </thead>
                         <tbody id="player-items-body"></tbody>
@@ -572,19 +759,55 @@
                     <div id="player-items-empty" class="empty-state compact">暂无背包数据。</div>
                   </section>
 
+                  <section class="subpanel" data-player-section="equips" aria-labelledby="player-equips-heading" hidden>
+                    <div class="subpanel-heading">
+                      <h3 id="player-equips-heading">装备背包</h3>
+                      <div class="reclaim-subpanel-actions">
+                        <span id="player-equips-count" class="muted-text">0 件</span>
+                        <button id="player-equips-select-idle" class="chip-button" type="button" title="一键勾选当前筛选中所有未穿戴且未锁定的装备">勾选未穿未锁</button>
+                        <button id="player-equips-clear-sel" class="button button-quiet button-xs" type="button" hidden>清空勾选</button>
+                        <button id="player-equips-reclaim-btn" class="button button-danger-quiet button-xs" type="button" disabled>回收已选装备 (0)</button>
+                      </div>
+                    </div>
+                    <div class="table-scroll subpanel-table-scroll" tabindex="0" aria-label="装备背包表">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th scope="col" class="reclaim-check-col"><input id="player-equips-select-all" type="checkbox" aria-label="全选当前筛选装备"></th>
+                            <th scope="col"><button class="sort-header" type="button" data-sort-table="equips" data-sort-key="tableId">装备 <span>↕</span></button></th>
+                            <th scope="col"><button class="sort-header" type="button" data-sort-table="equips" data-sort-key="enhanced">星 / 强化 <span>↕</span></button></th>
+                            <th scope="col">状态</th>
+                            <th scope="col"><button class="sort-header" type="button" data-sort-table="equips" data-sort-key="id">GUID <span>↕</span></button></th>
+                            <th scope="col">操作</th>
+                          </tr>
+                        </thead>
+                        <tbody id="player-equips-body"></tbody>
+                      </table>
+                    </div>
+                    <div id="player-equips-empty" class="empty-state compact">暂无装备数据。</div>
+                  </section>
+
                   <section class="subpanel" data-player-section="girls" aria-labelledby="player-girls-heading">
                     <div class="subpanel-heading">
                       <h3 id="player-girls-heading">战姬编队</h3>
-                      <span id="player-girls-count" class="muted-text">0 名</span>
+                      <div class="reclaim-subpanel-actions">
+                        <span id="player-girls-count" class="muted-text">0 名</span>
+                        <button id="player-girls-select-dups" class="chip-button" type="button" title="按战姬模板分组保留最高练度/锁定/最早的一只，仅勾选多余 Lv.1 未锁未穿装的空闲重复战姬">勾选多余重复 Lv.1</button>
+                        <button id="player-girls-clear-sel" class="button button-quiet button-xs" type="button" hidden>清空勾选</button>
+                        <button id="player-girls-reclaim-btn" class="button button-danger-quiet button-xs" type="button" disabled>回收已选战姬 (0)</button>
+                      </div>
                     </div>
                     <div class="table-scroll subpanel-table-scroll" tabindex="0" aria-label="战姬表">
                       <table>
                         <thead>
                           <tr>
+                            <th scope="col" class="reclaim-check-col"><input id="player-girls-select-all" type="checkbox" aria-label="全选当前筛选战姬"></th>
                             <th scope="col"><button class="sort-header" type="button" data-sort-table="girls" data-sort-key="tableId">战姬 <span>↕</span></button></th>
                             <th scope="col"><button class="sort-header" type="button" data-sort-table="girls" data-sort-key="guid">GUID <span>↕</span></button></th>
                             <th scope="col"><button class="sort-header" type="button" data-sort-table="girls" data-sort-key="level">等级 <span>↕</span></button></th>
                             <th scope="col"><button class="sort-header" type="button" data-sort-table="girls" data-sort-key="star">星级 <span>↕</span></button></th>
+                            <th scope="col">状态</th>
+                            <th scope="col">操作</th>
                           </tr>
                         </thead>
                         <tbody id="player-girls-body"></tbody>
@@ -710,6 +933,7 @@
               </div>
             </form>
           </section>
+          </div>
         </section>
 
         <section class="page-panel" data-page-panel="equip-grant" aria-labelledby="equip-grant-heading" hidden>
@@ -991,12 +1215,44 @@
 
               <div>
                 <label for="mail-expires-days">有效期（天）</label>
-                <input id="mail-expires-days" type="number" min="1" step="1" inputmode="numeric" value="30" required>
+                <input id="mail-expires-days" type="number" min="1" max="3650" step="1" inputmode="numeric" value="30" required>
                 <span class="field-hint">邮件在指定天数后过期，默认 30 天。</span>
               </div>
 
+              <div id="mail-retroactive-group" class="field-span-2 mail-retroactive-box" hidden>
+                <div class="mail-retroactive-grid">
+                  <div>
+                    <label for="mail-retroactive-mode">新玩家追溯补发窗口</label>
+                    <select id="mail-retroactive-mode">
+                      <option value="default" selected>默认 30 天（不超过邮件有效期）</option>
+                      <option value="match_expire">与邮件有效期一致</option>
+                      <option value="custom">自定义追溯天数</option>
+                      <option value="none">仅当前玩家（不给新玩家补发）</option>
+                    </select>
+                    <span class="field-hint">窗口内新注册的指挥官首次登录或打开邮箱时将自动补发此全服邮件。</span>
+                  </div>
+                  <div id="mail-retroactive-days-wrap" hidden>
+                    <label for="mail-retroactive-days">自定义追溯天数</label>
+                    <input id="mail-retroactive-days" type="number" min="1" max="3650" step="1" inputmode="numeric" value="30">
+                    <span class="field-hint">1 至 3650 天，不能超过邮件有效期。</span>
+                  </div>
+                  <div>
+                    <label for="mail-campaign-note">活动备注（可选）</label>
+                    <input id="mail-campaign-note" type="text" maxlength="256" autocomplete="off" placeholder="例如：12月版本更新全服补偿">
+                  </div>
+                </div>
+              </div>
+
               <div class="field-span-2">
-                <label for="mail-title">邮件标题</label>
+                <div class="label-with-presets">
+                  <label for="mail-title">邮件标题</label>
+                  <div id="mail-builtin-presets" class="quick-chips" role="group" aria-label="快捷补偿模板">
+                    <span class="field-hint">快捷模板：</span>
+                    <button class="chip-button" type="button" data-mail-template="stamina">体力补给包</button>
+                    <button class="chip-button" type="button" data-mail-template="maintenance">常规维护补偿</button>
+                    <button class="chip-button" type="button" data-mail-template="recruit">招募测试包</button>
+                  </div>
+                </div>
                 <input id="mail-title" type="text" maxlength="100" autocomplete="off" placeholder="例如：维护补偿" required>
               </div>
 
@@ -1071,6 +1327,50 @@
               </div>
             </form>
           </section>
+
+          <section id="mail-campaigns-panel" class="panel mail-campaigns-panel" aria-labelledby="mail-campaigns-heading">
+            <div class="panel-heading">
+              <div>
+                <h2 id="mail-campaigns-heading">全服群发邮件活动</h2>
+                <p>查看所有生效中及历史群发活动，监控新玩家追溯补发进度并支持一键撤回/停止补发。</p>
+              </div>
+              <div class="section-actions">
+                <span id="mail-campaigns-count" class="muted-text mono">0 项活动</span>
+                <button id="mail-campaigns-refresh-btn" class="button button-quiet button-small" type="button">刷新活动</button>
+              </div>
+            </div>
+
+            <div class="online-filter-toolbar">
+              <div id="mail-campaigns-status-pills" class="event-level-pills" role="group" aria-label="按活动状态筛选">
+                <button class="status-filter-pill is-active" type="button" data-campaign-status="all">全部</button>
+                <button class="status-filter-pill" type="button" data-campaign-status="active">生效补发中</button>
+                <button class="status-filter-pill" type="button" data-campaign-status="revoked">已撤回</button>
+                <button class="status-filter-pill" type="button" data-campaign-status="expired">已过期/结束</button>
+              </div>
+            </div>
+
+            <p id="mail-campaigns-feedback" class="feedback" role="status" aria-live="polite" hidden></p>
+
+            <div class="table-scroll mail-campaigns-table-scroll" tabindex="0" aria-label="群发邮件活动表">
+              <table class="mail-campaigns-table">
+                <thead>
+                  <tr>
+                    <th scope="col">活动 ID</th>
+                    <th scope="col">标题 / 备注</th>
+                    <th scope="col">附件摘要</th>
+                    <th scope="col">发送时间</th>
+                    <th scope="col">追溯截止</th>
+                    <th scope="col">邮件过期</th>
+                    <th scope="col">已投递</th>
+                    <th scope="col">状态</th>
+                    <th scope="col">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="mail-campaigns-body"></tbody>
+              </table>
+            </div>
+            <div id="mail-campaigns-empty" class="empty-state compact">暂无全服群发邮件活动记录。发送全服补偿后将在此展示。</div>
+          </section>
         </section>
 
         <section class="page-panel" data-page-panel="operations" aria-labelledby="operations-heading" hidden>
@@ -1083,7 +1383,10 @@
             </div>
             <div class="section-actions operations-refresh">
               <span id="operations-updated" class="muted-text">尚未读取</span>
+              <button id="open-all-pools-button" class="button button-primary button-small" type="button">一键开启全部卡池</button>
               <button id="close-all-pools-button" class="button button-danger button-small" type="button">一键关闭全部卡池</button>
+              <button id="open-all-activities-button" class="button button-primary button-small" type="button" hidden>一键开启全部活动</button>
+              <button id="close-all-activities-button" class="button button-danger button-small" type="button" hidden>一键关闭全部活动</button>
               <button id="refresh-operations-button" class="button button-quiet button-small" type="button">刷新排期</button>
             </div>
           </div>
@@ -1121,7 +1424,7 @@
               <div class="operations-filters">
                 <label class="operations-filter operations-search-filter" for="operations-search">
                   <span>搜索</span>
-                  <input id="operations-search" type="search" placeholder="名称、ID 或 UP 角色名" autocomplete="off">
+                  <input id="operations-search" type="search" placeholder="名称、别名、ID 或 UP 角色名" autocomplete="off">
                 </label>
                 <label class="operations-filter" for="operations-status-filter">
                   <span>有效状态</span>
@@ -1266,6 +1569,222 @@
         <section class="page-panel" data-page-panel="events" aria-labelledby="events-heading" hidden>
           <h2 id="events-heading" class="sr-only">日志与审计</h2>
 
+          <div id="logs-view-tabs" class="subview-bar" role="tablist" aria-label="日志中心模块切换">
+            <button id="logs-tab-categories" class="operations-view-button is-active" type="button" role="tab" aria-selected="true" aria-controls="logs-categories-view">分类日志中心</button>
+            <button id="logs-tab-users" class="operations-view-button" type="button" role="tab" aria-selected="false" aria-controls="logs-users-view">按玩家日志</button>
+            <button id="logs-tab-audit" class="operations-view-button" type="button" role="tab" aria-selected="false" aria-controls="logs-audit-view">GM 审计历史</button>
+            <button id="logs-tab-stream" class="operations-view-button" type="button" role="tab" aria-selected="false" aria-controls="logs-stream-view">实时事件流 (SSE)</button>
+          </div>
+
+          <div id="logs-categories-view">
+            <section class="panel log-categories-panel" aria-labelledby="log-categories-heading">
+              <div class="panel-heading">
+                <div>
+                  <h2 id="log-categories-heading">分类日志文件总览</h2>
+                  <p>按业务域分流轮转日志，点击任意卡片立即查看该分类实时尾部日志。</p>
+                </div>
+                <button id="log-categories-refresh-btn" class="button button-quiet button-small" type="button">刷新目录</button>
+              </div>
+              <div id="log-category-cards" class="log-category-grid" role="list" aria-label="日志分类卡片列表"></div>
+              <div id="log-category-empty" class="empty-state compact">正在读取分类日志列表…</div>
+            </section>
+
+            <section id="log-tail-panel" class="panel log-tail-panel" aria-labelledby="log-tail-heading">
+              <div class="panel-heading">
+                <div>
+                  <h2 id="log-tail-heading">日志尾部查看器</h2>
+                  <p id="log-tail-meta" class="mono">请选择日志分类</p>
+                </div>
+                <div class="event-toolbar-actions">
+                  <button id="log-tail-copy-btn" class="button button-quiet button-small" type="button">复制内容</button>
+                  <button id="log-tail-download-btn" class="button button-quiet button-small" type="button">下载日志</button>
+                </div>
+              </div>
+
+              <form id="log-tail-form" class="log-tail-toolbar" novalidate>
+                <div>
+                  <label for="log-tail-category">日志分类</label>
+                  <select id="log-tail-category"></select>
+                </div>
+                <div>
+                  <label for="log-tail-lines">行数上限</label>
+                  <select id="log-tail-lines">
+                    <option value="50">最近 50 行</option>
+                    <option value="200" selected>最近 200 行</option>
+                    <option value="500">最近 500 行</option>
+                    <option value="1000">最近 1000 行</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="log-tail-keyword">关键词过滤</label>
+                  <input id="log-tail-keyword" type="search" autocomplete="off" placeholder="过滤 UID / CmdID / ERROR / 关键词">
+                </div>
+                <div>
+                  <label for="log-tail-autorefresh">自动刷新</label>
+                  <select id="log-tail-autorefresh">
+                    <option value="0" selected>手动刷新</option>
+                    <option value="3000">每 3 秒</option>
+                    <option value="10000">每 10 秒</option>
+                  </select>
+                </div>
+                <div class="filter-actions">
+                  <button id="log-tail-search-btn" class="button button-primary" type="submit">查询日志</button>
+                  <button id="log-tail-refresh-btn" class="button button-quiet" type="button">刷新</button>
+                </div>
+              </form>
+
+              <p id="log-tail-feedback" class="feedback" role="status" aria-live="polite" hidden></p>
+              <div id="log-tail-viewer" class="log-tail-viewer mono" role="log" tabindex="0" aria-label="分类日志尾部输出"></div>
+              <div id="log-tail-empty" class="empty-state compact">暂无日志输出。选择分类并点击“查询日志”查看。</div>
+            </section>
+          </div>
+
+          <div id="logs-users-view" hidden>
+            <section class="panel log-categories-panel" aria-labelledby="user-logs-heading">
+              <div class="panel-heading">
+                <div>
+                  <h2 id="user-logs-heading">玩家专属日志文件</h2>
+                  <p>每位玩家独立写入 <span class="mono">logs/users/&lt;uid&gt;.log</span>，支持按 UID / 玩家名快速检索并查看实时尾部日志。</p>
+                </div>
+                <div class="event-toolbar-actions">
+                  <span id="user-logs-count" class="muted-text mono">0 位玩家</span>
+                  <button id="user-logs-refresh-btn" class="button button-quiet button-small" type="button">刷新列表</button>
+                </div>
+              </div>
+              <form id="user-logs-filter-form" class="user-log-filter-bar" novalidate>
+                <input id="user-logs-search" type="search" autocomplete="off" placeholder="按 UID / 玩家名 / 账号筛选…">
+                <label class="user-log-online-toggle">
+                  <input id="user-logs-online-only" type="checkbox">
+                  <span>仅看在线</span>
+                </label>
+                <button id="user-logs-filter-btn" class="button button-quiet button-small" type="submit">筛选</button>
+              </form>
+              <div id="user-log-cards" class="log-category-grid user-log-grid" role="list" aria-label="玩家日志卡片列表"></div>
+              <div id="user-log-empty" class="empty-state compact">正在读取玩家日志列表…</div>
+            </section>
+
+            <section id="user-log-tail-panel" class="panel log-tail-panel" aria-labelledby="user-log-tail-heading">
+              <div class="panel-heading">
+                <div>
+                  <h2 id="user-log-tail-heading">玩家日志尾部查看器</h2>
+                  <p id="user-log-tail-meta" class="mono">请选择玩家或直接输入 UID</p>
+                </div>
+                <div class="event-toolbar-actions">
+                  <button id="user-log-tail-copy-btn" class="button button-quiet button-small" type="button">复制内容</button>
+                  <button id="user-log-tail-download-btn" class="button button-quiet button-small" type="button">下载日志</button>
+                </div>
+              </div>
+
+              <form id="user-log-tail-form" class="log-tail-toolbar" novalidate>
+                <div>
+                  <label for="user-log-tail-uid">玩家 UID</label>
+                  <input id="user-log-tail-uid" type="number" min="1" max="2147483647" step="1" inputmode="numeric" placeholder="输入 UID（如 100001）">
+                </div>
+                <div>
+                  <label for="user-log-tail-lines">行数上限</label>
+                  <select id="user-log-tail-lines">
+                    <option value="50">最近 50 行</option>
+                    <option value="200" selected>最近 200 行</option>
+                    <option value="500">最近 500 行</option>
+                    <option value="1000">最近 1000 行</option>
+                    <option value="2000">最近 2000 行</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="user-log-tail-keyword">关键词过滤</label>
+                  <input id="user-log-tail-keyword" type="search" autocomplete="off" placeholder="过滤 CmdID / [DMG] / [RTA] / ERROR">
+                </div>
+                <div>
+                  <label for="user-log-tail-autorefresh">自动刷新</label>
+                  <select id="user-log-tail-autorefresh">
+                    <option value="0" selected>手动刷新</option>
+                    <option value="3000">每 3 秒</option>
+                    <option value="10000">每 10 秒</option>
+                  </select>
+                </div>
+                <div class="filter-actions">
+                  <button id="user-log-tail-search-btn" class="button button-primary" type="submit">查询日志</button>
+                  <button id="user-log-tail-refresh-btn" class="button button-quiet" type="button">刷新</button>
+                </div>
+              </form>
+
+              <p id="user-log-tail-feedback" class="feedback" role="status" aria-live="polite" hidden></p>
+              <div id="user-log-tail-viewer" class="log-tail-viewer mono" role="log" tabindex="0" aria-label="玩家日志尾部输出" hidden></div>
+              <div id="user-log-tail-empty" class="empty-state compact">暂无日志输出。点击上方玩家卡片或输入 UID 查询。</div>
+            </section>
+          </div>
+
+          <div id="logs-audit-view" hidden>
+            <section class="panel filter-panel" aria-labelledby="audit-filter-heading">
+              <div class="panel-heading compact">
+                <h2 id="audit-filter-heading">GM 持久化审计查询</h2>
+                <span id="audit-count" class="muted-text mono">0 条</span>
+              </div>
+              <form id="audit-filter-form" class="filter-grid" novalidate>
+                <div>
+                  <label for="audit-action-filter">操作类型</label>
+                  <input id="audit-action-filter" type="text" list="audit-action-options" autocomplete="off" spellcheck="false" placeholder="全部（如 rewards.grant）">
+                  <datalist id="audit-action-options"></datalist>
+                </div>
+                <div>
+                  <label for="audit-uid-filter">目标 UID</label>
+                  <input id="audit-uid-filter" type="number" min="0" max="2147483647" step="1" inputmode="numeric" placeholder="全部">
+                </div>
+                <div>
+                  <label for="audit-outcome-filter">结果</label>
+                  <select id="audit-outcome-filter">
+                    <option value="">全部结果</option>
+                    <option value="success">成功 (success)</option>
+                    <option value="failure">失败 (failure)</option>
+                    <option value="attempt">尝试 (attempt)</option>
+                    <option value="not_online">不在线 (not_online)</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="audit-keyword-filter">关键词</label>
+                  <input id="audit-keyword-filter" type="search" autocomplete="off" placeholder="检索原因 / 物品 / 活动ID…">
+                </div>
+                <div>
+                  <label for="audit-limit-select">返回条数</label>
+                  <select id="audit-limit-select">
+                    <option value="50">50 条</option>
+                    <option value="100" selected>100 条</option>
+                    <option value="200">200 条</option>
+                    <option value="500">500 条</option>
+                  </select>
+                </div>
+                <div class="filter-actions">
+                  <button id="audit-search-btn" class="button button-primary" type="submit">查询审计</button>
+                  <button id="audit-clear-btn" class="button button-quiet" type="button">清空</button>
+                  <button id="audit-export-btn" class="button button-quiet" type="button">导出 JSON</button>
+                </div>
+              </form>
+              <p id="audit-feedback" class="feedback" role="status" aria-live="polite" hidden></p>
+            </section>
+
+            <section class="panel event-panel" aria-labelledby="audit-table-heading">
+              <div class="panel-heading compact">
+                <h2 id="audit-table-heading">审计历史记录</h2>
+              </div>
+              <div class="table-scroll audit-table-scroll" tabindex="0" aria-label="GM 审计历史表">
+                <table class="audit-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">时间</th>
+                      <th scope="col">操作动作</th>
+                      <th scope="col">目标 UID</th>
+                      <th scope="col">结果</th>
+                      <th scope="col">详情</th>
+                    </tr>
+                  </thead>
+                  <tbody id="audit-body"></tbody>
+                </table>
+              </div>
+              <div id="audit-empty" class="empty-state compact">暂无符合条件的审计记录。</div>
+            </section>
+          </div>
+
+          <div id="logs-stream-view" hidden>
           <div class="compact-strip events-status-strip">
             <div id="event-level-pills" class="event-level-pills" role="group" aria-label="日志级别快捷筛选">
               <button class="status-filter-pill is-active" type="button" data-event-level="">全部级别</button>
@@ -1342,6 +1861,7 @@
             </div>
             <div id="events-empty" class="empty-state">尚无实时事件。连接成功后，新事件会自动显示。</div>
           </section>
+          </div>
         </section>
       </main>
 
@@ -1417,6 +1937,56 @@
     </form>
   </dialog>
 
+  <dialog id="reclaim-assets-dialog" class="confirm-dialog reclaim-dialog" aria-labelledby="reclaim-dialog-title">
+    <form id="reclaim-dialog-form" class="dialog-content" method="dialog" novalidate>
+      <p class="eyebrow danger-text">资产回收（持久化修改存档）</p>
+      <h2 id="reclaim-dialog-title">确认回收玩家资产</h2>
+      <p id="reclaim-dialog-target" class="dialog-warning"></p>
+
+      <div id="reclaim-items-editor" class="reclaim-editor-section" hidden>
+        <div class="preset-preview-header">
+          <span>物品 / 货币扣减明细</span>
+          <button id="reclaim-items-all-zero" class="chip-button" type="button">全部设为清零</button>
+        </div>
+        <div id="reclaim-items-rows" class="reclaim-items-rows"></div>
+      </div>
+
+      <div id="reclaim-entities-preview" class="preset-preview-section" hidden>
+        <div class="preset-preview-header">
+          <span id="reclaim-entities-label">待回收实体</span>
+          <span id="reclaim-entities-count" class="muted-text mono">0 项</span>
+        </div>
+        <ul id="reclaim-entities-list" class="preset-preview-list"></ul>
+      </div>
+
+      <div id="reclaim-options-box" class="reclaim-options-box" hidden>
+        <label id="reclaim-opt-locked-row" class="reclaim-check-option" hidden>
+          <input id="reclaim-opt-locked" type="checkbox">
+          <span>包含已锁定目标（强行解锁并回收）</span>
+        </label>
+        <label id="reclaim-opt-busy-row" class="reclaim-check-option" hidden>
+          <input id="reclaim-opt-busy" type="checkbox">
+          <span>强行卸装 / 退编后回收（进行中的远征仍受保护；至少保留 1 名战姬）</span>
+        </label>
+        <label id="reclaim-opt-kick-row" class="reclaim-check-option" hidden>
+          <input id="reclaim-opt-kick" type="checkbox" checked>
+          <span>回收装备/战姬后自动踢下线，令在线客户端重登立即刷新机库与装备栏</span>
+        </label>
+      </div>
+
+      <div class="preset-name-field">
+        <label for="reclaim-reason-input">回收原因（写入 GM 审计日志）</label>
+        <input id="reclaim-reason-input" type="text" maxlength="200" autocomplete="off" value="GM 回收异常发放资产" required>
+      </div>
+
+      <p id="reclaim-dialog-feedback" class="feedback" role="status" aria-live="polite" hidden></p>
+      <div class="dialog-actions">
+        <button id="reclaim-dialog-cancel" class="button button-quiet" type="button">取消</button>
+        <button id="reclaim-dialog-confirm" class="button button-danger" type="submit">确认回收</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="all-mail-dialog" class="confirm-dialog" aria-labelledby="all-mail-dialog-title">
     <form id="all-mail-dialog-form" method="dialog" class="dialog-content">
       <p class="eyebrow danger-text">高风险操作</p>
@@ -1426,6 +1996,7 @@
         <div><dt>邮件标题</dt><dd id="confirm-mail-title">—</dd></div>
         <div><dt>附件数量</dt><dd id="confirm-mail-items">—</dd></div>
         <div><dt>有效期</dt><dd id="confirm-mail-expires">—</dd></div>
+        <div><dt>新玩家补发窗口</dt><dd id="confirm-mail-retroactive">—</dd></div>
         <div><dt>操作原因</dt><dd id="confirm-mail-reason">—</dd></div>
       </dl>
       <label for="all-mail-confirm-input">输入 <code>全服发信</code> 以继续</label>
@@ -1558,6 +2129,58 @@
         <button id="save-transfer-close-bottom" class="button button-quiet" type="button">关闭</button>
       </div>
     </div>
+  </dialog>
+
+  <dialog id="kick-player-dialog" class="confirm-dialog" aria-labelledby="kick-player-dialog-title">
+    <form id="kick-player-form" method="dialog" class="dialog-content" novalidate>
+      <p class="eyebrow danger-text">在线会话控制</p>
+      <h2 id="kick-player-dialog-title">确认安全踢下线</h2>
+      <p class="dialog-warning">此操作将安全断开该玩家的活跃 TCP 连接，并记录到 GM 审计日志与分类日志。玩家可重新登录。</p>
+      <dl class="confirm-summary">
+        <div><dt>目标 UID</dt><dd id="kick-player-uid-text" class="mono">—</dd></div>
+        <div><dt>指挥官昵称</dt><dd id="kick-player-name-text">—</dd></div>
+        <div><dt>连接 IP</dt><dd id="kick-player-ip-text" class="mono">—</dd></div>
+        <div><dt>当前状态</dt><dd id="kick-player-state-text">—</dd></div>
+      </dl>
+      <div>
+        <div class="label-with-presets">
+          <label for="kick-player-reason-input">操作原因（必填）</label>
+          <div class="quick-chips" role="group" aria-label="常见踢下线原因">
+            <button class="chip-button" type="button" data-fill-target="kick-player-reason-input" data-fill-value="维护清线">维护清线</button>
+            <button class="chip-button" type="button" data-fill-target="kick-player-reason-input" data-fill-value="异常状态重置">异常状态重置</button>
+            <button class="chip-button" type="button" data-fill-target="kick-player-reason-input" data-fill-value="测试重连">测试重连</button>
+          </div>
+        </div>
+        <input id="kick-player-reason-input" type="text" maxlength="256" autocomplete="off" placeholder="填写踢下线原因" required>
+      </div>
+      <p id="kick-player-feedback" class="feedback" role="status" aria-live="polite" hidden></p>
+      <div class="dialog-actions">
+        <button id="kick-player-cancel-btn" class="button button-quiet" type="button">取消</button>
+        <button id="kick-player-confirm-btn" class="button button-danger" type="submit">确认踢下线</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="revoke-campaign-dialog" class="confirm-dialog" aria-labelledby="revoke-campaign-dialog-title">
+    <form id="revoke-campaign-form" method="dialog" class="dialog-content" novalidate>
+      <p class="eyebrow danger-text">群发活动控制</p>
+      <h2 id="revoke-campaign-dialog-title">确认撤回 / 停止新玩家补发</h2>
+      <p class="dialog-warning">停止后，尚未注册或未领取的新玩家将不再自动收到该群发邮件；已投递的存量邮件副本不受破坏。</p>
+      <dl class="confirm-summary">
+        <div><dt>活动 ID</dt><dd id="revoke-campaign-id-text" class="mono">—</dd></div>
+        <div><dt>邮件标题</dt><dd id="revoke-campaign-title-text">—</dd></div>
+        <div><dt>已投递人数</dt><dd id="revoke-campaign-delivered-text" class="mono">—</dd></div>
+      </dl>
+      <div>
+        <label for="revoke-campaign-reason-input">撤回原因（必填）</label>
+        <input id="revoke-campaign-reason-input" type="text" maxlength="256" autocomplete="off" placeholder="例如：补偿方案调整，停止后续补发" required>
+      </div>
+      <p id="revoke-campaign-feedback" class="feedback" role="status" aria-live="polite" hidden></p>
+      <div class="dialog-actions">
+        <button id="revoke-campaign-cancel-btn" class="button button-quiet" type="button">取消</button>
+        <button id="revoke-campaign-confirm-btn" class="button button-danger" type="submit">确认停止补发</button>
+      </div>
+    </form>
   </dialog>
 
   <div id="toast-region" class="toast-region" aria-live="polite" aria-relevant="additions"></div>

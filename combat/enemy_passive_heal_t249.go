@@ -60,33 +60,19 @@ func t249Exclusive(sk *CombatSkill) bool {
 	return mgr != nil && mgr.IsEnemyExclusiveSkill(sk.OverviewID)
 }
 
-// t249ApplyHealLocked 直接 HP 恢复（接线口径与 text_pct_t31.go:349-367 同源）：
-// 禁疗钳零 → 引擎受疗修正 → 上限钳制 → telemetry/trace。返回实际恢复量。
+// t249ApplyHealLocked 直接 HP 恢复：收敛至 applyFighterHealLocked + RecordHeal，返回实际恢复量。
 func t249ApplyHealLocked(e *CombatEngine, f *CombatFighter, amount int32) int32 {
 	if e == nil || f == nil || f.IsDead || amount <= 0 {
 		return 0
 	}
-	if _, banned := e.buffStateInfluenceLocked(f, IsBanHealInfluence); banned {
+	if f.EffectiveMaxHP() <= 0 {
 		return 0
 	}
-	maxHP := f.EffectiveMaxHP()
-	if maxHP <= 0 {
-		return 0
-	}
-	hpBefore := f.HP
-	f.HP += e.applyHealReceivedModifiersLocked(f, amount)
-	if f.HP > maxHP {
-		f.HP = maxHP
-	}
-	actual := f.HP - hpBefore
+	actual, _ := e.applyFighterHealLocked(f, f, nil, amount, "t249")
 	if actual <= 0 {
 		return 0
 	}
 	e.ensureDamageTelLocked().RecordHeal(f, f, int64(actual))
-	damageTrace{
-		Engine: e, Source: "t249", Actor: f, Target: f, DmgType: 5,
-		Heal: true, HpBefore: hpBefore, HpAfter: f.HP,
-	}.emit()
 	return actual
 }
 
@@ -120,14 +106,17 @@ func (e *CombatEngine) t249Heal15902005Locked(victim *CombatFighter, sk *CombatS
 	if maxHP <= 0 {
 		return
 	}
-	if m := t249ReHpEq.FindStringSubmatch(joined); m != nil {
-		eq := parseT12Int(m[1], -1)
-		ratio := parseT12Float(m[2])
-		if eq >= 0 && ratio > 0 && ratio <= 100 && victim.HP == eq {
-			if actual := t249ApplyHealLocked(e, victim, int32(float64(maxHP)*ratio/100.0)); actual > 0 {
-				res.TargetHits = append(res.TargetHits, e.healHit(victim, actual))
+	// D3-01: HP==1 恢复 30% 最大生命属二阶段（15902006 / 变身后）能力，不得劫持一阶段（15902005）<30% HP 变身流程。
+	if (sk != nil && sk.OverviewID == 15902006) || victim.T249Once15902005 {
+		if m := t249ReHpEq.FindStringSubmatch(joined); m != nil {
+			eq := parseT12Int(m[1], -1)
+			ratio := parseT12Float(m[2])
+			if eq >= 0 && ratio > 0 && ratio <= 100 && victim.HP == eq {
+				if actual := t249ApplyHealLocked(e, victim, int32(float64(maxHP)*ratio/100.0)); actual > 0 {
+					res.TargetHits = append(res.TargetHits, e.healHit(victim, actual))
+				}
+				return
 			}
-			return
 		}
 	}
 	mThr := t249ReBelowPct.FindStringSubmatch(joined)
@@ -153,8 +142,8 @@ func (e *CombatEngine) t249Heal15902005Locked(victim *CombatFighter, sk *CombatS
 				if actual := t249ApplyHealLocked(e, victim, int32(float64(lost)*ratio/100.0)); actual > 0 {
 					res.TargetHits = append(res.TargetHits, e.healHit(victim, actual))
 				}
-				for _, s := range victim.Skills {
-					if s != nil {
+				for _, slot := range skillFWLiveFighterSlots(victim) {
+					if s := victim.Skills[slot]; s != nil {
 						s.CurrentCD = 0
 					}
 				}
@@ -163,7 +152,8 @@ func (e *CombatEngine) t249Heal15902005Locked(victim *CombatFighter, sk *CombatS
 					e.t39QueueExtraTurnPostLocked(victim)
 					if sk != nil && sk.OverviewID == 15902005 {
 						morphSlot := int32(0)
-						for slot, s := range victim.Skills {
+						for _, slot := range skillFWLiveFighterSlots(victim) {
+							s := victim.Skills[slot]
 							if s == sk || (s != nil && s.OverviewID == 15902005) {
 								morphSlot = slot
 								break
@@ -231,7 +221,8 @@ func (e *CombatEngine) t249Clear15902005ImmortalWhenAloneLocked() {
 		if livingCount > 1 {
 			continue
 		}
-		for _, f := range roster {
+		for _, pos := range combatPositions() {
+			f := roster[pos]
 			if f == nil || f.IsDead || f.HP <= 0 {
 				continue
 			}
@@ -254,11 +245,11 @@ func t249Flat15904401(sk *CombatSkill) int32 {
 	return 0
 }
 
-// t249LethalBlackFoxLocked 15007582 致命承接：恢复 1 点生命 + 不屈 dur 回合。
+// t249LethalBlackFoxLocked 15007582 致命承接：恢复 1 点生命 + 可解除不屈 dur 回合 + 重置 15007583 CD。
 // 由 resolveFatalOutcomeLocked 头部调用；命中则 HP=1/IsDead=false，kill 回滚与
 // 死亡事件抑制走既有漏斗；已有不屈 buff 的持有者走通用 5004 分支，这里不重复授予。
 func (e *CombatEngine) t249LethalBlackFoxLocked(f *CombatFighter) bool {
-	if e == nil || f == nil || !f.IsDead || f.HP > 0 {
+	if e == nil || e.passivesDisabled || f == nil || !f.IsDead || f.HP > 0 {
 		return false
 	}
 	sk := t249SkillOf(f, []int32{15007582})
@@ -298,6 +289,7 @@ func (e *CombatEngine) t249LethalBlackFoxLocked(f *CombatFighter) bool {
 	f.IsDead = false
 	f.T289Once15007582 = true
 	e.applyBuffLocked(f.Side, f.Position, spec)
+	e.resetSkillCDByOverviewLocked(f, 15007583)
 	return true
 }
 

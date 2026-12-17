@@ -29,15 +29,18 @@ type phase2aSmokoState struct {
 	targetBrand map[string]int // key: fighter pair -> pre-hit brand level (0=none, 1=brand, 2=brand+)
 }
 
-var phase2aSmokoStates sync.Map // *CombatEngine -> *phase2aSmokoState
-
 func (e *CombatEngine) phase2aSmokoStateLocked() *phase2aSmokoState {
-	if v, ok := phase2aSmokoStates.Load(e); ok {
-		return v.(*phase2aSmokoState)
+	if e == nil {
+		return nil
+	}
+	if st := e.phase2aSmokoState.Load(); st != nil {
+		return st
 	}
 	st := &phase2aSmokoState{targetBrand: map[string]int{}}
-	actual, _ := phase2aSmokoStates.LoadOrStore(e, st)
-	return actual.(*phase2aSmokoState)
+	if e.phase2aSmokoState.CompareAndSwap(nil, st) {
+		return st
+	}
+	return e.phase2aSmokoState.Load()
 }
 
 func phase2aPairKey(a, b *CombatFighter) string {
@@ -76,19 +79,9 @@ func (e *CombatEngine) smokoClearBrandsOnFighterLocked(f *CombatFighter) bool {
 	if e == nil || f == nil || len(f.Buffs) == 0 {
 		return false
 	}
-	removed := false
-	kept := f.Buffs[:0]
-	for _, b := range f.Buffs {
-		if b != nil && (b.StateID == smokoBrandStateID || b.StateID == smokoBrandPlusStateID) {
-			removed = true
-			continue
-		}
-		kept = append(kept, b)
-	}
-	if removed {
-		f.Buffs = kept
-	}
-	return removed
+	return e.removeFighterBuffsLocked(f, "smoko_clear_brands", func(b *CombatBuff) bool {
+		return b.StateID == smokoBrandStateID || b.StateID == smokoBrandPlusStateID
+	}) > 0
 }
 
 func (e *CombatEngine) smokoApplyExactBrandLocked(actor, target *CombatFighter, level int) {

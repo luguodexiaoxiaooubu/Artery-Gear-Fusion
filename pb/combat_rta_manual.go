@@ -151,23 +151,20 @@ func BuildRTAServerInfoS2C(errCode int32, host string, port, seasonID, rank, sco
 		msg.Score = proto.Int32(score)
 		msg.IsUnlock = proto.Bool(isUnlock)
 	}
-	b, _ := proto.Marshal(msg)
-	return b
+	return marshalProtoOrLog("BuildRTAServerInfoS2C", msg)
 }
 
 // BuildSaveIntDatasS2C 编码 300019 回包（required errorCode = 1）。
 func BuildSaveIntDatasS2C(errCode int32) []byte {
-	b, _ := proto.Marshal(&SaveIntDatas_S2C{ErrorCode: proto.Int32(errCode)})
-	return b
+	return marshalProtoOrLog("BuildSaveIntDatasS2C", &SaveIntDatas_S2C{ErrorCode: proto.Int32(errCode)})
 }
 
 // BuildGetIntDatasS2C 编码 300020 回包（repeated int32 datas = 1, required errorCode = 2）。
 func BuildGetIntDatasS2C(errCode int32, datas []int32) []byte {
-	b, _ := proto.Marshal(&GetIntDatas_S2C{
+	return marshalProtoOrLog("BuildGetIntDatasS2C", &GetIntDatas_S2C{
 		Datas:     datas,
 		ErrorCode: proto.Int32(errCode),
 	})
-	return b
 }
 
 // BuildRTAMainS2C 编码 RTAMain_S2C（errorCode required，其余 optional）。
@@ -188,8 +185,7 @@ func BuildRTAMainS2C(errCode int32, repeatedWinNum, winNum, loseNum int32, banLi
 		msg.InRoom = proto.Bool(inRoom)
 		msg.LastBattleTime = proto.Int32(lastBattleTime)
 	}
-	b, _ := proto.Marshal(msg)
-	return b
+	return marshalProtoOrLog("BuildRTAMainS2C", msg)
 }
 
 // BuildRTAMatchS2C 编码 RTAMatch_S2C（errorCode required, enterQueueTime optional int64）。
@@ -200,13 +196,12 @@ func BuildRTAMatchS2C(errCode int32, enterQueueTime int64) []byte {
 	if errCode == int32(Err_Success) {
 		msg.EnterQueueTime = proto.Int64(enterQueueTime)
 	}
-	b, _ := proto.Marshal(msg)
-	return b
+	return marshalProtoOrLog("BuildRTAMatchS2C", msg)
 }
 
 // BuildRTAMatchPush 编码 300005 RTAMatch_S2C_Push（self/opponent/server/uid/roomId 全 required）。
 func BuildRTAMatchPush(errCode int32, self, opponent *RTAPlayerData, server string, uid int32, roomID int64) []byte {
-	b, _ := protoMarshalPartial.Marshal(&RTAMatch_S2C_Push{
+	return marshalProtoPartialOrLog("BuildRTAMatchPush", &RTAMatch_S2C_Push{
 		ErrorCode: proto.Int32(errCode),
 		Self:      rtaPlayerToProto(self),
 		Opponent:  rtaPlayerToProto(opponent),
@@ -214,7 +209,6 @@ func BuildRTAMatchPush(errCode int32, self, opponent *RTAPlayerData, server stri
 		Uid:       proto.Int32(uid),
 		RoomId:    proto.Int64(roomID),
 	})
-	return b
 }
 
 // BuildRTARoomPush 编码 300004 RTARoom_S2C_Push（required room=1，room 内 5 个 required 字段）。
@@ -247,8 +241,7 @@ func BuildRTARoomPush(roomID int64, status int32, banList []int32, players []*RT
 		}
 		room.RoomPlayerInfo = append(room.RoomPlayerInfo, rp)
 	}
-	b, _ := protoMarshalPartial.Marshal(&RTARoom_S2C_Push{Room: room})
-	return b
+	return marshalProtoPartialOrLog("BuildRTARoomPush", &RTARoom_S2C_Push{Room: room})
 }
 
 // BuildRTASettlePush 编码 300015 RTASettlePush（全 optional）。
@@ -257,7 +250,7 @@ func BuildRTARoomPush(roomID int64, status int32, banList []int32, players []*RT
 //   - field 1 (score = scoreDelta)：本场净变动分（可为负 int32，按 protobuf varint 编码）；
 //   - field 10 (allScore)：结算后总分，用于查段位及计算战前分（allScore - scoreDelta）。
 func BuildRTASettlePush(scoreDelta, win, placementNum, placementAll int32, repeatedWinNum, winNum, loseNum int32, demage []*DemageInfo, rank, allScore, drawNum int32, isSurrender bool, lastBattleTime int32) []byte {
-	b, _ := protoMarshalPartial.Marshal(&RTASettlePush{
+	return marshalProtoPartialOrLog("BuildRTASettlePush", &RTASettlePush{
 		Score:          proto.Int32(scoreDelta),
 		Win:            proto.Int32(win),
 		PlacementNum:   proto.Int32(placementNum),
@@ -272,5 +265,4 @@ func BuildRTASettlePush(scoreDelta, win, placementNum, placementAll int32, repea
 		IsSurrender:    proto.Bool(isSurrender),
 		LastBattleTime: proto.Int32(lastBattleTime),
 	})
-	return b
 }

@@ -164,7 +164,18 @@ func (t damageTrace) emit() {
 	var b strings.Builder
 	b.WriteString("[DMG]")
 	if e := t.Engine; e != nil {
-		fmt.Fprintf(&b, " uid=%d battle=%d w=%d/%d r=%d", e.UID, e.BattleID, e.Wave, e.TotalWave, e.Round)
+		hasPeer := e.PeerUID > 0 && e.PeerUID != e.UID
+		if e.SessionID != "" {
+			if hasPeer {
+				fmt.Fprintf(&b, " uid=%d peer_uid=%d sid=%s battle=%d w=%d/%d r=%d", e.UID, e.PeerUID, e.SessionID, e.BattleID, e.Wave, e.TotalWave, e.Round)
+			} else {
+				fmt.Fprintf(&b, " uid=%d sid=%s battle=%d w=%d/%d r=%d", e.UID, e.SessionID, e.BattleID, e.Wave, e.TotalWave, e.Round)
+			}
+		} else if hasPeer {
+			fmt.Fprintf(&b, " uid=%d peer_uid=%d battle=%d w=%d/%d r=%d", e.UID, e.PeerUID, e.BattleID, e.Wave, e.TotalWave, e.Round)
+		} else {
+			fmt.Fprintf(&b, " uid=%d battle=%d w=%d/%d r=%d", e.UID, e.BattleID, e.Wave, e.TotalWave, e.Round)
+		}
 	}
 	fmt.Fprintf(&b, " src=%s actor=%s target=%s", t.Source, fighterTag(t.Actor), fighterTag(t.Target))
 	if t.DmgType > 0 {

@@ -18,12 +18,9 @@ type RewardTreeNodeConfig struct {
 }
 
 func (m *ConfigManager) loadRewardTreeTablesLocked(actualDir string) error {
-	var rows map[int32]*RewardTreeNodeConfig
-	if err := loadJSONMap(filepath.Join(actualDir, "TimeeventrewardtreenodesData_Xls.json"), &rows); err != nil {
+	rows := map[int32]*RewardTreeNodeConfig{}
+	if err := loadOptionalJSONMap(filepath.Join(actualDir, "TimeeventrewardtreenodesData_Xls.json"), &rows); err != nil {
 		return fmt.Errorf("failed to load TimeeventrewardtreenodesData: %w", err)
-	}
-	if len(rows) == 0 {
-		return fmt.Errorf("TimeeventrewardtreenodesData empty")
 	}
 	m.rewardTreeNodes = rows
 	return nil

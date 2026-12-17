@@ -33,15 +33,6 @@ func FireExtensionIsFamily(ovID int32) bool {
 	return false
 }
 
-// FireExtensionIsActiveForm 是否主动形态（307-310，isPassive=0）。
-func FireExtensionIsActiveForm(ovID int32) bool {
-	switch ovID {
-	case 15019307, 15019308, 15019309, 15019310:
-		return true
-	}
-	return false
-}
-
 // FireExtensionHasAccBuff 是否带「命中率及状态命中 25%」被动（305-310）。
 func FireExtensionHasAccBuff(ovID int32) bool {
 	switch ovID {
@@ -64,9 +55,6 @@ func FireExtensionIgnoresResist(ovID int32) bool {
 func FireExtensionHasAllyPush(ovID int32) bool {
 	return ovID == 15019309 || ovID == 15019310
 }
-
-// FireExtensionHasCoreReset 是否带 310 条件重置「爆裂核心」+ 推条 35%。
-func FireExtensionHasCoreReset(ovID int32) bool { return ovID == 15019310 }
 
 // FireExtensionStunProb 眩晕概率（%，精确等级）。
 func FireExtensionStunProb(ovID, level int32) (int32, bool) {

@@ -18,7 +18,6 @@ package combat
 
 import (
 	"log"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -97,11 +96,7 @@ const (
 // T31DeHealEnabled 判断「的」字解析是否开启：只认 1/true/on/yes（大小写不敏感、忽略首尾空白）；
 // 未设置、空串、0/false/off/no/disable/disabled、拼错值或其它杂值一律关闭。逐次读取环境，不缓存。
 func T31DeHealEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(T31DeHealEnvKey))) {
-	case "1", "true", "on", "yes":
-		return true
-	}
-	return false
+	return envSwitchT31DeHeal.enabled()
 }
 
 var (
@@ -261,23 +256,11 @@ func (e *CombatEngine) t31ApplyLostHPSelfHealLocked(actor *CombatFighter, sk *Co
 	if amt <= 0 {
 		return 0
 	}
-	if _, banned := e.buffStateInfluenceLocked(actor, IsBanHealInfluence); banned {
-		return 0
-	}
-	hpBefore := actor.HP
-	actor.HP += e.applyHealReceivedModifiersLocked(actor, amt)
-	if actor.MaxHP > 0 && actor.HP > actor.MaxHP {
-		actor.HP = actor.MaxHP
-	}
-	actual := actor.HP - hpBefore
+	actual, _ := e.applyFighterHealLocked(actor, actor, sk, amt, "heal")
 	if actual <= 0 {
 		return 0
 	}
 	e.ensureDamageTelLocked().RecordHeal(actor, actor, int64(actual))
-	damageTrace{
-		Engine: e, Source: "heal", Actor: actor, Target: actor, Skill: sk, DmgType: 5,
-		Heal: true, HpBefore: hpBefore, HpAfter: actor.HP,
-	}.emit()
 	res.TargetHits = append(res.TargetHits, e.healHit(actor, actual))
 	log.Printf("[Combat] lostHP 自身治疗 battleId=%d skill=%d lv=%d outsideTurn=%v ratio=%.4f lost=%d healed=%d",
 		e.BattleID, sk.OverviewID, sk.SkillLevel, outside, ratio, lost, actual)
@@ -781,9 +764,6 @@ func (e *CombatEngine) applyTextDamageHealLocked(actor *CombatFighter, sk *Comba
 		}
 		n := 0
 		for _, t := range targets {
-			if _, banned := e.buffStateInfluenceLocked(t, IsBanHealInfluence); banned {
-				continue
-			}
 			amt := amount
 			if rule.Ratio == t31RatioByTextMaxHP {
 				v, ok := HealAmountForSkill(actor, t, sk)
@@ -792,20 +772,11 @@ func (e *CombatEngine) applyTextDamageHealLocked(actor *CombatFighter, sk *Comba
 				}
 				amt = v
 			}
-			hpBefore := t.HP
-			t.HP += e.applyHealReceivedModifiersLocked(t, amt)
-			if t.MaxHP > 0 && t.HP > t.MaxHP {
-				t.HP = t.MaxHP
-			}
-			actual := t.HP - hpBefore
+			actual, _ := e.applyFighterHealLocked(actor, t, sk, amt, "heal")
 			if actual <= 0 {
 				continue
 			}
 			e.ensureDamageTelLocked().RecordHeal(actor, t, int64(actual))
-			damageTrace{
-				Engine: e, Source: "heal", Actor: actor, Target: t, Skill: sk, DmgType: 5,
-				Heal: true, HpBefore: hpBefore, HpAfter: t.HP,
-			}.emit()
 			hit := e.healHit(t, actual)
 			hit.ViaPostbe = true
 			hit.PostbeEffectID = byDamageHealBuffEffectID(sk.OverviewID)

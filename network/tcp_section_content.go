@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -58,11 +59,21 @@ const (
 	battleTypeWeeklyBoss int32 = 10
 	// battleTypeRogue = EnumBattle.Rogue（远途试炼 / 肉鸽）。
 	battleTypeRogue int32 = 20
-	// battleTypeGuildBoss = EnumBattle.GuildBoss（公会 Boss / 同盟推演，12）。
+	// battleTypeArena = EnumBattle.arena（演习 / 竞技场，6）。
+	// 关卡 sectionId 为客户端传入的 m_Data.uid（机器人/NPC 为负值 -robotID，
+	// 玩家防守镜像为正值 uid），优先取生效演习赛季 ArenaseasonData_Xls.arenaBattle
+	// （缺失/0 时回退默认 BattleData[23999999]），绝不能撞 DarkareaData 1..8 或回退序章。
+	battleTypeArena int32 = 6
+	// arenaBattleID 是演习默认/兜底 BattleData_Xls 主键（SystemconfigData[99900188]=23999999）。
+	arenaBattleID int32 = 23999999
+	// battleTypeGuildBoss = EnumBattle.GuildBoss（公会 Boss / 同盟推演正式讨伐，12）。
 	// 关卡 sectionId 为 GuildbosssectionData 的真实 id（当前 241..244），
 	// 战斗 id 必须取 GuildBossSection.BossGroupID（当前 30000035..38），
 	// 绝不能落到 MapData/序章兜底。
 	battleTypeGuildBoss int32 = 12
+	// battleTypeGuildBossSimulate = EnumBattle.GuildBossSimulate（公会 Boss 模拟作战，13）。
+	// 与 12 共用 GuildBossSection 关卡配置，但不扣次数、不改血池与追击锁。
+	battleTypeGuildBossSimulate int32 = 13
 	// battleTypeGuildGvg = EnumBattle.GuildGvg（公会战 GVG，15）。
 	battleTypeGuildGvg int32 = 15
 )
@@ -235,6 +246,42 @@ func guildGvgSectionContent(sectionID int32) (sectionContent, bool) {
 // 无类型上下文的 buildSectionContent 会先命中 CounterfeitcopiesData，
 // 把数据采集关的 battleId 下发成 23910110，客户端按 MaterialData 预加载
 // 红爪 Spine、收到人马敌人后在 BattleBorn 卡死。
+// resolveActiveArenaBattleID 返回 now 时刻生效演习赛季（ArenaseasonData_Xls）的 arenaBattle；
+// 配表未加载、无生效赛季或 arenaBattle<=0 时回退默认 23999999（SystemconfigData[99900188]）。
+func resolveActiveArenaBattleID(cfg *config.ConfigManager, now int64) int32 {
+	if cfg != nil {
+		if season, _, ok := cfg.ArenaSeasonFor(now); ok && season != nil && season.ArenaBattle > 0 {
+			return season.ArenaBattle
+		}
+	}
+	return arenaBattleID
+}
+
+// arenaSectionContent 构造演习（bType=6）的 6001 进图内容块。
+// sectionID 为对手标识（-robotID 或真实玩家 uid），按生效赛季下发 ArenaSeasonConfig.ArenaBattle
+// （缺失/0 时回退 23999999），绝不撞暗区 1..8 或回退序章布局。
+func arenaSectionContent(sectionID int32) (sectionContent, bool) {
+	return arenaSectionContentAt(sectionID, config.GetConfigManager(), time.Now().Unix())
+}
+
+func arenaSectionContentAt(sectionID int32, cfg *config.ConfigManager, now int64) (sectionContent, bool) {
+	if sectionID == 0 {
+		return sectionContent{}, false
+	}
+	bid := resolveActiveArenaBattleID(cfg, now)
+	log.Printf("[TCP] EnterSection content from Arena: target=%d battleId=%d allWawe=1（敌方队伍 6013 动态注入）",
+		sectionID, bid)
+	return sectionContent{
+		curXY:          0,
+		points:         nil,
+		xys:            nil,
+		allWawe:        1,
+		currentEventID: 0,
+		battleID:       strconv.Itoa(int(bid)),
+		fromConfig:     true,
+	}, true
+}
+
 func buildSectionContentForType(sectionID int32, bType int32) (sectionContent, bool) {
 	switch bType {
 	case battleTypeMaterial:
@@ -245,11 +292,13 @@ func buildSectionContentForType(sectionID int32, bType int32) (sectionContent, b
 			return sectionContent{}, false
 		}
 		return c, true
+	case battleTypeArena:
+		return arenaSectionContent(sectionID)
 	case battleTypeWeeklyBoss:
 		return weeklyBossSectionContent(sectionID, bType)
 	case battleTypeCatball:
 		return catballSectionContent(sectionID)
-	case battleTypeGuildBoss:
+	case battleTypeGuildBoss, battleTypeGuildBossSimulate:
 		return guildBossSectionContent(sectionID)
 	case battleTypeGuildGvg:
 		return guildGvgSectionContent(sectionID)
@@ -558,8 +607,8 @@ func isMapEncounterState(cfg *config.ConfigManager, state *tcpConnState) bool {
 		return false
 	}
 	switch state.battleType {
-	case battleTypeSpire, battleTypeCatball, battleTypeCounterfeit,
-		battleTypeWeeklyBoss, battleTypeWorldBoss, battleTypeRogue:
+	case battleTypeSpire, battleTypeArena, battleTypeCatball, battleTypeCounterfeit,
+		battleTypeWeeklyBoss, battleTypeWorldBoss, battleTypeGuildBoss, battleTypeGuildBossSimulate, battleTypeRogue:
 		return false
 	}
 	if state.battleType == battleTypeMaze {
@@ -813,6 +862,9 @@ func sectionOwnedByBothMaterialAndCounterfeit(sectionID int32) bool {
 // 已解析出的 3/4 类型只认对应配表的 battleId，拒绝另一张同号表的 battleId。
 // 其它玩法仍走通用校验（历史内容/战斗链完全不变）。
 func sectionContainsBattleForType(cfg *config.ConfigManager, sectionID, battleID, battleType int32) bool {
+	if battleType == battleTypeArena {
+		return sectionID != 0 && (battleID == resolveActiveArenaBattleID(cfg, time.Now().Unix()) || battleID == arenaBattleID)
+	}
 	if cfg == nil || sectionID <= 0 || battleID <= 0 {
 		return false
 	}
@@ -825,6 +877,11 @@ func sectionContainsBattleForType(cfg *config.ConfigManager, sectionID, battleID
 		if mat, ok := cfg.GetMaterialCopy(sectionID); ok && mat != nil && mat.BattleID == battleID {
 			return false
 		}
+	case battleTypeGuildBoss, battleTypeGuildBossSimulate:
+		if gb, ok := config.GetGuildBossSection(sectionID); ok && gb.BossGroupID == battleID {
+			return true
+		}
+		return false
 	}
 	return sectionContainsBattle(cfg, sectionID, battleID)
 }

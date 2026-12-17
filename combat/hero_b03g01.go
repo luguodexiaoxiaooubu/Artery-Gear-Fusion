@@ -123,7 +123,8 @@ func b03LeilaChaseAmmoSlot(f *CombatFighter) (int32, *CombatSkill) {
 	if f == nil {
 		return 0, nil
 	}
-	for slot, sk := range f.Skills {
+	for _, slot := range skillFWLiveFighterSlots(f) {
+		sk := f.Skills[slot]
 		if sk != nil && sk.OverviewID == b03LeilaAmmo {
 			return slot, sk
 		}
@@ -146,7 +147,7 @@ func (e *CombatEngine) b03LeilaS1ChaseLocked(actor *CombatFighter, sk *CombatSki
 	if prob <= 0 {
 		return
 	}
-	if !t52Roll(int32(prob + 0.5)) {
+	if !e.rollT52PercentLocked(actor, int32(prob+0.5), "b03:leila:s1:chase", uint16(actor.Position)) {
 		return
 	}
 	slot, ammo := b03LeilaChaseAmmoSlot(actor)
@@ -222,7 +223,8 @@ func b03LeilaAssistSlot(f *CombatFighter) (int32, bool) {
 	if f == nil || f.IsDead {
 		return 0, false
 	}
-	for _, sk := range f.Skills {
+	for _, slot := range skillFWLiveFighterSlots(f) {
+		sk := f.Skills[slot]
 		if sk != nil && b03LeilaS2[sk.OverviewID] {
 			if _, ammo := b03LeilaChaseAmmoSlot(f); ammo != nil {
 				return slotOfAmmo(f)
@@ -323,9 +325,10 @@ func (e *CombatEngine) b03LeilaS2TickLocked(actor *CombatFighter, sk *CombatSkil
 		e.b03LeilaS2ArmLocked(actor, sk)
 		return
 	}
-	// 己方（含自身）其它常规施放：各 armed 持有者递减；到 0 的下一次触发。
+	// 己方（含自身）其它常规施放：各 armed 持有者按站位升序递减；到 0 的下一次触发。
 	for _, pool := range []map[int32]*CombatFighter{e.Players, e.Enemies} {
-		for _, f := range pool {
+		for _, pos := range combatPositions() {
+			f := pool[pos]
 			if f == nil || f.IsDead || f.Side != actor.Side {
 				continue
 			}

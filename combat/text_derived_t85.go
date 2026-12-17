@@ -42,17 +42,9 @@ func (e *CombatEngine) t85AfterBuffAppliedLocked(f *CombatFighter, spec *BuffSpe
 	if f.FrozenStacks < T85FrozenMaxStacks {
 		return
 	}
-	kept := f.Buffs[:0]
-	for _, b := range f.Buffs {
-		if b == nil {
-			continue
-		}
-		if t85IsFrozenState(b.StateID) {
-			continue
-		}
-		kept = append(kept, b)
-	}
-	f.Buffs = kept
+	e.removeFighterBuffsLocked(f, "t85_frozen_to_stun", func(b *CombatBuff) bool {
+		return t85IsFrozenState(b.StateID)
+	})
 	f.FrozenStacks = 0
 	e.applyBuffLocked(f.Side, f.Position, &BuffSpec{
 		StateID: T85FrozenStunStateID, Duration: 1,
@@ -139,15 +131,7 @@ func (e *CombatEngine) t85ApplyProtectorDamageWithEchoLocked(protector *CombatFi
 		return
 	}
 	hpBefore, shieldBefore := protector.HP, protector.Shield
-	if protector.Shield > 0 {
-		absorb := dmg
-		if absorb > protector.Shield {
-			absorb = protector.Shield
-		}
-		protector.Shield -= absorb
-		dmg -= absorb
-		e.clipShieldBuffsLocked(protector)
-	}
+	shieldAbsorb, dmg := e.absorbShieldLocked(protector, dmg, "share")
 	if dmg > 0 {
 		protector.HP -= dmg
 		if protector.HP <= 0 {
@@ -157,6 +141,16 @@ func (e *CombatEngine) t85ApplyProtectorDamageWithEchoLocked(protector *CombatFi
 			counted := e.registerKillLocked(protector, wasAlive)
 			e.finishDeathLocked(protector, wasAlive, counted)
 		}
+	}
+	if hpBefore != protector.HP || shieldAbsorb > 0 {
+		dt := dmgType
+		if dt <= 0 {
+			dt = DmgTypeOrdinary
+		}
+		damageTrace{
+			Engine: e, Source: "share", Target: protector, DmgType: dt,
+			ShieldAbsorb: shieldAbsorb, HpBefore: hpBefore, HpAfter: protector.HP,
+		}.emit()
 	}
 	if res != nil {
 		actual := (hpBefore - protector.HP) + (shieldBefore - protector.Shield)

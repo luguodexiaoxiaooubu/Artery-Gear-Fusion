@@ -51,6 +51,9 @@ const (
 	// guildBossLegacyPromotionID 是 Wave1 使用的合成活动 id。Wave2 改用
 	// 真实历史行 44（原生中文标题）后，旧存档按「同一活动」迁移，不重置进度。
 	guildBossLegacyPromotionID int32 = 900200
+	// guildBossRetreatDuration 是追击状态锁定时长（12 小时 = 43200 秒，
+	// 对齐 GuildbosssectionData_Xls.retreatTime=43200 与 Help_content_101203 追击状态 desc2）。
+	guildBossRetreatDuration int64 = 12 * 3600
 )
 
 // guildBossAlwaysOpenEnabled 报告是否启用「同盟推演常开」改造（默认开启）。
@@ -161,6 +164,8 @@ func resetBossState(b *model.GuildBossState, stageSet int32, rows []config.Guild
 	}
 	b.Bosses = map[int32]*model.GuildBossEntry{}
 	b.Tasks = map[int32]*model.GuildBossTaskState{}
+	b.PlayerProgress = map[int32]*model.GuildBossPlayerProgress{}
+	b.LegacyMigrated = false
 	ensureBossEntries(b, rows, periodEnd)
 	ensureBossTasks(b, stageSet)
 }
@@ -223,6 +228,15 @@ func migrateLegacyBossState(b *model.GuildBossState, stageSet int32, rows []conf
 					milli = guildBossHPMilliMax
 				}
 				entry.RemainHP = milli
+				if milli < guildBossHPMilliMax {
+					entry.PursuitActive = true
+					nowUnix := guildNow()
+					if old.RemainTime > nowUnix && old.RemainTime <= nowUnix+guildBossRetreatDuration {
+						entry.PursuitExpireAt = old.RemainTime
+					} else {
+						entry.PursuitExpireAt = nowUnix + guildBossRetreatDuration
+					}
+				}
 			}
 		}
 		b.Bosses[row.ID] = entry
@@ -295,44 +309,272 @@ func migrateLegacyBossState(b *model.GuildBossState, stageSet int32, rows []conf
 	recomputeBossTotalRemainHP(b)
 }
 
-// ensureBossEntries 幂等补齐/规范化当前代关卡条目。
-func ensureBossEntries(b *model.GuildBossState, rows []config.GuildBossSectionEntry, periodEnd int64) {
-	if b.Bosses == nil {
-		b.Bosses = map[int32]*model.GuildBossEntry{}
+// ensureBossEntries 幂等补齐/规范化关卡条目集合（不写入 Unix 绝对时间戳到 RemainTime）。
+func ensureBossEntriesMap(bosses map[int32]*model.GuildBossEntry, rows []config.GuildBossSectionEntry, now int64) map[int32]*model.GuildBossEntry {
+	if bosses == nil {
+		bosses = map[int32]*model.GuildBossEntry{}
 	}
 	if len(rows) == 0 {
-		return
+		return bosses
 	}
 	for _, row := range rows {
-		entry := b.Bosses[row.ID]
+		entry := bosses[row.ID]
 		if entry == nil {
 			entry = &model.GuildBossEntry{
-				TableID:    row.ID,
-				IsLock:     true,
-				RemainHP:   guildBossHPMilliMax,
-				RemainTime: periodEnd,
+				TableID:  row.ID,
+				IsLock:   row.UnlockBossID != 0,
+				RemainHP: guildBossHPMilliMax,
 			}
-			b.Bosses[row.ID] = entry
+			bosses[row.ID] = entry
 		}
 		entry.TableID = row.ID
+		// 追击超时（12h retreatTime=43200）自动解除锁定并重置该 Boss 血量（Help_content_101203 追击状态 desc3）。
+		if entry.PursuitActive && entry.PursuitExpireAt > 0 && now >= entry.PursuitExpireAt {
+			entry.PursuitActive = false
+			entry.PursuitExpireAt = 0
+			entry.RemainTime = 0
+			entry.LockAG = nil
+			entry.LockEquip = nil
+			if entry.IsComplete {
+				entry.RemainHP = 0
+			} else {
+				entry.RemainHP = guildBossHPMilliMax
+			}
+		}
 		if entry.RemainHP < 0 {
 			entry.RemainHP = 0
 		}
 		if entry.RemainHP > guildBossHPMilliMax {
 			entry.RemainHP = guildBossHPMilliMax
 		}
-		if entry.IsComplete {
+		if entry.IsComplete && !entry.PursuitActive {
 			entry.RemainHP = 0
 		}
-		if entry.RemainTime <= 0 || entry.RemainTime > periodEnd {
-			entry.RemainTime = periodEnd
+		if !entry.PursuitActive {
+			entry.RemainTime = 0
 		}
 		if row.UnlockBossID == 0 {
 			entry.IsLock = false
-		} else if prev := b.Bosses[row.UnlockBossID]; prev != nil && prev.IsComplete {
+		} else if prev := bosses[row.UnlockBossID]; prev != nil && prev.IsComplete {
 			entry.IsLock = false
 		}
 	}
+	return bosses
+}
+
+// ensureBossEntries 幂等补齐/规范化旧顶级关卡条目（供迁移与兼容路径使用）。
+func ensureBossEntries(b *model.GuildBossState, rows []config.GuildBossSectionEntry, periodEnd int64) {
+	_ = periodEnd
+	b.Bosses = ensureBossEntriesMap(b.Bosses, rows, guildNow())
+}
+
+// bossRemainTimeSeconds 返回客户端 UIGBR_BossInfoCtrl.lua:228 消费的剩余追击秒数（非追击态恒为 0）。
+func bossRemainTimeSeconds(e *model.GuildBossEntry, now int64) int64 {
+	if e == nil || !e.PursuitActive || e.PursuitExpireAt <= now {
+		return 0
+	}
+	return e.PursuitExpireAt - now
+}
+
+func bossEntryToWire(e *model.GuildBossEntry, now int64) *pb.GuildBossInfoWire {
+	if e == nil {
+		return &pb.GuildBossInfoWire{}
+	}
+	// 客户端 GBRDataManager.lua:61-65 / UIGBR_MainCtrl.lua:326,359 / UIGBR_BossInfoCtrl.lua:113-120
+	// 以 remainHP > 0 判定「该难度正在追击中（m_SelectBossIndex = i）」并锁死其他难度点击；
+	// 未开打、已放弃或已击破的非追击条目必须下发 wire remainHP=0、remainTime=0、lockAG/lockEquip 为空。
+	var wireRemainHP int64
+	var lockAG, lockEquip []int32
+	if e.PursuitActive && e.RemainHP > 0 {
+		wireRemainHP = int64(bossHPPercent(e.RemainHP))
+		lockAG = append([]int32(nil), e.LockAG...)
+		lockEquip = append([]int32(nil), e.LockEquip...)
+	}
+	return &pb.GuildBossInfoWire{
+		TableID:    e.TableID,
+		IsLock:     e.IsLock,
+		IsComplete: e.IsComplete,
+		RemainHP:   wireRemainHP,
+		RemainTime: bossRemainTimeSeconds(e, now),
+		LockAG:     lockAG,
+		LockEquip:  lockEquip,
+	}
+}
+
+func cloneBossEntriesMap(in map[int32]*model.GuildBossEntry) map[int32]*model.GuildBossEntry {
+	out := make(map[int32]*model.GuildBossEntry, len(in))
+	for id, e := range in {
+		if e == nil {
+			continue
+		}
+		cp := *e
+		cp.LockAG = append([]int32(nil), e.LockAG...)
+		cp.LockEquip = append([]int32(nil), e.LockEquip...)
+		out[id] = &cp
+	}
+	return out
+}
+
+func bossHasLegacyProgress(b *model.GuildBossState) bool {
+	if b == nil {
+		return false
+	}
+	if b.Hurt > 0 || b.BuyCount > 0 || b.PayCount > 0 {
+		return true
+	}
+	for _, e := range b.Bosses {
+		if e == nil {
+			continue
+		}
+		if e.IsComplete || e.RemainHP != guildBossHPMilliMax || e.PursuitActive || len(e.LockAG) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureBossPlayerProgress 维护单个指挥官的个人同盟推演进度（GP-10：
+// Help_content_101203 page1 desc3：BOSS 挑战进度仅针对指挥官个人，成员间不共享；
+// 同盟任务与战况日志继续共享在 g.Boss 上）。
+func ensureBossPlayerProgress(g *model.GuildRecord, b *model.GuildBossState, uid int32, now int64) *model.GuildBossPlayerProgress {
+	if b.PlayerProgress == nil {
+		b.PlayerProgress = map[int32]*model.GuildBossPlayerProgress{}
+	}
+	day := guildDayStart(now)
+	stageSet, rows := guildBossStageSet()
+
+	prog := b.PlayerProgress[uid]
+	if prog == nil {
+		if !b.LegacyMigrated && len(b.PlayerProgress) == 0 && bossHasLegacyProgress(b) {
+			prog = &model.GuildBossPlayerProgress{
+				UID:         uid,
+				FreeCount:   b.FreeCount,
+				RefreshTime: b.RefreshTime,
+				PayCount:    b.PayCount,
+				BuyCount:    b.BuyCount,
+				Bosses:      cloneBossEntriesMap(b.Bosses),
+				Hurt:        b.Hurt,
+				RemainHP:    b.RemainHP,
+				SettleAt:    b.SettleAt,
+				StageSetID:  stageSet,
+				HPScale:     guildBossHPScaleMilli,
+			}
+			b.LegacyMigrated = true
+		} else {
+			prog = &model.GuildBossPlayerProgress{
+				UID:         uid,
+				FreeCount:   guildBossFreeCount,
+				RefreshTime: day,
+				StageSetID:  stageSet,
+				HPScale:     guildBossHPScaleMilli,
+				Bosses:      map[int32]*model.GuildBossEntry{},
+			}
+		}
+		b.PlayerProgress[uid] = prog
+	}
+	if prog.StageSetID != stageSet {
+		prog.StageSetID = stageSet
+		prog.HPScale = guildBossHPScaleMilli
+		prog.Bosses = map[int32]*model.GuildBossEntry{}
+		prog.Hurt = 0
+		if prog.FreeCount < guildBossFreeCount {
+			prog.FreeCount = guildBossFreeCount
+		}
+	}
+	if prog.RefreshTime < day {
+		prog.RefreshTime = day
+		prog.FreeCount = guildBossFreeCount
+		prog.PayCount = 0
+		prog.BuyCount = 0
+	}
+	prog.Bosses = ensureBossEntriesMap(prog.Bosses, rows, now)
+	recomputeBossProgressTotalRemainHP(prog)
+	return prog
+}
+
+func recomputeBossProgressTotalRemainHP(prog *model.GuildBossPlayerProgress) {
+	if prog == nil {
+		return
+	}
+	var total int64
+	for _, entry := range prog.Bosses {
+		if entry == nil || (entry.IsComplete && !entry.PursuitActive) || entry.RemainHP < 0 {
+			continue
+		}
+		total += entry.RemainHP
+	}
+	prog.RemainHP = total
+}
+
+func unlockNextGuildBossProgress(prog *model.GuildBossPlayerProgress, bossID int32) {
+	if prog == nil {
+		return
+	}
+	for id, entry := range prog.Bosses {
+		if entry == nil {
+			continue
+		}
+		row, ok := config.GetGuildBossSection(id)
+		if !ok || row.UnlockBossID != bossID {
+			continue
+		}
+		entry.IsLock = false
+	}
+}
+
+func appendUniqueSortedInt32(dst []int32, add ...int32) []int32 {
+	if len(add) == 0 {
+		return dst
+	}
+	seen := make(map[int32]bool, len(dst)+len(add))
+	out := make([]int32, 0, len(dst)+len(add))
+	for _, v := range dst {
+		if v > 0 && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	for _, v := range add {
+		if v > 0 && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// bossSquadLockSnapshot 在锁外采集本场出战编队的战姬 GUID 与穿戴装备实例 ID，
+// 供追击态锁定（Help_content_101203 追击状态 desc2）。
+func (h *GuildHandler) bossSquadLockSnapshot(uid, squadID int32) (agGUIDs, equipIDs []int32) {
+	if h == nil || h.store == nil || uid <= 0 {
+		return nil, nil
+	}
+	var form *model.Formation
+	if squadID > 0 {
+		if f, ok := h.store.GetFormation(uid, squadID); ok && f != nil {
+			form = f
+		}
+	}
+	if form == nil {
+		for _, f := range h.store.GetPlayerFormations(uid) {
+			if f != nil && len(f.Slots) > 0 {
+				form = f
+				break
+			}
+		}
+	}
+	if form != nil {
+		for _, slot := range form.Slots {
+			if slot == nil || slot.ArmorGirlGUID <= 0 {
+				continue
+			}
+			agGUIDs = appendUniqueSortedInt32(agGUIDs, slot.ArmorGirlGUID)
+			worn := h.store.WornEquipIDs(uid, slot.ArmorGirlGUID)
+			equipIDs = appendUniqueSortedInt32(equipIDs, worn...)
+		}
+	}
+	return agGUIDs, equipIDs
 }
 
 // ensureBossTasks 幂等补齐当前代的真实任务（活动 600：61001..61024）。
@@ -396,41 +638,33 @@ func recomputeBossTotalRemainHP(b *model.GuildBossState) {
 	b.RemainHP = total
 }
 
-// bossMainInfoNoNames 组装 GUILDBOSSMAININFO 骨架（锁内用）：TaskInfos 的 FirstKillPlayer 留空，并且返回与 TaskInfos 一一对应的首杀 uid 列表。
-// 锁内只保存 uid，锁外再用 bossUserName 翻译显示名，避免 GuildTx 锁内调 FindFriendCandidate 递归 RLock 死锁（参照 guild.go 两阶段模式）。
-func bossMainInfoNoNames(g *model.GuildRecord, b *model.GuildBossState) (*pb.GuildBossMainInfoWire, []int32) {
-	if b == nil {
+// bossMainInfoNoNames 组装 GUILDBOSSMAININFO 骨架（锁内用）：
+// 次数与 Boss 进度取该指挥官个人 prog，活动元信息与任务取全同盟共享 b。
+func bossMainInfoNoNames(g *model.GuildRecord, b *model.GuildBossState, prog *model.GuildBossPlayerProgress, now int64) (*pb.GuildBossMainInfoWire, []int32) {
+	if b == nil || prog == nil {
 		return &pb.GuildBossMainInfoWire{}, nil
 	}
-	ids := make([]int32, 0, len(b.Bosses))
-	for id := range b.Bosses {
+	ids := make([]int32, 0, len(prog.Bosses))
+	for id := range prog.Bosses {
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	tasks, taskUIDs := bossTaskWiresNoNames(b)
 	info := &pb.GuildBossMainInfoWire{
 		ActivityID:  b.ActivityID,
-		FreeCount:   b.FreeCount,
-		RefreshTime: b.RefreshTime,
-		PayCount:    b.PayCount,
-		BuyCount:    b.BuyCount,
+		FreeCount:   prog.FreeCount,
+		RefreshTime: prog.RefreshTime,
+		PayCount:    prog.PayCount,
+		BuyCount:    prog.BuyCount,
 		EndTime:     b.EndTime,
 		TaskInfos:   tasks,
 	}
 	for _, id := range ids {
-		e := b.Bosses[id]
+		e := prog.Bosses[id]
 		if e == nil {
 			continue
 		}
-		info.BossInfos = append(info.BossInfos, &pb.GuildBossInfoWire{
-			TableID:    e.TableID,
-			IsLock:     e.IsLock,
-			IsComplete: e.IsComplete,
-			RemainHP:   int64(bossHPPercent(e.RemainHP)),
-			RemainTime: e.RemainTime,
-			LockAG:     e.LockAG,
-			LockEquip:  e.LockEquip,
-		})
+		info.BossInfos = append(info.BossInfos, bossEntryToWire(e, now))
 	}
 	return info, taskUIDs
 }
@@ -550,8 +784,9 @@ func (h *GuildHandler) handleBossMain(uid int32, body []byte) []byte {
 			return
 		}
 		b := ensureBoss(g, now)
+		prog := ensureBossPlayerProgress(g, b, uid, now)
 		// 两阶段：锁内只取骨架+uid，锁外再翻译显示名，避免死锁。
-		info, mainUIDs = bossMainInfoNoNames(g, b)
+		info, mainUIDs = bossMainInfoNoNames(g, b, prog, now)
 	})
 	fillBossMainInfoNames(info, mainUIDs, h.bossUserName)
 	rsp := pb.NewWireBuf(512)
@@ -612,7 +847,8 @@ func (h *GuildHandler) handleBossBuyCount(uid int32, body []byte) []byte {
 			return
 		}
 		b := ensureBoss(g, now)
-		if int64(b.BuyCount)+int64(count) > int64(maxBuy) {
+		prog := ensureBossPlayerProgress(g, b, uid, now)
+		if int64(prog.BuyCount)+int64(count) > int64(maxBuy) {
 			preCode = errOperationNotAllow
 			return
 		}
@@ -643,14 +879,15 @@ func (h *GuildHandler) handleBossBuyCount(uid int32, body []byte) []byte {
 			return
 		}
 		b := ensureBoss(g, now)
-		if int64(b.BuyCount)+int64(count) > int64(maxBuy) {
+		prog := ensureBossPlayerProgress(g, b, uid, now)
+		if int64(prog.BuyCount)+int64(count) > int64(maxBuy) {
 			code = errOperationNotAllow
 			needRefund = true
 			return
 		}
-		b.BuyCount += count
-		b.PayCount += count
-		payCount, buyCount = b.PayCount, b.BuyCount
+		prog.BuyCount += count
+		prog.PayCount += count
+		payCount, buyCount = prog.PayCount, prog.BuyCount
 	})
 	if needRefund {
 		if isCurrencyCost {
@@ -665,10 +902,13 @@ func (h *GuildHandler) handleBossBuyCount(uid int32, body []byte) []byte {
 	return rsp.Bytes()
 }
 
-// handleBossAbandon 对应 20002 AbandonBoss：放弃当前挑战。
+// handleBossAbandon 对应 20002 AbandonBoss：放弃当前追击挑战（GP-10）。
 //
-// MIN-COMPAT：官方「放弃」是否返还次数/重置血量未确证。这里只把该关从锁定
-// 状态解除并保持血量不变（不虚拟回血），rsp 回 ABANDONBOSS_S2C 的 bossInfo（required）。
+// 依据 Help_content_101203 追击状态 desc5：
+//   - 解除追击锁（PursuitActive/PursuitExpireAt/LockAG/LockEquip 清零）；
+//   - 重置该 Boss 剩余血量为满血（1000‰ = 100%）；
+//   - 严禁改写未解锁难度的 IsLock（锁定难度拒绝放弃）；
+//   - 不返还已消耗的挑战次数、不发放奖励。
 func (h *GuildHandler) handleBossAbandon(uid int32, body []byte) []byte {
 	f, err := pb.ParseFields(body)
 	if err != nil {
@@ -685,25 +925,28 @@ func (h *GuildHandler) handleBossAbandon(uid int32, body []byte) []byte {
 			return
 		}
 		b := ensureBoss(g, now)
-		e := b.Bosses[bossID]
+		prog := ensureBossPlayerProgress(g, b, uid, now)
+		e := prog.Bosses[bossID]
 		if e == nil {
 			code = errNotFindBoss
 			return
 		}
-		if e.IsComplete {
+		if e.IsLock {
 			code = errOperationNotAllow
 			return
 		}
-		e.IsLock = false
-		boss = &pb.GuildBossInfoWire{
-			TableID:    e.TableID,
-			IsLock:     e.IsLock,
-			IsComplete: e.IsComplete,
-			RemainHP:   int64(bossHPPercent(e.RemainHP)),
-			RemainTime: e.RemainTime,
-			LockAG:     e.LockAG,
-			LockEquip:  e.LockEquip,
+		if e.IsComplete && !e.PursuitActive {
+			code = errOperationNotAllow
+			return
 		}
+		e.PursuitActive = false
+		e.PursuitExpireAt = 0
+		e.RemainTime = 0
+		e.LockAG = nil
+		e.LockEquip = nil
+		e.RemainHP = guildBossHPMilliMax
+		recomputeBossProgressTotalRemainHP(prog)
+		boss = bossEntryToWire(e, now)
 	})
 	rsp := pb.NewWireBuf(96)
 	rsp.Varint(1, int64(code))
@@ -959,12 +1202,27 @@ func (h *GuildHandler) handleBossNextLog(uid int32, body []byte) []byte {
 	return rsp.Bytes()
 }
 
+func calcGuildBossHurt(records []model.BattleDamageRecord) int64 {
+	var enemySuffer int64
+	var playerDamage int64
+	for _, r := range records {
+		if r.Type == 2 && r.Suffer > 0 {
+			enemySuffer += r.Suffer
+		} else if r.Type == 1 && r.Damage > 0 {
+			playerDamage += r.Damage
+		}
+	}
+	if enemySuffer > 0 {
+		return enemySuffer
+	}
+	return playerDamage
+}
+
 // handleBossSettle 对应 20007 GuildBossSettleAccounts（req: 1 isQuit）。
 //
-// 伤害权威来源：绝不采信客户端上传的 hurt；仅从服务端 6021 战斗遥测
-// ConsumeBattleDamageRecords 读取本场真实伤害（r.Type==2 优先，回退 Type==1）。
-// 结算语义：校验 isQuit / 会话防重放 / 剩余挑战次数 -> 按真实血池换算千分比扣血
-// -> 累计伤害 -> 击杀记日志、解锁下一关、发首通奖励 -> 推进 24 条真实任务。
+// 伤害权威来源：绝不采信客户端上传的 hurt；仅从服务端 6021 战斗遥测读取本场真实伤害
+// （r.Type==2 优先，回退 Type==1）。锁前只做只读预检，会话认领与 SettledEpoch 消费全部
+// 下沉到 GuildTx 提交成功路径内，确保任一拒绝分支零消费、重试有效。
 func (h *GuildHandler) handleBossSettle(uid int32, body []byte) []byte {
 	f, err := pb.ParseFields(body)
 	isQuit := false
@@ -973,68 +1231,131 @@ func (h *GuildHandler) handleBossSettle(uid int32, body []byte) []byte {
 		isQuit = f.Bool(1)
 		reqBossID = f.Int32(3)
 	}
-	sessSectionID, _, hasSess, alreadySettled := h.store.ClaimActiveBattleSessionForSettle(uid)
-	if !isQuit && alreadySettled {
+	// 锁前只读预检：读取 BattleType / SquadID / SectionID 与已结算态，不修改会话与遥测。
+	var sessBattleType, sessSquadID, sessSectionID int32
+	var hasSess, alreadySettled bool
+	if activeSess, ok := h.store.GetActiveBattleSessionByUID(uid); ok && activeSess != nil {
+		hasSess = true
+		sessSectionID = activeSess.SectionID
+		sessBattleType = activeSess.BattleType
+		sessSquadID = activeSess.SquadID
+		alreadySettled = activeSess.State == model.BattleSessionSettled
+	}
+	isSimulate := hasSess && sessBattleType == 13
+	if !isQuit && !isSimulate && alreadySettled {
 		return errRsp(errOperationNotAllow)
 	}
 	bossID := reqBossID
 	if hasSess && sessSectionID > 0 {
 		bossID = sessSectionID
 	}
-	var records []model.BattleDamageRecord
-	hurt := int64(0)
-	if !isQuit {
-		records = h.store.ConsumeBattleDamageRecords(uid, bossID)
-		if len(records) == 0 && bossID != 0 {
-			records = h.store.ConsumeBattleDamageRecords(uid, 0)
+	var lockAGs, lockEquips []int32
+	if !isQuit && !isSimulate {
+		peekRecords := h.store.PeekBattleDamageRecords(uid, bossID)
+		if len(peekRecords) == 0 && bossID != 0 {
+			peekRecords = h.store.PeekBattleDamageRecords(uid, 0)
 		}
-		var enemySuffer int64
-		var playerDamage int64
-		for _, r := range records {
-			if r.Type == 2 && r.Suffer > 0 {
-				enemySuffer += r.Suffer
-			} else if r.Type == 1 && r.Damage > 0 {
-				playerDamage += r.Damage
-			}
-		}
-		hurt = enemySuffer
-		if hurt <= 0 {
-			hurt = playerDamage
+		if calcGuildBossHurt(peekRecords) > 0 {
+			lockAGs, lockEquips = h.bossSquadLockSnapshot(uid, sessSquadID)
 		}
 	}
 	now := guildNow()
 	var code int32 = errOK
+	var records []model.BattleDamageRecord
+	var hurt int64
 	var info *pb.GuildBossMainInfoWire
 	var tasks []*pb.GuildBossTaskInfoWire
 	var totalHurt int64
 	var settleRemainPercent int32
+	var settleKilled bool
 	var settleFirstKill bool
 	var settleTaskUIDs []int32
 	var settleMainUIDs []int32
 	userName := h.bossUserName(uid)
 	h.store.GuildTx(func(gw *storage.GuildWorld) {
+		if !isQuit && !isSimulate && gw.ActiveBattleSessionSettled(uid) {
+			code = errOperationNotAllow
+			return
+		}
 		g := gw.GuildOf(uid)
 		if g == nil {
 			code = errNotInGuild
 			return
 		}
+		var txRecords []model.BattleDamageRecord
+		var txHurt int64
+		if !isQuit {
+			txRecords = gw.PeekBattleDamageRecords(uid, bossID)
+			if len(txRecords) == 0 && bossID != 0 {
+				txRecords = gw.PeekBattleDamageRecords(uid, 0)
+			}
+			txHurt = calcGuildBossHurt(txRecords)
+		}
 		b := ensureBoss(g, now)
+		prog := ensureBossPlayerProgress(g, b, uid, now)
 		// 无论是否有效结算，回包 field6 都尽量反映当前关卡的百分比血量。
-		if e := b.Bosses[bossID]; e != nil {
+		if e := prog.Bosses[bossID]; e != nil {
 			settleRemainPercent = bossHPPercent(e.RemainHP)
 		}
-		if !isQuit && hurt > 0 && bossID != 0 {
-			if b.FreeCount+b.PayCount <= 0 {
+		// GP-9 模拟作战（bType=13）：零消耗、不扣次数、不改血池/追击锁/日志/任务，仅回显模拟伤害并在成功提交后消费遥测。
+		if isSimulate {
+			totalHurt = txHurt
+			if e := prog.Bosses[bossID]; e != nil && txHurt > 0 {
+				if poolHP, hpOK := config.GuildBossStageBossHP(bossID); hpOK && poolHP > 0 {
+					baseHP := e.RemainHP
+					if e.IsComplete && !e.PursuitActive {
+						baseHP = guildBossHPMilliMax
+					}
+					deltaMilli := (txHurt*guildBossHPMilliMax + poolHP - 1) / poolHP
+					if deltaMilli < 1 {
+						deltaMilli = 1
+					}
+					if deltaMilli > baseHP {
+						deltaMilli = baseHP
+					}
+					settleRemainPercent = bossHPPercent(baseHP - deltaMilli)
+				}
+			}
+			gw.ClaimActiveBattleSession(uid)
+			if !isQuit {
+				if consumed := gw.ConsumeBattleDamageRecords(uid, bossID); len(consumed) > 0 {
+					txRecords = consumed
+				} else if bossID != 0 {
+					if fallback := gw.ConsumeBattleDamageRecords(uid, 0); len(fallback) > 0 {
+						txRecords = fallback
+					}
+				}
+			}
+			records = txRecords
+			hurt = txHurt
+			tasks, settleTaskUIDs = bossTaskWiresNoNames(b)
+			info, settleMainUIDs = bossMainInfoNoNames(g, b, prog, now)
+			return
+		}
+		if !isQuit && txHurt > 0 && bossID != 0 {
+			if prog.FreeCount+prog.PayCount <= 0 {
 				code = errOperationNotAllow
 				return
 			}
-			e := b.Bosses[bossID]
+			e := prog.Bosses[bossID]
 			if e == nil {
 				code = errNotFindBoss
 				return
 			}
-			if e.IsComplete {
-				code = errBossNotActive
+			if e.IsLock {
+				code = int32(pb.ErrorEnum_ErrorEnum_BossLocked)
+				return
+			}
+			// 追击状态下不可挑战其他难度 Boss（Help_content_101203 追击状态 desc1）。
+			for otherID, other := range prog.Bosses {
+				if otherID != bossID && other != nil && other.PursuitActive {
+					code = errOperationNotAllow
+					return
+				}
+			}
+			// 追击状态下不得复用已被本 Boss 锁定的战姬或装备（Help_content_101203 追击状态 desc2）。
+			if e.PursuitActive && (hasInt32Overlap(e.LockAG, lockAGs) || hasInt32Overlap(e.LockEquip, lockEquips)) {
+				code = errOperationNotAllow
 				return
 			}
 			poolHP, hpOK := config.GuildBossStageBossHP(bossID)
@@ -1043,8 +1364,12 @@ func (h *GuildHandler) handleBossSettle(uid int32, body []byte) []byte {
 				code = errBossNotActive
 				return
 			}
+			// GP-10：允许对已击破 Boss 发起新一轮重复讨伐（满血开打；击破发 ordinaryRewardId）。
+			if e.IsComplete && !e.PursuitActive {
+				e.RemainHP = guildBossHPMilliMax
+			}
 			// 千分比扣血：向上取整，hurt>0 至少扣 1‰；最后一击钳到剩余量。
-			deltaMilli := (hurt*guildBossHPMilliMax + poolHP - 1) / poolHP
+			deltaMilli := (txHurt*guildBossHPMilliMax + poolHP - 1) / poolHP
 			if deltaMilli < 1 {
 				deltaMilli = 1
 			}
@@ -1056,35 +1381,65 @@ func (h *GuildHandler) handleBossSettle(uid int32, body []byte) []byte {
 			if e.RemainHP < 0 {
 				e.RemainHP = 0
 			}
-			e.IsLock = false
-			b.Hurt += hurt
+			prog.Hurt += txHurt
+			b.Hurt += txHurt
 			killed := wasAlive && e.RemainHP == 0
 			if killed {
+				isFirstKill := !e.IsComplete
 				e.IsComplete = true
 				e.RemainHP = 0
+				// 追击击破立即解除锁定（追击状态 desc4）。
+				e.PursuitActive = false
+				e.PursuitExpireAt = 0
+				e.RemainTime = 0
+				e.LockAG = nil
+				e.LockEquip = nil
 				b.Logs = append(b.Logs, &model.GuildBossLogEntry{
-					UserName: userName, BossID: bossID, First: true, KillTime: now,
+					UserName: userName, BossID: bossID, First: isFirstKill, KillTime: now,
 				})
-				unlockNextGuildBoss(b, bossID)
-				settleFirstKill = true
+				unlockNextGuildBossProgress(prog, bossID)
+				settleKilled = true
+				settleFirstKill = isFirstKill
+			} else {
+				// 未击破进入/延续 12h 追击状态，锁定出战战姬与穿戴装备（追击状态 desc2）。
+				if !e.PursuitActive || e.PursuitExpireAt <= now {
+					e.PursuitActive = true
+					e.PursuitExpireAt = now + guildBossRetreatDuration
+				}
+				e.LockAG = appendUniqueSortedInt32(e.LockAG, lockAGs...)
+				e.LockEquip = appendUniqueSortedInt32(e.LockEquip, lockEquips...)
 			}
 			advanceGuildBossTasksOnSettle(b, bossID, killed, uid)
 			// 一次有效结算消耗 1 次挑战机会（优先免费，再付费）。
-			if b.FreeCount > 0 {
-				b.FreeCount--
-			} else if b.PayCount > 0 {
-				b.PayCount--
+			if prog.FreeCount > 0 {
+				prog.FreeCount--
+			} else if prog.PayCount > 0 {
+				prog.PayCount--
 			}
 			settleRemainPercent = bossHPPercent(e.RemainHP)
 		}
-		recomputeBossTotalRemainHP(b)
+		// 仅当全部校验通过且提交成功（code == errOK）时，在同一把 s.mu 写锁内完成会话认领与遥测消费。
+		gw.ClaimActiveBattleSession(uid)
+		if !isQuit {
+			if consumed := gw.ConsumeBattleDamageRecords(uid, bossID); len(consumed) > 0 {
+				txRecords = consumed
+			} else if bossID != 0 {
+				if fallback := gw.ConsumeBattleDamageRecords(uid, 0); len(fallback) > 0 {
+					txRecords = fallback
+				}
+			}
+		}
+		records = txRecords
+		hurt = txHurt
+		recomputeBossProgressTotalRemainHP(prog)
 		// 两阶段：锁内只取骨架+uid，不调 FindFriendCandidate
 		tasks, settleTaskUIDs = bossTaskWiresNoNames(b)
-		totalHurt = b.Hurt
-		info, settleMainUIDs = bossMainInfoNoNames(g, b)
+		totalHurt = prog.Hurt
+		info, settleMainUIDs = bossMainInfoNoNames(g, b, prog, now)
 	})
 	var settleRewards []*pb.Reward
-	if code == errOK && !isQuit && hurt > 0 && bossID > 0 {
+	// GP-10：仅在真实击破（killed==true）时发放首通奖励或常规击败奖励；部分伤害进入追击态不发奖。
+	if code == errOK && !isQuit && !isSimulate && settleKilled && hurt > 0 && bossID > 0 {
 		settleRewards = guildBossStageRewards(bossID, settleFirstKill)
 		if len(settleRewards) == 0 {
 			// 配表缺失才降级到 GuildBossMeta 兜底；正常路径绝不双发。
@@ -1220,24 +1575,74 @@ func advanceGuildBossTasksOnSettle(b *model.GuildBossState, bossID int32, killed
 // bossDemageInfo 把服务端 6021 伤害遥测映射为客户端 DEMAGEINFO。
 // pos 原样使用战斗站位（我方/敌方各自 1..8 范围内），id 优先展示 id。
 func bossDemageInfo(records []model.BattleDamageRecord) []*pb.DemageInfo {
-	if len(records) == 0 {
-		return nil
+	return mapBattleDamageInfos(records, -1, false)
+}
+
+// validateGuildBossSimulateChoiceSection 供 handler/pve.go 的 HandleChoiceSection(bType=13) 调用（Contract C）：
+// 校验玩家已入盟、sectionID 属于当前代公会 Boss 关卡（241..244）且对该指挥官已解锁。
+// 模拟作战不扣挑战次数、不修改血池或追击锁。返回 0 表示允许进入；非 0 为错误码。
+func validateGuildBossSimulateChoiceSection(store *storage.Store, uid, sectionID int32) int32 {
+	if store == nil || uid <= 0 || sectionID <= 0 {
+		return int32(pb.Err_ParamError)
 	}
-	out := make([]*pb.DemageInfo, 0, len(records))
-	for _, r := range records {
-		displayID := r.DisplayID
-		if displayID <= 0 {
-			displayID = r.ID
+	_, rows := guildBossStageSet()
+	var matched *config.GuildBossSectionEntry
+	for i := range rows {
+		if rows[i].ID == sectionID {
+			matched = &rows[i]
+			break
 		}
-		out = append(out, &pb.DemageInfo{
-			Id:     proto.Int32(displayID),
-			Demage: proto.Int32(int32(r.Damage)),
-			Suffer: proto.Int32(int32(r.Suffer)),
-			Resume: proto.Int32(int32(r.Resume)),
-			Type:   proto.Int32(r.Type),
-			Pos:    proto.Int32(r.Pos),
-			Die:    proto.Int32(r.Die),
-		})
 	}
-	return out
+	if matched == nil {
+		return errBossNotActive
+	}
+	code := int32(0)
+	store.GuildRead(func(gw *storage.GuildWorld) {
+		g := gw.GuildOf(uid)
+		if g == nil {
+			code = errNotInGuild
+			return
+		}
+		// 检查该指挥官的解锁状态：优先查个人进度，其次兼容旧共享 Bosses，均无则按配表 UnlockBossID 判定。
+		if g.Boss != nil {
+			if prog := g.Boss.PlayerProgress[uid]; prog != nil && prog.Bosses != nil {
+				if e := prog.Bosses[sectionID]; e != nil {
+					if e.IsLock {
+						code = int32(pb.ErrorEnum_ErrorEnum_BossLocked)
+					}
+					return
+				}
+			}
+			if !g.Boss.LegacyMigrated && g.Boss.Bosses != nil {
+				if e := g.Boss.Bosses[sectionID]; e != nil {
+					if e.IsLock {
+						code = int32(pb.ErrorEnum_ErrorEnum_BossLocked)
+					}
+					return
+				}
+			}
+		}
+		if matched.UnlockBossID != 0 {
+			code = int32(pb.ErrorEnum_ErrorEnum_BossLocked)
+		}
+	})
+	return code
+}
+
+func hasInt32Overlap(a, b []int32) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	set := make(map[int32]bool, len(a))
+	for _, v := range a {
+		if v > 0 {
+			set[v] = true
+		}
+	}
+	for _, v := range b {
+		if v > 0 && set[v] {
+			return true
+		}
+	}
+	return false
 }

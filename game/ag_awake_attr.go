@@ -28,25 +28,6 @@ import (
 	"server/model"
 )
 
-// awakeAttrChannel 把 AwakeData_Xls 的 1..AwakeLevel 逐级累加为 AG_ATTR 映射。
-// 配表缺失/行缺失时返回 nil（等价于全 0，不影响其它通道）。
-func awakeAttrChannel(ag *model.ArmorGirl) map[int32]int32 {
-	var arr [agAttrMaxSlot]int32
-	if !accumAwakeAttrs(ag, &arr) {
-		return nil
-	}
-	out := make(map[int32]int32, 4)
-	for enum := int32(1); enum < agAttrMaxSlot; enum++ {
-		if arr[enum] != 0 {
-			out[enum] = arr[enum]
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
 // accumAwakeAttrs 把 AwakeData_Xls 的 1..AwakeLevel 逐级累加进固定数组（零 map 分配）。
 func accumAwakeAttrs(ag *model.ArmorGirl, dst *[agAttrMaxSlot]int32) bool {
 	if ag == nil || ag.AwakeLevel <= 0 {

@@ -5,9 +5,155 @@ package storage
 import (
 	"log"
 	"os"
+	"path/filepath"
 	"sort"
+	"sync"
+	"testing"
 	"time"
 )
+
+type debounceTrack struct {
+	timerArmed         bool
+	inFlight           int
+	armedParentDir     string
+	armedParentExisted bool
+}
+
+var (
+	// activeDebounceMu is strictly a leaf mutex (never acquires any Store or SQLite lock).
+	activeDebounceMu     sync.Mutex
+	activeDebounceStores = make(map[*Store]*debounceTrack)
+)
+
+func dirExists(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	fi, err := os.Stat(dir)
+	return err == nil && fi.IsDir()
+}
+
+func trackDebounceTimerArmed(s *Store, path string, armed bool) {
+	if s == nil {
+		return
+	}
+	var parentDir string
+	var parentExisted bool
+	if armed && path != "" && testing.Testing() {
+		parentDir = filepath.Dir(path)
+		parentExisted = dirExists(parentDir)
+	}
+	activeDebounceMu.Lock()
+	defer activeDebounceMu.Unlock()
+	tr := activeDebounceStores[s]
+	if armed {
+		if tr == nil {
+			tr = &debounceTrack{}
+			activeDebounceStores[s] = tr
+		}
+		tr.timerArmed = true
+		if parentDir != "" {
+			tr.armedParentDir = parentDir
+			tr.armedParentExisted = parentExisted
+		}
+		return
+	}
+	if tr != nil {
+		tr.timerArmed = false
+		tr.armedParentDir = ""
+		tr.armedParentExisted = false
+		if !tr.timerArmed && tr.inFlight == 0 {
+			delete(activeDebounceStores, s)
+		}
+	}
+}
+
+func trackDebounceInFlight(s *Store, delta int) {
+	if s == nil {
+		return
+	}
+	activeDebounceMu.Lock()
+	defer activeDebounceMu.Unlock()
+	tr := activeDebounceStores[s]
+	if delta > 0 {
+		if tr == nil {
+			tr = &debounceTrack{}
+			activeDebounceStores[s] = tr
+		}
+		tr.inFlight += delta
+		return
+	}
+	if tr != nil {
+		tr.inFlight += delta
+		if tr.inFlight < 0 {
+			tr.inFlight = 0
+		}
+		if !tr.timerArmed && tr.inFlight == 0 {
+			delete(activeDebounceStores, s)
+		}
+	}
+}
+
+// shouldSkipDeletedTestParent returns true only under `go test` when a debounced timer
+// was armed against an existing directory (typically a test's t.TempDir()) that has
+// already been removed before the timer fired. Skipping the flush prevents zombie 2s
+// timers from resurrecting deleted %TEMP%\Test*<digits> directories via os.MkdirAll.
+func shouldSkipDeletedTestParent(s *Store, path string) bool {
+	if !testing.Testing() || s == nil || path == "" {
+		return false
+	}
+	activeDebounceMu.Lock()
+	tr := activeDebounceStores[s]
+	var parentDir string
+	var parentExisted bool
+	if tr != nil {
+		parentDir = tr.armedParentDir
+		parentExisted = tr.armedParentExisted
+	}
+	activeDebounceMu.Unlock()
+	if !parentExisted || parentDir == "" {
+		return false
+	}
+	if cleanDBPath(filepath.Dir(path)) != cleanDBPath(parentDir) {
+		return false
+	}
+	_, err := os.Stat(parentDir)
+	return os.IsNotExist(err)
+}
+
+func snapshotActiveDebounceStores() []*Store {
+	activeDebounceMu.Lock()
+	defer activeDebounceMu.Unlock()
+	if len(activeDebounceStores) == 0 {
+		return nil
+	}
+	out := make([]*Store, 0, len(activeDebounceStores))
+	for s := range activeDebounceStores {
+		out = append(out, s)
+	}
+	return out
+}
+
+func snapshotInFlightDebounceStores() []*Store {
+	activeDebounceMu.Lock()
+	defer activeDebounceMu.Unlock()
+	var out []*Store
+	for s, tr := range activeDebounceStores {
+		if tr != nil && tr.inFlight > 0 {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// waitInFlightDebounceFlushes blocks until every currently-running debounced flush
+// goroutine finishes its flushMu critical section, without disarming future timers.
+func waitInFlightDebounceFlushes() {
+	for _, s := range snapshotInFlightDebounceStores() {
+		s.flushMu.Lock()
+		s.flushMu.Unlock()
+	}
+}
 
 type dirtySnapshotState struct {
 	uids      []int32
@@ -235,6 +381,7 @@ func (s *Store) saveLocked() {
 func (s *Store) armSnapshotTimerLocked(path string) {
 	s.pendingSavePath = path
 	gen := s.flushGen
+	trackDebounceTimerArmed(s, path, true)
 	s.saveTimer = time.AfterFunc(2*time.Second, func() {
 		s.flushSnapshotGeneration(gen)
 	})
@@ -253,6 +400,9 @@ func (s *Store) flushSnapshot() {
 // The flush lock covers the entire persistence operation so Stop+Wait can safely
 // drain a callback that has fired but has not yet finished writing.
 func (s *Store) flushSnapshotGeneration(gen uint64) {
+	trackDebounceInFlight(s, 1)
+	defer trackDebounceInFlight(s, -1)
+
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 
@@ -269,6 +419,17 @@ func (s *Store) flushSnapshotGeneration(gen uint64) {
 		// which could write into an unrelated test or production snapshot.
 		return
 	}
+	if shouldSkipDeletedTestParent(s, path) {
+		s.mu.Lock()
+		if gen == s.flushGen {
+			s.saveTimer = nil
+			s.savePending = false
+			s.pendingSavePath = ""
+			trackDebounceTimerArmed(s, "", false)
+		}
+		s.mu.Unlock()
+		return
+	}
 	if err := s.flushDirtyToPath(path); err != nil {
 		log.Printf("[STORE] debounced flush to %s failed: %v", path, err)
 		s.mu.Lock()
@@ -280,9 +441,11 @@ func (s *Store) flushSnapshotGeneration(gen uint64) {
 			s.saveTimer = nil
 			s.savePending = false
 			s.pendingSavePath = ""
+			trackDebounceTimerArmed(s, "", false)
 			return
 		}
 		s.pendingSavePath = path
+		trackDebounceTimerArmed(s, path, true)
 		s.saveTimer = time.AfterFunc(2*time.Second, func() {
 			s.flushSnapshotGeneration(gen)
 		})
@@ -299,8 +462,10 @@ func (s *Store) flushSnapshotGeneration(gen uint64) {
 		if !s.shutdown {
 			// 粘住本次 flush 的路径，不重读全局 snapshotFile()。
 			s.armSnapshotTimerLocked(path)
+			return
 		}
 	}
+	trackDebounceTimerArmed(s, "", false)
 }
 
 // HasPendingSnapshotForTest reports whether a debounce timer is armed (test only).
@@ -312,9 +477,12 @@ func (s *Store) HasPendingSnapshotForTest() bool {
 
 // StopPendingSnapshot disarms the current debounce window without freezing the
 // store. Advancing the generation prevents an already-fired callback from
-// re-arming after the caller begins cleanup; draining flushMu ensures any
-// in-flight flush finishes before CloseAllSQLitePools releases Windows handles.
+// re-arming after the caller begins cleanup; draining flushMu + saveMu ensures any
+// in-flight flush/save finishes before CloseAllSQLitePools releases Windows handles.
 func (s *Store) StopPendingSnapshot() {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	s.flushGen++
 	if s.saveTimer != nil {
@@ -323,8 +491,11 @@ func (s *Store) StopPendingSnapshot() {
 	}
 	s.savePending = false
 	s.pendingSavePath = ""
+	trackDebounceTimerArmed(s, "", false)
 	s.mu.Unlock()
 	s.flushMu.Lock()
+	s.saveMu.Lock()
+	s.saveMu.Unlock()
 	s.flushMu.Unlock()
 	CloseAllSQLitePools()
 }
@@ -332,15 +503,23 @@ func (s *Store) StopPendingSnapshot() {
 // WaitPendingSnapshot blocks until any in-flight flush has completed. Call
 // StopPendingSnapshot first to prevent new debounce work from being scheduled.
 func (s *Store) WaitPendingSnapshot() {
+	if s == nil {
+		return
+	}
 	s.flushMu.Lock()
+	s.saveMu.Lock()
+	s.saveMu.Unlock()
 	s.flushMu.Unlock()
 	CloseAllSQLitePools()
 }
 
 // CancelPendingSnapshot disarms any armed debounce timer, drains any in-flight
-// flush, releases pooled SQLite handles, and freezes further scheduling.
+// flush/save, releases pooled SQLite handles, and freezes further scheduling.
 // Call before a synchronous Save at shutdown so no async flush can race it.
 func (s *Store) CancelPendingSnapshot() {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	s.flushGen++
 	if s.saveTimer != nil {
@@ -350,8 +529,30 @@ func (s *Store) CancelPendingSnapshot() {
 	s.savePending = false
 	s.pendingSavePath = ""
 	s.shutdown = true
+	trackDebounceTimerArmed(s, "", false)
 	s.mu.Unlock()
 	s.flushMu.Lock()
+	s.saveMu.Lock()
+	s.saveMu.Unlock()
 	s.flushMu.Unlock()
+	CloseAllSQLitePools()
+}
+
+// CancelPendingSnapshot disarms, drains, and freezes pending debounced snapshots on every
+// active Store instance in this process, then closes all pooled SQLite handles.
+// Intended for TestMain teardown and process shutdown before os.RemoveAll.
+func CancelPendingSnapshot() {
+	for _, s := range snapshotActiveDebounceStores() {
+		s.CancelPendingSnapshot()
+	}
+	CloseAllSQLitePools()
+}
+
+// StopAllPendingSnapshots soft-stops and drains pending debounced snapshots on every
+// active Store instance without setting shutdown, then closes all pooled SQLite handles.
+func StopAllPendingSnapshots() {
+	for _, s := range snapshotActiveDebounceStores() {
+		s.StopPendingSnapshot()
+	}
 	CloseAllSQLitePools()
 }

@@ -327,6 +327,13 @@ func (s *Store) grantSingleRewardLocked(uid, defID, count int32, cfg *config.Con
 		return true
 	}
 
+	// 9b. 公会增益（GuildbuffData 13001..13003，商店 68000002 购买激活，不落背包）
+	if isGuildBuffRewardID(defID) {
+		s.addGuildBuffLocked(uid, defID, count)
+		out.Rewards = append(out.Rewards, buildTypedReward(cfg, defID, count))
+		return true
+	}
+
 	// 10. 普通背包道具（ItemlistData_Xls）
 	if cfg != nil {
 		if _, isItem := cfg.GetItemList(defID); isItem || cfg.IsGMRewardOathItemID(defID) {
@@ -340,10 +347,25 @@ func (s *Store) grantSingleRewardLocked(uid, defID, count int32, cfg *config.Con
 	return false
 }
 
+func isGuildBuffRewardID(defID int32) bool {
+	if defID <= 0 {
+		return false
+	}
+	for _, r := range config.AllGuildBuffs() {
+		if r.ID == defID {
+			return true
+		}
+	}
+	return false
+}
+
 // isNonBagEntityRewardID 报告奖励是否属于「不得留存 playerItems 背包桶」的实体/解锁类域。
 func isNonBagEntityRewardID(defID int32, cfg *config.ConfigManager) bool {
 	if defID <= 0 {
 		return false
+	}
+	if isGuildBuffRewardID(defID) {
+		return true
 	}
 	if _, ok := config.FashionOwnerOf(defID); ok {
 		return true

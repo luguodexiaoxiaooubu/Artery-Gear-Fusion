@@ -97,9 +97,17 @@ const maxFormationSquadSlots = 4
 // 失败均 fail-closed 并带请求队中当前已存在的快照供客户端回滚。
 func (h *PlayerHandler) HandleFormationReplace(uid int32, req *pb.FormationReplaceReq) ([]byte, error) {
 	if req == nil || len(req.Squads) == 0 {
-		return pb.MarshalFormationReplaceRsp(int32(pb.ErrorEnum_ErrorEnum_FAIL), nil)
+		// 官方客户端 UIDragAndDropPanel 短拖/未越过阈值时 OnDragEnd 仍发 1004，
+		// 但 GetTmpFormation() 为 nil → 0 个 squadFormation。该空请求为无操作，
+		// 必须幂等返回 Success 且不写存档，避免 DataManager 失败分支弹“失败”并 SetData({}) 清空本地编队。
+		formationErrLog("ReplaceFormation empty request no-op uid=%d", uid)
+		return pb.MarshalFormationReplaceRsp(int32(pb.Err_Success), nil)
 	}
-	// 1. 原子校验：队号合法性 + 槽位数量/位置 + GUID 归属 + 禁上阵/sameAg 互斥。
+	// 1. 原子校验：队号合法性 + 槽位数量/位置 + GUID 归属 + 禁上阵/sameAg 互斥 + 肉鸽 71 号队局内约束。
+	var activeRogue *model.RogueState
+	if cs, ok := h.store.CombatSnapshot(uid); ok && cs != nil && cs.Rogue != nil && cs.Rogue.CurChapterID > 0 {
+		activeRogue = cs.Rogue
+	}
 	for _, sq := range req.Squads {
 		if sq == nil || !h.cfg.IsValidSquadID(sq.SquadID) {
 			formationErrLog("ReplaceFormation invalid squad uid=%d", uid)
@@ -109,6 +117,37 @@ func (h *PlayerHandler) HandleFormationReplace(uid int32, req *pb.FormationRepla
 		usedGUID := make(map[int32]bool, maxFormationSquadSlots)
 		var tableIDs []int32
 		validSlotCount := 0
+		var rogueHP map[int32]int32
+		var rogueUsedAGs map[int32]bool
+		var rogueUsedTableByGUID map[int32]int32
+		var prevRogue71 map[int32]bool
+		var prevRogue71DeadCount int
+		var nextRogue71DeadCount int
+		if sq.SquadID == defaultRogueSquadID && activeRogue != nil {
+			rogueHP = make(map[int32]int32, len(activeRogue.Ags))
+			rogueUsedAGs = make(map[int32]bool, len(activeRogue.Ags)+maxFormationSquadSlots)
+			rogueUsedTableByGUID = make(map[int32]int32, len(activeRogue.Ags))
+			for _, a := range activeRogue.Ags {
+				if a != nil && a.AgID > 0 {
+					rogueHP[a.AgID] = a.HP
+					rogueUsedAGs[a.AgID] = true
+					if usedAG, ok := h.store.FindPlayerArmorGirl(uid, a.AgID); ok && usedAG != nil && usedAG.TableID > 0 {
+						rogueUsedTableByGUID[a.AgID] = usedAG.TableID
+					}
+				}
+			}
+			prevRogue71 = make(map[int32]bool, maxFormationSquadSlots)
+			if cur71, ok := h.store.GetFormation(uid, defaultRogueSquadID); ok && cur71 != nil {
+				for _, prevSl := range cur71.Slots {
+					if prevSl != nil && prevSl.ArmorGirlGUID > 0 {
+						prevRogue71[prevSl.ArmorGirlGUID] = true
+						if hp, recorded := rogueHP[prevSl.ArmorGirlGUID]; recorded && hp <= 0 {
+							prevRogue71DeadCount++
+						}
+					}
+				}
+			}
+		}
 		for _, sl := range sq.Slots {
 			if sl == nil {
 				continue
@@ -147,17 +186,64 @@ func (h *PlayerHandler) HandleFormationReplace(uid int32, req *pb.FormationRepla
 					return pb.MarshalFormationReplaceRsp(int32(pb.ErrorEnum_ErrorEnum_SquadArmorGirlIsUsed), h.snapshotOf(uid, req))
 				}
 			}
+			if rogueHP != nil {
+				// 仅允许逐个替换/移出原本已在 71 号队内的阵亡成员（且本次 1004 必须严格减少阵亡人数），
+				// 既消除 ≥2 名在队战姬阵亡时因单槽编辑导致的永久死锁（UITeamEditCtrl.lua:205-255），
+				// 又禁止将队外已阵亡战姬新加入或原样保留已阵亡编队。
+				if hp, recorded := rogueHP[sl.ArmorGirlID]; recorded && hp <= 0 {
+					if !prevRogue71[sl.ArmorGirlID] {
+						formationErrLog("ReplaceFormation rogue dead ag uid=%d squad=%d guid=%d", uid, sq.SquadID, sl.ArmorGirlID)
+						return pb.MarshalFormationReplaceRsp(int32(pb.ErrorEnum_ErrorEnum_FAIL), h.snapshotOf(uid, req))
+					}
+					nextRogue71DeadCount++
+				}
+				// 肉鸽局内跨名册同名/sameAg 互斥（UITeamEditCtrl.lua:691-699）：禁止用不同 GUID 塞入第二只同 tableId/sameAg 战姬。
+				for usedGUIDInRogue, usedTableID := range rogueUsedTableByGUID {
+					if usedGUIDInRogue == sl.ArmorGirlID {
+						continue
+					}
+					if usedTableID == ag.TableID || h.cfg.AreArmorGirlsSameAGConflict(ag.TableID, usedTableID) {
+						formationErrLog("ReplaceFormation rogue roster sameAg/dup tableId uid=%d squad=%d guid=%d table=%d usedGuid=%d usedTable=%d",
+							uid, sq.SquadID, sl.ArmorGirlID, ag.TableID, usedGUIDInRogue, usedTableID)
+						return pb.MarshalFormationReplaceRsp(int32(pb.ErrorEnum_ErrorEnum_SquadArmorGirlIsUsed), h.snapshotOf(uid, req))
+					}
+				}
+				rogueUsedAGs[sl.ArmorGirlID] = true
+			}
 			tableIDs = append(tableIDs, ag.TableID)
 		}
+		if rogueHP != nil && nextRogue71DeadCount > 0 && nextRogue71DeadCount >= prevRogue71DeadCount {
+			formationErrLog("ReplaceFormation rogue dead ag not reduced uid=%d squad=%d prevDead=%d nextDead=%d",
+				uid, sq.SquadID, prevRogue71DeadCount, nextRogue71DeadCount)
+			return pb.MarshalFormationReplaceRsp(int32(pb.ErrorEnum_ErrorEnum_FAIL), h.snapshotOf(uid, req))
+		}
+		if rogueUsedAGs != nil {
+			agMax := h.cfg.RogueGlobal().AGTeamMax
+			if agMax <= 0 {
+				agMax = 12
+			}
+			if int32(len(rogueUsedAGs)) > agMax {
+				formationErrLog("ReplaceFormation rogue agTeamMax exceeded uid=%d squad=%d used=%d max=%d", uid, sq.SquadID, len(rogueUsedAGs), agMax)
+				return pb.MarshalFormationReplaceRsp(int32(pb.ErrorEnum_ErrorEnum_SquadMaxSizeLimit), h.snapshotOf(uid, req))
+			}
+		}
 	}
-	// 2. 落盘（队名空保护与特殊队按需创建在 storage 内）。
+	// 2. 落盘（队名空保护与特殊队按需创建在 storage 内；肉鸽 71 号队 Assist 恒由权威局内 SupportID 决定）。
 	var snapshots []*pb.SquadFormation
 	for _, sq := range req.Squads {
+		assist := append([]int32(nil), sq.Assist...)
+		if sq.SquadID == defaultRogueSquadID {
+			if activeRogue != nil && activeRogue.SupportID > 0 {
+				assist = []int32{activeRogue.SupportID}
+			} else {
+				assist = []int32{}
+			}
+		}
 		stored, _, err := h.store.ReplaceFormationSquad(uid, &model.Formation{
 			SquadID:   sq.SquadID,
 			SquadName: sq.SquadName,
 			Slots:     squadSlotsToModel(sq.Slots),
-			Assist:    append([]int32(nil), sq.Assist...),
+			Assist:    assist,
 		})
 		if err != nil {
 			formationErrLog("ReplaceFormationSquad uid=%d squad=%d err: %v", uid, sq.SquadID, err)
@@ -168,19 +254,26 @@ func (h *PlayerHandler) HandleFormationReplace(uid int32, req *pb.FormationRepla
 	return pb.MarshalFormationReplaceRsp(int32(pb.Err_Success), snapshots)
 }
 
-// snapshotOf 取请求队中当前已存在的快照（1004 失败包用，见 DataManager :1002-1019）。
-func (h *PlayerHandler) snapshotOf(uid int32, req *pb.FormationReplaceReq) []*pb.SquadFormation {
-	var out []*pb.SquadFormation
-	if req == nil {
-		return out
+// snapshotOf 取玩家全部已存在编队快照（1004 失败包用）。
+//
+// 客户端 DataManager.lua:1216-1219 在 1004 失败时直接调 FormationDataManager.SetData(msg.squadFormation)，
+// 而 SetData 会先清空 mFormations={} 再按回包重建全部 19 支小队（1..10、51..54、61..64、71）。
+// 若只回传本次请求的 1 支队，会把玩家内存中的其余 18 支编队全部洗空直到重登；故失败回包必须带全量编队。
+func (h *PlayerHandler) snapshotOf(uid int32, _ *pb.FormationReplaceReq) []*pb.SquadFormation {
+	all := h.store.GetPlayerFormations(uid)
+	if len(all) == 0 {
+		return nil
 	}
-	for _, sq := range req.Squads {
-		if sq == nil {
-			continue
+	sorted := make([]*model.Formation, 0, len(all))
+	for _, f := range all {
+		if f != nil {
+			sorted = append(sorted, f)
 		}
-		if f, ok := h.store.GetFormation(uid, sq.SquadID); ok {
-			out = append(out, squadToPb(f))
-		}
+	}
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].SquadID < sorted[j].SquadID })
+	out := make([]*pb.SquadFormation, 0, len(sorted))
+	for _, f := range sorted {
+		out = append(out, squadToPb(f))
 	}
 	return out
 }

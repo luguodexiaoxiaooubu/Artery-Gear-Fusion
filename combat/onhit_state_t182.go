@@ -31,13 +31,13 @@ const (
 )
 
 // t182RollFn 受击概率门注入点（生产为 t52Roll），测试可精确控制通过/不通过。
-var t182RollFn = func(pct int32) bool { return t52Roll(pct) }
+var t182RollFn = t52Roll
 
 // SetT182RollForTest 供测试注入确定性骰子（返回恢复函数）。
 func SetT182RollForTest(fn func(int32) bool) func() {
 	old := t182RollFn
 	if fn == nil {
-		t182RollFn = func(pct int32) bool { return t52Roll(pct) }
+		t182RollFn = t52Roll
 	} else {
 		t182RollFn = fn
 	}
@@ -92,7 +92,7 @@ func (e *CombatEngine) t182ShieldAndElectricLocked(victim, attacker *CombatFight
 		es.SourcePos = victim.Position
 		e.applyBuffLocked(attacker.Side, attacker.Position, es)
 		// 额外电击（L2-L4）：原文「有 N% 的概率额外对目标造成电击状态，持续 2 回合」。
-		if pct, ok := t182ExtraElectricPct[sk.SkillLevel]; ok && t182RollFn(pct) {
+		if pct, ok := t182ExtraElectricPct[sk.SkillLevel]; ok && e.rollT182PercentLocked(attacker, pct, "t182:15003102:extra-electric", uint16(attacker.Position)) {
 			es2 := BuffSpecFromConfig(electricState, 1)
 			es2.Duration = t182ElectricDurEl
 			es2.SourceSide = victim.Side
@@ -139,7 +139,7 @@ func (e *CombatEngine) t182DefUpAndHotLocked(victim *CombatFighter) {
 	if victim.MaxHP > 0 && float64(victim.HP)/float64(victim.MaxHP) < 0.5 {
 		pct += 25
 	}
-	if !t182RollFn(pct) {
+	if !e.rollT182PercentLocked(victim, pct, "t182:15009982:defup", uint16(victim.Position)) {
 		return
 	}
 

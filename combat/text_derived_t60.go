@@ -8,6 +8,7 @@ package combat
 // 这两条为 text-derived，不冒充原版；不递归触发 COUNTER/ADDITION。
 
 import (
+	"fmt"
 	"reflect"
 
 	"server/config"
@@ -27,7 +28,7 @@ type t60Action struct {
 	TargetSide  UnitSide
 	TargetPos   int32
 	DamageValue int32
-	DmgType     int32 // 零值沿用原普通伤害类型；明确必暴动作写入 3。
+	DmgType     int32 // 必须显式传入（1=普通, 2=闪避, 3=暴击）；禁止零值静默回落。
 	FinalHp     int32
 	FinalShield int32
 	// 真实行动段必须带被触发技能的 Skillsum/Skillbranch/Skillov，否则客户端
@@ -40,10 +41,93 @@ type t60Action struct {
 }
 
 func (a t60Action) damageType() int32 {
-	if a.DmgType == 0 {
-		return 1
+	if a.DmgType <= 0 {
+		panic(fmt.Sprintf("combat: t60Action missing explicit DmgType (stage=%d actor=%s:%d target=%s:%d skillOv=%d dmg=%d)",
+			a.Stageparam, a.ActorSide, a.ActorPos, a.TargetSide, a.TargetPos, a.SkillOvID, a.DamageValue))
 	}
 	return a.DmgType
+}
+
+// newT60Action 是生产代码构造 t60Action 的唯一入口：强制要求显式非零 DmgType，防止新技能遗漏暴击类型。
+func newT60Action(stageparam int32, actor, target *CombatFighter, sk *CombatSkill, out singleHitOutcome, batchKey string) t60Action {
+	if out.DmgType <= 0 {
+		ovID := int32(0)
+		if sk != nil {
+			ovID = sk.OverviewID
+		}
+		panic(fmt.Sprintf("combat: newT60Action missing explicit DmgType (stage=%d skillOv=%d dmg=%d)", stageparam, ovID, out.Dmg))
+	}
+	var sumID, branchID, ovID int32
+	if sk != nil {
+		sumID, branchID, ovID = sk.SumID, sk.BranchID, sk.OverviewID
+	}
+	return t60Action{
+		Stageparam:    stageparam,
+		ActorSide:     actor.Side,
+		ActorPos:      actor.Position,
+		TargetSide:    target.Side,
+		TargetPos:     target.Position,
+		DamageValue:   out.Dmg,
+		DmgType:       out.DmgType,
+		FinalHp:       target.HP,
+		FinalShield:   target.Shield,
+		SkillSumID:    sumID,
+		SkillBranchID: branchID,
+		SkillOvID:     ovID,
+		BatchKey:      batchKey,
+	}
+}
+
+type singleHitActionSpec struct {
+	Stageparam       int32
+	Actor            *CombatFighter
+	Target           *CombatFighter
+	Skill            *CombatSkill
+	Atk              int32
+	Rate             float64
+	Kind             oathAttackKind
+	HasForcedCrit    bool
+	ForcedCrit       bool
+	NoMinOneClamp    bool
+	BatchKey         string
+	NotifySpecialHit bool
+}
+
+// queueSingleHitActionLocked 统一单段伤害计算、下限钳制、DmgType 透传、技能 ID 填充、入队与 t114OnSpecialHitLocked 通知。
+func (e *CombatEngine) queueSingleHitActionLocked(spec singleHitActionSpec) (singleHitOutcome, bool) {
+	if e == nil || spec.Actor == nil || spec.Target == nil {
+		return singleHitOutcome{}, false
+	}
+	atk := spec.Atk
+	if atk == 0 {
+		atk = spec.Actor.EffectiveAtk()
+	}
+	var out singleHitOutcome
+	if spec.HasForcedCrit {
+		out = e.singleHitDamageWithCritAndKindLocked(spec.Actor, spec.Target, atk, spec.Rate, spec.ForcedCrit, spec.Skill, spec.Kind)
+	} else {
+		out = e.singleHitDamageWithKindLocked(spec.Actor, spec.Target, atk, spec.Rate, spec.Skill, spec.Kind)
+	}
+	if spec.NoMinOneClamp {
+		if out.Dmg <= 0 {
+			return out, false
+		}
+	} else if out.Dmg < 1 {
+		out.Dmg = 1
+	}
+	e.enqueueT60ActionLocked(spec.Stageparam, spec.Actor, spec.Target, spec.Skill, out, spec.BatchKey, spec.NotifySpecialHit)
+	return out, true
+}
+
+// enqueueT60ActionLocked 将已计算好的 singleHitOutcome 经由 newT60Action 统一入队。
+func (e *CombatEngine) enqueueT60ActionLocked(stageparam int32, actor, target *CombatFighter, sk *CombatSkill, out singleHitOutcome, batchKey string, notifySpecialHit bool) {
+	if e == nil || actor == nil || target == nil {
+		return
+	}
+	e.t60Actions = append(e.t60Actions, newT60Action(stageparam, actor, target, sk, out, batchKey))
+	if notifySpecialHit {
+		e.t114OnSpecialHitLocked(target, stageparam)
+	}
 }
 
 var (
@@ -76,7 +160,7 @@ func (e *CombatEngine) t60RollBasisPointsLocked(target *CombatFighter, permyriad
 	if t60RollPermyriad != nil {
 		return t60RollPermyriad(permyriad)
 	}
-	if reflect.ValueOf(t60Roll).Pointer() != defaultT60RollPtr || t52RollCustom {
+	if isCustomWrapperOverT52(t60Roll) || isT52RollCustom() {
 		return t60Roll(permyriad / 100)
 	}
 	if permyriad >= 10000 {
@@ -147,28 +231,15 @@ func t60BasicSkillIDs(f *CombatFighter) (int32, int32, int32) {
 // l04QueueDuelReactionLocked 把一次「决斗狂热」追击/援护/反击交给 t60 唯一结算与投影。
 // action 的身份必须取触发者当前持有的具名槽，基础版、专武变体和周回版因此共用同一条链，
 // 不会拿普通版低级 ID 替代周回 held 行。
-func (e *CombatEngine) l04QueueDuelReactionLocked(actor, target *CombatFighter, stageparam, dmg int32) bool {
-	if e == nil || actor == nil || target == nil || dmg <= 0 || actor.IsDead || target.IsDead {
+func (e *CombatEngine) l04QueueDuelReactionLocked(actor, target *CombatFighter, stageparam int32, out singleHitOutcome) bool {
+	if e == nil || actor == nil || target == nil || out.Dmg <= 0 || actor.IsDead || target.IsDead {
 		return false
 	}
 	carrier := l04DuelCarrierSlot(actor)
 	if carrier == nil || carrier.SumID <= 0 || carrier.BranchID <= 0 || carrier.OverviewID <= 0 {
 		return false
 	}
-	e.t60Actions = append(e.t60Actions, t60Action{
-		Stageparam:    stageparam,
-		ActorSide:     actor.Side,
-		ActorPos:      actor.Position,
-		TargetSide:    target.Side,
-		TargetPos:     target.Position,
-		DamageValue:   dmg,
-		DmgType:       DmgTypeOrdinary,
-		FinalHp:       target.HP,
-		FinalShield:   target.Shield,
-		SkillSumID:    carrier.SumID,
-		SkillBranchID: carrier.BranchID,
-		SkillOvID:     carrier.OverviewID,
-	})
+	e.enqueueT60ActionLocked(stageparam, actor, target, carrier, out, "", false)
 	return true
 }
 
@@ -180,6 +251,9 @@ func (e *CombatEngine) t60QueueCounterForHitLocked(victim, attacker *CombatFight
 	if e == nil || victim == nil || attacker == nil || victim.IsDead || attacker.IsDead {
 		return
 	}
+	if t225HasControl(victim) {
+		return
+	}
 	counterRate := victim.Counter + victim.T114CounterBonus + superCatCounterPermyriad(victim) + fighterCounterRateBuffPermyriad(victim) + oathCounterPermyriad(victim)
 	if counterRate <= 0 {
 		return
@@ -187,6 +261,16 @@ func (e *CombatEngine) t60QueueCounterForHitLocked(victim, attacker *CombatFight
 	// t114 G21b + 誓约回击/增益反击/减益反击/背水一战：以万分比（1/10000）掷骰，保留奇数级 0.5% 精度。
 	if !e.t60RollBasisPointsLocked(victim, counterRate, "t60:counter", 0) {
 		return
+	}
+	// HERO-P0-02: SP 蕾拉 (15021502/05/08/10) 反击时用「裂隙箭雨」替代普攻反击，
+	// 严格在反击率掷骰通过且未受控/未封被动后触发一次，杜绝必反与双反击。
+	if _, slot := t35LifestealProfileSlot(victim); slot != 0 && !e.passivesDisabled && !e.fighterHasPassiveLockLocked(victim) {
+		if e.applyLifestealCounterLocked(victim, attacker) {
+			e.t114OnSpecialHitLocked(attacker, 3)
+			e.t216MeiCounterHealLocked(victim)
+			e.wbFieldRuleOnCounterHitLocked(victim, attacker)
+			return
+		}
 	}
 	if sk := b26NamedCounterSkill(victim); sk != nil {
 		// 同一暴击由原受暴击入口保证一次；普通命中成功骰后用真持有具名版。
@@ -202,26 +286,32 @@ func (e *CombatEngine) t60QueueCounterForHitLocked(victim, attacker *CombatFight
 		e.wbFieldRuleOnCounterHitLocked(victim, attacker)
 		return
 	}
-	dmg, dmgType := e.singleHitDamageWithKindLocked(victim, attacker, victim.EffectiveAtk(), 1.0, t60UsableBasicSkill(victim), oathAttackCounter)
 	// t16 H8：原文「反击时，使用「决斗狂热」进行攻击」——持有基础、专武或周回具名载体时
-	// 反击按该 held 行原文结算，并替掉普攻倍率。
+	// 反击按该 held 行原文结算，并替掉普攻倍率与暴击结果。
+	var duelOut singleHitOutcome
+	duelQueued := false
+	hasDuelOut := false
 	if t16IsDuelCarrier(victim) {
 		// B03-G04（t25）：反击是「决斗狂热」三来源之一（专武 912/913 +10%、914 +20%）。
 		if dd, ok := e.l04DuelStrikeLocked(victim, attacker, l04DuelSrcCounter); ok {
-			dmg = dd
+			duelOut = dd
+			hasDuelOut = true
+			duelQueued = e.l04QueueDuelReactionLocked(victim, attacker, 3, duelOut)
 		}
 	}
-	if dmg < 1 {
-		dmg = 1
-	}
-	if !e.l04QueueDuelReactionLocked(victim, attacker, 3, dmg) {
-		sumID, branchID, ovID := t60BasicSkillIDs(victim)
-		e.t60Actions = append(e.t60Actions, t60Action{
-			Stageparam: 3, ActorSide: victim.Side, ActorPos: victim.Position,
-			TargetSide: attacker.Side, TargetPos: attacker.Position,
-			DamageValue: dmg, DmgType: dmgType, FinalHp: attacker.HP, FinalShield: attacker.Shield,
-			SkillSumID: sumID, SkillBranchID: branchID, SkillOvID: ovID,
-		})
+	if !duelQueued {
+		basicSk := t60UsableBasicSkill(victim)
+		if hasDuelOut {
+			if duelOut.Dmg < 1 {
+				duelOut.Dmg = 1
+			}
+			e.enqueueT60ActionLocked(3, victim, attacker, basicSk, duelOut, "", false)
+		} else {
+			e.queueSingleHitActionLocked(singleHitActionSpec{
+				Stageparam: 3, Actor: victim, Target: attacker, Skill: basicSk,
+				Rate: 1.0, Kind: oathAttackCounter,
+			})
+		}
 	}
 	// t114 G20：友方受到单体反击时持有者推条（15010911/12，每 3 回合 1 次）。
 	e.t114OnSpecialHitLocked(attacker, 3)
@@ -255,6 +345,11 @@ func t16AssistAppendPermille(f *CombatFighter) int32 {
 	return p
 }
 
+// MaxNormalAssistRateBasisPoints is the normal assist attack rate cap (20% = 2000 bp),
+// matching HelpData 100701 desc10 ("单个角色的援护攻击率上限最高为20%") and
+// SystemconfigData_Xls[99900107].data1 = 200 (permille).
+const MaxNormalAssistRateBasisPoints int32 = 2000
+
 // t16AssistRatePermyriad 把本人 append 换成万分比（10000 = 100%），保留誓约援护奇数级 0.5% 精度。
 func t16AssistRatePermyriad(ally, actor *CombatFighter) int32 {
 	if ally == nil {
@@ -263,12 +358,16 @@ func t16AssistRatePermyriad(ally, actor *CombatFighter) int32 {
 	p := t16AssistAppendPermille(ally)
 	if ally.AppendKnown || p > 0 {
 		bp := p * 10
-		if bp > 10000 {
-			bp = 10000
+		if bp > MaxNormalAssistRateBasisPoints {
+			bp = MaxNormalAssistRateBasisPoints
 		}
 		return bp
 	}
-	return t60SuitCoopRate(actor) * 100
+	bp := t60SuitCoopRate(actor) * 100
+	if bp > MaxNormalAssistRateBasisPoints {
+		bp = MaxNormalAssistRateBasisPoints
+	}
+	return bp
 }
 
 // t16AssistRatePercent 把本人 append 换成 t60Roll 的百分数档位；未接线（append==0）时
@@ -324,14 +423,14 @@ func (e *CombatEngine) t60QueueAdditionLocked(actor, target *CombatFighter) {
 		if t60UsableBasicSkill(ally) == nil {
 			continue
 		}
-		// HOOK_B02（组02 t14）：布鲁援助率加成（被动等级梯；无被动为 0，他候选零影响；封顶 100 为推断）。
+		// HOOK_B02（组02 t14）：布鲁援助率加成；常规援助率封顶 20%（99900107 = 200‰ = 2000bp）。
 		rateBp := t16AssistRatePermyriad(ally, actor) + b02BruluAssistRateBonus(ally)*100
-		// B03-G04（t25）：1500691x「自身进入援助攻击概率提升至 100% 的状态」——原文是「提升至」，
-		// 故直接置 10000（不是加成、不叠加），命中后由下面的清除点消费。
-		if ally.L04AssistRateUp {
-			rateBp = 10000
+		if rateBp > MaxNormalAssistRateBasisPoints {
+			rateBp = MaxNormalAssistRateBasisPoints
 		}
-		if rateBp > 10000 {
+		// B03-G04（t25）：1500691x「自身进入援助攻击概率提升至 100% 的状态」——原文是「提升至」，
+		// 显式豁免常规 20% 上限，直接置 10000，命中后由下面的清除点消费。
+		if ally.L04AssistRateUp {
 			rateBp = 10000
 		}
 		if rateBp <= 0 || !e.t60RollBasisPointsLocked(ally, rateBp, "t60:assist", uint16(pos)) {
@@ -356,26 +455,32 @@ func (e *CombatEngine) t60QueueAdditionLocked(actor, target *CombatFighter) {
 			ally.L04AssistRateUp = false
 			return
 		}
-		dmg, dmgType := e.singleHitDamageWithKindLocked(ally, target, ally.EffectiveAtk(), 1.0, t60UsableBasicSkill(ally), oathAttackAssist)
 		// t16 H8：原文「援护攻击时，使用「决斗狂热」进行攻击」——援助者持有基础、
-		// 专武或周回具名载体时按自己的 held 行结算。
+		// 专武或周回具名载体时按自己的 held 行结算并保留真实暴击类型。
+		var duelOut singleHitOutcome
+		duelQueued := false
+		hasDuelOut := false
 		if t16IsDuelCarrier(ally) {
 			// B03-G04（t25）：援护攻击是「决斗狂热」三来源之一（专武 912/913 +10%、914 +20%）。
 			if dd, ok := e.l04DuelStrikeLocked(ally, target, l04DuelSrcAssist); ok {
-				dmg = dd
+				duelOut = dd
+				hasDuelOut = true
+				duelQueued = e.l04QueueDuelReactionLocked(ally, target, 4, duelOut)
 			}
 		}
-		if dmg < 1 {
-			dmg = 1
-		}
-		if !e.l04QueueDuelReactionLocked(ally, target, 4, dmg) {
-			sumID, branchID, ovID := t60BasicSkillIDs(ally)
-			e.t60Actions = append(e.t60Actions, t60Action{
-				Stageparam: 4, ActorSide: ally.Side, ActorPos: ally.Position,
-				TargetSide: target.Side, TargetPos: target.Position,
-				DamageValue: dmg, DmgType: dmgType, FinalHp: target.HP, FinalShield: target.Shield,
-				SkillSumID: sumID, SkillBranchID: branchID, SkillOvID: ovID,
-			})
+		if !duelQueued {
+			basicSk := t60UsableBasicSkill(ally)
+			if hasDuelOut {
+				if duelOut.Dmg < 1 {
+					duelOut.Dmg = 1
+				}
+				e.enqueueT60ActionLocked(4, ally, target, basicSk, duelOut, "", false)
+			} else {
+				e.queueSingleHitActionLocked(singleHitActionSpec{
+					Stageparam: 4, Actor: ally, Target: target, Skill: basicSk,
+					Rate: 1.0, Kind: oathAttackAssist,
+				})
+			}
 		}
 		// t114 G20：友方受到单体追加/援助时持有者推条（15010911/12）。
 		e.t114OnSpecialHitLocked(target, 4)

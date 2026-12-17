@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -45,8 +46,10 @@ type HTTPGateway struct {
 	gmFleetPlanDeliveries boundedDeliveryMap
 	gmRewardDeliveries    boundedDeliveryMap
 
-	rateLimiter ipRateLimiter
-	metrics     *RuntimeMetrics
+	rateLimiter      ipRateLimiter
+	loginRateLimiter loginRateLimiter
+	loginGate        *LoginGate
+	metrics          *RuntimeMetrics
 
 	cdnFallbackDirs []string
 	cdnArchiveDirs  []string
@@ -58,10 +61,20 @@ type HTTPGateway struct {
 	cdnArchiveCheckedAt time.Time
 	cdnArchive          *cdnArchiveIndex
 
-	// uidLocks serializes HTTP state-mutating requests per uid&255 at the
-	// outermost layer of the lock hierarchy (before Store/ConfigManager/handlers).
-	uidLocks [256]sync.Mutex
+	inflightMu      sync.RWMutex
+	inflightClosed  bool
+	inflightWG      sync.WaitGroup
+	inflightWrapped bool
+
+	updateFeed updateFeedState
 }
+
+type inflightTrackedKey struct{}
+
+var (
+	appInterfaceReadTimeout  = 15 * time.Second
+	httpInflightDrainTimeout = 2 * time.Second
+)
 
 type callResponseWriter struct {
 	http.ResponseWriter
@@ -69,6 +82,10 @@ type callResponseWriter struct {
 	statusCode int
 	wrote      bool
 	slowLogged bool
+}
+
+func (cw *callResponseWriter) Unwrap() http.ResponseWriter {
+	return cw.ResponseWriter
 }
 
 func (cw *callResponseWriter) WriteHeader(statusCode int) {
@@ -87,7 +104,7 @@ func (cw *callResponseWriter) Write(p []byte) (int, error) {
 	return cw.ResponseWriter.Write(p)
 }
 
-const defaultSlowHTTPRequestMS = 500
+const defaultSlowHTTPRequestMS = 200
 
 func slowHTTPRequestThreshold() time.Duration {
 	return time.Duration(slowHTTPMSEnvCache.get()) * time.Millisecond
@@ -98,7 +115,7 @@ func logSlowHTTPRequestCheck(cmdID, uid int32, path string, dur time.Duration, e
 	if threshold <= 0 || dur < threshold {
 		return false
 	}
-	log.Printf("[SLOW_HTTP] cmd_id=%d uid=%d path=%s duration_ms=%d err=%q",
+	log.Printf("[SLOW][SLOW_HTTP] cmd_id=%d uid=%d path=%s duration_ms=%d err=%q",
 		cmdID, uid, path, dur.Milliseconds(), errMsg)
 	return true
 }
@@ -118,10 +135,12 @@ func (g *HTTPGateway) withHTTPRateLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r != nil && r.URL != nil {
 			p := r.URL.Path
-			// Never throttle static CDN asset mirror downloads (hot-update pulls thousands of files).
-			if !strings.HasPrefix(p, "/files/") && !strings.HasPrefix(p, "/cache/") {
+			// Never throttle static CDN asset mirror downloads (hot-update pulls thousands of files)
+			// or content-addressed desktop update blobs (which enforce their own concurrency + bandwidth cap).
+			if !strings.HasPrefix(p, "/files/") && !strings.HasPrefix(p, "/cache/") && !strings.HasPrefix(p, "/__agf_update/blobs/") {
 				if !g.rateLimiter.Allow(r.RemoteAddr, time.Now()) {
 					g.metricsOrDefault().RecordHTTPRateLimited()
+					log.Printf("[WARN][HTTP] rate_limited ip=%s path=%s", clientIPFromRemoteAddr(r.RemoteAddr), p)
 					w.Header().Set("Retry-After", "1")
 					http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
 					return
@@ -133,7 +152,10 @@ func (g *HTTPGateway) withHTTPRateLimit(next http.Handler) http.Handler {
 }
 
 func allowAccountFallback() bool {
-	return os.Getenv("AGF_ALLOW_ACCOUNT_FALLBACK") == "1"
+	if IsOnlineStrictMode() {
+		return false
+	}
+	return isAccountFallbackEnvEnabled()
 }
 
 func debugHTTPHexEnabled() bool {
@@ -167,16 +189,8 @@ func readHTTPBody(r io.Reader, contentLength, maxBytes int64) ([]byte, error) {
 }
 
 func (g *HTTPGateway) lockUID(call *httpCall, uid int32) func() {
-	if g == nil || uid <= 0 {
+	if g == nil || g.store == nil || uid <= 0 {
 		return func() {}
-	}
-	acquire := func() func() {
-		if g.store != nil {
-			return g.store.LockUID(uid)
-		}
-		mu := &g.uidLocks[uint32(uid)&255]
-		mu.Lock()
-		return mu.Unlock
 	}
 	if call != nil {
 		if call.uid == 0 {
@@ -187,13 +201,13 @@ func (g *HTTPGateway) lockUID(call *httpCall, uid int32) func() {
 			return func() {}
 		}
 		call.lockedBucket = bucket
-		unlock := acquire()
+		unlock := g.store.LockUID(uid)
 		return func() {
 			unlock()
 			call.lockedBucket = -1
 		}
 	}
-	return acquire()
+	return g.store.LockUID(uid)
 }
 
 // NewHTTPGateway creates an HTTPGateway
@@ -243,6 +257,7 @@ func NewHTTPGateway(addr string, store *storage.Store) *HTTPGateway {
 		cdnArchiveDirs:  archiveDirs,
 		store:           store,
 		handlerSet:      hs,
+		loginGate:       DefaultLoginGate(),
 		metrics:         DefaultRuntimeMetrics(),
 	}
 	gw.hotVersion = gw.readOverlayHotVersion()
@@ -260,6 +275,7 @@ func NewHTTPGateway(addr string, store *storage.Store) *HTTPGateway {
 	mux.HandleFunc("/cache/", gw.handleStaticCDN)
 	mux.HandleFunc("/__agf_cdn_parts", gw.handleCDNPartsList)
 	mux.HandleFunc("/__agf_cdn_part/", gw.handleCDNPartDownload)
+	mux.HandleFunc("/__agf_update/", gw.handleDesktopUpdate)
 
 	// Fallback to handleAppInterface, known routes, or static file lookup under cdnRoot
 	mux.HandleFunc("/", gw.handleFallback)
@@ -294,20 +310,91 @@ func (g *HTTPGateway) StartWithFallback(
 	return res.configuredPort, res.actualPort, res.fellBack, err
 }
 
+func (g *HTTPGateway) logSecurityPosture() {
+	mode := "LOCAL_COMPAT"
+	if IsOnlineStrictMode() {
+		mode = "ONLINE_STRICT"
+	}
+	allowlist := "disabled"
+	if g != nil && g.loginGate != nil {
+		allowlist = g.loginGate.PostureSummary()
+	}
+	mockRecharge := handler.IsMockRechargeAllowed()
+	mockSDK := IsMockSDKAllowed()
+	acctFallback := allowAccountFallback()
+	loginRPM := resolveLoginRateLimitRPM()
+	signSecret := httpSignSecret() != ""
+	seedTestPlayer := isSeedTestPlayerEnvEnabled()
+	log.Printf("[SEC] mode=%s allowlist=%s mock_recharge=%v mock_sdk=%v account_fallback=%v login_rpm=%d sign_secret=%v seed_test_player=%v",
+		mode, allowlist, mockRecharge, mockSDK, acctFallback, loginRPM, signSecret, seedTestPlayer)
+	if !IsOnlineStrictMode() && (allowlist == "disabled" || allowlist == "open_register" || mockRecharge || mockSDK || acctFallback) {
+		log.Printf("[SEC][WARN] LOCAL_COMPAT mode active with relaxed protections (allowlist=%s mock_recharge=%v mock_sdk=%v account_fallback=%v); set AGF_ONLINE_STRICT=1 before public online deployment",
+			allowlist, mockRecharge, mockSDK, acctFallback)
+	}
+}
+
+func (g *HTTPGateway) accountIDForCall(uid int32, req *HTTPRequestBody) (accountID, channelID string) {
+	if g != nil && g.store != nil && uid > 0 {
+		if acct, ch, ok := g.store.AccountIdentityByUID(uid); ok {
+			return acct, ch
+		}
+	}
+	if req != nil {
+		return storage.CanonicalAccountID(req.Account, req.Platform), req.Platform
+	}
+	return "", ""
+}
+
+func (g *HTTPGateway) checkAccountAccessGate(call *httpCall, action string, uid int32) bool {
+	accountID, channelID := g.accountIDForCall(uid, call.req)
+	if g.store != nil && accountID != "" && g.store.IsAccountBanned(accountID, time.Now().Unix()) {
+		log.Printf("[HTTP][AUTH] %s rejected: uid=%d account=%q ip=%s reason=account_banned err=%d",
+			action, uid, accountID, extractClientIP(call.rRemoteAddr), int32(pb.Err_BlackList))
+		g.sendError(call.w, int32(pb.Err_BlackList))
+		return false
+	}
+	if g.loginGate == nil {
+		return true
+	}
+	blocked, reason := g.loginGate.CheckAccountAccessWithChannel(accountID, channelID)
+	if !blocked {
+		return true
+	}
+	errCode := int32(pb.ErrorEnum_ErrorEnum_NoWhitelist)
+	if reason == "account_disabled" {
+		errCode = int32(pb.Err_BlackList)
+	}
+	log.Printf("[HTTP][AUTH] %s rejected: uid=%d account=%q ip=%s reason=%s err=%d",
+		action, uid, accountID, extractClientIP(call.rRemoteAddr), reason, errCode)
+	g.sendError(call.w, errCode)
+	return false
+}
+
 func (g *HTTPGateway) startInternal(
 	allowFallback bool,
 	primaryRetries int,
 	retryDelay time.Duration,
 	fallbackPorts []int,
 ) (listenBindResult, error) {
+	if err := ValidateOnlineStrictConfig(); err != nil {
+		return listenBindResult{}, err
+	}
+	g.logSecurityPosture()
 	res, err := listenTCPWithRetryAndFallback(g.addr, allowFallback, primaryRetries, retryDelay, fallbackPorts)
 	if err != nil {
 		return res, fmt.Errorf("failed to listen HTTP on %s: %w", g.addr, err)
 	}
 	rawLn := res.listener
 	g.addr = rawLn.Addr().String()
+	g.inflightMu.Lock()
+	g.inflightClosed = false
+	g.inflightMu.Unlock()
 	if g.server != nil {
 		g.server.Addr = g.addr
+		if g.server.Handler != nil && !g.inflightWrapped {
+			g.server.Handler = g.withInflightTracking(g.server.Handler)
+			g.inflightWrapped = true
+		}
 	}
 	if res.fellBack {
 		log.Printf("[HTTP] WARN primary %d busy (%v); fell back to port %d", res.configuredPort, res.primaryErr, res.actualPort)
@@ -346,14 +433,90 @@ func (g *HTTPGateway) StopWithTimeout(timeout time.Duration) error {
 	return g.shutdown(ctx)
 }
 
+func (g *HTTPGateway) beginInflight() bool {
+	if g == nil {
+		return true
+	}
+	g.inflightMu.RLock()
+	if g.inflightClosed {
+		g.inflightMu.RUnlock()
+		return false
+	}
+	g.inflightWG.Add(1)
+	g.inflightMu.RUnlock()
+	return true
+}
+
+func (g *HTTPGateway) endInflight() {
+	if g == nil {
+		return
+	}
+	g.inflightWG.Done()
+}
+
+func (g *HTTPGateway) withInflightTracking(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !g.beginInflight() {
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		defer g.endInflight()
+		if r != nil {
+			r = r.WithContext(context.WithValue(r.Context(), inflightTrackedKey{}, true))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// WaitInflight waits up to timeout for in-flight HTTP handlers to complete.
+func (g *HTTPGateway) WaitInflight(timeout time.Duration) bool {
+	if g == nil {
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		g.inflightWG.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func (g *HTTPGateway) shutdown(ctx context.Context) error {
 	var err error
+	timedOut := false
 	if g.server != nil {
 		if err = g.server.Shutdown(ctx); err != nil {
+			timedOut = true
 			err = errors.Join(err, g.server.Close())
 		}
 	}
 	g.wg.Wait()
+	g.inflightMu.Lock()
+	g.inflightClosed = true
+	g.inflightMu.Unlock()
+	drainTimeout := httpInflightDrainTimeout
+	if timedOut {
+		if !g.WaitInflight(drainTimeout) {
+			log.Printf("[HTTP] WARN timed out waiting %s for in-flight HTTP requests to drain after forced Close", drainTimeout)
+		}
+	} else {
+		g.WaitInflight(drainTimeout)
+	}
 	g.closeCDNArchives()
 	return err
 }
@@ -396,8 +559,16 @@ func withHTTPPanicRecoveryWithMetrics(next http.Handler, metricsFn func() *Runti
 		defer func() {
 			if rec := recover(); rec != nil {
 				reqErr = fmt.Sprintf("panic=%v", rec)
-				log.Printf("[HTTP] PANIC recovered path=%s method=%s err=%v\n%s",
-					r.URL.Path, r.Method, rec, debug.Stack())
+				path, method, remote := "", "", ""
+				if r != nil {
+					method = r.Method
+					remote = clientIPFromRemoteAddr(r.RemoteAddr)
+					if r.URL != nil {
+						path = r.URL.Path
+					}
+				}
+				log.Printf("[PANIC][HTTP] recovered path=%s method=%s remote=%s err=%v\n%s",
+					path, method, remote, rec, debug.Stack())
 				if !cw.wrote {
 					http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 				}
@@ -422,11 +593,22 @@ func withHTTPPanicRecoveryWithMetrics(next http.Handler, metricsFn func() *Runti
 }
 
 func (g *HTTPGateway) handleAppInterface(w http.ResponseWriter, r *http.Request) {
+	if g != nil && (r == nil || r.Context().Value(inflightTrackedKey{}) == nil) {
+		if !g.beginInflight() {
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		defer g.endInflight()
+	}
 	start := time.Now()
 	logging.RecordRequestActivity()
 	outerCW, _ := w.(*callResponseWriter)
 	cw := &callResponseWriter{ResponseWriter: w}
 	w = cw
+	remoteIP := ""
+	if r != nil {
+		remoteIP = clientIPFromRemoteAddr(r.RemoteAddr)
+	}
 	var reqUID int32
 	var reqCmdID int32
 	var reqErr string
@@ -434,8 +616,8 @@ func (g *HTTPGateway) handleAppInterface(w http.ResponseWriter, r *http.Request)
 	defer func() {
 		if rec := recover(); rec != nil {
 			reqErr = fmt.Sprintf("panic=%v", rec)
-			log.Printf("[HTTP] PANIC recovered in AppInterface uid=%d cmd=%d err=%v\n%s",
-				reqUID, reqCmdID, rec, debug.Stack())
+			log.Printf("[PANIC][HTTP] recovered in AppInterface uid=%d cmd=%d remote=%s err=%v\n%s",
+				reqUID, reqCmdID, remoteIP, rec, debug.Stack())
 			if !cw.wrote {
 				g.sendError(w, 9998)
 			}
@@ -460,13 +642,27 @@ func (g *HTTPGateway) handleAppInterface(w http.ResponseWriter, r *http.Request)
 			level := slog.LevelInfo
 			if reqErr != "" {
 				level = slog.LevelWarn
+				if strings.HasPrefix(reqErr, "panic=") {
+					level = slog.LevelError
+				}
 			}
 			slog.Log(r.Context(), level, "[HTTP] request",
 				slog.Int("uid", int(reqUID)),
 				slog.Int("cmd_id", int(reqCmdID)),
+				slog.String("remote", remoteIP),
 				slog.Int64("duration_ms", dur.Milliseconds()),
 				slog.String("err", reqErr),
 			)
+		}
+		switch pb.CmdEnum(reqCmdID) {
+		case pb.Cmd_PlayerLogin, pb.Cmd_PlayerRegist, pb.Cmd_PlayerLoginGetInfo:
+			if reqErr != "" {
+				log.Printf("[LOGIN][WARN][HTTP] cmd_id=%d uid=%d remote=%s duration_ms=%d err=%q",
+					reqCmdID, reqUID, remoteIP, dur.Milliseconds(), reqErr)
+			} else {
+				log.Printf("[LOGIN][HTTP] cmd_id=%d uid=%d remote=%s duration_ms=%d",
+					reqCmdID, reqUID, remoteIP, dur.Milliseconds())
+			}
 		}
 	}()
 
@@ -476,14 +672,40 @@ func (g *HTTPGateway) handleAppInterface(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Cap request bodies: legit game RPCs are KB-scale; anything larger is abuse.
+	// Cap request bodies and bound slow-body reads: legit game RPCs are KB-scale;
+	// CDN /files/ & /cache/ remain unbounded for multi-GB downloads.
 	const maxHTTPBodyBytes = 4 << 20
 	r.Body = http.MaxBytesReader(w, r.Body, maxHTTPBodyBytes)
+	rc := http.NewResponseController(w)
+	readDeadlineSet := false
+	if timeout := appInterfaceReadTimeout; timeout > 0 {
+		if derr := rc.SetReadDeadline(time.Now().Add(timeout)); derr == nil {
+			readDeadlineSet = true
+		} else if !errors.Is(derr, http.ErrNotSupported) {
+			log.Printf("[HTTP] WARN SetReadDeadline failed remote=%s: %v", remoteIP, derr)
+		}
+	}
 	bodyData, err := readHTTPBody(r.Body, r.ContentLength, maxHTTPBodyBytes)
 	if err != nil {
 		reqErr = err.Error()
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "Body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		var netErr net.Error
+		if (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, os.ErrDeadlineExceeded) {
+			log.Printf("[WARN][HTTP] AppInterface body read timeout remote=%s err=%v", remoteIP, err)
+			w.Header().Set("Connection", "close")
+			http.Error(w, "Request Timeout", http.StatusRequestTimeout)
+			return
+		}
+		w.Header().Set("Connection", "close")
 		http.Error(w, "Body too large", http.StatusRequestEntityTooLarge)
 		return
+	}
+	if readDeadlineSet {
+		_ = rc.SetReadDeadline(time.Time{})
 	}
 	defer r.Body.Close()
 
@@ -501,7 +723,7 @@ func (g *HTTPGateway) handleAppInterface(w http.ResponseWriter, r *http.Request)
 	req, err := DecodeHTTPRequest(bodyData)
 	if err != nil {
 		reqErr = err.Error()
-		log.Printf("[HTTP] Failed to decode request: %v", err)
+		log.Printf("[ERROR][HTTP] Failed to decode request remote=%s len=%d err=%v", remoteIP, len(bodyData), err)
 		http.Error(w, "Invalid binary body", http.StatusBadRequest)
 		return
 	}
@@ -510,7 +732,7 @@ func (g *HTTPGateway) handleAppInterface(w http.ResponseWriter, r *http.Request)
 	// 1. Verify sign
 	if !verifyHTTPRequestSign(req.Sign, req.Timestamp, req.Platform, req.Account, req.MsgID, req.Token) {
 		reqErr = "sign_mismatch"
-		log.Printf("[HTTP] Sign mismatch! msgId=%d account=%q gotLen=%d", req.MsgID, req.Account, len(req.Sign))
+		log.Printf("[AUTH][WARN][HTTP] Sign mismatch! msgId=%d account=%q remote=%s gotLen=%d", req.MsgID, req.Account, remoteIP, len(req.Sign))
 		// Return TokenError (1000)
 		g.sendError(w, int32(pb.Err_TokenError))
 		return
@@ -526,6 +748,7 @@ func (g *HTTPGateway) handleAppInterface(w http.ResponseWriter, r *http.Request)
 	call = &httpCall{
 		w:                 w,
 		rHost:             r.Host,
+		rRemoteAddr:       r.RemoteAddr,
 		useLocalHTTPProxy: isLocalProxyTLSRequest(r),
 		req:               req,
 		mainMsgID:         req.MsgID,
@@ -537,6 +760,10 @@ func (g *HTTPGateway) handleAppInterface(w http.ResponseWriter, r *http.Request)
 	default:
 		if puid, ok := g.peekUID(req); ok && puid > 0 {
 			reqUID = puid
+			call.uid = puid
+			if !g.checkAccountAccessGate(call, "AppInterface", puid) {
+				return
+			}
 			recordCallEndpoint(puid, call)
 			defer g.lockUID(call, puid)()
 			g.armFunctionOpenSnapshot(call, puid)
@@ -1400,7 +1627,7 @@ func (g *HTTPGateway) handleAppInterface(w http.ResponseWriter, r *http.Request)
 		return
 
 	default:
-		log.Printf("[HTTP] Unhandled msgId: %d", req.MsgID)
+		log.Printf("[WARN][HTTP] Unhandled msgId=%d uid=%d remote=%s", req.MsgID, reqUID, remoteIP)
 		g.sendError(w, 9998)
 		return
 	}
@@ -1427,7 +1654,7 @@ func (g *HTTPGateway) finish(call *httpCall) {
 	defer releaseWriteBuf(bp)
 	respBytes, err := appendHTTPResponseWithInitial(encBuf, call.mainMsgID, call.mainMsgBody, call.initialPushes, call.trailingPushes, initialLen, trailingLen, hasInitial, hasTrailing)
 	if err != nil {
-		log.Printf("[HTTP] Failed to encode response: %v", err)
+		log.Printf("[ERROR][HTTP] Failed to encode response uid=%d msgId=%d err=%v", call.uid, call.mainMsgID, err)
 		http.Error(call.w, "Failed to encode response", http.StatusInternalServerError)
 		return
 	}
@@ -1435,7 +1662,7 @@ func (g *HTTPGateway) finish(call *httpCall) {
 	call.w.Header().Set("Content-Type", "application/octet-stream")
 	call.w.WriteHeader(http.StatusOK)
 	if _, werr := call.w.Write(respBytes); werr != nil {
-		log.Printf("[HTTP] Failed to write response (msgId=%d): %v", call.mainMsgID, werr)
+		log.Printf("[ERROR][HTTP] Failed to write response uid=%d msgId=%d err=%v", call.uid, call.mainMsgID, werr)
 		return
 	}
 	g.markGMOperationsDelivered(call)
@@ -1458,7 +1685,12 @@ func (g *HTTPGateway) sendError(w http.ResponseWriter, errorCode int32) {
 		ErrorCode: proto.Int32(errorCode),
 	}
 	var errStack [16]byte
-	errBytes, _ := proto.MarshalOptions{}.MarshalAppend(errStack[:0], errMsg)
+	errBytes, err := proto.MarshalOptions{}.MarshalAppend(errStack[:0], errMsg)
+	if err != nil {
+		log.Printf("[HTTP] marshal ErrorMsg_S2C(code=%d) failed: %v; using protowire fallback", errorCode, err)
+		errBytes = protowire.AppendTag(errStack[:0], 1, protowire.VarintType)
+		errBytes = protowire.AppendVarint(errBytes, uint64(errorCode))
+	}
 	totalLen, initialLen, trailingLen, hasInitial, hasTrailing := httpResponseSizes(errBytes, nil, nil)
 	bp, encBuf := acquireWriteBuf(totalLen)
 	defer releaseWriteBuf(bp)
@@ -1475,7 +1707,7 @@ func (g *HTTPGateway) resolveUID(req *HTTPRequestBody) (int32, bool) {
 	if uid, ok := g.peekUID(req); ok {
 		return uid, true
 	}
-	log.Printf("[HTTP] resolveUID failed: msgId=%d token=%q account=%q -> reject (no fallback uid)", req.MsgID, req.Token, req.Account)
+	log.Printf("[AUTH][WARN][HTTP] resolveUID failed: msgId=%d hasToken=%v account=%q -> reject (no fallback uid)", req.MsgID, req.Token != "", req.Account)
 	return 0, false
 }
 

@@ -67,9 +67,12 @@ type SettleGrantDetail struct {
 	// NewSupports 本次新解锁的支援战姬（t3）：仅增量，网关据此拼 4034 推送。
 	// 重复结算幂等时为空（客户端 AddNewSupportAG 纯追加无去重，禁止发全量）。
 	NewSupports []*pb.SupportGirl
-	// ConsumedCosts 记录本场实际扣除的非体力入场货币/道具（如门票 BOSS 门票），
-	// 不参与 10011 发放推送，仅供 MOH SettleOnHookRound 回填 OfflineBattleHistory.cost。
+	// ConsumedCosts 记录本场实际扣除的非体力入场货币/道具（如门票 BOSS 门票、
+	// 目标歼灭 1060 定向减能凭证），供 10011 终值查表与 MOH history.cost 回填。
 	ConsumedCosts []*pb.Reward
+	// PowerCost 记录本场胜利结算实际扣除的体力（1009），由 settleBattleLocked 权威产出，
+	// 供 SettleBattleWithReceipt 与 SettleOnHookRound 复用同一实扣口径。
+	PowerCost int32
 }
 
 // newDropRand 构造本次结算的掉落随机源（真随机；单测注入种子源做确定性断言）。
@@ -386,33 +389,88 @@ func (s *Store) buildSettleDropsRawLocked(uid, sectionID int32, isFirstPass bool
 		}
 		grantDrop(row.RewardID, row.RewardValue, isFirst)
 	}
+	isActivitySec := sec.Chapter < 30000000
+	_, activeEv := resolveActiveEventLocked(s.playerPveStates[uid], sectionID, cfg)
 	if isFirstPass {
-		if firstPoolID := cfg.MainlineFirstClearPoolID(sectionID); firstPoolID > 0 {
-			covered := make(map[int32]bool)
-			if rows, fixed := cfg.FixedRewardPoolRows(firstPoolID); fixed {
-				for _, row := range rows {
-					if row == nil || row.RewardID <= 0 || row.RewardValue <= 0 {
-						continue
-					}
-					covered[row.RewardID] = true
-					grantDrop(row.RewardID, row.RewardValue, true)
+		if isActivitySec {
+			// UILTChapterCtrl.lua:1738-1770: isResident==0 (active event) and isResident==1 (resident replay)
+			// have mutually exclusive first-clear rewards; never grant both on the same clear.
+			switch {
+			case activeEv != nil && activeEv.IsResident == 1:
+				for _, poolID := range sec.ResidentFirst {
+					rollPool(poolID, true)
 				}
-			}
-			for _, id := range sec.FirstRewardDisplay {
-				if id > 0 && !covered[id] {
+			case activeEv != nil && activeEv.IsResident == 0:
+				for _, id := range sec.FirstRewardDisplay {
 					grantDrop(id, 1, true)
+				}
+			default:
+				if len(sec.ResidentFirst) > 0 {
+					for _, poolID := range sec.ResidentFirst {
+						rollPool(poolID, true)
+					}
+				} else {
+					for _, id := range sec.FirstRewardDisplay {
+						grantDrop(id, 1, true)
+					}
 				}
 			}
 		} else {
-			for _, id := range sec.FirstRewardDisplay {
-				grantDrop(id, 1, true)
+			if firstPoolID := cfg.MainlineFirstClearPoolID(sectionID); firstPoolID > 0 {
+				covered := make(map[int32]bool)
+				if rows, fixed := cfg.FixedRewardPoolRows(firstPoolID); fixed {
+					for _, row := range rows {
+						if row == nil || row.RewardID <= 0 || row.RewardValue <= 0 {
+							continue
+						}
+						covered[row.RewardID] = true
+						grantDrop(row.RewardID, row.RewardValue, true)
+					}
+				}
+				for _, id := range sec.FirstRewardDisplay {
+					if id > 0 && !covered[id] {
+						grantDrop(id, 1, true)
+					}
+				}
+			} else {
+				for _, id := range sec.FirstRewardDisplay {
+					grantDrop(id, 1, true)
+				}
+			}
+			for _, poolID := range sec.ResidentFirst {
+				rollPool(poolID, true)
 			}
 		}
-		for _, poolID := range sec.ResidentFirst {
-			rollPool(poolID, true)
-		}
 	}
-	if len(sec.ResidentReward) > 0 {
+	rolledConfiguredPools := false
+	if isActivitySec {
+		var regPools []int32
+		if activeEv != nil && activeEv.IsResident == 0 {
+			// Active limited-time / rerun event: SkipRewardid carries active ticket/coin pools
+			// (120 non-resident stages incl. Neptune 16401940/16401941 + 328 dual-pool stages);
+			// fall back to ResidentReward only for older events where SkipRewardid is empty.
+			if len(sec.SkipRewardID) > 0 {
+				regPools = sec.SkipRewardID
+			} else if len(sec.ResidentReward) > 0 {
+				regPools = sec.ResidentReward
+			}
+		} else {
+			// Resident replay (isResident==1) or sessionless call: prefer ResidentReward,
+			// fall back to SkipRewardID when ResidentReward is empty (non-resident stages & 16401811).
+			if len(sec.ResidentReward) > 0 {
+				regPools = sec.ResidentReward
+			} else if len(sec.SkipRewardID) > 0 {
+				regPools = sec.SkipRewardID
+			}
+		}
+		if len(regPools) > 0 {
+			rolledConfiguredPools = true
+			for _, poolID := range regPools {
+				rollPool(poolID, false)
+			}
+		}
+	} else if len(sec.ResidentReward) > 0 {
+		rolledConfiguredPools = true
 		for _, poolID := range sec.ResidentReward {
 			rollPool(poolID, false)
 		}
@@ -421,10 +479,8 @@ func (s *Store) buildSettleDropsRawLocked(uid, sectionID int32, isFirstPass bool
 			rollPool(poolID, false)
 		}
 	}
-	// 空奖补完：早期主线重复通关没有任何掉落时，客户端会显示「金币 +0 / 未获得道具」。
-	// 这里的两个兜底都从配表取值，不写死具体数额或道具 id：
-	//   - 金币：SectionData.exp×10（与客户端 Type3Fresh 的显示兜底同口径）；
-	//   - 材料：rewardDisplay 里 Itemshow.type==10 的预览项随机 1 个。
+	// 空奖补完：早期主线（无显式 residentRewairdId/SkipRewardid 配置池）重复通关无掉落时补完；
+	// 已抽取显式配置常规池的关卡（如全部含 1001 金币池的活动关）绝不触发 exp*10 或预览材料兜底。
 	hasGold := false
 	hasNonCurrencyItem := false
 	for _, rw := range out.rewards {
@@ -440,7 +496,7 @@ func (s *Store) buildSettleDropsRawLocked(uid, sectionID int32, isFirstPass bool
 		}
 	}
 	clearGold := int32(0)
-	if !hasGold && sec.SectionType == 1 && sec.Exp > 0 {
+	if !rolledConfiguredPools && !hasGold && sec.SectionType == 1 && sec.Exp > 0 {
 		clearGold = sec.Exp * 10
 		if clearGold > 2_000_000 {
 			clearGold = 2_000_000
@@ -457,7 +513,7 @@ func (s *Store) buildSettleDropsRawLocked(uid, sectionID int32, isFirstPass bool
 		out.itemIDs = append(out.itemIDs, rw)
 	}
 	fallbackItem := int32(0)
-	if !isFirstPass && !hasNonCurrencyItem && sec.SectionType == 1 {
+	if !rolledConfiguredPools && !isFirstPass && !hasNonCurrencyItem && sec.SectionType == 1 {
 		if fallbackItem = pickRewardDisplayMaterial(cfg, sec, rnd); fallbackItem > 0 {
 			grantDrop(fallbackItem, 1, false)
 		}
@@ -472,16 +528,39 @@ func (s *Store) buildSettleDropsRawLocked(uid, sectionID int32, isFirstPass bool
 	return out
 }
 
+// resolveActiveEventLocked resolves the active TimeeventData row for sectionID
+// from ActiveSession.Type1 first, then falls back to an active MOHSession.Type1
+// (covering MOH Round 2+ where ActiveSession was freshly re-minted).
+func resolveActiveEventLocked(pve *model.PlayerPveState, sectionID int32, cfg *config.ConfigManager) (int32, *config.ActivityEventConfig) {
+	if pve == nil || cfg == nil {
+		return 0, nil
+	}
+	var eventID int32
+	if pve.ActiveSession != nil && pve.ActiveSession.SectionID == sectionID && pve.ActiveSession.Type1 > 0 {
+		eventID = pve.ActiveSession.Type1
+	}
+	if eventID == 0 && pve.MOHSession != nil &&
+		pve.MOHSession.SealedAt == 0 && !pve.MOHSession.LegacyPendingStop &&
+		pve.MOHSession.Type1 > 0 &&
+		(pve.MOHSession.SectionID == 0 || pve.MOHSession.SectionID == sectionID) {
+		eventID = pve.MOHSession.Type1
+	}
+	if eventID <= 0 {
+		return 0, nil
+	}
+	ev, ok := cfg.GetActivityEvent(eventID)
+	if !ok || ev == nil {
+		return eventID, nil
+	}
+	return eventID, ev
+}
+
 func (s *Store) appendActivityEventCoinDropLocked(uid, sectionID, eventCoin int32, cfg *config.ConfigManager, rnd *mathrand.Rand, out *settleDrops) {
 	if s == nil || cfg == nil || out == nil || eventCoin <= 0 {
 		return
 	}
-	pve := s.playerPveStates[uid]
-	if pve == nil || pve.ActiveSession == nil || pve.ActiveSession.SectionID != sectionID || pve.ActiveSession.Type1 <= 0 {
-		return
-	}
-	ev, ok := cfg.GetActivityEvent(pve.ActiveSession.Type1)
-	if !ok || ev == nil || ev.CoinID <= 0 {
+	_, ev := resolveActiveEventLocked(s.playerPveStates[uid], sectionID, cfg)
+	if ev == nil || ev.IsResident == 1 || ev.CoinID <= 0 {
 		return
 	}
 	s.appendNonSectionDrop(uid, sectionID, cfg, rnd, out, ev.CoinID, eventCoin, false)
@@ -517,11 +596,9 @@ func (s *Store) buildTicketBossSettleDropsLocked(uid, sectionID int32, isFirstPa
 			s.appendNonSectionDrop(uid, sectionID, cfg, rnd, &out, id, 1, true)
 		}
 	}
-	pools := tb.ServerRewardID
-	if len(pools) == 0 {
-		pools = tb.RewardID
-	}
-	for _, poolID := range pools {
+	// TimeeventticketbossbattleData.rewardId holds display item IDs (not RewardpoolData IDs);
+	// only roll authoritative ServerRewardID pools.
+	for _, poolID := range tb.ServerRewardID {
 		s.rollPoolIntoDropsLocked(uid, sectionID, cfg, rnd, &out, poolID, false)
 	}
 	s.appendActivityEventCoinDropLocked(uid, sectionID, tb.EventCoin, cfg, rnd, &out)
@@ -561,11 +638,9 @@ func (s *Store) buildActivityBossSettleDropsLocked(uid, sectionID int32, isFirst
 			s.appendNonSectionDrop(uid, sectionID, cfg, rnd, &out, id, 1, true)
 		}
 	}
-	pools := b.ServerRewardID
-	if len(pools) == 0 {
-		pools = b.RewardID
-	}
-	for _, poolID := range pools {
+	// TimeeventbossbattleData.rewardId holds display item IDs (not RewardpoolData IDs);
+	// only roll authoritative ServerRewardID pools.
+	for _, poolID := range b.ServerRewardID {
 		s.rollPoolIntoDropsLocked(uid, sectionID, cfg, rnd, &out, poolID, false)
 	}
 	s.appendActivityEventCoinDropLocked(uid, sectionID, b.EventCoin, cfg, rnd, &out)

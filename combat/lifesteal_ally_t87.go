@@ -57,9 +57,12 @@ func t87AllyAmpParams(level int32) (perLossPct, capPct float64, ok bool) {
 
 // t87HolderForSideLocked 返回该 side 上真正装配了 15021510 的持有者（可能多名）。
 func (e *CombatEngine) t87HoldersLocked(side UnitSide) []*CombatFighter {
+	if e == nil || e.passivesDisabled {
+		return nil
+	}
 	out := make([]*CombatFighter, 0, 2)
 	e.eachFighterLocked(func(f *CombatFighter) {
-		if f == nil || f.Side != side {
+		if f == nil || f.IsDead || f.Side != side || e.fighterHasPassiveLockLocked(f) {
 			return
 		}
 		if sk := t12SkillByOverview(f, T87AllyAmpSkill); sk != nil {
@@ -96,10 +99,14 @@ func (e *CombatEngine) t87AllyDamageAmpLocked(attacker *CombatFighter) float64 {
 		if !ok {
 			continue
 		}
-		if attacker.MaxHP <= 0 {
+		maxHP := attacker.EffectiveMaxHP()
+		if maxHP <= 0 {
+			maxHP = attacker.MaxHP
+		}
+		if maxHP <= 0 {
 			continue
 		}
-		lossPct := float64(attacker.MaxHP-attacker.HP) / float64(attacker.MaxHP) * 100.0
+		lossPct := float64(maxHP-attacker.HP) / float64(maxHP) * 100.0
 		if lossPct <= 0 {
 			continue // 满血：无损失，不增伤
 		}

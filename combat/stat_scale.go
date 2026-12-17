@@ -24,8 +24,6 @@ package combat
 
 import (
 	"math"
-	"os"
-	"strings"
 
 	"server/skilltext"
 )
@@ -137,11 +135,7 @@ const t103StatScaleOffEnv = "AGF_STATSCALE_TEXT_OFF"
 // 未设置、空串、其它值（含拼错）一律**放量**——因为放量的依据是原文，不是运维偏好。
 // 每次调用都重新 os.Getenv，不做缓存：同一进程内改环境立即生效（回滚与测试依赖）。
 func t103StatScaleTextExpanded() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(t103StatScaleOffEnv))) {
-	case "0", "false", "no", "off", "n", "disable", "disabled":
-		return false
-	}
-	return true
+	return envSwitchStatScaleText.enabled()
 }
 
 // t115SelfHPMixedActiveWith 是带「本次施放有效段和」的版本（t25，语义同 t227 的那份）。
@@ -291,11 +285,7 @@ const t184SpeedBonusSwitchEnv = "AGF_SPEED_BONUS"
 //
 // 每次调用都重新 os.Getenv，**不做缓存**：同一进程内改环境立即生效（测试与运维热切换依赖这一点）。
 func t184SpeedBonusEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(t184SpeedBonusSwitchEnv))) {
-	case "1", "true", "on", "yes":
-		return true
-	}
-	return false
+	return envSwitchSpeedBonus.enabled()
 }
 
 // t184SpeedBonusActive 三判据（全部满足才接管）：

@@ -50,8 +50,13 @@ func (h *RogueHandler) HandleGetRoguePointReward(uid int32, body []byte) ([]byte
 		h.syncPlayerAndUnlocksLocked(uid, r)
 		curPoints := h.store.RogueCurrencyBalanceLocked(uid, g.RoguePointCurrency)
 
+		seen := make(map[int32]bool, len(ids))
 		fresh := make([]int32, 0, len(ids))
 		for _, id := range ids {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
 			if containsInt32(r.ClaimedPoint, id) {
 				continue
 			}
@@ -113,8 +118,13 @@ func (h *RogueHandler) HandleGetRogueHandBookReward(uid int32, body []byte) ([]b
 	)
 	_, storeErr := h.withRogueAndPlayer(uid, func(r *model.RogueState, _ *model.Player) error {
 		// 注：不强制往 r.SupportAgs 注入默认项，以尊重测试与玩家实际图鉴状态（见 TestSystemsFull_RogueCodex350006）。
+		seen := make(map[int32]bool, len(ids))
 		fresh := make([]int32, 0, len(ids))
 		for _, id := range ids {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
 			if containsInt32(r.ClaimedHandBook, id) {
 				continue
 			}
@@ -260,22 +270,23 @@ func applyRecoverOrReviveSingle(team []*model.RogueAGHP, agID, operate, reqCost,
 	return ticks * unitCost, 0
 }
 
-func commitRecoverOrReviveSingle(team []*model.RogueAGHP, agID, operate, actualCost, perc, unitCost int32) {
+func commitRecoverOrReviveSingle(team []*model.RogueAGHP, agID, operate, actualCost, perc, unitCost int32) (int32, bool) {
 	for _, a := range team {
 		if a == nil || a.AgID != agID {
 			continue
 		}
 		if operate == 2 {
 			a.HP = 100
-			return
+			return a.HP, true
 		}
 		ticks := actualCost / unitCost
 		a.HP += ticks * perc
 		if a.HP > 100 {
 			a.HP = 100
 		}
-		return
+		return a.HP, true
 	}
+	return 0, false
 }
 
 // HandleRecoverRogueAG 处理 350011：局内恢复商店单体回血/复活（扣 1803 肉鸽币：10% 耗 10，复活耗 80）。
@@ -308,8 +319,9 @@ func (h *RogueHandler) HandleRecoverRogueAG(uid int32, body []byte) ([]byte, *Ha
 			bizErr = int32(pb.ErrorEnum_ErrorEnum_RogueCoinNotEnough)
 			return errRogueRejected
 		}
-		commitRecoverOrReviveSingle(team, agID, operate, actualCost, g.EventRecoverPerc, unitCost)
-		r.Ags = team
+		if newHP, ok := commitRecoverOrReviveSingle(team, agID, operate, actualCost, g.EventRecoverPerc, unitCost); ok {
+			mergeRogueAGHP(r, []*model.RogueAGHP{{AgID: agID, HP: newHP}})
+		}
 		r.RecoverStore = team
 		return nil
 	})
@@ -342,7 +354,6 @@ func (h *RogueHandler) HandleRecoverRogueAGAll(uid int32, _ []byte) ([]byte, *Ha
 			}
 		}
 		if totalTicks <= 0 {
-			r.Ags = team
 			r.RecoverStore = team
 			return nil
 		}
@@ -351,12 +362,14 @@ func (h *RogueHandler) HandleRecoverRogueAGAll(uid int32, _ []byte) ([]byte, *Ha
 			bizErr = int32(pb.ErrorEnum_ErrorEnum_RogueCoinNotEnough)
 			return errRogueRejected
 		}
+		var healed []*model.RogueAGHP
 		for _, a := range team {
 			if a != nil && a.HP > 0 && a.HP < 100 {
 				a.HP = 100
+				healed = append(healed, &model.RogueAGHP{AgID: a.AgID, HP: 100})
 			}
 		}
-		r.Ags = team
+		mergeRogueAGHP(r, healed)
 		r.RecoverStore = team
 		return nil
 	})
@@ -369,22 +382,22 @@ func (h *RogueHandler) HandleRecoverRogueAGAll(uid int32, _ []byte) ([]byte, *Ha
 	return pb.BuildRecoverStoreS2C(int32(pb.Err_Success), rogueAGBeans(st.RecoverStore)), before.diff(h.store, uid)
 }
 
-// HandleGetRecoverStore 处理 350015：查询恢复界面的战姬当前血量列表。
+// HandleGetRecoverStore 处理 350015：只读查询恢复界面的战姬当前血量列表（不将未参战 71 号队战姬写入 r.Ags）。
 func (h *RogueHandler) HandleGetRecoverStore(uid int32, _ []byte) []byte {
-	st, err := h.withRogueAndPlayer(uid, func(r *model.RogueState, _ *model.Player) error {
-		if r.CurChapterID <= 0 {
-			return errRogueRejected
-		}
-		squadAGs := h.store.RogueSquadAGIDsLocked(uid, h.rogueSquadID())
-		team := game.RogueBuildRecoverTeamList(r, squadAGs)
-		r.Ags = team
-		r.RecoverStore = team
-		return nil
-	})
-	if err != nil || st == nil {
+	st, err := h.ensureRogue(uid)
+	if err != nil || st == nil || st.CurChapterID <= 0 {
 		return pb.BuildRecoverStoreS2C(int32(pb.Err_Success), nil)
 	}
-	return pb.BuildRecoverStoreS2C(int32(pb.Err_Success), rogueAGBeans(st.RecoverStore))
+	var squadAGs []int32
+	if f, ok := h.store.GetFormation(uid, h.rogueSquadID()); ok && f != nil {
+		for _, sl := range f.Slots {
+			if sl != nil && sl.ArmorGirlGUID > 0 {
+				squadAGs = append(squadAGs, sl.ArmorGirlGUID)
+			}
+		}
+	}
+	team := game.RogueBuildRecoverTeamList(st, squadAGs)
+	return pb.BuildRecoverStoreS2C(int32(pb.Err_Success), rogueAGBeans(team))
 }
 
 // HandleRecoverAG 处理 350016：事件外道具恢复/复活（扣 1804 50%回血 / 1805 复活），并推送 10011。
@@ -417,8 +430,9 @@ func (h *RogueHandler) HandleRecoverAG(uid int32, body []byte) ([]byte, *Handler
 			bizErr = int32(pb.ErrorEnum_ErrorEnum_CostNotEnough)
 			return errRogueRejected
 		}
-		commitRecoverOrReviveSingle(team, agID, operate, actualCount, g.ItemRecoverPerc, 1)
-		r.Ags = team
+		if newHP, ok := commitRecoverOrReviveSingle(team, agID, operate, actualCount, g.ItemRecoverPerc, 1); ok {
+			mergeRogueAGHP(r, []*model.RogueAGHP{{AgID: agID, HP: newHP}})
+		}
 		r.RecoverStore = team
 		return nil
 	})
@@ -451,7 +465,6 @@ func (h *RogueHandler) HandleRecoverAllAG(uid int32, _ []byte) ([]byte, *Handler
 			}
 		}
 		if totalItems <= 0 {
-			r.Ags = team
 			r.RecoverStore = team
 			return nil
 		}
@@ -459,12 +472,14 @@ func (h *RogueHandler) HandleRecoverAllAG(uid int32, _ []byte) ([]byte, *Handler
 			bizErr = int32(pb.ErrorEnum_ErrorEnum_CostNotEnough)
 			return errRogueRejected
 		}
+		var healed []*model.RogueAGHP
 		for _, a := range team {
 			if a != nil && a.HP > 0 && a.HP < 100 {
 				a.HP = 100
+				healed = append(healed, &model.RogueAGHP{AgID: a.AgID, HP: 100})
 			}
 		}
-		r.Ags = team
+		mergeRogueAGHP(r, healed)
 		r.RecoverStore = team
 		return nil
 	})
@@ -490,10 +505,38 @@ func (h *RogueHandler) HandleGetExploreInfo(uid int32, _ []byte) []byte {
 
 // ---- 350018 QuitChapterSettle ----
 
-// HandleQuitChapterSettle 处理 350018：主动退出章节结算，清空局内运行态及 1803 货币并设 CD=now+300，推 10011。
+func (h *RogueHandler) isRogueAtEnd(r *model.RogueState) bool {
+	if r == nil || r.CurChapterID <= 0 || h.cfg == nil {
+		return false
+	}
+	if r.CurNodeID > 0 {
+		if n, ok := h.cfg.RogueNode(r.CurNodeID); ok && n != nil && n.NodeType == "rogueEnd" {
+			return true
+		}
+	}
+	if r.CurSectionID > 0 {
+		for _, nid := range r.SectionNodes[r.CurSectionID] {
+			if n, ok := h.cfg.RogueNode(nid); ok && n != nil && n.NodeType == "rogueEnd" {
+				return true
+			}
+		}
+		if sec, ok := h.cfg.RogueSection(r.CurSectionID); ok && sec != nil {
+			for _, pid := range sec.NodePool {
+				for _, nid := range h.cfg.RogueNodesInPool(pid) {
+					if n, ok := h.cfg.RogueNode(nid); ok && n != nil && n.NodeType == "rogueEnd" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// HandleQuitChapterSettle 处理 350018：退出章节结算，若已抵达 rogueEnd 末节按通关结算（解锁困难章/支援战姬与周常 103024），
+// 否则按中途放弃结算；统一清空局内运行态、1803 货币及 71 号队支援位并设 CD=now+300，推 10011。
 func (h *RogueHandler) HandleQuitChapterSettle(uid int32, _ []byte) ([]byte, *HandlerSync) {
 	before := takeSyncSnapshot(h.store, uid)
-	g := h.cfg.RogueGlobal()
 	now := time.Unix(nowRogueUnix(), 0)
 
 	var (
@@ -501,11 +544,12 @@ func (h *RogueHandler) HandleQuitChapterSettle(uid int32, _ []byte) ([]byte, *Ha
 		blesses []*pb.RogueBless
 		cores   []int32
 		pts     int32
+		cleared bool
 	)
 	st, err := h.withRogueAndPlayer(uid, func(r *model.RogueState, _ *model.Player) error {
 		h.syncPlayerAndUnlocksLocked(uid, r)
-		chID, blesses, cores, pts = game.RogueFinalizeRunClearOrQuit(h.cfg, r, false, now)
-		h.store.RogueResetItemBalanceLocked(uid, g.RogueCurrency)
+		cleared = h.isRogueAtEnd(r)
+		chID, blesses, cores, pts = h.finalizeRunLocked(uid, r, cleared, now)
 		return nil
 	})
 	if err != nil {
@@ -518,7 +562,7 @@ func (h *RogueHandler) HandleQuitChapterSettle(uid int32, _ []byte) ([]byte, *Ha
 		IncreaseCores: cores,
 		Point:         pts,
 	}
-	log.Printf("[ROGUE] 350018 uid=%d 放弃探索章节 %d，CD=%d", uid, chID, st.CD)
+	log.Printf("[ROGUE] 350018 uid=%d 结算章节 %d cleared=%v CD=%d", uid, chID, cleared, st.CD)
 	return pb.BuildQuitChapterSettleS2C(int32(pb.Err_Success), info), before.diff(h.store, uid)
 }
 

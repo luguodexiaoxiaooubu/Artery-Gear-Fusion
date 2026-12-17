@@ -1,7 +1,10 @@
 package storage
 
 import (
+	"log"
 	"os"
+	"runtime"
+	"time"
 
 	"server/model"
 )
@@ -96,17 +99,19 @@ func (s *Store) clonePurchaseWriteSetRLocked(
 	}
 
 	ws.store = &Store{
-		players:                 map[int32]*model.Player{uid: &ws.player},
-		playerItems:             map[int32]map[int32]*model.PlayerItem{uid: ws.items},
-		playerPurchases:         map[int32]map[int32]map[int32]int32{uid: ws.purchases},
-		playerTasks:             map[int32]map[int32]*model.PlayerTaskProgress{uid: ws.tasks},
-		taskCounters:            map[int32]taskCounterSet{uid: ws.taskCounters},
-		mallExtStates:           map[int32]*MallExtState{uid: ws.mallExt},
-		lastItemUpdateTime:      s.lastItemUpdateTime,
-		lastArmorGirlUpdateTime: s.lastArmorGirlUpdateTime,
-		nextAGUID:               s.loadNextAGUID(),
-		shutdown:                true,
+		players:         map[int32]*model.Player{uid: &ws.player},
+		playerItems:     map[int32]map[int32]*model.PlayerItem{uid: ws.items},
+		playerPurchases: map[int32]map[int32]map[int32]int32{uid: ws.purchases},
+		playerTasks:     map[int32]map[int32]*model.PlayerTaskProgress{uid: ws.tasks},
+		taskCounters:    map[int32]taskCounterSet{uid: ws.taskCounters},
+		mallExtStates:   map[int32]*MallExtState{uid: ws.mallExt},
+		agUIDSource:     s,
+		shutdown:        true,
 	}
+	ws.store.lastEquipUpdateTime.Store(s.equipUpdateTimeWatermark())
+	ws.store.lastItemUpdateTime.Store(s.itemUpdateTimeWatermark())
+	ws.store.lastSuperCatBallUpdateTime.Store(s.superCatBallUpdateTimeWatermark())
+	ws.store.lastArmorGirlUpdateTime.Store(s.armorGirlUpdateTimeWatermark())
 	return ws
 }
 
@@ -120,7 +125,7 @@ func (ws *stagedPurchaseWriteSet) applyToSnapshot(uid int32, shard *storeSnapsho
 		shard.TaskCounters = map[int32]map[string]int32{uid: stagedSnapCounters[uid]}
 	}
 	shard.MallExtStates = map[int32]*MallExtState{uid: ws.mallExt}
-	shard.LastItemUpdateTime = ws.store.lastItemUpdateTime
+	shard.LastItemUpdateTime = ws.store.itemUpdateTimeWatermark()
 }
 
 // publishLocked commits the staged core purchase domains into s under s.mu.Lock().
@@ -146,9 +151,10 @@ func (ws *stagedPurchaseWriteSet) publishLocked(s *Store, uid int32, p *model.Pl
 		s.mallExtStates = make(map[int32]*MallExtState)
 	}
 	s.mallExtStates[uid] = ws.mallExt
-	if ws.store.lastItemUpdateTime > s.lastItemUpdateTime {
-		s.lastItemUpdateTime = ws.store.lastItemUpdateTime
-	}
+	s.raiseEquipUpdateTimeWatermark(ws.store.equipUpdateTimeWatermark())
+	s.raiseItemUpdateTimeWatermark(ws.store.itemUpdateTimeWatermark())
+	s.raiseSuperCatBallUpdateTimeWatermark(ws.store.superCatBallUpdateTimeWatermark())
+	s.raiseArmorGirlUpdateTimeWatermark(ws.store.armorGirlUpdateTimeWatermark())
 }
 
 // atomicShardStagePlan describes one staged single-shard write prepared under s.mu.
@@ -158,14 +164,18 @@ type atomicShardStagePlan struct {
 	commitLocked func()
 }
 
-// runAtomicPlayerShardTx executes a 3-attempt optimistic single-shard atomic transaction
-// following canonical lock order saveMu -> s.mu:
-//   - Attempts 0..1 hold s.mu.RLock() while staging & encoding, release s.mu during SQLite I/O,
-//     then re-acquire s.mu.Lock() and verify playerWriteEpoch (plus optional staleCheck) before commit.
-//   - Attempt 2 falls back to holding s.mu.Lock() across disk I/O to guarantee progress under contention.
+const atomicShardTxMaxAttempts = 8
+
+// runAtomicPlayerShardTx executes an optimistic single-shard atomic transaction
+// following canonical lock order LockUID(uid)[outer] -> saveMu -> s.mu:
+//   - Every attempt holds s.mu.RLock() while staging & encoding, releases s.mu before
+//     SQLite disk I/O (never blocking server-wide reads/writes during disk I/O),
+//     then acquires s.mu.Lock() and verifies playerWriteEpoch (plus optional staleCheck) before commit.
+//   - Retries up to atomicShardTxMaxAttempts times with brief scheduling yield/backoff
+//     outside s.mu so short in-memory writers can complete without ever holding s.mu across I/O.
 //
-// stageFn is invoked with s.mu held (RLock on attempts 0..1, Lock on attempt 2).
-// Returning plan == nil terminates immediately without disk write (business rejection).
+// stageFn is always invoked with s.mu.RLock() held.
+// Returning plan == nil terminates immediately without committing (business rejection).
 // Returns (committed, storageErr).
 func (s *Store) runAtomicPlayerShardTx(
 	uid int32,
@@ -178,59 +188,74 @@ func (s *Store) runAtomicPlayerShardTx(
 	snapshotPath := snapshotFile()
 	_, globalStatErr := os.Stat(dbPathFor(snapshotPath))
 	needGlobal := os.IsNotExist(globalStatErr)
+	wroteDisk := false
 
-	for attempt := 0; attempt < 3; attempt++ {
-		holdWriteDuringIO := attempt == 2
-		if holdWriteDuringIO {
-			s.mu.Lock()
-		} else {
-			s.mu.RLock()
+	reconcileShardOnAbort := func() {
+		if !wroteDisk {
+			return
 		}
-		unlockInitial := func() {
-			if holdWriteDuringIO {
-				s.mu.Unlock()
-			} else {
-				s.mu.RUnlock()
+		s.mu.RLock()
+		_, liveShardEnc, errEnc := s.encodeStagedPlayerShardRLocked(uid, false, nil)
+		s.mu.RUnlock()
+		var reconcileErr error
+		if errEnc != nil {
+			reconcileErr = errEnc
+		} else if liveShardEnc != nil {
+			reconcileErr = writeStagedShardToDisk(logPrefix, snapshotPath, uid, false, nil, liveShardEnc)
+		}
+		if reconcileErr != nil {
+			log.Printf("%s reconcile shard after abort failed for uid=%d: %v (marking dirty for debounced flush)", logPrefix, uid, reconcileErr)
+			s.mu.Lock()
+			s.markPlayerDirtyLocked(uid)
+			s.saveDirtyLocked()
+			s.mu.Unlock()
+		}
+	}
+
+	for attempt := 0; attempt < atomicShardTxMaxAttempts; attempt++ {
+		if attempt > 0 {
+			runtime.Gosched()
+			if attempt >= 2 {
+				time.Sleep(time.Millisecond)
 			}
 		}
 
+		s.mu.RLock()
 		p := s.players[uid]
 		startEpoch := s.playerWriteEpoch[uid]
 		plan := stageFn(p)
 		if plan == nil {
-			unlockInitial()
+			s.mu.RUnlock()
+			reconcileShardOnAbort()
 			return false, false
 		}
 
 		globalEnc, shardEnc, errSnap := s.encodeStagedPlayerShardRLocked(uid, needGlobal, plan.patch)
-		if !holdWriteDuringIO {
-			s.mu.RUnlock()
-		}
+		s.mu.RUnlock()
 		if errSnap != nil {
-			if holdWriteDuringIO {
-				s.mu.Unlock()
-			}
+			reconcileShardOnAbort()
 			return false, true
+		}
+
+		if hook := s.atomicShardTxDiskHook; hook != nil {
+			hook(attempt, uid)
 		}
 
 		if err := writeStagedShardToDisk(logPrefix, snapshotPath, uid, needGlobal, globalEnc, shardEnc); err != nil {
-			if holdWriteDuringIO {
-				s.mu.Unlock()
-			}
+			reconcileShardOnAbort()
 			return false, true
 		}
 		needGlobal = false
+		wroteDisk = true
 
-		if !holdWriteDuringIO {
-			s.mu.Lock()
-			stale := s.players[uid] != p || s.playerWriteEpoch[uid] != startEpoch
-			if !stale && plan.staleCheck != nil {
-				stale = plan.staleCheck()
-			}
-			if stale {
-				s.mu.Unlock()
-				continue
-			}
+		s.mu.Lock()
+		stale := s.players[uid] != p || s.playerWriteEpoch[uid] != startEpoch
+		if !stale && plan.staleCheck != nil {
+			stale = plan.staleCheck()
+		}
+		if stale {
+			s.mu.Unlock()
+			continue
 		}
 
 		plan.commitLocked()
@@ -241,5 +266,6 @@ func (s *Store) runAtomicPlayerShardTx(
 		s.mu.Unlock()
 		return true, false
 	}
+	reconcileShardOnAbort()
 	return false, true
 }

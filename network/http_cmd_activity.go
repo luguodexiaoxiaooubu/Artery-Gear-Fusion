@@ -5,6 +5,7 @@ package network
 // 共 50 个 case 子句 / 55 个 CmdID。
 
 import (
+	"encoding/binary"
 	"log"
 	"server/config"
 	"server/handler"
@@ -34,7 +35,18 @@ func (g *HTTPGateway) serveGetCatEquipAG(call *httpCall) {
 		g.sendError(call.w, 9998)
 		return
 	}
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	if resp.GetErrorCode() == int32(pb.Err_Success) {
+		call.mainMsgBody, err = proto.Marshal(resp)
+	} else {
+		// GetCatEquipAG_S2C declares required agInfo, which failure replies intentionally omit
+		// and client DataManager.OnGetCatEquipAGCallback never reads when errorCode != Success.
+		call.mainMsgBody, err = (proto.MarshalOptions{AllowPartial: true}).Marshal(resp)
+	}
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal GetCatEquipAG_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }
@@ -60,7 +72,40 @@ func (g *HTTPGateway) serveSaveCatBallEquipAG(call *httpCall) {
 		g.sendError(call.w, 9998)
 		return
 	}
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	if resp.GetErrorCode() == int32(pb.Err_Success) {
+		call.mainMsgBody, err = proto.Marshal(resp)
+	} else {
+		// SaveCatBallEquipAG_S2C declares required agInfo, which failure replies intentionally omit
+		// and client DataManager.OnSaveCatBallEquipAGCallback never reads when errorCode != Success.
+		call.mainMsgBody, err = (proto.MarshalOptions{AllowPartial: true}).Marshal(resp)
+	}
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal SaveCatBallEquipAG_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
+	if resp.GetErrorCode() == int32(pb.Err_Success) && resp.GetAgInfo() != nil {
+		// 客户端 UICatBallProblem_FormationCtrl.OnSaveCatBallEquipAGCallback（原版及现网 CDN v106067
+		// :1038-1043）在 UpdateAgData + OnCloseSolution 后遗漏 RefreshLeftTeam()，导致左侧编队卡片的
+		// 套装图标与三条主属性在保存后不实时刷新；全客户端唯一监听 320000 的 UI 回调是
+		// UICatBallProblem_FormationCtrl.OnGetCatEquipAGCallback（:1030-1036：OnUpdateAgShow +
+		// RefreshLeftTeam），且 DataManager.OnGetCatEquipAGCallback 调 RefreshCatBallEquipAG(msg, false)
+		// 不会覆盖 320001 已写入的新 equipId。成功时尾推同源 320000，按「主包 320001 → 子包 320000」
+		// 顺序驱动左侧编队实时刷新，且无需修改 CDN。
+		refreshMsg := &pb.GetCatEquipAG_S2C{
+			EquipId:   resp.EquipId,
+			ErrorCode: resp.ErrorCode,
+			AgInfo:    resp.AgInfo,
+		}
+		if refreshBytes, merr := proto.Marshal(refreshMsg); merr == nil {
+			call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+				Header:    proto.Int32(int32(pb.Cmd_GetCatEquipAG)),
+				BodyBytes: refreshBytes,
+			})
+		} else {
+			log.Printf("[HTTP] Failed to marshal trailing GetCatEquipAG_S2C uid=%d: %v", uid, merr)
+		}
+	}
 
 	g.finish(call)
 }
@@ -93,7 +138,12 @@ func (g *HTTPGateway) serveExtraBuy(call *httpCall) {
 		g.appendPlayerDelta(call.trailingPushes, uid, before)
 		g.appendPvePush(call.trailingPushes, uid)
 	}
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal ExtraBuy_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }
@@ -119,18 +169,23 @@ func (g *HTTPGateway) serveGetCurProblem(call *httpCall) {
 		g.sendError(call.w, 9998)
 		return
 	}
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal GetCurProblem_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }
 
 // serveCatBallChoiceSection 处理 CmdID 320004。
 func (g *HTTPGateway) serveCatBallChoiceSection(call *httpCall) {
-	// 客户端 320004 没有注册 S2C 回调（client_dump/lua/Data/DataManager.lua:
-	// 92-500 的 allCallBackFun 表里查无此号），真正驱动进图的是 2002
-	// ChoiceSection_S2C（DataManager.lua:1982-2003 OnChoiceSectionCallBack：
-	// errorCode==Success 且非 supply 时 SetBattleServer + BuildAndLoad）。
-	// 所以这里除回本协议空包外，必须以 trailing push 追加一帧 2002 回包。
+	// 客户端已注册 320004 -> OnCatBallChoiceSectionCallBack
+	// （work/device_lua_all/DataManager.lua:688,7263-7283；
+	// client_dump/lua/Data/DataManager.lua:687,7102-7122），直接按
+	// ChoiceSection_S2C 解析主回包并触发 SetBattleServer + BuildAndLoad。
+	// 不得再尾推 2002 ChoiceSection_S2C，否则客户端会双次触发 SetBattleServer + BuildAndLoad。
 	gccReq := &pb.CatBallChoiceSection{}
 	if len(call.req.BodyBytes) > 0 {
 		if err := proto.Unmarshal(call.req.BodyBytes, gccReq); err != nil {
@@ -151,7 +206,12 @@ func (g *HTTPGateway) serveCatBallChoiceSection(call *httpCall) {
 		errResp := &pb.ChoiceSection_S2C{
 			ErrorCode: proto.Int32(handler.CatBallErrorCode(err)),
 		}
-		errBytes, _ := proto.Marshal(errResp)
+		errBytes, mErr := proto.Marshal(errResp)
+		if mErr != nil {
+			log.Printf("[HTTP] Failed to marshal CatBall ChoiceSection error_S2C: %v", mErr)
+			g.sendError(call.w, 9998)
+			return
+		}
 		call.mainMsgBody = errBytes
 		g.finish(call)
 		return
@@ -160,8 +220,9 @@ func (g *HTTPGateway) serveCatBallChoiceSection(call *httpCall) {
 	// BattleType 固定 19（EnumBattle.Catball），6001 会把它写进
 	// info.type，客户端 MapDataControl.MapType() 据此把结算改投 320005
 	// （client_dump/lua/Common/Utility.lua:14745-14781）。
+	// squadID 固定 0：猫球难题不绑定普通编队（对齐 6001 BattleSquad.Id=0）。
 	catBallHost, catBallPort := config.PublicBattleEndpointForHost(call.rHost)
-	g.store.CreateBattleSession(uid, sectionID, int32(1), battleTypeCatball, catBallHost, catBallPort)
+	g.store.CreateBattleSession(uid, sectionID, int32(0), battleTypeCatball, catBallHost, catBallPort)
 	g.store.ClearMOHSessionForNonMOHEntry(uid, "320004_catball")
 	choiceResp := &pb.ChoiceSection_S2C{
 		ErrorCode: proto.Int32(int32(pb.Err_Success)),
@@ -169,15 +230,17 @@ func (g *HTTPGateway) serveCatBallChoiceSection(call *httpCall) {
 		Port:      proto.Int32(catBallPort),
 		SectionId: proto.Int32(sectionID),
 	}
-	choiceBytes, _ := proto.Marshal(choiceResp)
-	call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
-		Header:    proto.Int32(int32(pb.Cmd_ChoiceSection)),
-		BodyBytes: choiceBytes,
-	})
+	choiceBytes, mErr := proto.Marshal(choiceResp)
+	if mErr != nil {
+		log.Printf("[HTTP] Failed to marshal CatBall ChoiceSection_S2C: %v", mErr)
+		g.sendError(call.w, 9998)
+		return
+	}
 	log.Printf("[HTTP] 320004 catball enter: uid=%d problem=%d level=%d battleId=%d section=%d", uid, gccReq.GetProblemId(), gccReq.GetLevelId(), battleID, sectionID)
-	// 设备生效版 DataManager.lua:688/7106-7126 已注册 320004 回调并直接按
-	// ChoiceSection_S2C 解析主回包；主回包必须携带同一份 choiceBytes。
-	// 2002 trailing push 仍保留，兼容旧路径。
+	// 设备生效版 work/device_lua_all/DataManager.lua:688,7263-7283
+	// （client_dump/lua/Data/DataManager.lua:687,7102-7122）已注册 320004
+	// OnCatBallChoiceSectionCallBack 并按 ChoiceSection_S2C 解析主回包；
+	// 仅通过主回包携带 choiceBytes，不再尾推重复的 2002。
 	call.mainMsgBody = choiceBytes
 
 	g.finish(call)
@@ -210,7 +273,12 @@ func (g *HTTPGateway) serveCatBallSettleAccounts(call *httpCall) {
 		g.appendPlayerDelta(call.trailingPushes, uid, before)
 		g.appendPvePush(call.trailingPushes, uid)
 	}
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal CatBallSettleAccounts_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }
@@ -240,9 +308,17 @@ func (g *HTTPGateway) serveGetWinCountReward(call *httpCall) {
 	}
 	if resp.GetErrorCode() == int32(pb.Err_Success) {
 		g.appendPlayerDelta(call.trailingPushes, uid, before)
-		g.appendPvePush(call.trailingPushes, uid)
+		// 不得在此追加 2006 Pve_S2C_Push：
+		// work/device_lua_all/UICatBallProblemCtrl.lua:627-652 在 GetWinCountRewardCallBack 中
+		// 会对本地 catballgroup.winCount 减去 winSessionDemand；若同包尾推已扣减后的 2006 覆盖缓存，
+		// 会导致满 15 算出 -15（isCanGet 光效不灭）或满 30 被二次扣成 0/15。
 	}
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal GetWinCountReward_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }
@@ -274,7 +350,12 @@ func (g *HTTPGateway) serveCatBallSkipCouponSettle(call *httpCall) {
 		g.appendPlayerDelta(call.trailingPushes, uid, before)
 		g.appendPvePush(call.trailingPushes, uid)
 	}
-	call.mainMsgBody, _ = proto.Marshal(resp)
+	call.mainMsgBody, err = proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal CatBallSkipCouponSettle_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }
@@ -325,6 +406,18 @@ func (g *HTTPGateway) serveGetActivity(call *httpCall) {
 		log.Printf("[HTTP] Failed to marshal GetActivity_s2c: %v", err)
 		g.sendError(call.w, 9998)
 		return
+	}
+	// 莱莎炼金（miniGameType=4）不走 12003 ActivityGroup 字段而依赖 12020 AlchemyPush；
+	// 进活动 12003 同步尾推一次，确保运行期热开活动 36 时玩家无需重登即可初始化 RyzaDataManager。
+	if actRsp != nil && actRsp.ErrorCode == int32(pb.Err_Success) && g.m12Handler != nil {
+		if ev, ok := config.GetConfigManager().GetActivityEvent(actReq.ID); ok && ev != nil && ev.MiniGameType == 4 {
+			if alchBytes := g.m12Handler.BuildAlchemyPush(uid, 1); len(alchBytes) > 0 {
+				call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+					Header:    proto.Int32(int32(pb.CmdEnum_CmdEnum_AlchemyPush)),
+					BodyBytes: alchBytes,
+				})
+			}
+		}
 	}
 
 	g.finish(call)
@@ -454,10 +547,16 @@ func (g *HTTPGateway) serveGetTaskReward(call *httpCall) {
 	before := g.snapshotPlayerDelta(uid)
 	// 【t13】handler 直接返回手写字节（客户端 TASKINFO 线格式），
 	// 不再经过生成物 pb.GetTaskReward_S2C（其 Task 字段是旧版结构）。
+	// 失败分支回传真实 ErrorCode（对齐 TCP handleGetTaskReward 与客户端 DataManager.OnGetTaskRewardCallBack L1317-1319），
+	// 不再笼统覆盖为 9998。
 	taskBody, code := g.taskHandler.HandleGetTaskReward(uid, taskRewardReq)
 	if code != int32(pb.Err_Success) || len(taskBody) == 0 {
 		log.Printf("[HTTP] HandleGetTaskReward failed code=%d", code)
-		g.sendError(call.w, 9998)
+		if code == 0 || code == int32(pb.Err_Success) {
+			code = 9998
+		}
+		call.mainMsgBody = binary.AppendUvarint([]byte{0x08}, uint64(uint32(code)))
+		g.finish(call)
 		return
 	}
 	call.mainMsgBody = taskBody

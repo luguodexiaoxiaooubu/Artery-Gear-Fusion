@@ -2,7 +2,6 @@ package handler
 
 import (
 	"log"
-	"sort"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -186,6 +185,19 @@ func buildChapterInfo(cfg *config.ConfigManager, pve *model.PlayerPveState, chID
 	if !legacyChapterArchive(pve) {
 		if chID == currentChapterID(cfg, pve) && !chapterHasPlayableSection(info.Sections) {
 			if secID, ok := firstPlayableSectionID(cfg, chID); ok && !chapterHasSection(info.Sections, secID) {
+				// If the synthesized first playable battle has a same-chapter plotlock
+				// (true for all Normal Ch 2..17), include its entrance story ahead of it
+				// so the chapter cannot deadlock on plotlock.
+				if secCfg, sok := cfg.GetSection(secID); sok && secCfg != nil && secCfg.PlotLock > 0 {
+					if plotCfg, pok := cfg.GetSection(secCfg.PlotLock); pok && plotCfg != nil && plotCfg.Chapter == chID && !chapterHasSection(info.Sections, plotCfg.ID) {
+						info.Sections = append(info.Sections, &pb.SectionInfo{
+							SectionId: proto.Int32(plotCfg.ID),
+							State:     proto.Int32(int32(model.SectionStateUnlock)),
+							Tasks:     []int32{},
+							Display:   proto.Int32(1),
+						})
+					}
+				}
 				info.Sections = append(info.Sections, &pb.SectionInfo{
 					SectionId: proto.Int32(secID),
 					// 老快照只在服务端当前普通章完全没有可玩节点时兜底合成。
@@ -196,6 +208,12 @@ func buildChapterInfo(cfg *config.ConfigManager, pve *model.PlayerPveState, chID
 					Tasks:   []int32{},
 					Display: proto.Int32(1),
 				})
+				if info.GetLastSectionId() == 0 {
+					info.LastSectionId = proto.Int32(secID)
+				}
+				if info.GetLastSectionId1() == 0 {
+					info.LastSectionId1 = proto.Int32(secID)
+				}
 			}
 		}
 	} else if len(info.Sections) == 0 {
@@ -210,10 +228,12 @@ func buildChapterInfo(cfg *config.ConfigManager, pve *model.PlayerPveState, chID
 		}
 	}
 
-	// 客户端按 sectionId 升序渲染关卡列表。
-	sort.Slice(info.Sections, func(i, j int) bool {
-		return info.Sections[i].GetSectionId() < info.Sections[j].GetSectionId()
-	})
+	// Preserve storage.BuildChapterInfoPB's authoritative play order (chapterSectionOrder,
+	// then branches) instead of re-sorting by SectionId ascending. Live client
+	// UISectionCtrl.RefreshSectionGrid renders in ChapterData_Xls.sections order, while
+	// ChapterSectionDataManager.UpdateInfo/UpdateChapterInfo picks the LAST state==1 &&
+	// branchType==0 item as nowopensections/latestSection, so 2008 MUST match 2003/2010
+	// play order (also ensures Hard Ch1 interludes 17000101..03 precede battles 16300105/07/09).
 
 	// t69 G3：本章宝箱列。存档里有进度时 BuildChapterInfoPB 已按存档状态填好；
 	// 没有进度（含「当前章合成首关」这一章）时按配表归属补一列 state=0 的宝箱，

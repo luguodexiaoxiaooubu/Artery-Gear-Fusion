@@ -60,11 +60,12 @@ type phase3bS01EngineState struct {
 	pre298Stun  map[SkillFWActorRef][]phase3bBuffSnap
 }
 
-var phase3bS01EngineStates sync.Map // *CombatEngine -> *phase3bS01EngineState
-
 func phase3bS01StateForEngine(e *CombatEngine) *phase3bS01EngineState {
-	if v, ok := phase3bS01EngineStates.Load(e); ok {
-		return v.(*phase3bS01EngineState)
+	if e == nil {
+		return nil
+	}
+	if st := e.phase3bS01State.Load(); st != nil {
+		return st
 	}
 	st := &phase3bS01EngineState{
 		once5084:    make(map[SkillFWActorRef]bool),
@@ -72,8 +73,10 @@ func phase3bS01StateForEngine(e *CombatEngine) *phase3bS01EngineState {
 		last5tTurn:  make(map[SkillFWActorRef]uint64),
 		turn5tCount: make(map[SkillFWActorRef]int32),
 	}
-	actual, _ := phase3bS01EngineStates.LoadOrStore(e, st)
-	return actual.(*phase3bS01EngineState)
+	if e.phase3bS01State.CompareAndSwap(nil, st) {
+		return st
+	}
+	return e.phase3bS01State.Load()
 }
 
 func phase3bSnapshotStateOnFoesLocked(e *CombatEngine, actor *CombatFighter, stateID int32) map[SkillFWActorRef][]phase3bBuffSnap {
@@ -108,21 +111,16 @@ func phase3bRestoreStateOnFoesLocked(e *CombatEngine, actor *CombatFighter, stat
 		for _, s := range snap[ref] {
 			allowed[s.ptr] = s
 		}
-		kept := foe.Buffs[:0]
-		for _, b := range foe.Buffs {
-			if b == nil {
-				continue
-			}
+		e.removeFighterBuffsLocked(foe, "phase3b_restore_state", func(b *CombatBuff) bool {
 			if b.StateID == stateID {
 				if orig, ok := allowed[b]; ok {
 					b.Duration = orig.dur
-					kept = append(kept, b)
+					return false
 				}
-				continue
+				return true
 			}
-			kept = append(kept, b)
-		}
-		foe.Buffs = kept
+			return false
+		})
 	}
 }
 
@@ -142,39 +140,15 @@ func phase3bS01ApplyDebuffLocked(e *CombatEngine, actor, target *CombatFighter, 
 	if e == nil || actor == nil || target == nil || target.IsDead || dur <= 0 {
 		return false
 	}
-	if !ignoreRes {
-		if e.t68FixedResistBlocks(actor, target) {
-			e.queueBuffEffectLocked(buffEffectWire{
-				Side:     string(target.Side),
-				Pos:      target.Position,
-				EffectID: PseudoBuffEffectResist,
-			})
-			return false
-		}
-		sp := ActiveBuffSpec{
-			StateID:    stateID,
-			ItemShowID: itemShowID,
-			IsDebuff:   true,
-			Duration:   dur,
-		}
-		if e.debuffResistedLocked(actor, target, sp, label, 0) {
-			e.queueBuffEffectLocked(buffEffectWire{
-				Side:     string(target.Side),
-				Pos:      target.Position,
-				EffectID: PseudoBuffEffectResist,
-			})
-			return false
-		}
-	}
-	spec := BuffSpecFromConfig(stateID, dur)
-	if spec == nil {
-		return false
-	}
-	spec.Label = label
-	spec.SourceSide = actor.Side
-	spec.SourcePos = actor.Position
-	spec.WithSourceAtkSnapshot(actor.EffectiveAtk())
-	return e.applyBuffLocked(target.Side, target.Position, spec)
+	return e.applyStateWithResistGateLocked(actor, target, stateID, 100, dur, stateApplyOptions{
+		ItemShowID:         itemShowID,
+		Cause:              label,
+		Label:              label,
+		IgnoreResist:       ignoreRes,
+		LegacyHostile:      true,
+		QueueResistFloat:   true,
+		IncludeAtkSnapshot: true,
+	})
 }
 
 func phase3bS01ResetAllOwnCDsLocked(e *CombatEngine, f *CombatFighter, res *SkillExecutionResult) {
@@ -192,6 +166,61 @@ func phase3bS01ResetAllOwnCDsLocked(e *CombatEngine, f *CombatFighter, res *Skil
 				res.CooldownUpdates = append(res.CooldownUpdates, entry)
 			}
 		}
+	}
+}
+
+func (e *CombatEngine) resetSkillCDByOverviewLocked(f *CombatFighter, overviewID int32) {
+	if f == nil || overviewID <= 0 {
+		return
+	}
+	changed := false
+	for _, slot := range skillFullSortedSkillSlots(f) {
+		sk := f.Skills[slot]
+		if sk == nil || sk.OverviewID != overviewID || sk.CurrentCD == 0 {
+			continue
+		}
+		sk.CurrentCD = 0
+		changed = true
+		if e != nil {
+			if entry := buildCdlistEntry(f, sk, e.Players, e.Enemies); entry != nil {
+				e.pendingExtraCooldowns = append(e.pendingExtraCooldowns, entry)
+			}
+		}
+	}
+	if changed && e != nil {
+		f.SkillListPb = BuildSkillListPb(f, e.Players, e.Enemies)
+	}
+}
+
+func newBlackFoxCounterAbove15PctRule(keyPrefix string) SkillFullModifierRule {
+	return SkillFullModifierRule{
+		OnAttackedHit: func(e *CombatEngine, defender, attacker *CombatFighter, _, passiveSk *CombatSkill, dealtDmg int32, _, _, landed bool, _ *SkillExecutionResult) {
+			if e == nil || e.passivesDisabled || !landed || defender == nil || defender.IsDead || attacker == nil || attacker.IsDead || attacker.Side == defender.Side || passiveSk == nil {
+				return
+			}
+			if e.executingCounter || t225HasControl(defender) {
+				return
+			}
+			maxHP := defender.EffectiveMaxHP()
+			if maxHP <= 0 || int64(dealtDmg)*100 <= int64(maxHP)*15 {
+				return
+			}
+			slot := phase3bS01SkillSlot(defender, passiveSk)
+			if slot == 0 {
+				return
+			}
+			e.t35RunExtraLocked(t35ExtraReq{
+				actor:            defender.ID,
+				actorRef:         t35ActorRefForEngineLocked(e, defender),
+				actorRefRequired: true,
+				slot:             slot,
+				targetPos:        attacker.Position,
+				key:              t35EventKey(keyPrefix, defender.ID, attacker.ID),
+				stageparam:       3,
+				counter:          true,
+				skill:            passiveSk,
+			})
+		},
 	}
 }
 
@@ -408,36 +437,10 @@ var phase3bS01Part01Rules = map[int32]SkillFullModifierRule{
 			return float64(target.EffectiveMaxHP()) * 0.70, mul, true
 		},
 	},
-	// 15007585 高难航点黑狐北斗2技能：受击 > 15% 最大生命值全体反击（致命 1HP 不屈+CD 重置由 phase3bLethal15007585Locked 提供挂点）。
-	15007585: {
-		OnAttackedHit: func(e *CombatEngine, defender, attacker *CombatFighter, _, passiveSk *CombatSkill, dealtDmg int32, _, _, landed bool, _ *SkillExecutionResult) {
-			if e == nil || !landed || defender == nil || defender.IsDead || attacker == nil || attacker.IsDead || attacker.Side == defender.Side || passiveSk == nil {
-				return
-			}
-			if e.executingCounter || t225HasControl(defender) {
-				return
-			}
-			maxHP := defender.EffectiveMaxHP()
-			if maxHP <= 0 || int64(dealtDmg)*100 <= int64(maxHP)*15 {
-				return
-			}
-			slot := phase3bS01SkillSlot(defender, passiveSk)
-			if slot == 0 {
-				return
-			}
-			e.t35RunExtraLocked(t35ExtraReq{
-				actor:            defender.ID,
-				actorRef:         t35ActorRefForEngineLocked(e, defender),
-				actorRefRequired: true,
-				slot:             slot,
-				targetPos:        attacker.Position,
-				key:              t35EventKey("p3b:15007585:counter", defender.ID, attacker.ID),
-				stageparam:       3,
-				counter:          true,
-				skill:            passiveSk,
-			})
-		},
-	},
+	// 15007582 航点黑狐北斗2技能：受击 > 15% 最大生命值全体反击（致命 1HP 可解除不屈+15007583 CD 重置由 t249LethalBlackFoxLocked 承接）。
+	15007582: newBlackFoxCounterAbove15PctRule("p3b:15007582:counter"),
+	// 15007585 高难航点黑狐北斗2技能：受击 > 15% 最大生命值全体反击（致命 1HP 不可解除不屈+15007586 CD 重置由 phase3bLethal15007585Locked 提供挂点）。
+	15007585: newBlackFoxCounterAbove15PctRule("p3b:15007585:counter"),
 }
 
 var phase3bS01Part02Rules = map[int32]SkillFullModifierRule{
@@ -483,15 +486,51 @@ var phase3bS01Part02Rules = map[int32]SkillFullModifierRule{
 }
 
 var phase3bS01Part03Rules = map[int32]SkillFullModifierRule{
-	// 15016478 2阶段被动：敌方无战术型(Career=4)+30%防御（5t清不可强化/2增益、回合末清降攻/降命中见 phase3bOnTurnEndLocked）。
+	// 15016478 2阶段被动：敌方无战术型(Career=4)+30%防御；主阶段攻击后若有增益追加「饱和攻击」(15016475)（D2-07）。
 	15016478: {
 		PassiveDerived: phase3bS01NoCareerDefPassive(4),
+		HolderPostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, castSk, _ *CombatSkill, targets []*CombatFighter, _ int, isExtraAction bool, _ *SkillExecutionResult) {
+			if e == nil || e.passivesDisabled || isExtraAction || actor == nil || actor.IsDead || e.CurrentActor != actor {
+				return
+			}
+			if castSk == nil || castSk.IsPassive || castSk.BoxType != 1 {
+				return
+			}
+			var tPos int32
+			if tgt := part04FirstLivingEnemy(e, actor, targets); tgt != nil {
+				tPos = tgt.Position
+			}
+			e.bossAuditTriggerSaturationLocked(actor, 15016475, tPos, false, "boss:15016478:saturation")
+		},
 	},
 	// 15016483 1阶段3技能：对全体目标造成〈速度下降〉和〈束缚〉状态，持续 2 回合。
 	// 15016483 migrated to skillall_batch_b_20261127.go.
-	// 15016488 2阶段被动：敌方无战术型(Career=4)+30%防御（5t清不可强化/2增益、回合末清降速见 phase3bOnTurnEndLocked）。
+	// 15016488 2阶段被动：敌方无战术型(Career=4)+30%防御；自身攻击或受击后若有增益追加「饱和攻击」(15016485)，自身每回合限 1 次（D2-07）。
 	15016488: {
 		PassiveDerived: phase3bS01NoCareerDefPassive(4),
+		HolderPostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, castSk, _ *CombatSkill, targets []*CombatFighter, _ int, isExtraAction bool, _ *SkillExecutionResult) {
+			if e == nil || e.passivesDisabled || isExtraAction || actor == nil || actor.IsDead {
+				return
+			}
+			if castSk == nil || castSk.IsPassive || castSk.BoxType != 1 {
+				return
+			}
+			var tPos int32
+			if tgt := part04FirstLivingEnemy(e, actor, targets); tgt != nil {
+				tPos = tgt.Position
+			}
+			e.bossAuditTriggerSaturationLocked(actor, 15016485, tPos, true, "boss:15016488:saturation:atk")
+		},
+		OnAttackedHit: func(e *CombatEngine, defender, attacker *CombatFighter, _, _ *CombatSkill, _ int32, _, _, landed bool, _ *SkillExecutionResult) {
+			if e == nil || e.passivesDisabled || !landed || e.executingCounter || defender == nil || defender.IsDead || t225HasControl(defender) {
+				return
+			}
+			var tPos int32
+			if attacker != nil && !attacker.IsDead && attacker.Side != defender.Side {
+				tPos = attacker.Position
+			}
+			e.bossAuditTriggerSaturationLocked(defender, 15016485, tPos, true, "boss:15016488:saturation:hit")
+		},
 	},
 	// 15016665 四层玄鸟boss刘星谣2技能：仅当敌方存在无增益目标时赋予自身〈暴击率上升〉2 回合。
 	15016665: {
@@ -507,8 +546,8 @@ var phase3bS01Part03Rules = map[int32]SkillFullModifierRule{
 			}
 		},
 	},
-	// 15016683 1阶段3技能：对苍晶(Element=3)目标伤害 +50%。
-	15016683: phase3bS01ElementAmpRule(3),
+	// 15016683 1阶段3技能：对苍晶(Element=2)目标伤害 +50%（D2-01）。
+	15016683: phase3bS01ElementAmpRule(2),
 	// 15016693 1阶段3技能：对热熔(Element=1)目标伤害 +50%。
 	15016693: phase3bS01ElementAmpRule(1),
 	// 15017672 总力boss-克拉肯-1阶段2技能：攻击非防卫型(Career!=2)目标时增加 50% 伤害。
@@ -621,11 +660,7 @@ func (e *CombatEngine) phase3bLethal15007585Locked(f *CombatFighter) bool {
 	f.HP = 1
 	f.IsDead = false
 	e.applyBuffLocked(f.Side, f.Position, spec)
-	for _, slot := range skillFullSortedSkillSlots(f) {
-		if sk := f.Skills[slot]; sk != nil && sk.OverviewID == 15007586 {
-			sk.CurrentCD = 0
-		}
-	}
+	e.resetSkillCDByOverviewLocked(f, 15007586)
 	return true
 }
 

@@ -17,6 +17,41 @@ func fighterLife(f *CombatFighter) int32 {
 	return f.Life
 }
 
+// enemyIsTerminalSelfLoop reports whether an enemy fighter is currently on a terminal
+// self-looping changeTarget phase (EnemyData.changeTarget == EnemyData.id).
+// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-01.
+func enemyIsTerminalSelfLoop(f *CombatFighter) bool {
+	return f != nil && f.usesEnemySkillDefinitions() && f.ChangeTarget > 0 && f.ChangeTarget == f.ID
+}
+
+// enemyChainHasTerminalSelfLoop walks an enemy's EnemyData.changeTarget chain (bounded to 16 hops)
+// to determine whether the chain ends in a terminal selfLoop (changeTarget == id).
+// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-01.
+func enemyChainHasTerminalSelfLoop(f *CombatFighter) bool {
+	if f == nil || f.IsDead || !f.usesEnemySkillDefinitions() || f.ChangeTarget <= 0 {
+		return false
+	}
+	if f.ChangeTarget == f.ID {
+		return true
+	}
+	cfgMgr := config.GetConfigManager()
+	if cfgMgr == nil {
+		return false
+	}
+	cur := f.ChangeTarget
+	for hops := 0; hops < 16 && cur > 0; hops++ {
+		cfg, ok := cfgMgr.GetEnemy(cur)
+		if !ok || cfg == nil || cfg.ChangeTarget <= 0 {
+			return false
+		}
+		if cfg.ChangeTarget == cfg.ID {
+			return true
+		}
+		cur = cfg.ChangeTarget
+	}
+	return false
+}
+
 // tryChangeTargetOnFatalLocked 在敌方单位因致死判定 IsDead=true 且未被不屈/急救救回时，
 // 若其配表带有 EnemyData.changeTarget > 0，则按配表原地切换为下一形态（或自指循环形态）：
 //   - 刷新属性（ID/ShowID/Element/HP/MaxHP/Atk/Def/Speed/Crit/CritMul/Acc/Res/Counter/ChangeTarget）
@@ -27,7 +62,7 @@ func fighterLife(f *CombatFighter) int32 {
 //
 // 返回 true 表示已成功切换形态并复生（f.IsDead 已置 false）。调用方必须已持有 e.mu。
 func (e *CombatEngine) tryChangeTargetOnFatalLocked(f *CombatFighter) bool {
-	if e == nil || f == nil || f.HP > 0 || !f.IsDead || f.Side != SideEnemy || f.ChangeTarget <= 0 {
+	if e == nil || f == nil || f.HP > 0 || !f.IsDead || !f.usesEnemySkillDefinitions() || f.ChangeTarget <= 0 {
 		return false
 	}
 	cfgMgr := config.GetConfigManager()
@@ -35,6 +70,11 @@ func (e *CombatEngine) tryChangeTargetOnFatalLocked(f *CombatFighter) bool {
 		return false
 	}
 	nextID := f.ChangeTarget
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-01: once the 120-field-turn fuse has tripped,
+	// refuse further terminal selfLoop revivals so fused bosses cannot loop indefinitely.
+	if e.wbEnrageFuseTriggered && nextID == f.ID {
+		return false
+	}
 	nextCfg, ok := cfgMgr.GetEnemy(nextID)
 	if !ok || nextCfg == nil || nextCfg.ShowEnemy <= 0 {
 		log.Printf("[COMBAT] ERROR: changeTarget 缺少目标配表或 ShowEnemy=0 battleId=%d side=%s pos=%d curId=%d changeTarget=%d",
@@ -92,22 +132,17 @@ func (e *CombatEngine) tryChangeTargetOnFatalLocked(f *CombatFighter) bool {
 	f.Counter = nextCfg.Counter * 10
 	f.T52ReactionStep = 0
 
-	// 使用新切片过滤旧被动标记与残留护盾，避免正在迭代旧 slice 的 DOT 循环错位，
+	// 过滤旧被动标记与残留护盾（removeFighterBuffsLocked 写时复制，避免正在迭代旧 slice 的 DOT 循环错位），
 	// 同时完整保留玩家施加的破甲/灼烧等异常及 Boss 自身战斗增益。
-	kept := make([]*CombatBuff, 0, len(f.Buffs))
-	for _, b := range f.Buffs {
-		if b == nil {
-			continue
-		}
+	e.removeFighterBuffsLocked(f, "change_target_reset", func(b *CombatBuff) bool {
 		if strings.HasPrefix(b.Label, "passive:") {
-			continue
+			return true
 		}
 		if st, ok := cfgMgr.GetBuffState(b.StateID); ok && st != nil && IsShieldInfluence(st.Influence) {
-			continue
+			return true
 		}
-		kept = append(kept, b)
-	}
-	f.Buffs = kept
+		return false
+	})
 
 	if nextSkills := BuildEnemySkills(nextCfg.ID); len(nextSkills) > 0 {
 		for _, sk := range nextSkills {
@@ -142,8 +177,9 @@ func (e *CombatEngine) tryChangeTargetOnFatalLocked(f *CombatFighter) bool {
 	if prevCfg, prevOK := cfgMgr.GetEnemy(prevID); prevOK && prevCfg != nil {
 		prevResist = prevCfg.Resist
 	}
-	log.Printf("[COMBAT] Boss 阶段切换 changeTarget battleId=%d side=%s pos=%d %d->%d resist=%s->%s life=%d hp=%d nextTarget=%d",
-		e.BattleID, f.Side, f.Position, prevID, f.ID, prevResist, nextCfg.Resist, f.Life, f.HP, f.ChangeTarget)
+	tier, maxTier := e.wbEnrageTierLocked(), e.wbLoseParamSMaxTierLocked()
+	log.Printf("[COMBAT] Boss 阶段切换 changeTarget battleId=%d side=%s pos=%d %d->%d resist=%s->%s life=%d hp=%d nextTarget=%d selfLoop=%v loseParamSTier=%d/%d",
+		e.BattleID, f.Side, f.Position, prevID, f.ID, prevResist, nextCfg.Resist, f.Life, f.HP, f.ChangeTarget, enemyIsTerminalSelfLoop(f), tier, maxTier)
 	return true
 }
 

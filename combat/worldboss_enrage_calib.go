@@ -38,7 +38,123 @@ const (
 	wbEnrageStage3DefPierceFrac       float64 = 0.50
 
 	wbEnrageCommonPassiveID int32 = 115000016
+
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-01:
+	// Server Boss waves (160000001..160000006: Centaur P1-P3 & Madoka/Uncrowned P1-P3)
+	// have LoseConditionS==0 with 11-phase changeTarget chains ending in terminal selfLoop
+	// (40000001..40000210 / 50000001..50000210); share the approved 120-field-turn fuse.
+	serverBossWaveIDMin  int32 = 160000001
+	serverBossWaveIDMax  int32 = 160000006
+	wbEnrageTierStepStks int32 = 4
 )
+
+func isServerBossWaveID(waveID int32) bool {
+	return waveID >= serverBossWaveIDMin && waveID <= serverBossWaveIDMax
+}
+
+func isServerBossEnemyID(enemyID int32) bool {
+	return (enemyID >= 40000001 && enemyID <= 40000011) ||
+		(enemyID >= 40000100 && enemyID <= 40000110) ||
+		(enemyID >= 40000200 && enemyID <= 40000210) ||
+		(enemyID >= 50000001 && enemyID <= 50000011) ||
+		(enemyID >= 50000100 && enemyID <= 50000110) ||
+		(enemyID >= 50000200 && enemyID <= 50000210)
+}
+
+func (e *CombatEngine) currentEnemyWaveIDLocked() int32 {
+	if e == nil || e.BattleID <= 0 {
+		return 0
+	}
+	cfgMgr := config.GetConfigManager()
+	if cfgMgr == nil {
+		return 0
+	}
+	bCfg, ok := cfgMgr.GetBattle(e.BattleID)
+	if !ok || bCfg == nil || len(bCfg.EnemyWave) == 0 {
+		return 0
+	}
+	idx := int(e.Wave) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(bCfg.EnemyWave) {
+		idx = len(bCfg.EnemyWave) - 1
+	}
+	return bCfg.EnemyWave[idx]
+}
+
+// isServerBossFuseEligibleLocked returns true when the current battle is a Server Boss
+// encounter (waves 160000001..160000006, enemies 40000001..50000210, or any LoseConditionS==0
+// living enemy whose changeTarget chain terminates in a selfLoop changeTarget==id).
+// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-01.
+func (e *CombatEngine) isServerBossFuseEligibleLocked() bool {
+	if e == nil || e.passivesDisabled || e.LoseConditionS != 0 {
+		return false
+	}
+	if isServerBossWaveID(e.currentEnemyWaveIDLocked()) {
+		return true
+	}
+	for _, pos := range combatPositions() {
+		foe := e.Enemies[pos]
+		if foe == nil || foe.IsDead {
+			continue
+		}
+		if isServerBossEnemyID(foe.ID) || enemyChainHasTerminalSelfLoop(foe) {
+			return true
+		}
+	}
+	return false
+}
+
+// wbLoseParamSMaxTierLocked consumes EnemywaveData.loseParamS ([6] on all 10 World Boss
+// LoseConditionS==5 waves) as the configured max-enrage tier/phase metadata without altering
+// the approved 120-field-turn fuse threshold.
+// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-03.
+func (e *CombatEngine) wbLoseParamSMaxTierLocked() int32 {
+	if e == nil || e.LoseConditionS != 5 {
+		return 0
+	}
+	if len(e.LoseParamS) > 0 && e.LoseParamS[0] > 0 {
+		return e.LoseParamS[0]
+	}
+	return 0
+}
+
+// wbEnrageTierLocked computes the current World Boss enrage/phase tier within [0, maxTier]
+// driven by EnemywaveData.loseParamS ([6]).
+// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-03.
+func (e *CombatEngine) wbEnrageTierLocked() int32 {
+	maxTier := e.wbLoseParamSMaxTierLocked()
+	if maxTier <= 0 {
+		return 0
+	}
+	tier := e.wbEnrageStacks / wbEnrageTierStepStks
+	for _, pos := range combatPositions() {
+		if foe := e.Enemies[pos]; foe != nil && !foe.IsDead && foe.Life > 1 {
+			if lifeTier := foe.Life - 1; lifeTier > tier {
+				tier = lifeTier
+			}
+		}
+	}
+	if tier > maxTier {
+		tier = maxTier
+	}
+	if tier < 0 {
+		tier = 0
+	}
+	return tier
+}
+
+// WorldBossLoseParamSTier returns the current and configured max tier from EnemywaveData.loseParamS
+// (thread-safe read accessor for diagnostics and verification).
+func (e *CombatEngine) WorldBossLoseParamSTier() (tier, maxTier int32) {
+	if e == nil {
+		return 0, 0
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.wbEnrageTierLocked(), e.wbLoseParamSMaxTierLocked()
+}
 
 func isWorldBossPhoenixEnragePassiveID(id int32) bool {
 	switch id {
@@ -173,7 +289,8 @@ func (e *CombatEngine) wbEnrageOnFieldTurnEndLocked(actor *CombatFighter) {
 		e.wbEnrageLastTurnID = e.roundStartTurnID
 	}
 	hasBoss := e.wbEnrageHasActiveBossLocked()
-	if !hasBoss && e.LoseConditionS != 5 {
+	hasServerBossFuse := e.isServerBossFuseEligibleLocked()
+	if !hasBoss && e.LoseConditionS != 5 && !hasServerBossFuse {
 		return
 	}
 	e.wbEnrageFieldTurns++
@@ -183,7 +300,12 @@ func (e *CombatEngine) wbEnrageOnFieldTurnEndLocked(actor *CombatFighter) {
 		}
 		e.wbEnrageSyncAllEnemiesLocked()
 	}
-	if e.LoseConditionS == 5 && e.wbEnrageFieldTurns >= wbEnrageFuseFieldTurns && !e.wbEnrageFuseTriggered {
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-01 & HOLD-CFG-03:
+	// Apply the user-approved 120-field-turn fuse to both World Boss (LoseConditionS==5)
+	// and Server Boss terminal selfLoop waves (160000001..160000006 / 40000001..50000210),
+	// and record EnemywaveData.loseParamS ([6]) phase/enrage tier metadata.
+	fuseEligible := e.LoseConditionS == 5 || hasServerBossFuse
+	if fuseEligible && e.wbEnrageFieldTurns >= wbEnrageFuseFieldTurns && !e.wbEnrageFuseTriggered {
 		e.wbEnrageFuseTriggered = true
 		killed := 0
 		for _, pos := range combatPositions() {
@@ -197,8 +319,13 @@ func (e *CombatEngine) wbEnrageOnFieldTurnEndLocked(actor *CombatFighter) {
 			p.IsDead = true
 			killed++
 		}
-		log.Printf("[COMBAT] WorldBoss 单队 %d 场上回合熔断触发 battleId=%d killed=%d stacks=%d",
-			wbEnrageFuseFieldTurns, e.BattleID, killed, e.wbEnrageStacks)
+		tier, maxTier := e.wbEnrageTierLocked(), e.wbLoseParamSMaxTierLocked()
+		fuseKind := "WorldBoss"
+		if hasServerBossFuse && e.LoseConditionS != 5 {
+			fuseKind = "ServerBoss"
+		}
+		log.Printf("[COMBAT] %s 单队 %d 场上回合熔断触发 battleId=%d waveId=%d killed=%d stacks=%d loseParamSTier=%d/%d",
+			fuseKind, wbEnrageFuseFieldTurns, e.BattleID, e.currentEnemyWaveIDLocked(), killed, e.wbEnrageStacks, tier, maxTier)
 	}
 }
 

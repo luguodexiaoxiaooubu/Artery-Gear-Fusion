@@ -97,9 +97,9 @@ func (m *ConfigManager) SquadIDGroup(id int32) string {
 
 // IsValidSquadIDForBattleType 判断 squadID 是否允许用于指定 battleType。
 //   - EnumBattle.Rogue (20): 只能用 "rogue" 组 (71)
-//   - EnumBattle.arena (12): 只能用 "pvp" 组 (61..64) 或 "main" 组 (1..10)
+//   - EnumBattle.arena (6): 允许 "pvp" 组 (61..64) 及兼容旧档 "main" 组 (1..10)
 //   - EnumBattle.spire (5): 允许 "main" (1..10) 与三色塔 "eTower" (51..54)
-//   - 其余玩法（含 EnumBattle.Catball=19、EnumBattle.TimeMain=9）: 必须属于 "main" 组 (1..10)
+//   - 其余玩法（含 EnumBattle.GuildBoss=12、EnumBattle.Catball=19、EnumBattle.TimeMain=9）: 必须属于 "main" 组 (1..10)
 func (m *ConfigManager) IsValidSquadIDForBattleType(squadID, battleType, _ int32) bool {
 	grp := m.SquadIDGroup(squadID)
 	if grp == "" {
@@ -108,7 +108,7 @@ func (m *ConfigManager) IsValidSquadIDForBattleType(squadID, battleType, _ int32
 	switch battleType {
 	case 20: // EnumBattle.Rogue
 		return grp == "rogue"
-	case 12: // EnumBattle.arena
+	case 6: // EnumBattle.arena
 		return grp == "pvp" || grp == "main"
 	case 5: // EnumBattle.spire (热熔裂缝用 main，三色塔用 eTower)
 		return grp == "main" || grp == "eTower"

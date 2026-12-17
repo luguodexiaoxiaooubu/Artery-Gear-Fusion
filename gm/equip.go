@@ -41,10 +41,10 @@ var gmEquipAttrMetaList = []struct {
 	{2, "def", "防御", "", 1, false, 0, []int32{3, 4, 5, 6}},
 	{3, "hp", "生命", "", 1, false, 0, []int32{2, 4, 5, 6}},
 	{4, "spd", "速度", "", 1000, false, 1, []int32{4}},
-	{5, "crit", "暴击", "%", 10, true, 1, []int32{6}},
-	{6, "cMul", "暴伤", "%", 10, true, 1, []int32{6}},
-	{7, "acc", "状态命中", "%", 10, true, 1, []int32{5}},
-	{8, "res", "状态抵抗", "%", 10, true, 1, []int32{5}},
+	{5, "crit", "暴击", "%", 10, true, 1, []int32{5}},
+	{6, "cMul", "暴伤", "%", 10, true, 1, []int32{5}},
+	{7, "acc", "状态命中", "%", 10, true, 1, []int32{6}},
+	{8, "res", "状态抵抗", "%", 10, true, 1, []int32{6}},
 	{14, "atkVary", "攻击(%)", "%", 10, true, 1, []int32{4, 5, 6}},
 	{15, "defVary", "防御(%)", "%", 10, true, 1, []int32{4, 5, 6}},
 	{16, "hpVary", "生命(%)", "%", 10, true, 1, []int32{4, 5, 6}},
@@ -115,6 +115,7 @@ type gmEquipOptionsResponse struct {
 	MaxLevel           int32                         `json:"maxLevel"`
 	MaxCount           int32                         `json:"maxCount"`
 	MaxSubAttrCount    int32                         `json:"maxSubAttrCount"`
+	StrictLegalEquip   bool                          `json:"strictLegalEquip,omitempty"`
 	Templates          []gmEquipTemplateOption       `json:"templates"`
 }
 
@@ -294,6 +295,7 @@ func (s *Server) handleCatalogEquipOptions(w http.ResponseWriter, r *http.Reques
 	}
 
 	equipIDs := cfg.EquipIDs()
+	strictLegal := config.StrictLegalEquipEnabled()
 
 	slotCounts := make(map[int32]int)
 	qualityCounts := make(map[int32]int)
@@ -304,6 +306,9 @@ func (s *Server) handleCatalogEquipOptions(w http.ResponseWriter, r *http.Reques
 	for _, id := range equipIDs {
 		def, ok := cfg.GetEquip(id)
 		if !ok || def == nil || len(def.SuitID) == 0 {
+			continue
+		}
+		if strictLegal && def.Star > config.StrictLegalMaxEquipStar {
 			continue
 		}
 		slotName := gmEquipSlotName(def.Type)
@@ -508,6 +513,13 @@ func (s *Server) handleCatalogEquipOptions(w http.ResponseWriter, r *http.Reques
 	attrTypes := make([]gmEquipOptionAttr, 0, len(gmEquipAttrMetaList))
 	for _, meta := range gmEquipAttrMetaList {
 		canonicalID, tiers, normalMin, normalMax := storage.GMCatalogSubAttrRanges(cfg, meta.PropEnum)
+		maxAllowed := storage.GMCustomEquipMaxAttrVal
+		if strictLegal {
+			maxAllowed = normalMax
+			if main6, ok := game.MainAttrGrowthValue(config.StrictLegalMaxEquipStar, meta.PropEnum, storage.GMCustomEquipMaxLevel); ok && main6 > maxAllowed {
+				maxAllowed = main6
+			}
+		}
 		attrTypes = append(attrTypes, gmEquipOptionAttr{
 			PropEnum:        meta.PropEnum,
 			PropKey:         meta.PropKey,
@@ -520,7 +532,7 @@ func (s *Server) handleCatalogEquipOptions(w http.ResponseWriter, r *http.Reques
 			CanonicalPropID: canonicalID,
 			NormalMin:       normalMin,
 			NormalMax:       normalMax,
-			MaxAllowed:      storage.GMCustomEquipMaxAttrVal,
+			MaxAllowed:      maxAllowed,
 			Tiers:           tiers,
 		})
 	}
@@ -573,6 +585,7 @@ func (s *Server) handleCatalogEquipOptions(w http.ResponseWriter, r *http.Reques
 		MaxLevel:           storage.GMCustomEquipMaxLevel,
 		MaxCount:           storage.GMCustomEquipMaxCount,
 		MaxSubAttrCount:    storage.GMCustomEquipMaxSubAttrs,
+		StrictLegalEquip:   strictLegal,
 		Templates:          templates,
 	})
 }

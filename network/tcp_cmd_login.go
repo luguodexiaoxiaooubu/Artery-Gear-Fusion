@@ -31,6 +31,7 @@ func (s *TCPServer) handleHeartBeat(conn net.Conn, pkt *TCPPacket, state *tcpCon
 	respBytes, err := proto.Marshal(resp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal HeartBeat_S2C: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, int32(pb.Cmd_HeartBeat), respBytes)
@@ -45,6 +46,7 @@ func (s *TCPServer) handleSocketLogin(conn net.Conn, pkt *TCPPacket, state *tcpC
 	if err := proto.Unmarshal(pkt.BodyBytes, loginReq); err != nil {
 		log.Printf("[TCP] Failed to unmarshal SocketLogin: %v", err)
 		s.releasePromotionIdentity(state)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 
@@ -102,6 +104,62 @@ func (s *TCPServer) handleSocketLogin(conn net.Conn, pkt *TCPPacket, state *tcpC
 		respBytes, err := proto.Marshal(resp)
 		if err != nil {
 			log.Printf("[TCP] Failed to marshal SocketLogin error: %v", err)
+			s.sendTCPError(conn, state, 9998)
+			return
+		}
+		writeTCPPacket(conn, state, 5001, respBytes)
+		return
+	}
+	// SEC-01: cross-channel real-time enforcement of Store bans and LoginGate disabled/removed accounts
+	// so previously issued tokens cannot bypass allowlist revocation on TCP 5001.
+	acctID := state.accountID
+	channelID := loginReq.GetPlatformId()
+	if s.store != nil {
+		if storedAcct, storedCh, ok := s.store.AccountIdentityByUID(state.uid); ok {
+			acctID = storedAcct
+			if storedCh != "" {
+				channelID = storedCh
+			}
+		}
+	}
+	if acctID == "" {
+		acctID = storage.CanonicalAccountID(loginReq.GetPlatformUid(), channelID)
+	}
+	if acctID != "" {
+		state.accountID = acctID
+	}
+	var rejectErrCode int32
+	var rejectReason string
+	if s.store != nil && acctID != "" && s.store.IsAccountBanned(acctID, time.Now().Unix()) {
+		rejectErrCode = int32(pb.Err_BlackList)
+		rejectReason = "account_banned"
+	} else if blocked, reason := DefaultLoginGate().CheckAccountAccessWithChannel(acctID, channelID); blocked {
+		rejectReason = reason
+		if reason == "account_disabled" {
+			rejectErrCode = int32(pb.Err_BlackList)
+		} else {
+			rejectErrCode = int32(pb.ErrorEnum_ErrorEnum_NoWhitelist)
+		}
+	}
+	if rejectErrCode != 0 {
+		rejectedUID := state.uid
+		remote := ""
+		if conn != nil && conn.RemoteAddr() != nil {
+			remote = conn.RemoteAddr().String()
+		}
+		state.uid = 0
+		state.token = ""
+		state.accountID = ""
+		s.releasePromotionIdentity(state)
+		log.Printf("[TCP][AUTH] SocketLogin rejected: uid=%d account=%q remote=%s reason=%s err=%d",
+			rejectedUID, acctID, clientIPFromRemoteAddr(remote), rejectReason, rejectErrCode)
+		resp := &pb.SocketLogin_S2C{
+			ErrorCode: proto.Int32(rejectErrCode),
+		}
+		respBytes, err := proto.Marshal(resp)
+		if err != nil {
+			log.Printf("[TCP] Failed to marshal SocketLogin reject error: %v", err)
+			s.sendTCPError(conn, state, 9998)
 			return
 		}
 		writeTCPPacket(conn, state, 5001, respBytes)
@@ -142,6 +200,7 @@ func (s *TCPServer) handleSocketLogin(conn net.Conn, pkt *TCPPacket, state *tcpC
 	respBytes, err := proto.Marshal(resp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal SocketLogin_S2C: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, 5001, respBytes)
@@ -161,6 +220,11 @@ func (s *TCPServer) handleSocketLogin(conn net.Conn, pkt *TCPPacket, state *tcpC
 			writeTCPPacket(conn, state, int32(pb.CmdEnum_CmdEnum_PoolInfoPush), pushBytes)
 		} else {
 			log.Printf("[TCP] PoolInfoPush (7004) 构造失败 uid=%d: %v", state.uid, err)
+		}
+		if s.combat != nil {
+			if pvpGroupBytes := s.combat.BuildPVPLoginGroupPush(); len(pvpGroupBytes) > 0 {
+				writeTCPPacket(conn, state, int32(pb.CmdEnum_CmdEnum_PvPGroupPush), pvpGroupBytes)
+			}
 		}
 	}
 	// t98 S2/S3：chat 握手成功 = 真实触发链。5007 回放 + 5003 欢迎都

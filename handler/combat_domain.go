@@ -134,7 +134,7 @@ func SnapshotFunctionOpenIDs(store *storage.Store, uid int32) []int32 {
 	if !ok || p == nil {
 		return nil
 	}
-	openIDs := game.FunctionOpenIDs(p.Level, game.CompletedSectionIDs(store.GetPlayerPveState(uid)))
+	openIDs := game.FunctionOpenIDs(p.Level, game.CompletedSectionIDs(store.PeekPlayerPveState(uid)))
 	return game.ApplyFunctionOpenOverride(openIDs, config.FunctionOpenOverrideIDs())
 }
 

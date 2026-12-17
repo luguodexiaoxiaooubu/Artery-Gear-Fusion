@@ -6,6 +6,7 @@ package handler
 
 import (
 	"log"
+	mathrand "math/rand"
 	"sort"
 	"time"
 
@@ -256,7 +257,11 @@ func (h *RogueHandler) chapterInfo(uid int32, st *model.RogueState) *pb.GetChapt
 	v.CurSection = &pb.RogueSection{SectionID: 0}
 	if st == nil {
 		v.RefreshTime = game.RogueNextWeeklyResetUnix(time.Unix(nowRogueUnix(), 0))
-		v.MultiRewardTimes = h.cfg.RogueGlobal().MultiRewardTimes
+		defaultMulti := h.cfg.RogueGlobal().MultiRewardCount
+		if defaultMulti <= 0 {
+			defaultMulti = 6
+		}
+		v.MultiRewardTimes = defaultMulti
 		return v
 	}
 	v.CurChapterID = st.CurChapterID
@@ -281,15 +286,49 @@ func (h *RogueHandler) chapterInfo(uid int32, st *model.RogueState) *pb.GetChapt
 
 // ---- 350000 GetChapterInfo ----
 
+// finalizeRunLocked 在 WithCombat 持写锁内统一执行探索清算：清理局内运行态、清零 1803 肉鸽币、
+// 清除 71 号队支援位，并在通关（cleared=true）时推进周常任务 103024（funType=102）。
+func (h *RogueHandler) finalizeRunLocked(uid int32, r *model.RogueState, cleared bool, now time.Time) (settledChapter int32, runBless []*pb.RogueBless, runCores []int32, runPoints int32) {
+	settledChapter, runBless, runCores, runPoints = game.RogueFinalizeRunClearOrQuit(h.cfg, r, cleared, now)
+	g := h.cfg.RogueGlobal()
+	h.store.RogueResetItemBalanceLocked(uid, g.RogueCurrency)
+	h.store.RogueSetSquadAssistLocked(uid, h.rogueSquadID(), 0)
+	if cleared && settledChapter > 0 {
+		h.store.RecordTaskEventsLocked(uid, []storage.TaskEvent{{Key: storage.TaskCounterRogueClear, Delta: 1}})
+	}
+	return settledChapter, runBless, runCores, runPoints
+}
+
+func (h *RogueHandler) rogueBattleEnemyCount(battleID int32) int32 {
+	if h.cfg == nil || battleID <= 0 {
+		return 0
+	}
+	b, ok := h.cfg.GetBattle(battleID)
+	if !ok || b == nil {
+		return 0
+	}
+	var total int32
+	for _, waveID := range b.EnemyWave {
+		w, wok := h.cfg.GetEnemyWave(waveID)
+		if !wok || w == nil {
+			continue
+		}
+		for _, eid := range w.EnemyWaveInfo {
+			if eid > 0 {
+				total++
+			}
+		}
+	}
+	return total
+}
+
 // HandleGetChapterInfo 处理 350000：查询章节总览，幂等执行周跨刷新/章节与支援战姬解锁/老存档71号队补丁。
 func (h *RogueHandler) HandleGetChapterInfo(uid int32, _ []byte) ([]byte, *HandlerSync) {
 	before := takeSyncSnapshot(h.store, uid)
 	st, err := h.withRogueAndPlayer(uid, func(r *model.RogueState, _ *model.Player) error {
 		h.syncPlayerAndUnlocksLocked(uid, r)
-		// 老存档兼容：若玩家曾选过支援战姬但 71 号队 assist 丢失，幂等写回。
-		if r.IsSetSupportAG && r.SupportID > 0 {
-			h.store.RogueSetSquadAssistLocked(uid, h.rogueSquadID(), r.SupportID)
-		}
+		// 老存档兼容：在 WithCombat 持写锁内幂等对齐 71 号队支援位（局内写回 SupportID，局外清空残留 assist）。
+		h.store.RogueReconcileSquadAssistLocked(uid, h.rogueSquadID(), r)
 		return nil
 	})
 	if err != nil {
@@ -299,14 +338,55 @@ func (h *RogueHandler) HandleGetChapterInfo(uid int32, _ []byte) ([]byte, *Handl
 	return pb.BuildGetChapterInfoS2C(h.chapterInfo(uid, st)), sync
 }
 
+// squad71AssistSnapshot 返回玩家 71 号队当前 Assist 切片副本，用于检测 350003/350012 前后支援位是否变更。
+func (h *RogueHandler) squad71AssistSnapshot(uid int32) []int32 {
+	if h == nil || h.store == nil {
+		return nil
+	}
+	f, ok := h.store.GetFormation(uid, h.rogueSquadID())
+	if !ok || f == nil || len(f.Assist) == 0 {
+		return nil
+	}
+	return append([]int32(nil), f.Assist...)
+}
+
+// BuildSquad71SyncPush 构造 1002 FormationName_S2C 尾推，将权威 71 号队（含 Assist）实时同步到客户端
+// FormationDataManager.SetSquadData（work/device_lua_all/DataManager.lua:1224-1234）。
+// 若玩家尚未创建 71 号队则返回 ok=false（不为未接触肉鸽的新号下发冗余推包）。
+func (h *RogueHandler) BuildSquad71SyncPush(uid int32) (DomainPush, bool) {
+	if h == nil || h.store == nil {
+		return DomainPush{}, false
+	}
+	f, ok := h.store.GetFormation(uid, h.rogueSquadID())
+	if !ok || f == nil {
+		return DomainPush{}, false
+	}
+	body, err := pb.MarshalFormationNameRsp(int32(pb.Err_Success), squadToPb(f))
+	if err != nil || len(body) == 0 {
+		return DomainPush{}, false
+	}
+	return DomainPush{
+		CmdID: int32(pb.CmdEnum_CmdEnum_FormationName),
+		Body:  body,
+	}, true
+}
+
 // ---- 350004 SetSupportAG ----
 
-// HandleSetSupportAG 处理 350004：校验开放等级/CD/章节与支援战姬解锁，开启新探索并同步 71 号队支援位。
+// HandleSetSupportAG 处理 350004 的无 Sync 兼容入口（供既有测试直接调用）。
 func (h *RogueHandler) HandleSetSupportAG(uid int32, body []byte) []byte {
+	rsp, _ := h.HandleSetSupportAGWithSync(uid, body)
+	return rsp
+}
+
+// HandleSetSupportAGWithSync 处理 350004：校验开放等级/CD/章节与支援战姬解锁，开启新探索、
+// 同步 71 号队支援位，并在重置 1803 肉鸽币时产出 10011 增量同步。
+func (h *RogueHandler) HandleSetSupportAGWithSync(uid int32, body []byte) ([]byte, *HandlerSync) {
 	reqSquad, supportID, chapterID, err := pb.SetSupportAGReq(body)
 	if err != nil || supportID <= 0 || chapterID <= 0 {
-		return pb.BuildSetSupportAGS2C(int32(pb.Err_ParamError))
+		return pb.BuildSetSupportAGS2C(int32(pb.Err_ParamError)), &HandlerSync{}
 	}
+	before := takeSyncSnapshot(h.store, uid)
 	g := h.cfg.RogueGlobal()
 	now := time.Unix(nowRogueUnix(), 0)
 	var bizErr int32
@@ -372,10 +452,10 @@ func (h *RogueHandler) HandleSetSupportAG(uid int32, body []byte) []byte {
 		if bizErr == 0 {
 			bizErr = int32(pb.Err_ParamError)
 		}
-		return pb.BuildSetSupportAGS2C(bizErr)
+		return pb.BuildSetSupportAGS2C(bizErr), &HandlerSync{}
 	}
 	log.Printf("[ROGUE] 350004 uid=%d reqSquad=%d 开启章节 %d 支援战姬 %d", uid, reqSquad, chapterID, supportID)
-	return pb.BuildSetSupportAGS2C(int32(pb.Err_Success))
+	return pb.BuildSetSupportAGS2C(int32(pb.Err_Success)), before.diff(h.store, uid)
 }
 
 // ---- 350001 GetSectionInfo ----
@@ -441,7 +521,8 @@ func (h *RogueHandler) HandleConfirmNode(uid int32, body []byte) []byte {
 			return errRogueRejected
 		}
 		r.CurNodeID = nodeID
-		r.CurNode = game.RogueBuildCurNodeState(h.cfg, r, nodeID, game.RogueNewRand(0))
+		coinBal := h.store.RogueCurrencyBalanceLocked(uid, h.cfg.RogueGlobal().RogueCurrency)
+		r.CurNode = game.RogueBuildCurNodeStateWithCoin(h.cfg, r, nodeID, coinBal, game.RogueNewRand(0))
 		return nil
 	})
 	if storeErr != nil {
@@ -490,8 +571,7 @@ func (h *RogueHandler) HandleConfirmEvent(uid int32, body []byte) ([]byte, *Hand
 			h.store.RogueSetSquadAssistLocked(uid, h.rogueSquadID(), req.Param)
 			if r.CurNode != nil && isCurNodeAllFinished(h.cfg, r.CurNode) {
 				if completed := game.RogueAdvanceNodeOrSection(h.cfg, r, rnd); completed {
-					chID, blesses, cores, pts := game.RogueFinalizeRunClearOrQuit(h.cfg, r, true, now)
-					h.store.RogueResetItemBalanceLocked(uid, g.RogueCurrency)
+					chID, blesses, cores, pts := h.finalizeRunLocked(uid, r, true, now)
 					settleInfo = &pb.RogueSettleInfo{
 						ChapterInfo:   h.chapterInfo(uid, r),
 						ChapterID:     chID,
@@ -530,6 +610,10 @@ func (h *RogueHandler) HandleConfirmEvent(uid int32, body []byte) ([]byte, *Hand
 		var paramState *model.RogueEventParamState
 		var branch *model.RogueBranchState
 		if eg.EventType == 1 {
+			if !r.CurNode.GroupEventIsValid {
+				bizErr = int32(pb.ErrorEnum_ErrorEnum_NodeEventNotExist)
+				return errRogueRejected
+			}
 			targetEvID = req.GroupEventID
 			if targetEvID <= 0 && len(r.CurNode.GroupParams) > 0 {
 				targetEvID = r.CurNode.GroupParams[0].EventID
@@ -598,49 +682,40 @@ func (h *RogueHandler) HandleConfirmEvent(uid int32, body []byte) ([]byte, *Hand
 				}
 			}
 
-		case 6: // AbandonBless
-			if req.Param > 0 {
-				if len(paramState.ParamBlessList) > 0 && !blessListContains(paramState.ParamBlessList, req.Param) {
-					bizErr = int32(pb.Err_ParamError)
-					return errRogueRejected
-				}
-				game.RogueRemoveBlessFromRun(r, req.Param)
+		case 6: // AbandonBless（严格校验候选，禁止空参或越星丢弃）
+			if req.Param <= 0 || len(paramState.ParamBlessList) == 0 || !blessListContains(paramState.ParamBlessList, req.Param) {
+				bizErr = int32(pb.Err_ParamError)
+				return errRogueRejected
 			}
+			game.RogueRemoveBlessFromRun(r, req.Param)
 
-		case 7: // AbandonQiWu
-			if req.Param > 0 {
-				if len(paramState.ParamList) > 0 && !containsInt32(paramState.ParamList, req.Param) {
-					bizErr = int32(pb.Err_ParamError)
-					return errRogueRejected
-				}
-				game.RogueRemoveCoreFromRun(r, req.Param)
+		case 7: // AbandonQiWu（严格校验候选，无奇物禁止跳过）
+			if req.Param <= 0 || len(paramState.ParamList) == 0 || !containsInt32(paramState.ParamList, req.Param) {
+				bizErr = int32(pb.Err_ParamError)
+				return errRogueRejected
 			}
+			game.RogueRemoveCoreFromRun(r, req.Param)
 
 		case 8: // GetRogueConst（获得肉鸽币 1803）
 			if len(evCfg.EventParm1) > 0 && evCfg.EventParm1[0] > 0 {
 				h.store.RogueAddItemLockedNoSave(uid, g.RogueCurrency, evCfg.EventParm1[0])
 			}
 
-		case 9: // AbandonRogueConst（失去肉鸽币 1803，最多扣至 0）
+		case 9: // AbandonRogueConst（失去肉鸽币 1803，余额不足严格拒回 320001）
 			if len(evCfg.EventParm1) > 0 && evCfg.EventParm1[0] > 0 {
-				bal := h.store.RogueCurrencyBalanceLocked(uid, g.RogueCurrency)
-				take := evCfg.EventParm1[0]
-				if take > bal {
-					take = bal
-				}
-				if take > 0 {
-					h.store.RogueDeductCurrencyLocked(uid, g.RogueCurrency, take)
+				cost := evCfg.EventParm1[0]
+				if !h.store.RogueDeductCurrencyLocked(uid, g.RogueCurrency, cost) {
+					bizErr = int32(pb.ErrorEnum_ErrorEnum_RogueCoinNotEnough)
+					return errRogueRejected
 				}
 			}
 
-		case 10: // UpBless
-			if req.Param > 0 {
-				if len(paramState.ParamBlessList) > 0 && !blessListContains(paramState.ParamBlessList, req.Param) {
-					bizErr = int32(pb.Err_ParamError)
-					return errRogueRejected
-				}
-				enhanced = game.RogueUpgradeBlessByEvent(h.cfg, r, req.Param)
+		case 10: // UpBless（严格校验候选）
+			if req.Param <= 0 || len(paramState.ParamBlessList) == 0 || !blessListContains(paramState.ParamBlessList, req.Param) {
+				bizErr = int32(pb.Err_ParamError)
+				return errRogueRejected
 			}
+			enhanced = game.RogueUpgradeBlessByEvent(h.cfg, r, req.Param)
 
 		case 11: // UpBlessStore（进入商店后通过 350007 升级，点返回传 stopEvent=true 结束）
 			if !req.StopEvent {
@@ -659,29 +734,36 @@ func (h *RogueHandler) HandleConfirmEvent(uid int32, body []byte) ([]byte, *Hand
 				game.RogueApplyRecoverHP(r, squadAGs, evCfg.EventParm1[0])
 			}
 
-		case 14: // SoldBless（未传 stopEvent 时逐次售卖并留在界面，传 stopEvent=true 结束）
+		case 14: // SoldBless（空 paramList 打开售卖界面并返回当前可售 blessList；带 paramList 去重售卖并留在界面；传 stopEvent=true 结束）
 			if !req.StopEvent {
 				finishThisEvent = false
-				soldIDs := make([]int32, 0, len(req.ParamList))
-				for _, bid := range req.ParamList {
-					if containsInt32(r.BlessList, bid) {
-						soldIDs = append(soldIDs, bid)
+				if len(req.ParamList) > 0 {
+					seen := make(map[int32]bool, len(req.ParamList))
+					soldIDs := make([]int32, 0, len(req.ParamList))
+					for _, bid := range req.ParamList {
+						if bid <= 0 || seen[bid] {
+							continue
+						}
+						seen[bid] = true
+						if containsInt32(r.BlessList, bid) {
+							soldIDs = append(soldIDs, bid)
+						}
 					}
-				}
-				if len(soldIDs) == 0 {
-					bizErr = int32(pb.Err_ParamError)
-					return errRogueRejected
-				}
-				refund := game.RogueBlessRefundCoin(h.cfg, evCfg, soldIDs)
-				for _, bid := range soldIDs {
-					game.RogueRemoveBlessFromRun(r, bid)
-				}
-				if refund > 0 {
-					h.store.RogueAddItemLockedNoSave(uid, g.RogueCurrency, refund)
+					if len(soldIDs) == 0 {
+						bizErr = int32(pb.Err_ParamError)
+						return errRogueRejected
+					}
+					refund := game.RogueBlessRefundCoin(h.cfg, evCfg, soldIDs)
+					for _, bid := range soldIDs {
+						game.RogueRemoveBlessFromRun(r, bid)
+					}
+					if refund > 0 {
+						h.store.RogueAddItemLockedNoSave(uid, g.RogueCurrency, refund)
+					}
 				}
 			}
 
-		case 15: // GetReward（消耗体力领奖，含多倍领奖）
+		case 15: // GetReward（消耗体力领奖，含多倍领奖与体力消耗任务记账）
 			if !req.StopEvent {
 				costCurrency := int32(pb.CoinStrength)
 				costAmount := int32(90)
@@ -695,12 +777,22 @@ func (h *RogueHandler) HandleConfirmEvent(uid int32, body []byte) ([]byte, *Hand
 					bizErr = int32(pb.ErrorEnum_ErrorEnum_NoPower)
 					return errRogueRejected
 				}
+				h.store.RecordCurrencySpendTaskLocked(uid, costCurrency, costAmount)
 				baseRewards := h.rollRogueRewardPools(evCfg.EventParm1, rnd)
 				rewardGroups = append(rewardGroups, &pb.RogueRewardGroup{IsTimes: false, Rewards: baseRewards})
 				allRewards := append([]*pb.Reward(nil), baseRewards...)
 				if r.MultiRewardTimes > 0 {
 					r.MultiRewardTimes--
-					bonusRewards := h.rollRogueRewardPools(evCfg.EventParm1, rnd)
+					// RogueconfigData_Xls[6] multiRewardTimes=3 表示超额奖励总倍率（1 份基础 + (multiRewardTimes-1) 份额外超额）。
+					extraRolls := g.MultiRewardTimes - 1
+					if extraRolls < 1 {
+						extraRolls = 1
+					}
+					var bonusRaw []*pb.Reward
+					for rollIdx := int32(0); rollIdx < extraRolls; rollIdx++ {
+						bonusRaw = append(bonusRaw, h.rollRogueRewardPools(evCfg.EventParm1, rnd)...)
+					}
+					bonusRewards := mergeRogueRewardsByDefID(bonusRaw)
 					rewardGroups = append(rewardGroups, &pb.RogueRewardGroup{IsTimes: true, Rewards: bonusRewards})
 					allRewards = append(allRewards, bonusRewards...)
 				}
@@ -719,8 +811,7 @@ func (h *RogueHandler) HandleConfirmEvent(uid int32, body []byte) ([]byte, *Hand
 			}
 
 		case 17: // Exit（通关结算）
-			chID, blesses, cores, pts := game.RogueFinalizeRunClearOrQuit(h.cfg, r, true, now)
-			h.store.RogueResetItemBalanceLocked(uid, g.RogueCurrency)
+			chID, blesses, cores, pts := h.finalizeRunLocked(uid, r, true, now)
 			settleInfo = &pb.RogueSettleInfo{
 				ChapterInfo:   h.chapterInfo(uid, r),
 				ChapterID:     chID,
@@ -746,8 +837,7 @@ func (h *RogueHandler) HandleConfirmEvent(uid int32, body []byte) ([]byte, *Hand
 				h.grantNodeGroupPointsAndCoinsLocked(uid, r, eg, 0)
 				if !r.SupportAGPendingUpgrade {
 					if completed := game.RogueAdvanceNodeOrSection(h.cfg, r, rnd); completed {
-						chID, blesses, cores, pts := game.RogueFinalizeRunClearOrQuit(h.cfg, r, true, now)
-						h.store.RogueResetItemBalanceLocked(uid, g.RogueCurrency)
+						chID, blesses, cores, pts := h.finalizeRunLocked(uid, r, true, now)
 						settleInfo = &pb.RogueSettleInfo{
 							ChapterInfo:   h.chapterInfo(uid, r),
 							ChapterID:     chID,
@@ -770,8 +860,7 @@ func (h *RogueHandler) HandleConfirmEvent(uid int32, body []byte) ([]byte, *Hand
 				h.grantNodeGroupPointsAndCoinsLocked(uid, r, eg, 0)
 				if !r.SupportAGPendingUpgrade {
 					if completed := game.RogueAdvanceNodeOrSection(h.cfg, r, rnd); completed {
-						chID, blesses, cores, pts := game.RogueFinalizeRunClearOrQuit(h.cfg, r, true, now)
-						h.store.RogueResetItemBalanceLocked(uid, g.RogueCurrency)
+						chID, blesses, cores, pts := h.finalizeRunLocked(uid, r, true, now)
 						settleInfo = &pb.RogueSettleInfo{
 							ChapterInfo:   h.chapterInfo(uid, r),
 							ChapterID:     chID,
@@ -781,10 +870,10 @@ func (h *RogueHandler) HandleConfirmEvent(uid int32, body []byte) ([]byte, *Hand
 						}
 					}
 				}
-			} else {
-				// eventType 3 商店多分支完成一条支线后重置 branchId=0，留在节点供玩家选其他支线或离开
-				r.CurNode.BranchID = 0
 			}
+			// 注：eventType == 3 商店多分支枢纽留在节点期间绝不可将 r.CurNode.BranchID 重置为 0，
+			// 否则客户端 DataManager.OnConfirmEventCallback -> RogueDataManager.OnConfirmEvent:119
+			// 以 Lua 1-index 访问 branchEvents[0] 会触发 nil 索引崩溃。
 		}
 		return nil
 	})
@@ -837,15 +926,28 @@ func (h *RogueHandler) grantNodeGroupPointsAndCoinsLocked(uid int32, r *model.Ro
 	return coin
 }
 
-func (h *RogueHandler) rollRogueRewardPools(poolIDs []int32, rnd interface {
-	Intn(int) int
-}) []*pb.Reward {
-	// 注：ConfigManager.RollRewardPool 需要 *math/rand.Rand
-	mr := game.RogueNewRand(0)
-	_ = rnd
+func mergeRogueRewardsByDefID(in []*pb.Reward) []*pb.Reward {
+	return mergeRewardsByDefID(in, false)
+}
+
+func (h *RogueHandler) rollRogueRewardPools(poolIDs []int32, rnd *mathrand.Rand) []*pb.Reward {
+	if rnd == nil {
+		rnd = game.RogueNewRand(0)
+	}
 	var out []*pb.Reward
 	for _, poolID := range poolIDs {
-		if row, ok := h.cfg.RollRewardPool(poolID, mr); ok && row != nil && row.RewardID > 0 && row.RewardValue > 0 {
+		if fixedRows, isFixed := h.cfg.FixedRewardPoolRows(poolID); isFixed {
+			for _, row := range fixedRows {
+				if row != nil && row.RewardID > 0 && row.RewardValue > 0 {
+					out = append(out, &pb.Reward{
+						DefId: agInt32(row.RewardID),
+						Count: agInt32(row.RewardValue),
+					})
+				}
+			}
+			continue
+		}
+		if row, ok := h.cfg.RollRewardPool(poolID, rnd); ok && row != nil && row.RewardID > 0 && row.RewardValue > 0 {
 			out = append(out, &pb.Reward{
 				DefId: agInt32(row.RewardID),
 				Count: agInt32(row.RewardValue),
@@ -857,7 +959,57 @@ func (h *RogueHandler) rollRogueRewardPools(poolIDs []int32, rnd interface {
 
 // ---- 350007 BlessEnhanced ----
 
-// HandleBlessEnhanced 处理 350007：祝福强化商店扣除 1803 肉鸽币并升级/重随祝福。
+func (h *RogueHandler) isInUpBlessStoreNode(r *model.RogueState) bool {
+	if r == nil || r.CurChapterID <= 0 || r.CurNode == nil {
+		return false
+	}
+	eg, ok := h.cfg.RogueEventGroup(r.CurNode.NodeEventID)
+	if !ok || eg == nil {
+		return false
+	}
+	if eg.EventType == 1 {
+		for _, p := range r.CurNode.GroupParams {
+			if p == nil || containsInt32(r.CurNode.FinishGroup, p.EventID) {
+				continue
+			}
+			if ev, ok := h.cfg.RogueEvent(p.EventID); ok && ev != nil && ev.EventType == 11 {
+				return true
+			}
+		}
+		return false
+	}
+	if r.CurNode.BranchID > 0 {
+		br := findRogueBranch(r.CurNode, r.CurNode.BranchID)
+		if br == nil || !br.BranchIsValid {
+			return false
+		}
+		for _, p := range br.GroupParams {
+			if p == nil || containsInt32(br.FinishGroup, p.EventID) {
+				continue
+			}
+			if ev, ok := h.cfg.RogueEvent(p.EventID); ok && ev != nil && ev.EventType == 11 {
+				return true
+			}
+		}
+		return false
+	}
+	for _, br := range r.CurNode.BranchEvents {
+		if br == nil || !br.BranchIsValid {
+			continue
+		}
+		for _, p := range br.GroupParams {
+			if p == nil || containsInt32(br.FinishGroup, p.EventID) {
+				continue
+			}
+			if ev, ok := h.cfg.RogueEvent(p.EventID); ok && ev != nil && ev.EventType == 11 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HandleBlessEnhanced 处理 350007：祝福强化商店（须处于 eventType=11 UpBlessStore 节点）扣除 1803 肉鸽币并升级/重随祝福。
 func (h *RogueHandler) HandleBlessEnhanced(uid int32, body []byte) ([]byte, *HandlerSync) {
 	blessID, change, err := pb.BlessEnhancedReq(body)
 	if err != nil || blessID <= 0 {
@@ -873,6 +1025,10 @@ func (h *RogueHandler) HandleBlessEnhanced(uid int32, body []byte) ([]byte, *Han
 	st, storeErr := h.withRogueAndPlayer(uid, func(r *model.RogueState, _ *model.Player) error {
 		if r.CurChapterID <= 0 {
 			bizErr = int32(pb.Err_ParamError)
+			return errRogueRejected
+		}
+		if !h.isInUpBlessStoreNode(r) {
+			bizErr = int32(pb.ErrorEnum_ErrorEnum_NodeEventNotExist)
 			return errRogueRejected
 		}
 		cost, cand, ok := game.RogueShopUpgradeBless(h.cfg, r, blessID, change, rnd)
@@ -914,9 +1070,10 @@ func (h *RogueHandler) HandleRogueBattleSettle(uid int32, _ []byte) ([]byte, *Ha
 	now := time.Unix(nowRogueUnix(), 0)
 
 	var (
-		isWin     bool
-		rogueCoin int32
-		demage    []*pb.DemageInfo
+		isWin        bool
+		rogueCoin    int32
+		demage       []*pb.DemageInfo
+		finalizedRun bool
 	)
 
 	sectionID := int32(0)
@@ -941,6 +1098,11 @@ func (h *RogueHandler) HandleRogueBattleSettle(uid int32, _ []byte) ([]byte, *Ha
 			r.PendingBattle = nil
 		}
 
+		// 既无活跃战斗会话、也无 6021 写入的待结算战果：严格拒绝，不返回空 Success。
+		if !hasSess && outcome == nil {
+			return errRogueRejected
+		}
+
 		if outcome != nil {
 			isWin = outcome.IsWin
 			if len(outcome.Ags) > 0 {
@@ -963,12 +1125,27 @@ func (h *RogueHandler) HandleRogueBattleSettle(uid int32, _ []byte) ([]byte, *Ha
 			return nil
 		}
 
-		// 胜利：核对当前活动战斗事件
-		activeEvID, _, hasBattleEv := game.RogueActiveBattleEventID(h.cfg, r)
+		// 胜利：核对当前活动战斗事件并推进周常击杀任务 103025（funType=103）
+		activeEvID, activeBattleID, hasBattleEv := game.RogueActiveBattleEventID(h.cfg, r)
+		kills := h.store.BattleEnemyKillsLocked(uid, sectionID)
+		if kills <= 0 {
+			bid := activeBattleID
+			if outcome != nil && outcome.BattleID > 0 {
+				bid = outcome.BattleID
+			}
+			kills = h.rogueBattleEnemyCount(bid)
+		}
+		if kills > 0 {
+			h.store.RecordTaskEventsLocked(uid, []storage.TaskEvent{{Key: storage.TaskCounterRogueEnemyKill, Delta: kills}})
+		}
+
 		if !hasBattleEv {
 			// 若是外层旧测未经过 ConfirmNode 直接进入结算的兼容路径，推进当前节
 			if r.CurSectionID > 0 {
-				game.RogueAdvanceNodeOrSection(h.cfg, r, rnd)
+				if game.RogueAdvanceNodeOrSection(h.cfg, r, rnd) {
+					h.finalizeRunLocked(uid, r, true, now)
+					finalizedRun = true
+				}
 			}
 			return nil
 		}
@@ -986,7 +1163,8 @@ func (h *RogueHandler) HandleRogueBattleSettle(uid int32, _ []byte) ([]byte, *Ha
 			r.CurNode.FinishGroup = appendUniqueInt32(r.CurNode.FinishGroup, activeEvID)
 			if isGroupParamsDone(r.CurNode.GroupParams, r.CurNode.FinishGroup) && !r.SupportAGPendingUpgrade {
 				if game.RogueAdvanceNodeOrSection(h.cfg, r, rnd) {
-					game.RogueFinalizeRunClearOrQuit(h.cfg, r, true, now)
+					h.finalizeRunLocked(uid, r, true, now)
+					finalizedRun = true
 				}
 			}
 		} else if eg != nil {
@@ -998,10 +1176,9 @@ func (h *RogueHandler) HandleRogueBattleSettle(uid int32, _ []byte) ([]byte, *Ha
 					br.BranchIsValid = false
 					if eg.EventType == 2 && !r.SupportAGPendingUpgrade {
 						if game.RogueAdvanceNodeOrSection(h.cfg, r, rnd) {
-							game.RogueFinalizeRunClearOrQuit(h.cfg, r, true, now)
+							h.finalizeRunLocked(uid, r, true, now)
+							finalizedRun = true
 						}
-					} else if eg.EventType == 3 {
-						r.CurNode.BranchID = 0
 					}
 				}
 			}
@@ -1012,6 +1189,42 @@ func (h *RogueHandler) HandleRogueBattleSettle(uid int32, _ []byte) ([]byte, *Ha
 		return pb.BuildRogueBattleSettleS2C(int32(pb.Err_ParamError), nil, nil, nil, false, nil, 0), &HandlerSync{}
 	}
 	sync := before.diff(h.store, uid)
+	if finalizedRun {
+		coinID := h.cfg.RogueGlobal().RogueCurrency
+		if coinID > 0 {
+			ts := pb.NextSyncUpdateTimeMS()
+			hasCurr := false
+			for _, cr := range sync.Currency {
+				if cr != nil && cr.DefID == coinID {
+					cr.Count = 0
+					cr.UpdateTime = ts
+					hasCurr = true
+				}
+			}
+			if !hasCurr && pb.AllowedCurrencyID(coinID) {
+				sync.Currency = append(sync.Currency, &pb.PlayerChangeReward{
+					DefID:      coinID,
+					Count:      0,
+					UpdateTime: ts,
+				})
+			}
+			hasItem := false
+			for i := range sync.Items {
+				if sync.Items[i].ID == coinID {
+					sync.Items[i].Count = 0
+					sync.Items[i].UpdateTime = ts
+					hasItem = true
+				}
+			}
+			if !hasItem {
+				sync.Items = append(sync.Items, pb.PlayerChangeItem{
+					ID:         coinID,
+					Count:      0,
+					UpdateTime: ts,
+				})
+			}
+		}
+	}
 	return pb.BuildRogueBattleSettleS2C(int32(pb.Err_Success), h.sectionOf(st.CurSectionID, st),
 		h.winSectionList(st), rogueAGBeans(st.Ags), isWin, demage, rogueCoin), sync
 }

@@ -12,6 +12,7 @@ import (
 	"server/combat"
 	"server/config"
 	"server/game"
+	"server/handler"
 	"server/model"
 	"server/pb"
 	"server/storage"
@@ -53,6 +54,39 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 		}
 	}
 
+	// 双人实时竞技场专用连接（serverType == 5，经 300001 RTALogin 建立）：
+	// 必须最先独立路由到 RTA 实时战场入口，严禁查询 MOH / PVE ActiveSession 或回落到
+	// 普通关卡 / 序章（16000000）；否则任一未结算 PVE/猫球会话都会抢占 6001 返回错误关卡与
+	// 编队，而后续 6004/6013 走 RTA 4v4 导致客户端缺少 Spine 预加载而卡死。
+	if state.serverType == 5 {
+		if s.combat != nil && s.combat.RTA != nil {
+			if rspBytes, ok := s.combat.RTA.LiveHandleEnterSection(state.uid, enterReq.GetFlag()); ok {
+				s.registerRTAConn(state.uid, conn, state)
+				state.enterRejected = false
+				state.sectionQuit = false
+				state.battleEnded = false
+				state.enteredSection = true
+				state.sectionID = 0
+				state.battleType = 18
+				writeTCPPacket(conn, state, pkt.MsgID, rspBytes)
+				return
+			}
+			for _, push := range s.combat.RTA.RunRTABattle(state.uid) {
+				writeTCPPacket(conn, state, push.CmdID, push.Body)
+			}
+			s.combat.RTA.AbandonStaleRoom(state.uid)
+		}
+		resp := &pb.EnterSection_S2C{
+			ErrorCode: proto.Int32(int32(pb.ErrorEnum_ErrorEnum_NoReConnect)),
+			Flag:      proto.Int32(enterReq.GetFlag()),
+		}
+		if b, e := proto.Marshal(resp); e == nil {
+			writeTCPPacket(conn, state, pkt.MsgID, b)
+		}
+		state.enterRejected = true
+		return
+	}
+
 	// 19002 PromotionInfoPush（兜底路径）：必须在任何分支之前无条件推送，
 	// 且每连接只推一次。5017 路径（已绑定账号 section=0）客户端 ErrorToMain ->
 	// MapToUIMain 立刻回主界面，而主界面正是 m_SignMainDataList 的崩溃点。
@@ -60,9 +94,7 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 	// 主路径已改为「10002 已服务 + 任意消息之后」补推（见 handleConn），
 	// 因为 Section=0 的客户端走 S1EnterMain 直接进主城、根本不发 EnterSection。
 	// 这里保留作为兜底；promotionPushSent 保证全局每连接只发一次。
-	if state.serverType != 5 {
-		pushPromotionInfoPush(conn, state)
-	}
+	pushPromotionInfoPush(conn, state)
 
 	sectionID := int32(16000000)
 	battleID := "prologue-battle-16000000"
@@ -71,12 +103,17 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 	enterType1 := int32(0)
 	enterType2 := int32(0)
 	enterType3 := int32(0)
+	enterUsePowerItem := false
 
 	// 判定顺序（施工单 §2b）：① 活跃 BattleSession 重连 → ② section == 0 → ③ 默认序章。
 	fromSession := false
 	requestedSection := enterReq.GetSectionId()
 	samePlayMOHReconnect := false
+	samePlayNonMOHReconnect := false
 	samePlaySessionID := ""
+	reconnectPlaySessionID := ""
+	var prevSessionState model.BattleSessionState
+	var restoredCarryover *model.MapCarryoverState
 	var finalMOHReport *model.MOHFinalReport
 	finalMOHReconnect := false
 	if requestedSection != 0 && s.store != nil {
@@ -89,10 +126,14 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 			battleID = bSess.SessionID
 			bType = bSess.BattleType
 			enterType1, enterType2, enterType3 = bSess.Type1, bSess.Type2, bSess.Type3
+			enterUsePowerItem = bSess.UsePowerItem || s.store.MOHUsePowerItemForSection(state.uid, sectionID)
 			power = 8
 			fromSession = true
 			samePlayMOHReconnect = true
 			samePlaySessionID = bSess.SessionID
+			reconnectPlaySessionID = bSess.SessionID
+			prevSessionState = bSess.State
+			restoredCarryover = bSess.MapCarryover
 			log.Printf("[TCP] EnterSection: uid=%d section=%d exact MOH same-play resume session=%s",
 				state.uid, sectionID, bSess.SessionID)
 		} else if final, ok := s.store.GetMOHFinalReportReconnect(state.uid, requestedSection); ok && final != nil {
@@ -123,13 +164,34 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 					state.uid, bSess.SectionID, requestedSection)
 			} else if bSess.State != model.BattleSessionSettled {
 				// t93：已结算实例不得被6001复活——显式同关进图视为新游玩入口（6013经助手铸新），sectionId=0真重连落在后面的5017分支。
+				prevSessionState = bSess.State
+				restoredCarryover = bSess.MapCarryover
 				sectionID = bSess.SectionID
 				battleID = bSess.SessionID
 				bType = bSess.BattleType
 				enterType1, enterType2, enterType3 = bSess.Type1, bSess.Type2, bSess.Type3
+				enterUsePowerItem = bSess.UsePowerItem
 				power = 8
 				fromSession = true
+				reconnectPlaySessionID = bSess.SessionID
 				s.store.UpdateBattleSessionState(bSess.SessionID, model.BattleSessionInBattle)
+				// 非 MOH 断线/5001 重登走新连接（!state.enteredSection && state.sectionID==0）重连同一未结算
+				// InBattle 实例且已有持久化清场/续战状态时，保留 SaveEventIds 与持久化 MapCarryover，
+				// 不按「新开一局」抹除残血/阵亡/已清事件；同连接已进图再发显式 6001 仍视为重开。
+				// 若玩家存在 MOHSession（已手动停机或 PlaySessionID 不匹配而被 GetMOHSamePlayReconnectSession 拒），
+				// 绝不回退为非 MOH 续战。
+				hasMOHSession := false
+				if pveSt := s.store.GetPlayerPveState(state.uid); pveSt != nil && pveSt.MOHSession != nil {
+					hasMOHSession = true
+				}
+				if !hasMOHSession && requestedSection != 0 && sectionID != prologueSectionID &&
+					!state.enteredSection && state.sectionID == 0 &&
+					prevSessionState == model.BattleSessionInBattle &&
+					(restoredCarryover != nil || len(s.store.SectionClearedEvents(state.uid, sectionID)) > 0) {
+					samePlayNonMOHReconnect = true
+					log.Printf("[TCP] EnterSection: uid=%d section=%d non-MOH same-play reconnect session=%s carryover=%v",
+						state.uid, sectionID, bSess.SessionID, restoredCarryover != nil)
+				}
 			} else if requestedSection == bSess.SectionID && bSess.BattleType > 0 {
 				// t234：同关、但会话已结算（State==Settled）时不复用它的进图参数，
 				// 但**必须沿用它的玩法类型**。
@@ -143,6 +205,7 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 				// 取 .chapter 直接 LuaException ⇒ 进图流程中断、界面卡加载。
 				bType = bSess.BattleType
 				enterType1, enterType2, enterType3 = bSess.Type1, bSess.Type2, bSess.Type3
+				enterUsePowerItem = s.store.MOHUsePowerItemForSection(state.uid, bSess.SectionID)
 				log.Printf("[TCP] EnterSection: uid=%d section=%d 会话已结算，沿用玩法类型 type=%d",
 					state.uid, bSess.SectionID, bType)
 				// 只认「显式请求同一关」：sectionId==0 的真重连不进这段，
@@ -151,30 +214,18 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 		}
 	}
 	if !fromSession && requestedSection == 0 {
-		// 双人实时竞技场：若玩家当前处于已锁定双人 RTA 房间（START/MAIN），
-		// 直接进入共享实时战场并返回 SectionInfo(sectionId=0, type=18)。
-		if s.combat != nil && s.combat.RTA != nil {
-			if rspBytes, ok := s.combat.RTA.LiveHandleEnterSection(state.uid, enterReq.GetFlag()); ok {
-				s.registerRTAConn(state.uid, conn, state)
-				state.enterRejected = false
-				state.sectionQuit = false
-				state.battleEnded = false
-				state.enteredSection = true
-				state.sectionID = 0
-				state.battleType = 18
-				writeTCPPacket(conn, state, pkt.MsgID, rspBytes)
-				return
-			}
-		}
+		// 注：实时竞技场连接（serverType == 5）已在入口处独占处理并返回，严禁非 RTA 连接误入 live RTA。
 		// RTA 出场：sectionId==0 也可能是 RTA 战场（MapHelper.lua:73 把 sectionId 置 0
 		// 后进 RTA 图）。t73：房间已锁定（START/MAIN）时先按真实双方阵容推进一局
 		// 并结算，把 300015 推给客户端；未锁定/无对手时 RunRTABattle 返回 nil，
 		// 行为与旧实现逐字节一致。随后再回收房间态，否则玩家会被 300006 的
 		// inRoom=true 反复拽回房间。
-		for _, push := range s.combat.RTA.RunRTABattle(state.uid) {
-			writeTCPPacket(conn, state, push.CmdID, push.Body)
+		if s.combat != nil && s.combat.RTA != nil {
+			for _, push := range s.combat.RTA.RunRTABattle(state.uid) {
+				writeTCPPacket(conn, state, push.CmdID, push.Body)
+			}
+			s.combat.RTA.AbandonStaleRoom(state.uid)
 		}
-		s.combat.RTA.AbandonStaleRoom(state.uid)
 		// ② 客户端明确表示「不在任何关卡」-> 回 NoReConnect(5017)，
 		// 客户端走 ErrorToMain -> 主界面。回包只带 errorCode/flag：
 		// 客户端只判 errorCode（DataManager.lua:2147~2155），
@@ -205,9 +256,10 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 		sectionID = enterReq.GetSectionId()
 	}
 
-	// Hard chapters 1-10 are server-authoritative at the real 6001 entry. The
-	// client can skip 2002 and carry an explicit sectionId, so this gate must run
-	// after sectionID is resolved and before map construction/session actions.
+	// Hard chapters 1-17 and normal mainline chapters 1-17 are server-authoritative
+	// at the real 6001 entry. The client can skip 2002 and carry an explicit
+	// sectionId, so these gates must run after sectionID is resolved and before
+	// map construction/session actions.
 	if s.store != nil {
 		if err := s.store.HardChapterSectionEntryError(state.uid, sectionID); errors.Is(err, storage.ErrHardChapterSectionLocked) {
 			log.Printf("[TCP] EnterSection: uid=%d section=%d hard chapter locked, reject %d", state.uid, sectionID, pb.Err_Locked)
@@ -222,8 +274,32 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 			return
 		}
 		if !samePlayMOHReconnect {
+			if err := s.store.NormalMainStorySectionEntryError(state.uid, sectionID); errors.Is(err, storage.ErrNormalMainStorySectionLocked) {
+				log.Printf("[TCP] EnterSection: uid=%d section=%d ordinary mainline section locked, reject %d", state.uid, sectionID, pb.Err_Locked)
+				resp := &pb.EnterSection_S2C{
+					ErrorCode: proto.Int32(int32(pb.Err_Locked)),
+					Flag:      proto.Int32(enterReq.GetFlag()),
+				}
+				if b, marshalErr := proto.Marshal(resp); marshalErr == nil {
+					writeTCPPacket(conn, state, pkt.MsgID, b)
+				}
+				state.enterRejected = true
+				return
+			}
 			if err := s.store.NormalMainStoryPlotLockEntryError(state.uid, sectionID); errors.Is(err, storage.ErrNormalMainStoryPlotLocked) {
 				log.Printf("[TCP] EnterSection: uid=%d section=%d ordinary plotlock prerequisite not passed, reject %d", state.uid, sectionID, pb.Err_Locked)
+				resp := &pb.EnterSection_S2C{
+					ErrorCode: proto.Int32(int32(pb.Err_Locked)),
+					Flag:      proto.Int32(enterReq.GetFlag()),
+				}
+				if b, marshalErr := proto.Marshal(resp); marshalErr == nil {
+					writeTCPPacket(conn, state, pkt.MsgID, b)
+				}
+				state.enterRejected = true
+				return
+			}
+			if err := s.store.NormalMainStoryBranchEntryError(state.uid, sectionID); errors.Is(err, storage.ErrNormalMainStoryBranchLocked) {
+				log.Printf("[TCP] EnterSection: uid=%d section=%d ordinary branch prerequisite not passed, reject %d", state.uid, sectionID, pb.Err_Locked)
 				resp := &pb.EnterSection_S2C{
 					ErrorCode: proto.Int32(int32(pb.Err_Locked)),
 					Flag:      proto.Int32(enterReq.GetFlag()),
@@ -238,6 +314,7 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 	}
 
 	if finalMOHReconnect {
+		s.clearPersistentMapCarryover(state)
 		resp, buildErr := s.buildMOHFinalReportEnterSection(state.uid, finalMOHReport, enterReq.GetFlag(), state)
 		if buildErr != nil {
 			log.Printf("[TCP] EnterSection: uid=%d section=%d MOH final recovery failed: %v",
@@ -256,6 +333,7 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 		if marshalErr != nil {
 			log.Printf("[TCP] Failed to marshal MOH final EnterSection_S2C: %v", marshalErr)
 			state.enterRejected = true
+			s.sendTCPError(conn, state, 9998)
 			return
 		}
 		writeTCPPacket(conn, state, pkt.MsgID, body)
@@ -329,9 +407,17 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 				return
 			}
 			content = c
-		case battleTypeGuildBoss:
-			// Batch 6B Wave1：公会 Boss 241..244 -> GuildBossSection.BossGroupID
-			// （30000035..38）。表缺失/BattleData 缺失一律 5017，不回退序章。
+		case battleTypeArena:
+			// P0-1 / P2-6：演习（bType=6）走专属内容块并对齐 handler.PVPNowTime()，绝不撞暗区 1..8 或回退序章。
+			c, ok := arenaSectionContentAt(sectionID, config.GetConfigManager(), handler.PVPNowTime().Unix())
+			if !ok {
+				reject5017("arena target sectionId invalid")
+				return
+			}
+			content = c
+		case battleTypeGuildBoss, battleTypeGuildBossSimulate:
+			// Batch 6B Wave1 + GP-9：公会 Boss 正式讨伐(12) / 模拟作战(13) 241..244 ->
+			// GuildBossSection.BossGroupID（30000035..38）。表缺失一律 5017，不回退序章。
 			c, ok := guildBossSectionContent(sectionID)
 			if !ok {
 				reject5017("guildboss section/battle 非法")
@@ -381,7 +467,7 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 				content = cc
 			} else if cst == counterfeitOK {
 				content = cc
-			} else if bType != battleTypeTrail && bType != battleTypeWeeklyBoss && bType != battleTypeWorldBoss && bType != battleTypeCatball && bType != battleTypeRogue {
+			} else if bType != battleTypeTrail && bType != battleTypeWeeklyBoss && bType != battleTypeWorldBoss && bType != battleTypeCatball && bType != battleTypeRogue && bType != battleTypeArena && bType != battleTypeGuildBossSimulate {
 				// t93/t100/t16/C-P0-1：特殊玩法（试用/周BOSS/世界BOSS/猫球/肉鸽）禁止落入通用兜底。
 				if c, ok := buildSectionContentForType(sectionID, bType); ok {
 					content = c
@@ -464,6 +550,7 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 	state.squadSnap = nil
 	state.squadPb = nil
 	state.trialCustomIDs = nil
+	clearGvgRelaySession(state)
 	if sectionID == prologueSectionID {
 		// t11：6001 编队必须是两场战斗试用队的并集。客户端 MapPreLoadControl.Pre()
 		// 只按这份 armorGirls 预加载 Spine，而「首战清场 -> 传送 xy=102」走的是
@@ -573,8 +660,10 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 		state.squadSnap = snap
 		state.squadPb = activeSquad
 	} else if state.battleType == battleTypeGuildGvg {
-		// Batch 6B Wave2：出战编队严格来自 230020 的 PendingAttack
-		// （position 1..8 -> 玩家存档 AG GUID），绝不回退默认编队/序章试用队。
+		// Batch 6B Wave2 + 两队接力：出战编队严格来自 230020 的 PendingAttacks[uid]
+		// （position 1..8 -> 玩家存档 AG GUID），按原版 3+3 拆成一队/二队快照，
+		// 6001 返回 preloadSquad（二队在 pos=10..12 预加载，不占用 1..6 上场槽），
+		// 绝不回退默认编队/序章试用队。
 		slots, fleetPos, ok := s.store.GvgPendingAttackSlots(state.uid)
 		if !ok {
 			log.Printf("[TCP] EnterSection: uid=%d section=%d GVG 无有效 PendingAttack，拒绝进图 5017", state.uid, sectionID)
@@ -588,8 +677,10 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 			state.enterRejected = true
 			return
 		}
-		snap, s2 := game.BuildSquadSnapshotFromSlots(s.store, state.uid, sectionID, slots, rejectionEnabled)
-		if s2 == nil || len(s2.GetArmorGirls()) == 0 {
+		team1Snap, team2Snap, preloadSquad, team1Squad, team2Squad := game.BuildGvgTeamSnapshotsFromSlots(
+			s.store, state.uid, sectionID, slots, rejectionEnabled,
+		)
+		if team1Snap == nil || len(team1Snap.Units) == 0 || preloadSquad == nil || len(preloadSquad.GetArmorGirls()) == 0 {
 			log.Printf("[TCP] EnterSection: uid=%d section=%d GVG 提交编队无可用战姬（fleet=%d slots=%d），拒绝 5017",
 				state.uid, sectionID, fleetPos, len(slots))
 			resp := &pb.EnterSection_S2C{
@@ -602,9 +693,17 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 			state.enterRejected = true
 			return
 		}
-		squad = s2
-		state.squadSnap = snap
-		state.squadPb = s2
+		setGvgRelaySession(state, &gvgRelaySession{
+			team1PlayerSnap: team1Snap,
+			team2PlayerSnap: team2Snap,
+			team1Squad:      team1Squad,
+			team2Squad:      team2Squad,
+			rejectionOn:     rejectionEnabled,
+			wave:            1,
+		})
+		squad = preloadSquad
+		state.squadSnap = team1Snap
+		state.squadPb = team1Squad
 	} else {
 		// 只有「会话就是本关」时才采信会话编队号，避免跨关沿用上一关的选队；Rogue 玩法固定用 71 号队。
 		if bSess, ok := s.store.GetActiveBattleSessionByUID(state.uid); ok && bSess != nil && bSess.SectionID == sectionID {
@@ -612,6 +711,10 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 		}
 		if state.battleType == battleTypeRogue {
 			preferredSquadID = game.RogueDefaultSquadID
+		} else if state.battleType == battleTypeArena && preferredSquadID <= 0 && s.store != nil {
+			if cs, ok := s.store.CombatSnapshot(state.uid); ok && cs != nil && cs.PVP != nil && cs.PVP.AttackSquadID > 0 {
+				preferredSquadID = cs.PVP.AttackSquadID
+			}
 		}
 		snap, s2 := game.BuildSquadSnapshotWithSquad(s.store, state.uid, sectionID, preferredSquadID, rejectionEnabled)
 		if state.battleType == battleTypeRogue {
@@ -633,6 +736,43 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 		squad = s2
 		state.squadSnap = snap
 		state.squadPb = s2
+		// 演习真人镜像（bType=6 且 sectionID>0 为本服真实玩家）：
+		// MapPreLoadControl.lua:539 算出 battleId = -sectionId < 0 会跳过 BattleData 机器人预加载，
+		// 只能依赖 6001 EnterSection_S2C.Info.Squad.ArmorGirls 预加载守方 Spine 与技能。
+		// 对齐 RTA（rta_battle_live.go:986-1029）：把守方（SideEnemy）前置于攻方之前送入 6001 预加载编队，
+		// 同时保持 state.squadSnap / state.squadPb 与星级遥测仅含攻方我军，不污染 6013/6021/自动技能配置。
+		if state.battleType == battleTypeArena && sectionID > 0 && sectionID != state.uid && s.store != nil && s.store.HasPlayer(sectionID) {
+			if _, defPb := buildArenaPlayerDefenderSquadWithPB(s.store, sectionID, rejectionEnabled); defPb != nil && len(defPb.GetArmorGirls()) > 0 {
+				if cloned, ok := proto.Clone(s2).(*pb.BattleSquad); ok && cloned != nil {
+					// P2-4：对齐 GVG 预加载基址（game/squad.go:634），为守方分配 10+idx 的非碰撞 pos，
+					// 保持 Side="enemy" 且 Showbufflist.Pos 与 Ag.Pos 同步：
+					//   - MapPreLoadControl.lua:708-788 要求 pos > 0 才预加载 Spine/技能/猫球；
+					//   - MapDataManager.lua:556-616 按 side 过滤己方 cb.squad，且读取 showbufflist.bufflist；
+					//   - MapUIDataManager.lua:472-565 按 pos 写 m_agDataListSkill[pos] 且不按 side 过滤，
+					//     pos=10+idx 可避免守方 1..4 覆盖攻方空槽位。
+					const arenaDefenderPreloadPosBase int32 = 10
+					combined := make([]*pb.BattleArmorGirl, 0, len(defPb.GetArmorGirls())+len(s2.GetArmorGirls()))
+					for idx, defBag := range defPb.GetArmorGirls() {
+						bagClone, okClone := proto.Clone(defBag).(*pb.BattleArmorGirl)
+						if !okClone || bagClone == nil {
+							continue
+						}
+						preloadPos := arenaDefenderPreloadPosBase + int32(idx)
+						bagClone.Position = proto.Int32(preloadPos)
+						if bagClone.Ag != nil {
+							bagClone.Ag.Pos = proto.Int32(preloadPos)
+							if bagClone.Ag.Showbufflist != nil {
+								bagClone.Ag.Showbufflist.Pos = proto.Int32(preloadPos)
+							}
+						}
+						combined = append(combined, bagClone)
+					}
+					combined = append(combined, s2.GetArmorGirls()...)
+					cloned.ArmorGirls = combined
+					squad = cloned
+				}
+			}
+		}
 	}
 
 	// t76 T1：填入账号支援偏好。6001 Info.Squad（BattleSquad）的
@@ -641,7 +781,13 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 	// 6021 非序章复用 state.squadPb 同一份快照，自动一致；序章 6021
 	// 走 squadForBattleEnd 重建（默认关闭），与 t70/t71 序章无支援一致。
 	if squad != nil {
-		if config.GetConfigManager().IsTrialSection(sectionID) || state.battleType == battleTypeTrail || state.battleType == battleTypeCatball {
+		cfgMgr := config.GetConfigManager()
+		csCfg, hasCS := cfgMgr.GetCombatSectionConfig(state.battleType)
+		supportDisabled := cfgMgr.IsTrialSection(sectionID) ||
+			state.battleType == battleTypeTrail ||
+			state.battleType == battleTypeCatball ||
+			(hasCS && csCfg != nil && csCfg.SupportAvailable == 0)
+		if supportDisabled {
 			squad.SupportType = proto.Int32(0)
 			squad.SupportEnergy = proto.Int32(0)
 		} else {
@@ -664,7 +810,7 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 	// 序章（16000000）不写：它的战斗是试用队，与存档编队无关。
 	// t3 战姬试用（trail=7）同样不写：试用队（CustommadeagData）与存档编队无关，
 	// 写进星级遥测会污染「实际出战战姬」判定输入。
-	if sectionID != prologueSectionID && state.battleType != battleTypeTrail && state.squadPb != nil {
+	if sectionID != prologueSectionID && state.battleType != battleTypeTrail && state.battleType != battleTypeGuildBossSimulate && state.squadPb != nil {
 		tables := make([]int32, 0, len(state.squadPb.GetArmorGirls()))
 		for _, bag := range state.squadPb.GetArmorGirls() {
 			if bag == nil || bag.GetBase() == nil {
@@ -698,7 +844,12 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 	// 会重新在 23010202 <-> 23010203 之间对跳。
 	// 序章（16000000）不碰：该路径 currentEventID 恒 0、根本不读 foughtBattles，
 	// 且要求与旧逻辑逐字节一致（见 prologueSectionContent 的灰度门控）。
-	if sectionID != prologueSectionID && requestedSection != 0 && !samePlayMOHReconnect {
+	isSamePlayReconnect := requestedSection == 0 || samePlayMOHReconnect || samePlayNonMOHReconnect
+	if sectionID != prologueSectionID && !isSamePlayReconnect {
+		state.clearMapCarryover()
+		if s.store != nil {
+			s.store.ClearBattleSessionMapCarryover(state.uid, reconnectPlaySessionID)
+		}
 		state.foughtBattles = nil
 		state.fightingBattleID = 0
 		// 新的一次显式进图 = 新的一场战斗会话，战斗瞬态随之复位（t32/t61）。
@@ -722,19 +873,44 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 			// EnemyKills/Deaths 无限累加，2003 会把 funType=10/41 的任务计数放大。
 			s.store.ResetBattleChainTelemetry(state.uid, sectionID)
 		}
+	} else if isSamePlayReconnect {
+		if reconnectPlaySessionID != "" {
+			state.playSessionID = reconnectPlaySessionID
+		}
+		if state.mapCarryover == nil && restoredCarryover != nil {
+			state.mapCarryover = modelCarryoverToCombat(restoredCarryover)
+		}
+	}
+	if state.battleType == battleTypeArena && s.store != nil {
+		// 演习（bType=6）：2002 ChoiceSection.power（1=自动 / 0=手动，UIJJCEnemyInfoCtrl.lua:482-504）
+		// 持久化在 PVP.ActiveBattleAuto；局内 SystemconfigData[99900205]==0 锁死自动按钮，
+		// 必须在 restoreAutoBattleForEntry 之后写入 state.autoBattle，确保 6001 Info.Auto 精确透传。
+		if cs, ok := s.store.CombatSnapshot(state.uid); ok && cs != nil && cs.PVP != nil {
+			state.autoBattle = cs.PVP.ActiveBattleAuto
+		} else {
+			state.autoBattle = false
+		}
+	}
+	if state.mapCarryover != nil {
+		if !isMapCarryoverEligible(config.GetConfigManager(), state) ||
+			state.mapCarryover.SectionID != sectionID ||
+			state.mapCarryover.BattleType != state.battleType ||
+			(reconnectPlaySessionID != "" && state.mapCarryover.PlaySessionID != reconnectPlaySessionID) {
+			state.clearMapCarryover()
+		}
 	}
 
-	// 零 SectionId 重连与 exact 同局显式重连共用存档里的真实已清事件。
-	// exact 同局还把连接游标推进到当前 MapConfig 中下一场未清 COMBAT，
+	// 零 SectionId 重连与同局显式重连（MOH / 非 MOH 断线重连）共用存档里的真实已清事件，
+	// 并将连接游标推进到当前 MapConfig 中下一场未清 COMBAT，
 	// 保证后续 6004 解析的是下一场而不是客户端已恢复跳过的旧场。
 	saveEventIDs := []int32{}
 	if sectionID != prologueSectionID && s.store != nil {
-		if requestedSection == 0 || samePlayMOHReconnect {
+		if isSamePlayReconnect {
 			if ids := s.store.SectionClearedEvents(state.uid, sectionID); len(ids) > 0 {
 				saveEventIDs = ids
 			}
 		}
-		if samePlayMOHReconnect && len(saveEventIDs) > 0 {
+		if isSamePlayReconnect && len(saveEventIDs) > 0 {
 			if nextEventID := nextUnclearedCombatPointInMap(
 				config.GetConfigManager(), sectionID, saveEventIDs,
 			); nextEventID != 0 {
@@ -796,7 +972,8 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 	// 显式进图只有在 exact 同局 MOH 重连时恢复；新的一次游玩仍保持空数组。
 
 	// 3008='1' 先于 6001 到达时回填 section 与出战编队，确保代理作战准确绑定本关
-	if sectionID != 0 && sectionID != prologueSectionID && s.store != nil {
+	if sectionID != 0 && sectionID != prologueSectionID && s.store != nil &&
+		state.battleType != battleTypeArena && state.battleType != battleTypeGuildBossSimulate {
 		s.store.PatchMOHSection(state.uid, sectionID, state.battleType)
 		if squad != nil && squad.GetId() != 0 {
 			s.store.PatchMOHSquadForSection(state.uid, sectionID, squad.GetId())
@@ -806,12 +983,29 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 	if state.battleType == battleTypeTimeMain {
 		enterType1, enterType2, enterType3 = resolveTimeMainEnterTypes(sectionID, enterType1, enterType2, enterType3)
 	}
+	if !enterUsePowerItem && s.store != nil && sectionID != 0 && sectionID != prologueSectionID {
+		enterUsePowerItem = s.store.MOHUsePowerItemForSection(state.uid, sectionID)
+	}
+
+	enterSquad := squad
+	enterEnergy := buildSectionSupportEnergyForSquad(s.store, state.uid, state.battleType, preferredSquadID, sectionID)
+	if state.mapCarryover != nil && isSamePlayReconnect {
+		enterSquad = combat.ApplyCarryoverToBattleSquad(squad, state.mapCarryover)
+		if state.mapCarryover.SupportEnabled && len(enterEnergy) > 0 && enterEnergy[0] != nil {
+			pt := state.mapCarryover.SupportPt
+			if pt < 0 {
+				pt = 0
+			}
+			enterEnergy[0].Energy = proto.Int32(pt)
+		}
+	}
 
 	resp := &pb.EnterSection_S2C{
-		ErrorCode:  proto.Int32(int32(pb.Err_Success)), // 9
-		Flag:       proto.Int32(enterReq.GetFlag()),
-		HasMap:     proto.Bool(true),
-		NeedSettle: proto.Bool(false),
+		ErrorCode:    proto.Int32(int32(pb.Err_Success)), // 9
+		Flag:         proto.Int32(enterReq.GetFlag()),
+		HasMap:       proto.Bool(true),
+		NeedSettle:   proto.Bool(false),
+		UsePowerItem: proto.Bool(enterUsePowerItem),
 		// OfflineOption.num = **本场是第几场**（1 基），无会话为 0（t227）。
 		//
 		// 客户端语义（三处消费，全部按「第几场」理解）：
@@ -835,7 +1029,7 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 			CurXy:        proto.Int32(content.curXY),
 			Points:       content.points,
 			Power:        proto.Int32(power),
-			Squad:        squad,
+			Squad:        enterSquad,
 			EventRewards: []*pb.BattleEventReward{},
 			Store: &pb.BattleStore{
 				Id:        proto.Int32(0),
@@ -861,11 +1055,16 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 			// 客户端用 Info.type 查 CombatsectionconfigData_Xls
 			// （MapDataManager.lua:277 的 msg.type）决定 rejectionAvailable，
 			// 发 0 会让主线被当成序章：排异 UI 全隐藏、开关也永远读到 0。
-			Type:        proto.Int32(state.battleType),
-			Auto:        proto.Bool(state.autoBattle),
-			Config:      buildAutoConfigFor(squad, state.uid, autoSkillPreferForBattle(s.store, state.uid, state.battleType, squad.GetId())),
+			Type: proto.Int32(state.battleType),
+			Auto: proto.Bool(state.autoBattle),
+			Config: buildAutoConfigFor(func() *pb.BattleSquad {
+				if state.squadPb != nil {
+					return state.squadPb
+				}
+				return squad
+			}(), state.uid, autoSkillPreferForBattle(s.store, state.uid, state.battleType, squad.GetId())),
 			ReviveTimes: proto.Int32(0),
-			Energy:      buildSectionSupportEnergyForSquad(s.store, state.uid, state.battleType, preferredSquadID, sectionID),
+			Energy:      enterEnergy,
 			BattleId:    proto.String(battleID),
 			InBattle:    proto.Bool(false),
 			BonusTimes:  proto.Int32(0),
@@ -887,6 +1086,7 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal EnterSection_S2C: %v", err)
 		state.enterRejected = true
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	// t88：仅完整验证通过并即将下发成功响应时解除失败门闩；此前任何
@@ -917,6 +1117,7 @@ func (s *TCPServer) handleUnLockPlot(conn net.Conn, pkt *TCPPacket, state *tcpCo
 	respBytes, err := proto.Marshal(resp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal UnLockPlot_S2C: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, respBytes)
@@ -942,6 +1143,7 @@ func (s *TCPServer) handleUnLockDictionary(conn net.Conn, pkt *TCPPacket, state 
 	respBytes, err := proto.Marshal(resp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal UnLockDictionary_S2C: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, respBytes)
@@ -974,6 +1176,7 @@ func (s *TCPServer) handleMove(conn net.Conn, pkt *TCPPacket, state *tcpConnStat
 	respBytes, err := proto.Marshal(resp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal Move_S2C: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, respBytes)
@@ -1068,6 +1271,7 @@ func (s *TCPServer) handleMapEvent(conn net.Conn, pkt *TCPPacket, state *tcpConn
 	if eventType == 2 { // CONST.MAP_EVENT.EXIT
 		state.sectionQuit = true
 		state.enteredSection = false
+		s.clearPersistentMapCarryover(state)
 	}
 	resp := &pb.MapEvent_S2C{
 		ErrorCode: proto.Int32(int32(pb.Err_Success)), // 9
@@ -1077,6 +1281,7 @@ func (s *TCPServer) handleMapEvent(conn net.Conn, pkt *TCPPacket, state *tcpConn
 	respBytes, err := proto.Marshal(resp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal MapEvent_S2C: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, respBytes)
@@ -1115,7 +1320,7 @@ func (s *TCPServer) handleFightStart(conn net.Conn, pkt *TCPPacket, state *tcpCo
 			return
 		}
 	}
-	if s.combat != nil && s.combat.RTA != nil {
+	if state.serverType == 5 && s.combat != nil && s.combat.RTA != nil {
 		if rspBytes, ok := s.combat.RTA.LiveHandleFightStart(state.uid, fsReq.GetFlag()); ok {
 			s.registerRTAConn(state.uid, conn, state)
 			writeTCPPacket(conn, state, pkt.MsgID, rspBytes)
@@ -1188,6 +1393,7 @@ func (s *TCPServer) handleFightStart(conn net.Conn, pkt *TCPPacket, state *tcpCo
 	respBytes, err := proto.Marshal(resp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal FightStart_S2C: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, respBytes)
@@ -1218,6 +1424,7 @@ func (s *TCPServer) handleTransmit(conn net.Conn, pkt *TCPPacket, state *tcpConn
 	respBytes, err := proto.Marshal(resp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal Transmit_S2C: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, respBytes)
@@ -1254,17 +1461,18 @@ func (s *TCPServer) handleQuitSection(conn net.Conn, pkt *TCPPacket, state *tcpC
 		}
 		return
 	}
-	// RTA 6008 口径：在 RTA 连接（serverType==5）上无论房间是否存在均不回 6008_S2C，也不主动断连；
-	// 房间存活时由 LiveHandleQuitSection 同步结算并下推 300015 RTASettlePush，房间已终局时静默。
-	handledByRTA := false
-	if s.combat != nil && s.combat.RTA != nil {
-		_, handledByRTA = s.combat.RTA.LiveHandleQuitSection(state.uid)
-	}
-	if state.serverType == 5 || handledByRTA {
+	// RTA 6008 口径：仅在 RTA 连接（serverType==5）上路由到 LiveHandleQuitSection 且绝不回 6008_S2C，
+	// 严禁 PVE/大厅连接上的 6008 误投降正在进行的 live RTA 房间。
+	if state.serverType == 5 {
+		handledByRTA := false
+		if s.combat != nil && s.combat.RTA != nil {
+			_, handledByRTA = s.combat.RTA.LiveHandleQuitSection(state.uid)
+		}
 		state.currentEventID = 0
 		state.fightingBattleID = 0
 		state.sectionQuit = true
 		state.enteredSection = false
+		state.clearMapCarryover()
 		clearWorldBossRelayTeams(state)
 		clearNonTurnSupportState(state)
 		log.Printf("[TCP] RTA QuitSection (6008) handled without 6008_S2C: uid=%d handled=%v serverType=%d",
@@ -1298,12 +1506,18 @@ func (s *TCPServer) handleQuitSection(conn net.Conn, pkt *TCPPacket, state *tcpC
 	state.contentBattleID = ""
 	state.contentFromConfig = false
 	state.foughtBattles = nil
+	if state.battleType == battleTypeArena && state.combatEngine != nil && state.sectionID != 0 && s.store != nil {
+		if dmg := state.combatEngine.CollectDamageRecords(); len(dmg) > 0 {
+			s.store.RecordBattleDamageRecords(state.uid, state.sectionID, dmg)
+		}
+	}
 	s.unregisterCombatEngine(state.uid, state.combatEngine)
 	state.combatEngine = nil
 	state.battleEnded = false
 	state.roundEndSettled = false
 	state.roundEndSettledRound = 0
 	state.actionSkillSettled = false
+	s.clearPersistentMapCarryover(state)
 	clearWorldBossRelayTeams(state)
 	clearNonTurnSupportState(state)
 	rspBytes, err := pb.MarshalQuitSectionRsp(&pb.QuitSectionRsp{
@@ -1311,6 +1525,7 @@ func (s *TCPServer) handleQuitSection(conn net.Conn, pkt *TCPPacket, state *tcpC
 	})
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal QuitSection_S2C: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, rspBytes)

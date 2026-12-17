@@ -68,6 +68,10 @@ type ActivityGroup struct {
 	Chapter                  []*ActivityChapter  // field 2 repeated
 	ActivityDailyTask        []*ActivityTaskInfo // field 3 repeated
 	ActivityAchievement      []*ActivityTaskInfo // field 4 repeated
+	JigsawInfo               *JigsawInfo         // field 7 optional
+	LevelGame                *LevelGameInfo      // field 8 optional
+	Sandbox                  *Sandbox            // field 9 optional
+	PointRank                []*PointRank        // field 10 repeated
 	GlobalBossRedPoint       bool                // field 11
 	GlobalBossRewardRedPoint bool                // field 12
 	GlobalBossRedPointSet    bool                // field 11 presence
@@ -328,6 +332,10 @@ func activityGroupToProto(g *ActivityGroup) (*PBActivityGroup, error) {
 		}
 		out.ActivityAchievement = append(out.ActivityAchievement, pt)
 	}
+	out.JigsawInfo = g.JigsawInfo
+	out.LevelGame = g.LevelGame
+	out.Sandbox = g.Sandbox
+	out.PointRank = g.PointRank
 	if g.GlobalBossRedPointSet {
 		out.GlobalBossRedPoint = proto.Bool(g.GlobalBossRedPoint)
 	}
@@ -342,7 +350,11 @@ func activityGroupFromProto(g *PBActivityGroup) *ActivityGroup {
 		return &ActivityGroup{}
 	}
 	out := &ActivityGroup{
-		ID: g.GetId(),
+		ID:         g.GetId(),
+		JigsawInfo: g.GetJigsawInfo(),
+		LevelGame:  g.GetLevelGame(),
+		Sandbox:    g.GetSandbox(),
+		PointRank:  g.GetPointRank(),
 	}
 	for _, ch := range g.GetChapter() {
 		out.Chapter = append(out.Chapter, activityChapterFromProto(ch))

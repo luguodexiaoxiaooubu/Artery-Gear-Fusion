@@ -291,13 +291,16 @@ func (e *CombatEngine) t311CDReduceLocked(f *CombatFighter) {
 		if !t311LegalLevel(sk.OverviewID, sk.SkillLevel) {
 			return
 		}
+		if e.skillFWLive != nil && e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(f, sk, "battle-start", SkillFWOpCD) {
+			return
+		}
 		n, ok := t216IntOf(sk.OverviewID, sk.SkillLevel, reT311CDReduce)
 		if !ok {
 			return
 		}
 		if e.t216BattleStartStampOnce(f, sk.OverviewID+t311SaltCDReduce, 'w') {
 			for _, slot := range t114SortedSlots(f) {
-				if s2 := f.Skills[slot]; s2 != nil && s2.CurrentCD > 0 {
+				if s2 := f.Skills[slot]; s2 != nil && !s2.IsPassive && s2.CurrentCD > 0 {
 					s2.CurrentCD -= n
 					if s2.CurrentCD < 0 {
 						s2.CurrentCD = 0
@@ -325,7 +328,7 @@ func (e *CombatEngine) t311BossStartLocked(f *CombatFighter) {
 		if e.t216BattleStartStampOnce(f, sk.OverviewID+t311SaltBoss, 'w') {
 			e.addProceedingLocked(f, float32(pct)/100.0)
 			for _, slot := range t114SortedSlots(f) {
-				if s2 := f.Skills[slot]; s2 != nil {
+				if s2 := f.Skills[slot]; s2 != nil && !s2.IsPassive {
 					s2.CurrentCD = 0
 				}
 			}
@@ -337,6 +340,9 @@ func (e *CombatEngine) t311BossStartLocked(f *CombatFighter) {
 func (e *CombatEngine) t311ShieldStartLocked(f *CombatFighter) {
 	t311EachSkill(f, func(sk *CombatSkill) {
 		if !t311LegalLevel(sk.OverviewID, sk.SkillLevel) {
+			return
+		}
+		if e.skillFWLive != nil && e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(f, sk, "battle-start", SkillFWOpShield, SkillFWOpApplyStatus) {
 			return
 		}
 		pct, ok := t216FltOf(sk.OverviewID, sk.SkillLevel, reT311ShieldSt)
@@ -423,7 +429,7 @@ func (e *CombatEngine) t311DodgeStartLocked(f *CombatFighter) {
 			return
 		}
 		if e.t216BattleStartStampOnce(f, sk.OverviewID+t311SaltDodge, 'w') {
-			if probabilityRoller(prob) {
+			if e.rollActiveBuffProbabilityLocked(f, prob, "t311:dodge:start:"+itoa32(sk.OverviewID), uint16(f.Position)) {
 				e.t311GrantByItemLocked(f, sk, t311ItemDodgeUp, dur, "t311:dodge:"+itoa32(sk.OverviewID))
 			}
 		}
@@ -477,6 +483,9 @@ func (e *CombatEngine) t311SamePosLocked(f *CombatFighter) {
 func (e *CombatEngine) t311TastyLocked(f *CombatFighter) {
 	t311EachSkill(f, func(sk *CombatSkill) {
 		if !t311LegalLevel(sk.OverviewID, sk.SkillLevel) {
+			return
+		}
+		if e.skillFWLive != nil && e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(f, sk, "battle-start", SkillFWOpApplyStatus) {
 			return
 		}
 		dur, ok := t216IntOf(sk.OverviewID, sk.SkillLevel, reT311Tasty)
@@ -540,7 +549,9 @@ func (e *CombatEngine) t311PushDodgeLocked(f *CombatFighter) {
 			return
 		}
 		if e.t216BattleStartStampOnce(f, sk.OverviewID+t311SaltPushDg, 'w') {
-			e.addProceedingLocked(f, float32(push)/100.0)
+			if e.skillFWLive == nil || !e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(f, sk, "battle-start", SkillFWOpGauge) {
+				e.addProceedingLocked(f, float32(push)/100.0)
+			}
 			if dur, ok := t216IntOf(sk.OverviewID, sk.SkillLevel, reT311DodgeUp); ok {
 				e.t311GrantByItemLocked(f, sk, t311ItemDodgeUp, dur, "t311:pushdg:"+itoa32(sk.OverviewID))
 			}
@@ -829,6 +840,9 @@ func (e *CombatEngine) t311TurnEndLocked(actor *CombatFighter) {
 		if !t311LegalLevel(sk.OverviewID, sk.SkillLevel) {
 			return
 		}
+		if e.skillFWLive != nil && e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(actor, sk, "turn-end", SkillFWOpShield, SkillFWOpApplyStatus) {
+			return
+		}
 		pct, ok := e.t216FltOfLocked(sk.OverviewID, sk.SkillLevel, reT311ShieldEnd)
 		if !ok || pct <= 0 {
 			return
@@ -858,7 +872,7 @@ func (e *CombatEngine) t311TurnEndLocked(actor *CombatFighter) {
 		if dur <= 0 {
 			return
 		}
-		if probabilityRoller(prob) {
+		if e.rollActiveBuffProbabilityLocked(actor, prob, "t311:dodge:end:"+itoa32(sk.OverviewID), uint16(actor.Position)) {
 			e.t311GrantByItemLocked(actor, sk, t311ItemDodgeUp, dur, "t311:dodge:"+itoa32(sk.OverviewID))
 		}
 	})

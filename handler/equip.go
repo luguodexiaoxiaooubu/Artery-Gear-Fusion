@@ -127,6 +127,9 @@ func (h *EquipHandler) HandleEquipIntensify(uid int32, req *pb.EquipIntensifyReq
 	if !ok || eqModel == nil {
 		return game.BuildEquipIntensifyRsp(int32(pb.Err_EquipIsNull), nil, nil)
 	}
+	if pending := h.store.PendingRemouldSnapshot(uid); pending != nil && pending.ID == eqModel.ID {
+		return game.BuildEquipIntensifyRsp(workshopErrRemouldChoice, nil, nil)
+	}
 
 	// 2. 已穿戴与已锁定主体装备均【允许】强化：锁定只保护装备不被吞噬/出售，
 	//    且强化后 IsLock 状态原样保留；材料侧的 worn/locked/跨槽位校验仍由 planIntensify 保持。
@@ -214,11 +217,13 @@ func (h *EquipHandler) HandleEquipIntensify(uid int32, req *pb.EquipIntensifyReq
 		// 本次计算结果基于旧版本，必须原子拒绝；客户端弹「操作过于频繁」
 		// （NeterrormsgData_Xls[998]）并 Refresh 重拉真实状态，玩家可直接重试。
 		return game.BuildEquipIntensifyRsp(errEquipStale, nil, nil)
+	case storage.DebitPendingRemould:
+		return game.BuildEquipIntensifyRsp(workshopErrRemouldChoice, nil, nil)
 	default:
 		return game.BuildEquipIntensifyRsp(int32(pb.Err_EquipIsNull), nil, nil)
 	}
 
-	return game.BuildEquipIntensifyRsp(int32(pb.Err_Success), equipToPb(updated), plan.materialIDs)
+	return game.BuildEquipIntensifyRspWithCrit(int32(pb.Err_Success), equipToPb(updated), plan.materialIDs, extraExpTriggered)
 }
 
 // equipMaxIntensifyLevel 取装备强化等级上限。
@@ -277,6 +282,8 @@ func (h *EquipHandler) planIntensify(uid int32, targetCfg *config.EquipConfig, r
 	}
 	seen := make(map[int32]bool, len(req.Equips))
 
+	pendingEquip := h.store.PendingRemouldSnapshot(uid)
+
 	// --- 材料装备 ---
 	for _, id := range req.Equips {
 		// 自身不可作材料（审计缺陷 4b）
@@ -292,6 +299,9 @@ func (h *EquipHandler) planIntensify(uid int32, targetCfg *config.EquipConfig, r
 		m, has := h.store.FindEquip(uid, id)
 		if !has || m == nil {
 			return nil, int32(pb.Err_EquipIsNull)
+		}
+		if pendingEquip != nil && pendingEquip.ID == m.ID {
+			return nil, workshopErrRemouldChoice
 		}
 		matCfg, has := cfg.GetEquip(m.TableID)
 		if !has || matCfg == nil {

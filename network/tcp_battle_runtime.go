@@ -37,15 +37,28 @@ func pushEmptyRoundSkill(conn net.Conn, state *tcpConnState) {
 
 // tcpRunEnemyTurn 敌人 AI 行动：结算并下发 6018，随后检查半血剧情触发
 func tcpRunEnemyTurn(conn net.Conn, state *tcpConnState) {
+	tcpRunEnemyTurnWithStore(nil, conn, state)
+}
+
+// tcpRunEnemyTurnWithStore 敌人 AI 行动；演习真人镜像防守方优先消费防守编队已选 1007 自动技能方案。
+func tcpRunEnemyTurnWithStore(store *storage.Store, conn net.Conn, state *tcpConnState) {
 	if state == nil || state.combatEngine == nil {
 		return
 	}
-	if actor := state.combatEngine.CurrentActor; actor != nil && state.combatEngine.IsActorStunned(actor.ID) {
+	actor := state.combatEngine.CurrentActor
+	if actor != nil && state.combatEngine.IsActorStunned(actor.ID) {
 		log.Printf("[B6] Enemy %s(id=%d) is stunned, skipping turn", actor.Name, actor.ID)
 		pushEmptyRoundSkill(conn, state)
 		return
 	}
-	res := state.combatEngine.EnemyAct()
+	var defendSlots []combat.SkillPlanSlot
+	if store != nil && actor != nil && state.battleType == battleTypeArena &&
+		state.sectionID > 0 && state.sectionID != state.uid && store.HasPlayer(state.sectionID) {
+		prefer := store.SelectedPVPDefendAutoSkillPlanIDs(state.sectionID)
+		form := combat.CombatFormChange(actor)
+		defendSlots = store.GetAutoSkillPlanSlotsSelectedForForm(state.sectionID, actor.ID, prefer[actor.ID], form)
+	}
+	res := state.combatEngine.EnemyActWithPlan(defendSlots)
 	if res == nil {
 		log.Printf("[TCP] EnemyAct returned nil -> push empty 6018 to avoid hang")
 		pushEmptyRoundSkill(conn, state)
@@ -53,11 +66,16 @@ func tcpRunEnemyTurn(conn net.Conn, state *tcpConnState) {
 	}
 	state.combatEngine.RefreshSkillListPb()
 	push := state.combatEngine.BuildRoundSkillPush()
-	pushBytes, _ := proto.Marshal(push)
+	pushBytes, err := proto.Marshal(push)
+	if err != nil {
+		log.Printf("[TCP] Failed to marshal EnemyAct RoundSkillPush: %v", err)
+		writeTCPPacket(conn, state, int32(pb.Cmd_Error), marshalErrorMsgS2C(9998))
+		return
+	}
 	writeTCPPacket(conn, state, int32(pb.Cmd_RoundSkillPush), pushBytes)
 	tcpConsumeBuffWire(state)
 	state.actionSkillSettled = true
-	log.Printf("[TCP] Enemy acted: hits=%d dead=%d", len(res.TargetHits), len(res.DeadUnits))
+	log.Printf("[TCP] Enemy acted: hits=%d dead=%d defendPlan=%v", len(res.TargetHits), len(res.DeadUnits), len(defendSlots) > 0)
 	tcpPushStoryIfPending(conn, state)
 }
 
@@ -180,18 +198,18 @@ func filterSlotsByBossOnly(engine *combat.CombatEngine, bossOnly bool, slots []c
 // 条件求值需要敌我两池（2001xxxx/1008xxxx/1011xxxx 等敌方条件），因此这里把
 // engine.Players 与 engine.Enemies 一并传给 ChooseSkillForWithPlan。
 func pickAutoSkill(actor *combat.CombatFighter, engine *combat.CombatEngine, bossOnly bool, slots []combat.SkillPlanSlot) *combat.CombatSkill {
+	var players, enemies map[int32]*combat.CombatFighter
+	if engine != nil {
+		players = engine.Players
+		enemies = engine.Enemies
+	}
 	if len(slots) > 0 {
-		var players, enemies map[int32]*combat.CombatFighter
-		if engine != nil {
-			players = engine.Players
-			enemies = engine.Enemies
-		}
 		return combat.ChooseSkillForWithPlan(actor, filterSlotsByBossOnly(engine, bossOnly, slots), players, enemies)
 	}
 	if bossOnly && !engineHasAliveBoss(engine) {
-		return combat.ChooseSkillForExcluding(actor, 3)
+		return combat.ChooseSkillForWithAllies(actor, players, 3)
 	}
-	return combat.ChooseSkillFor(actor)
+	return combat.ChooseSkillForWithAllies(actor, players, 0)
 }
 
 // engineHasAliveBoss 判断敌方池里是否还有存活 BOSS（客户端 hasAliveBoss 的服务端同源实现）。
@@ -233,6 +251,9 @@ func resolveAutoTargetPos(engine *combat.CombatEngine, uid int32, actor *combat.
 		return actor.Position, bossFilter, prio
 	}
 	pool := combat.TargetPoolForSkill(sk, actor.Side, actor.Position, engine.Players, engine.Enemies)
+	if sk.BoxType == 1 {
+		pool = combat.MaskHiddenTargetPool(sk, pool)
+	}
 	prio = combat.TargetPriorityNone
 	selectPrio := combat.SkillPlanTargetPriority(slots, sk.SkillPos)
 
@@ -343,7 +364,12 @@ func tcpRunPlayerAutoTurn(store *storage.Store, conn net.Conn, state *tcpConnSta
 	// t252：浮空支援周期攻击随玩家这一包一起下发（同包 APPEND stage）。
 	// The live support operation already ran before the first frozen Project.
 	push := state.combatEngine.BuildRoundSkillPush()
-	pushBytes, _ := proto.Marshal(push)
+	pushBytes, err := proto.Marshal(push)
+	if err != nil {
+		log.Printf("[TCP] Failed to marshal PlayerAuto RoundSkillPush: %v", err)
+		writeTCPPacket(conn, state, int32(pb.Cmd_Error), marshalErrorMsgS2C(9998))
+		return
+	}
 	writeTCPPacket(conn, state, int32(pb.Cmd_RoundSkillPush), pushBytes)
 	tcpConsumeBuffWire(state)
 	state.actionSkillSettled = true
@@ -422,25 +448,27 @@ func tcpBuildSupportUnitsForSquad(store *storage.Store, uid, battleType, preferr
 			}
 		}
 		var rawAssist []int32
-		formations := store.GetPlayerFormations(uid)
-		if preferredSquadID > 0 {
-			for _, f := range formations {
-				if f != nil && f.SquadID == preferredSquadID {
-					rawAssist = f.Assist
-					break
-				}
-			}
-		} else {
-			for _, f := range formations {
-				if f != nil && len(f.Assist) > 0 {
-					rawAssist = f.Assist
-					break
-				}
-			}
-		}
-		if isRogue && len(rawAssist) == 0 {
+		if isRogue {
 			if cs, ok := store.CombatSnapshot(uid); ok && cs != nil && cs.Rogue != nil && cs.Rogue.SupportID > 0 {
 				rawAssist = []int32{cs.Rogue.SupportID}
+			}
+		}
+		if len(rawAssist) == 0 {
+			formations := store.GetPlayerFormations(uid)
+			if preferredSquadID > 0 {
+				for _, f := range formations {
+					if f != nil && f.SquadID == preferredSquadID {
+						rawAssist = f.Assist
+						break
+					}
+				}
+			} else {
+				for _, f := range formations {
+					if f != nil && len(f.Assist) > 0 {
+						rawAssist = f.Assist
+						break
+					}
+				}
 			}
 		}
 		for _, rawID := range rawAssist {
@@ -682,7 +710,11 @@ func tcpPushStoryIfPending(conn net.Conn, state *tcpConnState) {
 		Flag:      proto.Int32(1),
 		EventType: proto.Int32(state.combatEngine.StoryEventID),
 	}
-	evBytes, _ := proto.Marshal(ev)
+	evBytes, err := proto.Marshal(ev)
+	if err != nil {
+		log.Printf("[TCP] Failed to marshal half-HP story MapEvent_S2C: %v", err)
+		return
+	}
 	writeTCPPacket(conn, state, int32(pb.Cmd_MapEvent), evBytes)
 	log.Printf("[TCP] Half-HP story pushed: MapEvent eventType=%d", state.combatEngine.StoryEventID)
 }

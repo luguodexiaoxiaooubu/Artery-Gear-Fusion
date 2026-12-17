@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"log"
 	"math/rand"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -70,24 +72,27 @@ type liveRTASide struct {
 }
 
 type liveRTABattleState struct {
-	engine           *combat.CombatEngine
-	internalSideA    string // sides[0] (Players) 引擎内部 side
-	wireSideA        string // sides[0] 客户端侧 side (<plat>_<uidA>)
-	wireSideB        string // sides[1] 客户端侧 side (<plat>_<uidB>)
-	loaded           [2]bool
-	roundReady       [2]bool
-	roundReadyRound  int32
-	roundEnded       [2]bool
-	roundEndedRound  int32
-	awaitingRoundEnd bool
-	skillCastThisAct bool
-	currentActSeq    int64
-	loadDeadline     int64
-	turnDeadline     int64
-	roundEndDeadline int64
-	botActAtMs       int64 // Bot 回合主动出招到期时间（毫秒）；0 表示未排程
-	roundStartSent   bool
-	settled          bool
+	engine             *combat.CombatEngine
+	internalSideA      string // sides[0] (Players) 引擎内部 side
+	wireSideA          string // sides[0] 客户端侧 side (<plat>_<uidA>)
+	wireSideB          string // sides[1] 客户端侧 side (<plat>_<uidB>)
+	loaded             [2]bool
+	roundReady         [2]bool
+	roundReadyRound    int32
+	roundEnded         [2]bool
+	roundEndedRound    int32
+	awaitingRoundEnd   bool
+	skillCastThisAct   bool
+	currentActSeq      int64
+	loadDeadline       int64
+	turnDeadline       int64
+	roundEndDeadline   int64
+	botActAtMs         int64 // Bot 回合主动出招到期时间（毫秒）；0 表示未排程
+	roundStartSent     bool
+	settled            bool
+	reconnectRoundSync [2]bool
+	botTurnCount       int32 // 本局 Bot 实际出招回合计数（供必败认输评估）
+	botEmoteCount      int   // 本局 Bot 已发送表情数（上限 2，避免刷屏）
 }
 
 type liveRTARoom struct {
@@ -100,8 +105,10 @@ type liveRTARoom struct {
 	sides          [2]*liveRTASide // sides[0]=FirstPick, sides[1]=SecondPick
 	battle         *liveRTABattleState
 	botBPActAtMs   int64           // Bot 下一步 BP 动作触发时间戳（毫秒）；0 表示无待执行
+	botBPHoverAtMs int64           // Bot 选人阶段 300018 悬停预览触发时间戳（毫秒）；0 表示未排程
+	botBPHoverSent bool            // 当前选人步是否已发送 300018 悬停预览
 	humanRecentBan []int32         // 建房时快照（只读），供 Bot BAN_1 参考，避免持 c.mu 读 store
-	humanRoster    []model.RTAPick // 建房时快照（只读），供 Bot BAN_1 参考，避免持 c.mu 读 store
+	humanRoster    []model.RTAPick // 建房时快照（只读），按真实战力降序 Top-16，供 Bot BAN_1 参考
 }
 
 // rtaPendingPush 表示锁外要投递的一条定向推送。
@@ -123,16 +130,29 @@ type RTACoordinator struct {
 	uidToRoom  map[int32]int64
 	lastRoomID int64
 
-	soloBotFallbackDelay time.Duration // 默认 5s（rtaSoloBotFallbackDelayS）
-	botBPDelayMinMs      int64         // 默认 400ms
+	soloBotFallbackDelay time.Duration // 默认 5s（支持环境变量 AGF_RTA_BOT_FALLBACK_SEC 覆写）
+	botBPDelayMinMs      int64         // 默认 400ms（测试模式或关闭拟人节奏时生效）
 	botBPDelayMaxMs      int64         // 默认 700ms
 	botTurnDelayMs       int64         // 默认 650ms
+	humanLikePacing      bool          // 生产默认 true：分阶段 BP 思考曲线 + 300018 悬停 + 局势感知出招延时 + 适度表情；ConfigureSoloBotForTest 自动关闭以保测试确定性
+	botSurrenderEnabled  bool          // 生产默认 true：必败残局/超长僵局安全认输（300015 isSurrender=true）
 	botFirstPickOverride int           // 0=50/50随机, 1=强制Bot先手, -1=强制人类先手（仅供单测）
-	botTierOverride      int           // 0=按分段加权自动, 1=强制Grandmaster, 2=强制Apex（仅供单测）
+	botTierOverride      int           // 0=分段+练度自适应, 1=强制GM, 2=强制Apex, 3=强制Mythic, 4=强制Rookie, 5=强制Veteran
 	nextBotSeq           int32
+	botRecentHistory     map[int32]*rtaBotRecentHistory // 单玩家跨局防重复历史（仅内存，零触库、零 2P 影响）
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
+}
+
+func resolveRTABotFallbackDelay() time.Duration {
+	sec := rtaSoloBotFallbackDelayS
+	if raw := strings.TrimSpace(os.Getenv("AGF_RTA_BOT_FALLBACK_SEC")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= 1 && v <= 60 {
+			sec = v
+		}
+	}
+	return time.Duration(sec) * time.Second
 }
 
 func newRTACoordinator(store *storage.Store, cfg *config.ConfigManager, pushFn RTAPushFunc) *RTACoordinator {
@@ -142,17 +162,20 @@ func newRTACoordinator(store *storage.Store, cfg *config.ConfigManager, pushFn R
 		pushFn:               pushFn,
 		rooms:                make(map[int64]*liveRTARoom),
 		uidToRoom:            make(map[int32]int64),
-		soloBotFallbackDelay: time.Duration(rtaSoloBotFallbackDelayS) * time.Second,
+		botRecentHistory:     make(map[int32]*rtaBotRecentHistory),
+		soloBotFallbackDelay: resolveRTABotFallbackDelay(),
 		botBPDelayMinMs:      rtaBotBPDelayMinMs,
 		botBPDelayMaxMs:      rtaBotBPDelayMaxMs,
 		botTurnDelayMs:       rtaBotTurnDelayMs,
+		humanLikePacing:      true,
+		botSurrenderEnabled:  true,
 		stopCh:               make(chan struct{}),
 	}
 	go c.loop()
 	return c
 }
 
-// ConfigureSoloBotForTest 仅供测试调整单人 AI 影子触发/BP/出招延迟及先后手固定模式。
+// ConfigureSoloBotForTest 仅供测试调整单人 AI 影子触发/BP/出招延迟及先后手固定模式（自动切换为精确测试延时，关闭拟人长延时）。
 func (h *RTAHandler) ConfigureSoloBotForTest(fallbackDelay time.Duration, bpDelayMinMs, bpDelayMaxMs, turnDelayMs int64, firstPickOverride int) {
 	c := h.liveCoord()
 	if c == nil {
@@ -172,10 +195,45 @@ func (h *RTAHandler) ConfigureSoloBotForTest(fallbackDelay time.Duration, bpDela
 		c.botTurnDelayMs = turnDelayMs
 	}
 	c.botFirstPickOverride = firstPickOverride
+	c.humanLikePacing = false
 	c.mu.Unlock()
 }
 
-// ConfigureSoloBotTierForTest 仅供测试固定单人 AI 影子对手难度档位（0=分段加权自动, 1=强制Grandmaster, 2=强制Apex）。
+// ConfigureSoloBotPacingForTest 仅供测试开关拟人节奏（分阶段 BP 延时、300018 悬停与战中局势延时/表情）。
+func (c *RTACoordinator) ConfigureSoloBotPacingForTest(humanLike bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.humanLikePacing = humanLike
+	c.mu.Unlock()
+}
+
+// ConfigureSoloBotPacingForTest 代理至 RTACoordinator。
+func (h *RTAHandler) ConfigureSoloBotPacingForTest(humanLike bool) {
+	if c := h.liveCoord(); c != nil {
+		c.ConfigureSoloBotPacingForTest(humanLike)
+	}
+}
+
+// ConfigureSoloBotSurrenderForTest 仅供测试开关 Bot 必败/僵局自动认输。
+func (c *RTACoordinator) ConfigureSoloBotSurrenderForTest(enabled bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.botSurrenderEnabled = enabled
+	c.mu.Unlock()
+}
+
+// ConfigureSoloBotSurrenderForTest 代理至 RTACoordinator。
+func (h *RTAHandler) ConfigureSoloBotSurrenderForTest(enabled bool) {
+	if c := h.liveCoord(); c != nil {
+		c.ConfigureSoloBotSurrenderForTest(enabled)
+	}
+}
+
+// ConfigureSoloBotTierForTest 仅供测试固定单人 AI 影子对手难度档位（0=分段加权自动, 1=强制Grandmaster/Lv0, 2=强制Apex/Lv5, 3=强制Mythic/Lv10）。
 func (c *RTACoordinator) ConfigureSoloBotTierForTest(tierOverride int) {
 	if c == nil {
 		return
@@ -322,6 +380,134 @@ func (c *RTACoordinator) botTurnDelayMsLocked() int64 {
 	return c.botTurnDelayMs
 }
 
+// scheduleBotBPLocked 按当前 BP 阶段排程 Bot 下一步决策时间；拟人模式下使用分阶段思考曲线，
+// 并在选人阶段额外排程一次 300018 预选悬停预览（约 55% 思考进度时发出）。
+func (c *RTACoordinator) scheduleBotBPLocked(room *liveRTARoom, nowMs int64) {
+	if room == nil {
+		return
+	}
+	room.botBPHoverAtMs = 0
+	room.botBPHoverSent = false
+	if !c.humanLikePacing {
+		room.botBPActAtMs = nowMs + c.nextBotBPDelayMsLocked()
+		return
+	}
+	var lo, hi int64
+	switch {
+	case room.status == rtaPhaseBan1:
+		lo, hi = 1100, 2100
+	case room.status >= rtaPhasePick1 && room.status < rtaPhasePick1+4:
+		lo, hi = 1300, 2600
+	case room.status >= rtaPhasePick1+4 && room.status < rtaPhaseBan2:
+		lo, hi = 1800, 3600
+	case room.status == rtaPhaseBan2:
+		lo, hi = 2000, 3800
+	default: // rtaPhaseTrim
+		lo, hi = 1100, 2200
+	}
+	delay := lo
+	if hi > lo {
+		delay = lo + rand.Int63n(hi-lo+1)
+	}
+	room.botBPActAtMs = nowMs + delay
+	if room.status >= rtaPhasePick1 && room.status < rtaPhaseBan2 && delay >= 900 {
+		room.botBPHoverAtMs = nowMs + (delay*55)/100
+	}
+}
+
+func (c *RTACoordinator) clearBotBPScheduleLocked(room *liveRTARoom) {
+	if room == nil {
+		return
+	}
+	room.botBPActAtMs = 0
+	room.botBPHoverAtMs = 0
+	room.botBPHoverSent = false
+}
+
+// nextBotTurnDelayMsLocked 按战场局势计算 Bot 本回合思考延时（始终远低于 15s 回合倒计时）。
+func (c *RTACoordinator) nextBotTurnDelayMsLocked(b *liveRTABattleState) int64 {
+	if !c.humanLikePacing || b == nil || b.engine == nil || b.engine.CurrentActor == nil {
+		return c.botTurnDelayMsLocked()
+	}
+	actor := b.engine.CurrentActor
+	readyChoices := 0
+	s3Ready := false
+	for slot := int32(1); slot <= 4; slot++ {
+		sk := actor.Skills[slot]
+		if sk == nil || sk.IsPassive || sk.CurrentCD > 0 {
+			continue
+		}
+		readyChoices++
+		if slot == 3 {
+			s3Ready = true
+		}
+	}
+	var lo, hi int64
+	switch {
+	case readyChoices <= 1:
+		lo, hi = 650, 950
+	case b.engine.Round <= 2 || s3Ready:
+		lo, hi = 1150, 2050
+	default:
+		lo, hi = 850, 1500
+	}
+	return lo + rand.Int63n(hi-lo+1)
+}
+
+func (c *RTACoordinator) snapshotBotHistoryLocked(humanUID int32) rtaBotRecentHistory {
+	if c == nil || humanUID <= 0 || c.botRecentHistory == nil {
+		return rtaBotRecentHistory{}
+	}
+	h := c.botRecentHistory[humanUID]
+	if h == nil {
+		return rtaBotRecentHistory{}
+	}
+	return rtaBotRecentHistory{
+		Strategies:   append([]string(nil), h.Strategies...),
+		HeroTableIDs: append([]int32(nil), h.HeroTableIDs...),
+	}
+}
+
+func (c *RTACoordinator) recordBotHistoryLocked(humanUID int32, strategy string, picks []model.RTAPick) {
+	if c == nil || humanUID <= 0 {
+		return
+	}
+	if c.botRecentHistory == nil {
+		c.botRecentHistory = make(map[int32]*rtaBotRecentHistory)
+	}
+	h := c.botRecentHistory[humanUID]
+	if h == nil {
+		h = &rtaBotRecentHistory{}
+		c.botRecentHistory[humanUID] = h
+	}
+	if strategy != "" {
+		h.Strategies = append([]string{strategy}, h.Strategies...)
+		if len(h.Strategies) > 3 {
+			h.Strategies = h.Strategies[:3]
+		}
+	}
+	if len(picks) > 0 {
+		next := make([]int32, 0, len(picks)+len(h.HeroTableIDs))
+		seen := make(map[int32]bool, 12)
+		for _, pk := range picks {
+			if pk.TableID > 0 && !seen[pk.TableID] {
+				seen[pk.TableID] = true
+				next = append(next, pk.TableID)
+			}
+		}
+		for _, old := range h.HeroTableIDs {
+			if old > 0 && !seen[old] {
+				seen[old] = true
+				next = append(next, old)
+			}
+		}
+		if len(next) > 8 {
+			next = next[:8]
+		}
+		h.HeroTableIDs = next
+	}
+}
+
 func (c *RTACoordinator) soloBotFallbackDelaySecLocked() int64 {
 	if c.soloBotFallbackDelay <= 0 {
 		return rtaSoloBotFallbackDelayS
@@ -462,6 +648,7 @@ func (h *RTAHandler) ensureInitializedRTA(uid int32) {
 		return
 	}
 	now := time.Now().Unix()
+	h.settleRTASeasonTransitionIfNeeded(uid, now)
 	_, _ = h.store.WithCombat(uid, func(c *model.CombatState, p *model.Player) error {
 		rta := storage.EnsureRTALocked(p)
 		if rta.SeasonID == 0 && h.cfg != nil {
@@ -507,8 +694,13 @@ func (h *RTAHandler) buildSortedLeaderboard() []*pb.RTAPlayerLog {
 	uids := h.store.AllPlayerUIDs()
 	entries := make([]rtaBoardEntry, 0, len(uids))
 	for _, uid := range uids {
-		p, ok := h.store.GetPlayer(uid)
-		if !ok || p == nil {
+		var pName string
+		var pHeadFrame, pIcon int32
+		if !h.store.WithPlayerRLocked(uid, func(p *model.Player) {
+			pName = p.Name
+			pHeadFrame = p.HeadFrame
+			pIcon = p.Icon
+		}) {
 			continue
 		}
 		rta, _ := h.rtaSnapshot(uid)
@@ -527,9 +719,9 @@ func (h *RTAHandler) buildSortedLeaderboard() []*pb.RTAPlayerLog {
 			placementNum: rta.PlacementNum,
 			row: &pb.RTAPlayerLog{
 				Server:       host,
-				Name:         p.Name,
-				Head:         p.HeadFrame,
-				Icon:         p.Icon,
+				Name:         pName,
+				Head:         pHeadFrame,
+				Icon:         pIcon,
 				UID:          uid,
 				Score:        score,
 				PlacementNum: rta.PlacementNum,
@@ -678,8 +870,7 @@ func (h *RTAHandler) liveHandleRTAMain(uid int32) DomainReply {
 
 func (h *RTAHandler) liveHandleRTAMatch(uid int32) DomainReply {
 	h.ensureInitializedRTA(uid)
-	p, ok := h.store.GetPlayer(uid)
-	if !ok || p == nil {
+	if !h.store.HasPlayer(uid) {
 		return DomainReply{Rsp: pb.BuildRTAMatchS2C(int32(pb.Err_ParamError), 0)}
 	}
 	if len(h.rtaShadowPool(uid)) < rtaPicksPerSide {
@@ -895,7 +1086,7 @@ func (h *RTAHandler) liveHandleRTAEnterRoom(uid int32, body []byte) DomainReply 
 		room.status = rtaPhaseBan1
 		room.phaseDeadline = now + int64(rtaSettingInt("countdownPreBan", rtaPhaseTimeoutS))
 		if room.hasBot() {
-			room.botBPActAtMs = time.Now().UnixMilli() + c.nextBotBPDelayMsLocked()
+			c.scheduleBotBPLocked(room, time.Now().UnixMilli())
 		}
 		p := c.buildRoomPushLocked(room, h)
 		replyPush = p
@@ -966,9 +1157,9 @@ func (h *RTAHandler) liveHandleRTAPreBan(uid int32, body []byte) DomainReply {
 		room.status = rtaPhasePick1
 		room.phaseDeadline = now + int64(rtaSettingInt("countdownPick", rtaPhaseTimeoutS))
 		if room.hasBot() && expectedPickSideIndex(room.status) == room.botSideIndex() {
-			room.botBPActAtMs = time.Now().UnixMilli() + c.nextBotBPDelayMsLocked()
+			c.scheduleBotBPLocked(room, time.Now().UnixMilli())
 		} else {
-			room.botBPActAtMs = 0
+			c.clearBotBPScheduleLocked(room)
 		}
 		p := c.buildRoomPushLocked(room, h)
 		replyPush = p
@@ -976,7 +1167,7 @@ func (h *RTAHandler) liveHandleRTAPreBan(uid int32, body []byte) DomainReply {
 			pushes = append(pushes, rtaPendingPush{uid: other.uid, cmdID: int32(pb.CmdEnum_CmdEnum_RTARoomPush), body: p})
 		}
 	} else if other.isBot && !other.preBanDone && room.botBPActAtMs == 0 {
-		room.botBPActAtMs = time.Now().UnixMilli() + c.nextBotBPDelayMsLocked()
+		c.scheduleBotBPLocked(room, time.Now().UnixMilli())
 	}
 	c.mu.Unlock()
 
@@ -1117,9 +1308,9 @@ func (h *RTAHandler) liveHandleRTAPick(uid int32, body []byte) DomainReply {
 	}
 	if room.hasBot() {
 		if room.status == rtaPhaseBan2 || expectedPickSideIndex(room.status) == room.botSideIndex() {
-			room.botBPActAtMs = time.Now().UnixMilli() + c.nextBotBPDelayMsLocked()
+			c.scheduleBotBPLocked(room, time.Now().UnixMilli())
 		} else {
-			room.botBPActAtMs = 0
+			c.clearBotBPScheduleLocked(room)
 		}
 	}
 	p := c.buildRoomPushLocked(room, h)
@@ -1139,25 +1330,28 @@ func (h *RTAHandler) liveHandleRTAPick(uid int32, body []byte) DomainReply {
 
 func (h *RTAHandler) liveHandleRTAPreliminary(uid int32, body []byte) DomainReply {
 	pick, err := pb.RTAPreliminaryReq(body)
-	if err != nil || pick == nil {
-		return DomainReply{Rsp: pb.BuildRTAPreliminaryPush(0, nil)}
+	if err != nil || pick == nil || pick.TableID <= 0 {
+		log.Printf("[RTA] 300018 拒绝非法预选 uid=%d err=%v", uid, err)
+		return DomainReply{}
 	}
 	c := h.liveCoord()
 	var oppPush *rtaPendingPush
-	position := int32(1)
 	c.mu.Lock()
 	rid := c.uidToRoom[uid]
 	room := c.rooms[rid]
 	if room != nil && room.status >= rtaPhasePick1 && room.status < rtaPhaseBan2 {
-		if mine, other := room.findSide(uid); mine != nil && other != nil {
-			position = int32(len(mine.picks)) + 1
-			if position > rtaPicksPerSide {
-				position = rtaPicksPerSide
-			}
-			oppPush = &rtaPendingPush{
-				uid:   other.uid,
-				cmdID: int32(pb.CmdEnum_CmdEnum_Preliminary),
-				body:  pb.BuildRTAPreliminaryPush(position, pick),
+		turnSideIdx := expectedPickSideIndex(room.status)
+		if turnSideIdx >= 0 && room.sides[turnSideIdx] != nil && room.sides[turnSideIdx].uid == uid {
+			if mine, other := room.findSide(uid); mine != nil && other != nil && !other.isBot {
+				position := int32(len(mine.picks)) + 1
+				if position > rtaPicksPerSide {
+					position = rtaPicksPerSide
+				}
+				oppPush = &rtaPendingPush{
+					uid:   other.uid,
+					cmdID: int32(pb.CmdEnum_CmdEnum_Preliminary),
+					body:  pb.BuildRTAPreliminaryPush(position, pick),
+				}
 			}
 		}
 	}
@@ -1165,7 +1359,7 @@ func (h *RTAHandler) liveHandleRTAPreliminary(uid int32, body []byte) DomainRepl
 	if oppPush != nil {
 		c.emit([]rtaPendingPush{*oppPush})
 	}
-	// 客户端只在收到对手的 300018 时刷新红方预览槽；自身不靠回包，返回合法形状即可。
+	// 客户端只在收到对手的 300018 时刷新红方预览槽；自身不靠回包，返回空 DomainReply 避免向自身回推非法/空 agInfo。
 	return DomainReply{}
 }
 
@@ -1204,7 +1398,7 @@ func (h *RTAHandler) liveHandleRTABan(uid int32, body []byte) DomainReply {
 		room.status = rtaPhaseTrim
 		room.phaseDeadline = now + int64(rtaSettingInt("countdownSet", rtaPhaseTimeoutS))
 		if room.hasBot() {
-			room.botBPActAtMs = time.Now().UnixMilli() + c.nextBotBPDelayMsLocked()
+			c.scheduleBotBPLocked(room, time.Now().UnixMilli())
 		}
 		p := c.buildRoomPushLocked(room, h)
 		replyPush = p
@@ -1212,7 +1406,7 @@ func (h *RTAHandler) liveHandleRTABan(uid int32, body []byte) DomainReply {
 			pushes = append(pushes, rtaPendingPush{uid: other.uid, cmdID: int32(pb.CmdEnum_CmdEnum_RTARoomPush), body: p})
 		}
 	} else if other.isBot && !other.ban2Done && room.botBPActAtMs == 0 {
-		room.botBPActAtMs = time.Now().UnixMilli() + c.nextBotBPDelayMsLocked()
+		c.scheduleBotBPLocked(room, time.Now().UnixMilli())
 	}
 	c.mu.Unlock()
 
@@ -1262,13 +1456,18 @@ func (h *RTAHandler) liveHandleRTAChangePosition(uid int32, body []byte) DomainR
 
 	var otherSyncUID int32
 	if mine.trimDone && other.trimDone {
-		if other.isBot && other.botSrc == nil {
-			other.botSrc = rtaBotBuildSquadSource(other.botProfile, other.picks)
+		if other.isBot {
+			if other.botSrc == nil {
+				other.botSrc = rtaBotBuildSquadSource(other.botProfile, other.picks)
+			}
+			if other.botProfile != nil {
+				c.recordBotHistoryLocked(mine.uid, other.botProfile.Strategy, other.picks)
+			}
 		}
 		if !other.isBot {
 			otherSyncUID = other.uid
 		}
-		room.botBPActAtMs = 0
+		c.clearBotBPScheduleLocked(room)
 		room.status = rtaPhaseStart
 		room.phaseDeadline = now + int64(rtaSettingInt("battleLoadingTime", rtaBattleLoadTimeoutS))
 		startBody := c.buildRoomPushLocked(room, h)
@@ -1285,7 +1484,7 @@ func (h *RTAHandler) liveHandleRTAChangePosition(uid int32, body []byte) DomainR
 			)
 		}
 	} else if other.isBot && !other.trimDone && room.botBPActAtMs == 0 {
-		room.botBPActAtMs = time.Now().UnixMilli() + c.nextBotBPDelayMsLocked()
+		c.scheduleBotBPLocked(room, time.Now().UnixMilli())
 	}
 	c.mu.Unlock()
 
@@ -1322,6 +1521,20 @@ func (h *RTAHandler) liveHandleRTAExpression(uid int32, body []byte) DomainReply
 						cmdID: int32(pb.CmdEnum_CmdEnum_RTAExpression),
 						body:  pb.BuildRTAExpressionS2C(name, sideStr),
 					})
+				} else if other != nil && other.isBot && c.humanLikePacing &&
+					room.battle != nil && room.battle.loaded[0] && room.battle.loaded[1] && !room.battle.settled &&
+					room.battle.botEmoteCount < 2 {
+					// 拟人模式下礼貌回应玩家表情（单局上限 2 条，使用合法配表表情名 rta_emoji_1001..1013）
+					room.battle.botEmoteCount++
+					replyEmoji := "rta_emoji_1001"
+					if room.battle.botEmoteCount == 2 {
+						replyEmoji = "rta_emoji_1004"
+					}
+					pushes = append(pushes, rtaPendingPush{
+						uid:   mine.uid,
+						cmdID: int32(pb.CmdEnum_CmdEnum_RTAExpression),
+						body:  pb.BuildRTAExpressionS2C(replyEmoji, other.wireSide),
+					})
 				}
 			}
 		}
@@ -1344,13 +1557,11 @@ func (h *RTAHandler) liveHandleRTAReconnect(uid int32) DomainReply {
 	if side, _ := room.findSide(uid); side != nil {
 		side.disconnectedAt = 0
 	}
-	remain := int32(room.phaseDeadline - now)
-	if remain < 1 {
-		remain = 1
-	}
 	push := c.buildRoomPushLocked(room, h)
 	c.mu.Unlock()
-	reply := DomainReply{Rsp: pb.BuildRTAReconnectS2C(1, remain)}
+	// 客户端 UIRTABanPickCtrl.lua:1208-1210 计算倒计时为 room.timeout - reconnect.time，
+	// room.timeout 是阶段截止 Unix 时间戳，因此 time 必须传服务端当前 Unix 时间戳 now。
+	reply := DomainReply{Rsp: pb.BuildRTAReconnectS2C(1, int32(now))}
 	if len(push) > 0 {
 		reply.Pushes = append(reply.Pushes, DomainPush{CmdID: int32(pb.CmdEnum_CmdEnum_RTARoomPush), Body: push})
 	}

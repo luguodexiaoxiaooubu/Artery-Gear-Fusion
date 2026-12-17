@@ -126,6 +126,83 @@ func (e *CombatEngine) applyActionSelfBuffLocked(side UnitSide, pos int32, spec 
 	return e.applyBuffInternal(side, pos, spec, buffSkipActionSelf)
 }
 
+func (e *CombatEngine) newBuffApplicationLocked(side UnitSide, pos int32, stateID int32, sourceSide UnitSide, sourcePos int32) BuffApplicationKey {
+	e.buffApplySeq++
+	application := BuffApplicationKey{
+		SessionID:  e.SessionID,
+		Round:      e.Round,
+		Action:     e.currentActionIdentityLocked(),
+		TargetSide: side,
+		TargetPos:  pos,
+		BuffID:     stateID,
+		SourceSide: sourceSide,
+		SourcePos:  sourcePos,
+		Seq:        e.buffApplySeq,
+	}
+	if e.CurrentActor != nil {
+		application.CasterSide = e.CurrentActor.Side
+		application.CasterPos = e.CurrentActor.Position
+	}
+	return application
+}
+
+// removeFighterBuffsLocked 按谓词统一移除角色身上的状态实例，写出 [BUFF] remove 轨迹，
+// 并在移除任一护盾状态后自动调用 syncShieldAfterBuffLossLocked 收敛护盾账本，杜绝幽灵护盾。
+// 采用写时复制（copy-on-remove），确保正在遍历旧 f.Buffs 切片的外层循环（如 DOT 致死换形态）不错位。
+func (e *CombatEngine) removeFighterBuffsLocked(f *CombatFighter, reason string, shouldRemove func(*CombatBuff) bool) int {
+	if f == nil || len(f.Buffs) == 0 || shouldRemove == nil {
+		return 0
+	}
+	removed := 0
+	removedShield := false
+	var kept []*CombatBuff
+	for i, b := range f.Buffs {
+		if b != nil && shouldRemove(b) {
+			if kept == nil {
+				kept = make([]*CombatBuff, i, len(f.Buffs)-1)
+				copy(kept, f.Buffs[:i])
+			}
+			removed++
+			if isShieldBuffState(b.StateID) {
+				removedShield = true
+			}
+			if e != nil {
+				e.logBuffEventLocked("remove", f, b, reason)
+			}
+			continue
+		}
+		if kept != nil {
+			kept = append(kept, b)
+		}
+	}
+	if removed == 0 {
+		return 0
+	}
+	f.Buffs = kept
+	if removedShield {
+		if e != nil {
+			e.syncShieldAfterBuffLossLocked(f)
+		} else {
+			best := int32(0)
+			for _, b := range f.Buffs {
+				if b != nil && isShieldBuffState(b.StateID) && b.TickValue > best {
+					best = b.TickValue
+				}
+			}
+			if sourceBest := f.supportRogueShieldBest(); sourceBest > best {
+				best = sourceBest
+			}
+			nonBuff := f.Shield - f.ShieldBuffBacked
+			if nonBuff < 0 {
+				nonBuff = 0
+			}
+			f.Shield = nonBuff + best
+			f.ShieldBuffBacked = best
+		}
+	}
+	return removed
+}
+
 // applyBuffInternal 是全引擎唯一的状态落子与门控收口函数：
 // active_buffs / SkillAll / SkillFW 全部经 SkillFWLiveState.ApplyDelta 汇入此入口（buffSkipExplicitOnly），
 // 内部段内/被动/保命入口经 applyBuffLocked / applyActionSelfBuffLocked / applyWhitelistedSurvivalBuffLocked 汇入，
@@ -144,21 +221,7 @@ func (e *CombatEngine) applyBuffInternal(side UnitSide, pos int32, spec *BuffSpe
 	if f == nil || f.IsDead {
 		return false
 	}
-	e.buffApplySeq++
-	application := BuffApplicationKey{
-		SessionID:  e.SessionID,
-		Round:      e.Round,
-		Action:     e.currentActionIdentityLocked(),
-		CasterSide: "", CasterPos: 0,
-		TargetSide: side, TargetPos: pos,
-		BuffID:     spec.StateID,
-		SourceSide: spec.SourceSide, SourcePos: spec.SourcePos,
-		Seq: e.buffApplySeq,
-	}
-	if e.CurrentActor != nil {
-		application.CasterSide = e.CurrentActor.Side
-		application.CasterPos = e.CurrentActor.Position
-	}
+	application := e.newBuffApplicationLocked(side, pos, spec.StateID, spec.SourceSide, spec.SourcePos)
 	skipFirst := e.shouldSkipFirstTickLocked(f, spec, policy)
 	buff := &CombatBuff{
 		StateID:           spec.StateID,
@@ -171,11 +234,12 @@ func (e *CombatEngine) applyBuffInternal(side UnitSide, pos int32, spec *BuffSpe
 		SourceAtkSnapshot: spec.SourceAtkSnapshot,
 		// t29：次数型状态（如受伤减轻/限次无敌「1 次」）的剩余次数由原文给出，落在这里。
 		// 组03 只读该字段以区分「次数」与「回合」（神乐 S2 延长不给次数型加回合）。
-		Uses:          spec.Uses,
-		SourceSide:    spec.SourceSide,
-		SourcePos:     spec.SourcePos,
-		SkipFirstTick: skipFirst,
-		Application:   application,
+		Uses:                spec.Uses,
+		SourceSide:          spec.SourceSide,
+		SourcePos:           spec.SourcePos,
+		SkipFirstTick:       skipFirst,
+		IndependentInstance: spec.IndependentInstance,
+		Application:         application,
 	}
 	// t30 B3 / t13 B4：护盾 buff 的唯一生产者。
 	// 护盾类 state（bsInfluence==5099，配表 205 行全 buff_shield 族）走伪效果
@@ -194,8 +258,9 @@ func (e *CombatEngine) applyBuffInternal(side UnitSide, pos int32, spec *BuffSpe
 	if newDef, ok := config.GetConfigManager().GetBuffState(spec.StateID); ok && newDef != nil {
 		if e.blocksBuffByImmunityLocked(f, newDef, spec.StateID) {
 			e.queueImmunityFloatLocked(f)
-			log.Printf("[COMBAT] buff gate side=%s pos=%d state=%d 被先天/具名免疫拦截",
-				f.Side, f.Position, spec.StateID)
+			log.Printf("[COMBAT] %s buff gate side=%s pos=%d state=%d 被先天/具名免疫拦截",
+				combatLogCtx(e), f.Side, f.Position, spec.StateID)
+			e.logBuffEventLocked("block", f, buff, "reason=innate_immunity")
 			return false
 		}
 		if _, gated := e.buffStateInfluenceLocked(f, func(inf int32) bool {
@@ -203,15 +268,16 @@ func (e *CombatEngine) applyBuffInternal(side UnitSide, pos int32, spec *BuffSpe
 				return (newDef.Type == 2 || newDef.Type == 4 || isControlBuffState(spec.StateID)) && newDef.Type != 3 // 减益/控制状态被免疫阻隔，标记状态(3)不阻隔
 			}
 			if IsBanIncreaseInfluence(inf) {
-				return newDef.Type == 1 // 增益
+				return newDef.Type == 1 || isShieldBuffState(spec.StateID) // 增益与护盾(Type=4, bsInfluence=5099)均受不可强化拦截
 			}
 			return false
 		}); gated {
 			e.queueBuffEffectLocked(buffEffectWire{
 				Side: string(f.Side), Pos: f.Position, EffectID: PseudoBuffEffectImmunity,
 			})
-			log.Printf("[COMBAT] buff gate side=%s pos=%d state=%d 被免疫/不可强化拦截",
-				f.Side, f.Position, spec.StateID)
+			log.Printf("[COMBAT] %s buff gate side=%s pos=%d state=%d 被免疫/不可强化拦截",
+				combatLogCtx(e), f.Side, f.Position, spec.StateID)
+			e.logBuffEventLocked("block", f, buff, "reason=immunity_or_ban_increase")
 			return false
 		}
 	}
@@ -222,8 +288,9 @@ func (e *CombatEngine) applyBuffInternal(side UnitSide, pos int32, spec *BuffSpe
 			e.queueBuffEffectLocked(buffEffectWire{
 				Side: string(f.Side), Pos: f.Position, EffectID: PseudoBuffEffectImmunity,
 			})
-			log.Printf("[COMBAT] 设备支援免疫立场拦截减益 side=%s pos=%d state=%d",
-				f.Side, f.Position, spec.StateID)
+			log.Printf("[COMBAT] %s 设备支援免疫立场拦截减益 side=%s pos=%d state=%d",
+				combatLogCtx(e), f.Side, f.Position, spec.StateID)
+			e.logBuffEventLocked("block", f, buff, "reason=support_immunity")
 			return false
 		}
 	}
@@ -234,14 +301,19 @@ func (e *CombatEngine) applyBuffInternal(side UnitSide, pos int32, spec *BuffSpe
 	// t7 T5-F1：同名合并取较长者——同一段内被动载荷（持续=lvNCD）先施加后，
 	// 主动 Desc2 的同状态默认时长（无持续描述=1）不得覆盖缩短；通用规则不按 stateID 硬编码。
 	// 永久语义（Duration<=0）分支保持原覆盖行为不变，只收敛双正数场景。
-	refreshSameState := !isDOTBuffState(spec.StateID)
+	// 生命周期域隔离：Duration>0（回合制）与 Duration<=0（永久/事件型）绝不互相合并覆写，
+	// IndependentInstance 独立实例绝不与已有同 StateID 实例合并或被外部刷新覆盖。
+	refreshSameState := !isDOTBuffState(spec.StateID) && !spec.IndependentInstance
 	for _, old := range f.Buffs {
 		sameKey := false
-		if old != nil {
-			if spec.StateID != 0 {
-				sameKey = old.StateID == spec.StateID
-			} else {
-				sameKey = old.StateID == 0 && old.Label == spec.Label
+		if old != nil && !old.IndependentInstance {
+			sameLifetime := (old.Duration > 0) == (spec.Duration > 0)
+			if sameLifetime {
+				if spec.StateID != 0 {
+					sameKey = old.StateID == spec.StateID
+				} else {
+					sameKey = old.StateID == 0 && old.Label == spec.Label
+				}
 			}
 		}
 		if refreshSameState && sameKey {
@@ -277,22 +349,33 @@ func (e *CombatEngine) applyBuffInternal(side UnitSide, pos int32, spec *BuffSpe
 			old.Application = application
 			// 同名刷新与新施加同口径：走 shouldSkipFirstTickLocked 统一裁决。
 			old.SkipFirstTick = skipFirst
+			shieldBefore := f.Shield
+			p1 := e.noteShieldGainLocked(f, spec, old)
 			// t14：支援光环（support-aura）属于常驻属性场，已存在时幂等静默维持，不重复排入飘字特效避免视觉重复施加
 			if spec.Label != "support-aura" {
 				e.queueBuffEffectLocked(buffEffectWire{
 					Side: string(f.Side), Pos: f.Position, EffectID: spec.EffectID,
-					Param1: e.noteShieldGainLocked(f, spec, old), Param2: spec.Param2, Param3: spec.Param3,
+					Param1: p1, Param2: spec.Param2, Param3: spec.Param3,
 				})
+				e.logBuffEventLocked("refresh", f, old, "")
+				if f.Shield != shieldBefore || (isShieldBuffState(spec.StateID) && old.TickValue > 0) {
+					e.logShieldEventLocked("grant", f, shieldBefore, f.Shield, spec.StateID, old.Label)
+				}
 			}
 			e.t85AfterBuffAppliedLocked(f, spec)
 			return true
 		}
 	}
+	shieldBefore := f.Shield
 	f.Buffs = append(f.Buffs, buff)
 	e.queueBuffEffectLocked(buffEffectWire{
 		Side: string(f.Side), Pos: f.Position, EffectID: spec.EffectID,
 		Param1: e.noteShieldGainLocked(f, spec, buff), Param2: spec.Param2, Param3: spec.Param3,
 	})
+	e.logBuffEventLocked("apply", f, buff, "")
+	if f.Shield != shieldBefore || (isShieldBuffState(spec.StateID) && buff.TickValue > 0) {
+		e.logShieldEventLocked("grant", f, shieldBefore, f.Shield, spec.StateID, buff.Label)
+	}
 	e.t85AfterBuffAppliedLocked(f, spec)
 	return true
 }
@@ -315,20 +398,16 @@ func (e *CombatEngine) noteShieldGainLocked(f *CombatFighter, spec *BuffSpec, bu
 		return spec.Param1
 	}
 	amount := buff.TickValue
-	if f.supportRogueShieldBest() > 0 {
-		nonBuff := f.Shield - f.ShieldBuffBacked
-		if nonBuff < 0 {
-			nonBuff = 0
-		}
-		if amount > f.ShieldBuffBacked {
-			f.ShieldBuffBacked = amount
-		}
-		f.Shield = nonBuff + f.ShieldBuffBacked
-	} else if amount > f.Shield {
-		// 本次授予量确实抬高了盾量 → 这部分由本 buff 背书。
-		f.Shield = amount
+	// 统一保留非 buff 背书护盾（nonBuff，如超猫球直接盾/支援变体盾），
+	// 避免后续施加任意护盾 buff 时覆盖或污染 ShieldBuffBacked。
+	nonBuff := f.Shield - f.ShieldBuffBacked
+	if nonBuff < 0 {
+		nonBuff = 0
+	}
+	if amount > f.ShieldBuffBacked {
 		f.ShieldBuffBacked = amount
 	}
+	f.Shield = nonBuff + f.ShieldBuffBacked
 	// buff 上记录「授予时可见的盾量上限」，受击吸收时由 clipShieldBuffsLocked
 	// 压到真实剩余值；到期重算（buff_tick.go）以它和 ShieldBuffBacked 为准。
 	buff.TickValue = amount

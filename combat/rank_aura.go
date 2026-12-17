@@ -62,29 +62,48 @@ func (e *CombatEngine) applyRankAuraBuffsCore() {
 		}
 	}
 
-	// 2. 按来源结算。来源必须是存活的我方战姬：死亡/退场的来源不再提供光环。
+	// 2. 按来源结算。来源必须是存活单位（RTA/PvP 中 e.Enemies 也是带军衔的真实战姬编队，
+	// PVE 怪物 src.RankAura 为空，天然不触发）；死亡/退场的来源不再提供光环。
 	applied := 0
-	for _, src := range sortedFighters(e.Players) {
-		if src == nil || src.IsDead || len(src.RankAura) == 0 {
-			continue
-		}
-		for _, spec := range src.RankAura {
-			if len(spec.Mods) == 0 {
+	sourceUnits := 0
+	for _, team := range []map[int32]*CombatFighter{e.Players, e.Enemies} {
+		for _, src := range sortedFighters(team) {
+			if src == nil || src.IsDead || len(src.RankAura) == 0 {
 				continue
 			}
-			for _, tgt := range e.rankAuraTargetsLocked(src, spec.Target) {
-				tgt.RankAuraMods = append(tgt.RankAuraMods, spec.Mods...)
-				applied++
+			sourceUnits++
+			for _, spec := range src.RankAura {
+				if len(spec.Mods) == 0 {
+					continue
+				}
+				for _, tgt := range e.rankAuraTargetsLocked(src, spec.Target) {
+					tgt.RankAuraMods = append(tgt.RankAuraMods, spec.Mods...)
+					applied++
+				}
+			}
+		}
+	}
+	// 3. BUG-SP-02 / BUG-WIRE-07：当最大生命光环随来源阵亡而撤销时，将存活单位当前 HP 钳位至最新 EffectiveMaxHP()，
+	// 防止出现 HP > EffectiveMaxHP() 越界（与 calibClampFighterHPToMax 同口径，不触碰死亡单位），
+	// 并通过 51999004 (beInfluence=3, Param1=0) 静默同步客户端血条（无受击动作、无飘字）。
+	for _, team := range []map[int32]*CombatFighter{e.Players, e.Enemies} {
+		for _, f := range sortedFighters(team) {
+			if f == nil || f.IsDead {
+				continue
+			}
+			if maxHP := f.EffectiveMaxHP(); maxHP > 0 && f.HP > maxHP {
+				f.HP = maxHP
+				e.queueSilentHPSyncWireLocked(f)
 			}
 		}
 	}
 	if applied > 0 {
-		log.Printf("[COMBAT] 军衔光环 battleId=%d 施加 %d 条（来源 %d 名我方战姬）",
-			e.BattleID, applied, len(e.Players))
+		log.Printf("[COMBAT] 军衔光环 battleId=%d 施加 %d 条（来源 %d 名存活战姬）",
+			e.BattleID, applied, sourceUnits)
 	}
 }
 
-// rankAuraTargetsLocked 按 bsTargetType 取作用对象（只在我方侧，军衔只属于玩家战姬）。
+// rankAuraTargetsLocked 按 bsTargetType 取作用对象（严格限定在 src 同阵营侧，防跨侧泄漏）。
 //
 // 目标必须是存活单位：死人不持有光环，复活后的下一轮重算会重新挂上。
 func (e *CombatEngine) rankAuraTargetsLocked(src *CombatFighter, target int32) []*CombatFighter {
@@ -102,7 +121,7 @@ func (e *CombatEngine) rankAuraTargetsLocked(src *CombatFighter, target int32) [
 		return nil
 	}
 	var out []*CombatFighter
-	for _, f := range sortedFighters(e.Players) {
+	for _, f := range sortedFighters(e.teamForSideLocked(src.Side)) {
 		if f == nil || f.IsDead || f.Side != src.Side {
 			continue
 		}

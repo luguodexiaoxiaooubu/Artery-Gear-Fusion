@@ -4,9 +4,10 @@ package combat
 // layering convention. The original multi-source stacking formula is unknown.
 // A support is not a fighter: the exact zero-owner/overview key is its source.
 type supportRogueShield struct {
-	Key       SkillAllDerivedKey
-	Remaining int32
-	Turns     int32
+	Key           SkillAllDerivedKey
+	Remaining     int32
+	Turns         int32
+	SkipFirstTick bool
 }
 
 func supportRogueShieldOwned(s supportRogueShield) bool {
@@ -69,9 +70,14 @@ func (e *CombatEngine) grantSupportRogueShieldLocked(f *CombatFighter, amount in
 			amount = s.Remaining
 		}
 	}
-	kept = append(kept, supportRogueShield{Key: key, Remaining: amount, Turns: 1})
+	// Raven 312 (15700283) fires during the acting player's turn; if the acting player is
+	// the lowest-HP% ally, skip their immediate 6019 Slot 3 tick so the 1-turn shield
+	// actually protects them until their next turn end.
+	skipFirst := e != nil && ((e.CurrentActor == f) || (e.LastSkillRes != nil && e.LastSkillRes.ActorSide == f.Side && e.LastSkillRes.ActorPos == f.Position))
+	kept = append(kept, supportRogueShield{Key: key, Remaining: amount, Turns: 1, SkipFirstTick: skipFirst})
 	f.supportRogueShields = kept
 	// Preserve the direct-shield layer instead of charging it at expiration.
+	shieldBefore := f.Shield
 	nonBuff := f.Shield - f.ShieldBuffBacked
 	if nonBuff < 0 {
 		nonBuff = 0
@@ -80,6 +86,9 @@ func (e *CombatEngine) grantSupportRogueShieldLocked(f *CombatFighter, amount in
 		f.ShieldBuffBacked = amount
 	}
 	f.Shield = nonBuff + f.ShieldBuffBacked
+	if f.Shield != shieldBefore {
+		e.logShieldEventLocked("grant", f, shieldBefore, f.Shield, 0, "support_rogue_shield")
+	}
 	e.queueBuffEffectLocked(buffEffectWire{Side: string(f.Side), Pos: f.Position, EffectID: PseudoBuffEffectShield, Param1: float32(f.Shield)})
 }
 
@@ -91,6 +100,11 @@ func (e *CombatEngine) tickSupportRogueShieldsLocked(f *CombatFighter) {
 	kept := make([]supportRogueShield, 0, len(f.supportRogueShields))
 	for _, s := range f.supportRogueShields {
 		if supportRogueShieldOwned(s) {
+			if s.SkipFirstTick {
+				s.SkipFirstTick = false
+				kept = append(kept, s)
+				continue
+			}
 			s.Turns--
 			if s.Turns <= 0 || s.Remaining <= 0 {
 				expired = true

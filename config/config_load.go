@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -100,6 +101,7 @@ func newStagedConfigManager() *ConfigManager {
 			activityFashions:        make(map[int32]*ActivityFashionConfig),
 			activityFashionChapters: make(map[int32]*ActivityFashionChapterConfig),
 			playerLevelByID:         make(map[int32]PlayerLevelRow),
+			specialGoods:            make(map[int32]*SpecialGoodsConfig),
 		},
 	}
 }
@@ -134,6 +136,8 @@ func (m *ConfigManager) LoadAllConfigs(dir string) error {
 	var stagedWeaponUnlocks map[int32]*ExclusiveWeaponLevelUnlockRow
 	var stagedFavor *stagedFavorTables
 	var stagedSuperCat *stagedSuperCatTables
+	var stagedAGHensin map[int32]int32
+	var stagedEnemyHensin map[int32]int32
 
 	// Optional binary snapshot cache (disabled unless AGF_CONFIG_CACHE_DIR is explicitly set).
 	cacheDir := strings.TrimSpace(os.Getenv(ConfigCacheDirEnvKey))
@@ -230,14 +234,18 @@ func (m *ConfigManager) LoadAllConfigs(dir string) error {
 				}
 				return nil
 			},
-			// 专属武装
+			// 专属武装（原版基础 APK 可能为空表；有完整热更数据时自动加载）
 			func() error {
 				unlocks, err := staged.loadExclusiveWeaponsStaged(actualDir)
 				if err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						log.Printf("[CONFIG] ExclusiveweaponData 未找到（%v）：跳过专武表（基础 APK 模式）", err)
+						return nil
+					}
 					return fmt.Errorf("failed to load ExclusiveweaponData: %w", err)
 				}
 				if len(staged.exclusiveWeapons) == 0 || len(staged.exclusiveWeaponLevels) == 0 {
-					return fmt.Errorf("ExclusiveweaponData is empty: exclusive weapon assembly has no ground truth")
+					log.Printf("[CONFIG] ExclusiveweaponData 为空（基础 APK 模式）：专武装配功能将按空表降级")
 				}
 				stagedWeaponUnlocks = unlocks
 				return nil
@@ -249,9 +257,13 @@ func (m *ConfigManager) LoadAllConfigs(dir string) error {
 				}
 				return nil
 			},
-			// 7.5 EquipextrapropData
+			// 7.5 EquipextrapropData（后期热更表；缺失时基础 APK 模式跳过）
 			func() error {
 				if err := loadJSONMap(filepath.Join(actualDir, "EquipextrapropData_Xls.json"), &staged.equipExtraProps); err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						log.Printf("[CONFIG] EquipextrapropData_Xls 未找到（%v）：跳过副属性进阶表（基础 APK 模式）", err)
+						return nil
+					}
 					return fmt.Errorf("failed to load EquipextrapropData: %w", err)
 				}
 				if err := staged.validateEquipExtraProps(); err != nil {
@@ -259,27 +271,43 @@ func (m *ConfigManager) LoadAllConfigs(dir string) error {
 				}
 				return nil
 			},
-			// 7.65 可选显示校验源
+			// 7.65 可选显示校验源（单次流式同时提取 showEnemyIDs 与 hensinForm）
 			func() error {
-				if err := loadIDSet(filepath.Join(actualDir, "ShowenemyData_Xls.json"), &staged.showEnemyIDs); err != nil {
+				hensin, err := staged.loadShowEnemyAllWithHensinLocked(actualDir)
+				if err != nil {
 					staged.showEnemyIDs = nil
-					log.Printf("[CONFIG] ShowenemyData_Xls 未加载（%v）：showid 可显示性校验已禁用（不影响启动）", err)
-				} else {
-					log.Printf("[CONFIG] ShowenemyData_Xls loaded: %d ids", len(staged.showEnemyIDs))
+					if errors.Is(err, os.ErrNotExist) {
+						log.Printf("[CONFIG] ShowenemyData_Xls 未加载（%v）：showid 可显示性校验已禁用（不影响启动）", err)
+						return nil
+					}
+					return fmt.Errorf("failed to load ShowenemyData: %w", err)
 				}
+				stagedEnemyHensin = hensin
 				return nil
 			},
 			func() error {
 				costs := map[int32]*ItemCostConfig{}
-				if err := loadShardedJSONMap(actualDir, "ItemcostData", &costs, true,
-					"ItemcostData_Xls", "ItemcostData_Xls_1", "ItemcostData_Xls_2"); err == nil && len(costs) > 0 {
+				err := loadShardedJSONMap(actualDir, "ItemcostData", &costs, true,
+					"ItemcostData_Xls", "ItemcostData_Xls_1", "ItemcostData_Xls_2")
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						log.Printf("[CONFIG] ItemcostData_Xls 未找到（%v）：使用空表降级（最小测试目录兼容）", err)
+						return nil
+					}
+					return fmt.Errorf("failed to load ItemcostData: %w", err)
+				}
+				if len(costs) > 0 {
 					staged.itemCosts = costs
 				}
 				return nil
 			},
 			func() error {
 				if err := loadEquipShowAttrTables(actualDir, staged); err != nil {
-					log.Printf("[CONFIG] ItemshowEquipAttr_Xls 未加载（%v）：装备主属性回退到 EquipmakeData 口径", err)
+					if errors.Is(err, os.ErrNotExist) {
+						log.Printf("[CONFIG] ItemshowEquipAttr_Xls 未加载（%v）：装备主属性回退到 EquipmakeData 口径", err)
+						return nil
+					}
+					return fmt.Errorf("failed to load ItemshowEquipAttr: %w", err)
 				}
 				return nil
 			},
@@ -322,17 +350,23 @@ func (m *ConfigManager) LoadAllConfigs(dir string) error {
 				}
 				return nil
 			},
-			// 10b. ShowagData（单次流式扫描同时构建 showAGIDs + showAGSwapAni）
+			// 10b. ShowagData（单次流式扫描同时构建 showAGIDs + showAGSwapAni + hensinForm）
 			func() error {
-				if err := staged.loadShowAGAllLocked(actualDir); err != nil {
-					log.Printf("[CONFIG] ShowagData_Xls 未加载（%v）：支援位秀 id 自检与援护格挡换位演出将按 fail-closed 关闭", err)
+				hensin, err := staged.loadShowAGAllWithHensinLocked(actualDir)
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						log.Printf("[CONFIG] ShowagData_Xls 未加载（%v）：支援位秀 id 自检与援护格挡换位演出将按 fail-closed 关闭", err)
+						return nil
+					}
+					return err
 				}
+				stagedAGHensin = hensin
 				return nil
 			},
 			// 24b. EquipresearchlvData（流式直填目标索引，不建临时 byID map）
 			func() error {
 				lvs := make(map[equipResearchKey]*EquipResearchLvConfig, 4096)
-				if err := streamJSONValues(filepath.Join(actualDir, "EquipresearchlvData_Xls.json"), func(_ string, cfg *EquipResearchLvConfig) error {
+				err := streamJSONValues(filepath.Join(actualDir, "EquipresearchlvData_Xls.json"), func(_ string, cfg *EquipResearchLvConfig) error {
 					lvs[equipResearchKey{
 						equipType:  cfg.EquipType,
 						suitType:   cfg.SuitType,
@@ -340,7 +374,15 @@ func (m *ConfigManager) LoadAllConfigs(dir string) error {
 						researchLv: cfg.ResearchLv,
 					}] = cfg
 					return nil
-				}); err == nil && len(lvs) > 0 {
+				})
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						log.Printf("[CONFIG] EquipresearchlvData_Xls 未找到（%v）：跳过可选深研表", err)
+						return nil
+					}
+					return fmt.Errorf("failed to load EquipresearchlvData: %w", err)
+				}
+				if len(lvs) > 0 {
 					staged.equipResearchLvs = lvs
 				}
 				return nil
@@ -356,6 +398,28 @@ func (m *ConfigManager) LoadAllConfigs(dir string) error {
 				if err := staged.validateEquipExtraProps(); err != nil {
 					return fmt.Errorf("EquipextrapropData invariants violated: %w", err)
 				}
+				return nil
+			},
+			func() error {
+				hensin, err := loadShowAGHensinOnly(actualDir)
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						return nil
+					}
+					return err
+				}
+				stagedAGHensin = hensin
+				return nil
+			},
+			func() error {
+				hensin, err := loadShowEnemyHensinOnly(actualDir)
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						return nil
+					}
+					return err
+				}
+				stagedEnemyHensin = hensin
 				return nil
 			},
 		)
@@ -470,25 +534,25 @@ func (m *ConfigManager) LoadAllConfigs(dir string) error {
 			return nil
 		},
 		func() error {
-			if err := loadJSONMap(filepath.Join(actualDir, "EquipremouldcostData_Xls.json"), &staged.equipRemouldCosts); err != nil {
+			if err := loadOptionalJSONMap(filepath.Join(actualDir, "EquipremouldcostData_Xls.json"), &staged.equipRemouldCosts); err != nil {
 				return fmt.Errorf("load EquipremouldcostData_Xls: %w", err)
 			}
 			return nil
 		},
 		func() error {
-			if err := loadJSONMap(filepath.Join(actualDir, "EquipremouldlockcostData_Xls.json"), &staged.equipRemouldLockCosts); err != nil {
+			if err := loadOptionalJSONMap(filepath.Join(actualDir, "EquipremouldlockcostData_Xls.json"), &staged.equipRemouldLockCosts); err != nil {
 				return fmt.Errorf("load EquipremouldlockcostData_Xls: %w", err)
 			}
 			return nil
 		},
 		func() error {
-			if err := loadJSONMap(filepath.Join(actualDir, "EquipremouldminvalueData_Xls.json"), &staged.equipRemouldMinValues); err != nil {
+			if err := loadOptionalJSONMap(filepath.Join(actualDir, "EquipremouldminvalueData_Xls.json"), &staged.equipRemouldMinValues); err != nil {
 				return fmt.Errorf("load EquipremouldminvalueData_Xls: %w", err)
 			}
 			return nil
 		},
 		func() error {
-			if err := loadJSONMap(filepath.Join(actualDir, "EquipremouldenergyData_Xls.json"), &staged.equipRemouldEnergies); err != nil {
+			if err := loadOptionalJSONMap(filepath.Join(actualDir, "EquipremouldenergyData_Xls.json"), &staged.equipRemouldEnergies); err != nil {
 				return fmt.Errorf("load EquipremouldenergyData_Xls: %w", err)
 			}
 			return nil
@@ -667,11 +731,35 @@ func (m *ConfigManager) LoadAllConfigs(dir string) error {
 		},
 		// 24. 可选附表并入 ConfigManager 重载周期（避免 sync.Once 启动快照陈旧）
 		func() error {
-			_ = loadOptionalJSONMap(filepath.Join(actualDir, "ExtrapropupcostData_Xls.json"), &staged.extraPropUpCosts)
+			if err := loadOptionalJSONMap(filepath.Join(actualDir, "ExtrapropupcostData_Xls.json"), &staged.extraPropUpCosts); err != nil {
+				return fmt.Errorf("failed to load ExtrapropupcostData: %w", err)
+			}
 			return nil
 		},
 		func() error {
-			_ = loadOptionalJSONMap(filepath.Join(actualDir, "StorelimitData_Xls.json"), &staged.storeLimits)
+			if err := loadOptionalJSONMap(filepath.Join(actualDir, "StorelimitData_Xls.json"), &staged.storeLimits); err != nil {
+				return fmt.Errorf("failed to load StorelimitData: %w", err)
+			}
+			return nil
+		},
+		func() error {
+			return staged.loadSpecialGoodsLocked(actualDir)
+		},
+		func() error {
+			raw := make(map[int32]*EquipFusionConfig)
+			if err := loadOptionalJSONMap(filepath.Join(actualDir, "EquipfusionData_Xls.json"), &raw); err != nil {
+				return fmt.Errorf("failed to load EquipfusionData: %w", err)
+			}
+			if len(raw) > 0 {
+				byKey := make(map[equipFusionKey]*EquipFusionConfig, len(raw))
+				for _, row := range raw {
+					if row == nil || row.Star <= 0 || row.Type <= 0 {
+						continue
+					}
+					byKey[equipFusionKey{star: row.Star, equipType: row.Type}] = row
+				}
+				staged.equipFusionMap = byKey
+			}
 			return nil
 		},
 	)
@@ -763,6 +851,7 @@ func (m *ConfigManager) LoadAllConfigs(dir string) error {
 	stats = recordGlobalLoadStats(stats)
 	staged.loadStats = stats
 	swapConfigFieldsLocked(m, staged)
+	m.reloadEpoch.Add(1)
 	m.invalidateSkillClassificationCachesLocked()
 	skillGroupCacheMu.Lock()
 	delete(skillGroupCaches, m)
@@ -774,6 +863,7 @@ func (m *ConfigManager) LoadAllConfigs(dir string) error {
 	}
 	GetFavorManager().applyStaged(stagedFavor)
 	GetSuperCatManager().applyStaged(stagedSuperCat)
+	commitShowHensinIndex(m, stagedAGHensin, stagedEnemyHensin)
 	m.mu.Unlock()
 
 	// Release transient JSON decode buffers on memory-constrained mobile devices.

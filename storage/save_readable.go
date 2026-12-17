@@ -16,7 +16,6 @@ package storage
 
 import (
 	"bytes"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -134,14 +133,6 @@ func parseDKey(dk string) (parent string, segs []string) {
 		return dk, nil
 	}
 	return dk[:i], strings.Split(dk[i+len(dkeySep):], dkeySep)
-}
-
-func encodeValWithMode(v any, compact bool) ([]byte, error) {
-	s, err := encodeValString(v, compact)
-	if err != nil {
-		return nil, err
-	}
-	return []byte(s), nil
 }
 
 // encodeValString 编码单行 kv_docs 的 JSON 字符串。
@@ -711,44 +702,6 @@ func decodeDomainInt[V any](domain string, rows []rawKVRow) (map[int32]V, error)
 		return map[int32]V{}, nil
 	}
 	str, err := decodeDomainStr[V](domain, rows)
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[int32]V, len(str))
-	for ks, v := range str {
-		n, err := strconv.ParseInt(ks, 10, 32)
-		if err != nil {
-			return nil, fmt.Errorf("domain %s key %s: %w", domain, ks, err)
-		}
-		out[int32(n)] = v
-	}
-	return out, nil
-}
-
-// loadDomainStr 读出整个域并归并成 parent -> V（保留兼容接口，内部复用 decodeDomainStr）。
-func loadDomainStr[V any](db *sql.DB, domain string) (map[string]V, error) {
-	rows, err := db.Query("SELECT dkey, val FROM kv_docs WHERE domain = ?", domain)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var bucket []rawKVRow
-	for rows.Next() {
-		var dk, raw string
-		if err := rows.Scan(&dk, &raw); err != nil {
-			return nil, err
-		}
-		bucket = append(bucket, rawKVRow{dkey: dk, val: raw})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return decodeDomainStr[V](domain, bucket)
-}
-
-// loadDomainInt 是 loadDomainStr 的 int32 键版本。
-func loadDomainInt[V any](db *sql.DB, domain string) (map[int32]V, error) {
-	str, err := loadDomainStr[V](db, domain)
 	if err != nil {
 		return nil, err
 	}

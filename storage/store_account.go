@@ -86,11 +86,47 @@ func (s *Store) SetAccountToken(accountID, token string, uid int32) {
 			s.ForgetLoginInfoServed(uid)
 		}
 	}
+	if linkUID > 0 {
+		s.evictStaleTokensForUIDLocked(linkUID, token)
+	}
 	s.markGlobalDirtyLocked()
 	if linkUID > 0 {
 		s.markPlayerDirtyLocked(linkUID)
 	}
 	s.saveDirtyLocked()
+}
+
+// evictStaleTokensForUIDLocked removes any entries in s.tokenToUID pointing to uid
+// that are neither keepToken nor the current active accountTokens entry of any account
+// bound to uid. Caller must hold s.mu write lock.
+func (s *Store) evictStaleTokensForUIDLocked(uid int32, keepToken string) int {
+	if uid <= 0 || len(s.tokenToUID) == 0 {
+		return 0
+	}
+	var active map[string]struct{}
+	for acct, boundUID := range s.playerByAccount {
+		if boundUID != uid {
+			continue
+		}
+		if tok := s.accountTokens[acct]; tok != "" {
+			if active == nil {
+				active = make(map[string]struct{}, 1)
+			}
+			active[tok] = struct{}{}
+		}
+	}
+	removed := 0
+	for tok, mappedUID := range s.tokenToUID {
+		if mappedUID != uid || tok == keepToken {
+			continue
+		}
+		if _, isActive := active[tok]; isActive {
+			continue
+		}
+		delete(s.tokenToUID, tok)
+		removed++
+	}
+	return removed
 }
 
 // GetAccountToken gets token for account
@@ -188,6 +224,147 @@ func (s *Store) GetPlayer(uid int32) (*model.Player, bool) {
 	defer s.mu.RUnlock()
 	p, ok := s.players[uid]
 	return p, ok
+}
+
+func cloneInt32Slice(in []int32) []int32 {
+	if in == nil {
+		return nil
+	}
+	out := make([]int32, len(in))
+	copy(out, in)
+	return out
+}
+
+func clonePlayerDeep(p *model.Player) *model.Player {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.SkillRefreshTimes = cloneInt32Slice(p.SkillRefreshTimes)
+	if p.TechTrees != nil {
+		trees := make([]*model.TechTreeState, 0, len(p.TechTrees))
+		for _, t := range p.TechTrees {
+			if t == nil {
+				continue
+			}
+			tcp := *t
+			tcp.UnlockID = cloneInt32Slice(t.UnlockID)
+			trees = append(trees, &tcp)
+		}
+		cp.TechTrees = trees
+	}
+	cp.TechTreeReceivedRewardIDs = cloneInt32Slice(p.TechTreeReceivedRewardIDs)
+	cp.PendingRemouldEquip = clonePlayerEquipDeep(p.PendingRemouldEquip)
+	cp.OwnNameCards = cloneInt32Slice(p.OwnNameCards)
+	cp.OwnCommanderBGs = cloneInt32Slice(p.OwnCommanderBGs)
+	cp.HeadIcons = cloneInt32Slice(p.HeadIcons)
+	cp.HeadIconFrames = cloneInt32Slice(p.HeadIconFrames)
+	cp.OwnFashions = cloneInt32Slice(p.OwnFashions)
+	cp.OptionGiftChoices = cloneInt32Int32SliceMap(p.OptionGiftChoices)
+	cp.ShowIDs = cloneInt32Slice(p.ShowIDs)
+	cp.UnlockedPlots = cloneInt32Slice(p.UnlockedPlots)
+	cp.UnlockedDicts = cloneInt32Slice(p.UnlockedDicts)
+	cp.Guides = cloneInt32Slice(p.Guides)
+	if p.Options != nil {
+		opts := make(map[int32]string, len(p.Options))
+		for k, v := range p.Options {
+			opts[k] = v
+		}
+		cp.Options = opts
+	}
+	cp.SectionClearedEvents = cloneInt32Int32SliceMap(p.SectionClearedEvents)
+	if p.RechargeOrders != nil {
+		orders := make([]*model.RechargeOrder, 0, len(p.RechargeOrders))
+		for _, o := range p.RechargeOrders {
+			if o == nil {
+				continue
+			}
+			ocp := *o
+			orders = append(orders, &ocp)
+		}
+		cp.RechargeOrders = orders
+	}
+	if p.SpireFastRecords != nil {
+		recs := make(map[int32]*model.SpireFastRecord, len(p.SpireFastRecords))
+		for k, r := range p.SpireFastRecords {
+			if r == nil {
+				continue
+			}
+			rcp := *r
+			recs[k] = &rcp
+		}
+		cp.SpireFastRecords = recs
+	}
+	if p.AppliedRecommendTeams != nil {
+		teams := make(map[int32][]*model.SquadFormationSnapshot, len(p.AppliedRecommendTeams))
+		for k, list := range p.AppliedRecommendTeams {
+			if list == nil {
+				teams[k] = nil
+				continue
+			}
+			copied := make([]*model.SquadFormationSnapshot, 0, len(list))
+			for _, sf := range list {
+				if sf == nil {
+					continue
+				}
+				sfcp := *sf
+				if sf.Raw != nil {
+					raw := make([]byte, len(sf.Raw))
+					copy(raw, sf.Raw)
+					sfcp.Raw = raw
+				}
+				copied = append(copied, &sfcp)
+			}
+			teams[k] = copied
+		}
+		cp.AppliedRecommendTeams = teams
+	}
+	cp.Combat = cloneCombatState(p.Combat)
+	return &cp
+}
+
+// HasPlayer reports whether uid exists in Store without exposing a live *model.Player pointer.
+func (s *Store) HasPlayer(uid int32) bool {
+	if s == nil || uid <= 0 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.players[uid]
+	return ok && p != nil
+}
+
+// SnapshotPlayer returns a deep-copied snapshot of player uid under s.mu.RLock().
+func (s *Store) SnapshotPlayer(uid int32) (*model.Player, bool) {
+	if s == nil || uid <= 0 {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.players[uid]
+	if !ok || p == nil {
+		return nil, false
+	}
+	return clonePlayerDeep(p), true
+}
+
+// WithPlayerRLocked invokes fn with a read-only view of player uid while holding s.mu.RLock().
+// Callers must NOT mutate the passed *model.Player, retain it after fn returns, or call any
+// Store method that acquires s.mu.Lock() or LockUID.
+func (s *Store) WithPlayerRLocked(uid int32, fn func(*model.Player)) bool {
+	if s == nil || uid <= 0 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.players[uid]
+	if !ok || p == nil {
+		return false
+	}
+	if fn != nil {
+		fn(p)
+	}
+	return true
 }
 
 // PlayerCount returns the number of players currently held in the store.

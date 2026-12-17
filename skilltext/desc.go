@@ -22,9 +22,9 @@ import (
 	"os"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // DescTable 是「技能概述 id + 等级 → 原始文案」的只读索引。
@@ -139,8 +139,8 @@ func (t *DescTable) Usable() int {
 }
 
 var (
-	descOnce  sync.Once
-	descTable *DescTable
+	descMu       sync.Mutex
+	descTablePtr atomic.Pointer[DescTable]
 )
 
 // DefaultDescTable 返回进程内共享的只读文案原文索引。
@@ -149,13 +149,20 @@ var (
 // 只有在 RateTable 已被测试替换成内存表（loadedEntries == nil）时，才自力加载一次。
 // 加载失败不是致命错误：返回空表 ⇒ 调用方保持原有「无文案」行为。
 func DefaultDescTable() *DescTable {
-	descOnce.Do(func() {
-		// 先确保 RateTable 的加载逻辑跑过（它负责选路径并填 loadedEntries）。
-		DefaultTable()
-		if entries := loadedEntries(); len(entries) > 0 {
-			descTable = BuildDescTable(entries)
-			return
-		}
+	if tbl := descTablePtr.Load(); tbl != nil {
+		return tbl
+	}
+	descMu.Lock()
+	defer descMu.Unlock()
+	if tbl := descTablePtr.Load(); tbl != nil {
+		return tbl
+	}
+	// 先确保 RateTable 的加载逻辑跑过（它负责选路径并填 loadedEntries）。
+	DefaultTable()
+	var tbl *DescTable
+	if entries := loadedEntries(); len(entries) > 0 {
+		tbl = BuildDescTable(entries)
+	} else {
 		// t46：与 DefaultTable 同口径分片合并（首值保留），避免单文件回退与主表不一致。
 		//
 		// t9：这里原本是一段**未去重**的内联循环（t7 VERIFICATION §8 实测证据）。一旦
@@ -164,9 +171,10 @@ func DefaultDescTable() *DescTable {
 		// （t7 隔离回归里实测 16,323 条，全部落在这个分支）。
 		// 改为复用 loadShards：内容相同的第二个来源直接跳过。合并口径（同 id+level 保留
 		// 首值）与失败语义（无可读分片 → 空表）都不变。
-		descTable = descFromShards(i18nCandidates())
-	})
-	return descTable
+		tbl = descFromShards(i18nCandidates())
+	}
+	descTablePtr.Store(tbl)
+	return tbl
 }
 
 // descFromShards 按候选顺序分片加载并合并成文案表（回退路径的唯一实现）。
@@ -187,11 +195,9 @@ func descFromShards(candidates []string) *DescTable {
 
 // SetDefaultDescTableForTest 覆盖进程内默认文案索引（仅测试用；传 nil 恢复未加载）。
 func SetDefaultDescTableForTest(t *DescTable) {
-	descOnce = sync.Once{}
-	descTable = t
-	if t != nil {
-		descOnce.Do(func() {}) // 标记已加载，避免被 DefaultDescTable 覆盖
-	}
+	descMu.Lock()
+	defer descMu.Unlock()
+	descTablePtr.Store(t)
 }
 
 // digitRunRe 匹配文案里的数字串（含小数），用于 MaskNumbers。
@@ -249,9 +255,4 @@ func DescFor(id, level int32) (string, bool) {
 // DescForNear 等价于 DefaultDescTable().LookupNear(id, level)。
 func DescForNear(id, level int32) (string, bool) {
 	return DefaultDescTable().LookupNear(id, level)
-}
-
-// LevelKey 便于日志与报告输出，例如 "15000201/lv3"。
-func LevelKey(id, level int32) string {
-	return strconv.FormatInt(int64(id), 10) + "/lv" + strconv.FormatInt(int64(level), 10)
 }

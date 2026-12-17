@@ -35,8 +35,8 @@ type ActivityPvpTaskConfig struct {
 }
 
 func (m *ConfigManager) loadActivityPvpTaskTableLocked(actualDir string) error {
-	var tasks map[int32]*ActivityPvpTaskConfig
-	if err := loadJSONMap(filepath.Join(actualDir, "ActivitytaskData_Xls.json"), &tasks); err != nil {
+	tasks := map[int32]*ActivityPvpTaskConfig{}
+	if err := loadOptionalJSONMap(filepath.Join(actualDir, "ActivitytaskData_Xls.json"), &tasks); err != nil {
 		return fmt.Errorf("failed to load ActivitytaskData: %w", err)
 	}
 	m.activityPvpTasks = tasks

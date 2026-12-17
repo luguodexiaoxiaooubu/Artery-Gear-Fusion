@@ -241,7 +241,7 @@ func HealAmountForSkill(actor *CombatFighter, target *CombatFighter, sk *CombatS
 	// 覆盖表、独立增疗语义）⇒ 一律保留旧行为，不猜。
 	sameSourceGrowth := textRatioHit && t141HealTextGrowthIsSameSource(sk.OverviewID, sk.SkillLevel, ratio)
 	if sameSourceGrowth {
-		return int32(float64(base) * ratio), true
+		return applyHealDoneModifiers(actor, int32(float64(base)*ratio)), true
 	}
 	bonus := sk.HealBonus
 	if bonus <= 0 {
@@ -251,7 +251,7 @@ func HealAmountForSkill(actor *CombatFighter, target *CombatFighter, sk *CombatS
 			}
 		}
 	}
-	amount := int32(float64(base) * ratio * (1.0 + bonus))
+	amount := applyHealDoneModifiers(actor, int32(float64(base)*ratio*(1.0+bonus)))
 	if amount < 0 {
 		amount = 0
 	}
@@ -458,6 +458,27 @@ func t16LowestHPAllyAllowedForFrame(e *CombatEngine, frame *SkillFWLiveResult, a
 	return best == nil || target.Position == best.Position
 }
 
+// applyHealDoneModifiers applies caster/healer-side healing done modifiers
+// (config.BuffAttrHealDone, permille scale: +200 = +20%, matching BuffAttrHealReceived).
+func applyHealDoneModifiers(healer *CombatFighter, heal int32) int32 {
+	if healer == nil || heal <= 0 {
+		return heal
+	}
+	doneMod := effectiveFlatAttrFighter(0, healer, config.BuffAttrHealDone, -1<<31)
+	if doneMod == 0 {
+		return heal
+	}
+	scale10k := int64(10000) + int64(doneMod)*10
+	if scale10k < 0 {
+		scale10k = 0
+	}
+	out := int32(int64(heal) * scale10k / 10000)
+	if out < 0 {
+		return 0
+	}
+	return out
+}
+
 // applyHealReceivedModifiersLocked applies the single receive-side healing
 // funnel used by every engine-owned heal path.
 func (e *CombatEngine) applyHealReceivedModifiersLocked(target *CombatFighter, heal int32) int32 {
@@ -486,6 +507,8 @@ func (e *CombatEngine) applyHealReceivedModifiersLocked(target *CombatFighter, h
 		ruleMod = e.skillFullHealReceivedDeltaLocked(target)
 	}
 	ruleMod += t311HealReceivedPermille(target)
+	ruleMod += heroAuditDuelHealReceivedDeltaPermille(target)
+	ruleMod += holdEngineHealReceivedInfluenceDeltaLocked(target)
 
 	if target.HealReceivedDownPermille == 0 && buffMod == 0 && ruleMod == 0 {
 		return heal

@@ -75,6 +75,8 @@ func researchCommitFailCode(failure storage.WorkshopFailure) int32 {
 	switch failure {
 	case storage.WorkshopResourcesMissing:
 		return int32(pb.Err_Insufficient)
+	case storage.WorkshopPendingChoice:
+		return workshopErrRemouldChoice
 	case storage.WorkshopLocked:
 		return int32(pb.Err_Locked)
 	case storage.WorkshopEquipMissing:
@@ -106,6 +108,9 @@ func (h *EquipChangeHandler) HandleChangeElementAndCareer(uid int32, body []byte
 	snapshot, found := h.store.EquipWorkshopSnapshot(uid, req.EquipID)
 	if !found || snapshot == nil {
 		return failChange(int32(pb.Err_EquipIsNull)), nil
+	}
+	if pending := h.store.PendingRemouldSnapshot(uid); pending != nil && pending.ID == snapshot.ID {
+		return failChange(workshopErrRemouldChoice), nil
 	}
 	if snapshot.AwakeLevel <= 0 || snapshot.AwakeAttr <= 0 {
 		return failChange(int32(pb.Err_ParamError)), nil
@@ -199,6 +204,9 @@ func (h *EquipChangeHandler) HandleChangeAwakeAttr(uid int32, body []byte) ([]by
 	if !found || snapshot == nil {
 		return failChange(int32(pb.Err_EquipIsNull)), nil
 	}
+	if pending := h.store.PendingRemouldSnapshot(uid); pending != nil && pending.ID == snapshot.ID {
+		return failChange(workshopErrRemouldChoice), nil
+	}
 	if snapshot.AwakeLevel <= 0 || snapshot.AwakeAttr <= 0 {
 		return failChange(int32(pb.Err_ParamError)), nil
 	}
@@ -272,18 +280,26 @@ func (h *EquipChangeHandler) HandleChangeAwakeAttr(uid int32, body []byte) ([]by
 
 // BuildEquipRemouldPush 构造 4048 EquipRemould_S2C_Push{equipId,extraAttrs}。
 //
-// 语义：洗练后装备的当前附加词条全量（客户端 UIEquipRemouldResultNormal 用
-// extraAttrs 播放跳点动画）。装备不存在或没有附加词条时返回 nil（不发空包）。
+// 语义（DataManager.lua:6648-6655）：仅用于登录时恢复未决重塑结果（PendingRemouldEquip），
+// 客户端收到后写入 EquipDataManager.SetRemouldEquipData(msg) 并恢复红点与选择弹窗。
+// 传 equipID==0 读取玩家当前未决重塑装备；传 equipID>0 仅当未决重塑恰好为该装备时构造。
+// 无未决重塑或没有附加词条时返回 nil（不发空包）。
 func (h *EquipChangeHandler) BuildEquipRemouldPush(uid, equipID int32) []byte {
-	eq, found := h.store.FindEquip(uid, equipID)
-	if !found || eq == nil {
+	if h == nil || h.store == nil || uid <= 0 {
 		return nil
 	}
-	pbEquip := equipToPb(eq)
+	pending := h.store.PendingRemouldSnapshot(uid)
+	if pending == nil {
+		return nil
+	}
+	if equipID > 0 && pending.ID != equipID {
+		return nil
+	}
+	pbEquip := equipToPb(pending)
 	if pbEquip == nil || len(pbEquip.ExtraAttrs) == 0 {
 		return nil
 	}
-	raw, err := pb.MarshalEquipRemouldPush(equipID, pbEquip.ExtraAttrs)
+	raw, err := pb.MarshalEquipRemouldPush(pending.ID, pbEquip.ExtraAttrs)
 	if err != nil {
 		return nil
 	}

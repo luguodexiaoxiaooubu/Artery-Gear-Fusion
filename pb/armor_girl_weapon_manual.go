@@ -31,8 +31,7 @@ func MarshalArmorGirlWeapon(w *ArmorGirlWeaponWire) []byte {
 	if pw == nil {
 		return nil
 	}
-	b, _ := proto.Marshal(pw)
-	return b
+	return marshalProtoOrLog("MarshalArmorGirlWeapon", pw)
 }
 
 // UnmarshalArmorGirlWeapon 解码单个专武拥有状态。

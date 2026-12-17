@@ -150,15 +150,8 @@ func (m *ConfigManager) SetOperationSchedule(kind string, id int32, schedule Ope
 		return err
 	}
 
-	// Residents default to an unbounded schedule. Keep an explicit permanent
-	// opening in the existing mode field so the homepage can distinguish it.
 	nextMode := ""
-	if kind == operationKindActivity && schedule.Enabled && schedule.StartTime == 0 && schedule.EndTime == 0 {
-		activity, _ := m.GetActivityEvent(id)
-		if activity != nil && activity.IsResident == 1 {
-			nextMode = operationModeOpen
-		}
-	} else if kind == operationKindWorldBoss {
+	if kind == operationKindWorldBoss {
 		if !schedule.Enabled {
 			nextMode = operationModeClosed
 		} else if schedule.StartTime == 0 && schedule.EndTime == 0 {
@@ -203,8 +196,40 @@ func (m *ConfigManager) DisableAllPoolSchedules() (int, int, error) {
 	if m == nil {
 		return 0, 0, errors.New("config manager is nil")
 	}
-	poolIDs := m.CardpoolIDs()
+	return m.disableAllSchedules(operationKindPool, m.CardpoolIDs())
+}
 
+// OpenAllPoolSchedules atomically enables every card pool with unbounded
+// StartTime/EndTime (常开) so expired historical pools open immediately.
+func (m *ConfigManager) OpenAllPoolSchedules() (int, int, error) {
+	if m == nil {
+		return 0, 0, errors.New("config manager is nil")
+	}
+	return m.openAllSchedules(operationKindPool, m.CardpoolIDs())
+}
+
+// DisableAllActivitySchedules atomically disables every activity (timed and
+// resident) while preserving each activity's existing StartTime/EndTime
+// boundaries.
+func (m *ConfigManager) DisableAllActivitySchedules() (int, int, error) {
+	if m == nil {
+		return 0, 0, errors.New("config manager is nil")
+	}
+	return m.disableAllSchedules(operationKindActivity, m.AllEventIDs())
+}
+
+// OpenAllActivitySchedules atomically enables every activity (timed and
+// resident) with unbounded StartTime/EndTime (常开). Resident activities keep
+// mode cleared so they stay playable through the resident list without
+// duplicating homepage banners.
+func (m *ConfigManager) OpenAllActivitySchedules() (int, int, error) {
+	if m == nil {
+		return 0, 0, errors.New("config manager is nil")
+	}
+	return m.openAllSchedules(operationKindActivity, m.AllEventIDs())
+}
+
+func (m *ConfigManager) disableAllSchedules(kind string, ids []int32) (int, int, error) {
 	m.operationMu.Lock()
 	defer m.operationMu.Unlock()
 	if !m.operationLoaded {
@@ -214,11 +239,11 @@ func (m *ConfigManager) DisableAllPoolSchedules() (int, int, error) {
 	nextModes := cloneOperationModes(m.operationModes)
 	nextSchedules := cloneOperationSchedules(m.operationSchedules)
 	changed := 0
-	for _, id := range poolIDs {
-		key := operationOverrideKey{kind: operationKindPool, id: id}
+	for _, id := range ids {
+		key := operationOverrideKey{kind: kind, id: id}
 		cur, ok := nextSchedules[key]
 		if !ok {
-			if def, err := m.defaultOperationSchedule(operationKindPool, id); err == nil {
+			if def, err := m.defaultOperationSchedule(kind, id); err == nil {
 				cur = def
 			}
 		}
@@ -234,15 +259,48 @@ func (m *ConfigManager) DisableAllPoolSchedules() (int, int, error) {
 		}
 	}
 	if changed == 0 {
-		return 0, len(poolIDs), nil
+		return 0, len(ids), nil
 	}
 	if err := persistOperationOverrides(m.operationPath, nextModes, nextSchedules, m.operationFleetPlanOverride, m.operationFleetSupplyOverride); err != nil {
-		return 0, len(poolIDs), err
+		return 0, len(ids), err
 	}
 	m.operationModes = nextModes
 	m.operationSchedules = nextSchedules
 	m.operationRevision++
-	return changed, len(poolIDs), nil
+	return changed, len(ids), nil
+}
+
+func (m *ConfigManager) openAllSchedules(kind string, ids []int32) (int, int, error) {
+	m.operationMu.Lock()
+	defer m.operationMu.Unlock()
+	if !m.operationLoaded {
+		return 0, 0, errors.New("operation overrides must be loaded before writing")
+	}
+
+	nextModes := cloneOperationModes(m.operationModes)
+	nextSchedules := cloneOperationSchedules(m.operationSchedules)
+	target := OperationSchedule{Enabled: true}
+	changed := 0
+	for _, id := range ids {
+		key := operationOverrideKey{kind: kind, id: id}
+		cur, ok := nextSchedules[key]
+		modeChanged := nextModes[key] != ""
+		if !ok || cur != target || modeChanged {
+			nextSchedules[key] = target
+			delete(nextModes, key)
+			changed++
+		}
+	}
+	if changed == 0 {
+		return 0, len(ids), nil
+	}
+	if err := persistOperationOverrides(m.operationPath, nextModes, nextSchedules, m.operationFleetPlanOverride, m.operationFleetSupplyOverride); err != nil {
+		return 0, len(ids), err
+	}
+	m.operationModes = nextModes
+	m.operationSchedules = nextSchedules
+	m.operationRevision++
+	return changed, len(ids), nil
 }
 
 // OperationEnabledAt applies the published GM schedule at a caller-supplied

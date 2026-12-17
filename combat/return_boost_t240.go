@@ -149,8 +149,8 @@ func (e *CombatEngine) t240ReturnGrantLocked(f *CombatFighter) {
 	}
 	// 标记一次性：无论本次掷骰通过与否，都在结算轮消费掉。
 	f.T226ReturnPending = false
-	for _, sp := range specs {
-		if !t52Roll(prob) {
+	for idx, sp := range specs {
+		if !e.rollT52PercentLocked(f, prob, "t240:return:"+itoa32(sp.StateID), uint16(idx)) {
 			continue
 		}
 		spec := BuffSpecFromConfig(sp.StateID, dur)

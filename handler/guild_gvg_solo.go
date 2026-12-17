@@ -24,7 +24,25 @@ import (
 	"server/pb"
 )
 
-const gvgSoloEnv = "AGF_GVG_SOLO"
+const (
+	gvgSoloEnv = "AGF_GVG_SOLO"
+
+	// AvatarData_Xls["4001"] 妮欧（isOpen=1）与 AvatarframeData_Xls["2000"] 默认信息框（isOpen=1）。
+	// 客户端 RefreshFleet / InitEnemyInfo 无 nil 判空直接索引 AvatarData_Xls[icon].icon，
+	// 任何 0 值都会当场 Lua nil index 崩溃。
+	gvgDefaultAvatarIcon  int32 = 4001
+	gvgDefaultAvatarFrame int32 = 2000
+)
+
+// gvgShadowAvatarIcons 全部核对自 client_dump/configs_lua/AvatarData_Xls.lua（isOpen=1）。
+var gvgShadowAvatarIcons = []int32{4001, 4005, 4006, 4602, 4603}
+
+func gvgShadowAvatarIconForPos(pos int32) int32 {
+	if pos >= 1 && len(gvgShadowAvatarIcons) > 0 {
+		return gvgShadowAvatarIcons[int(pos-1)%len(gvgShadowAvatarIcons)]
+	}
+	return gvgDefaultAvatarIcon
+}
 
 // gvgSoloEnabled 报告是否启用「GVG 模拟敌方公会」单机友好化（默认开启）。
 // 关闭后退回原 MIN-COMPAT 分支：bye=true、无敌方舰队/守军、230020 不建会话、
@@ -98,6 +116,14 @@ func gvgEnsureShadow(g *model.GuildRecord, st *model.GuildGvgState, now int64) {
 			Level:   level,
 			Faction: faction,
 		}
+	} else {
+		// 老存档若本方阵营与影子公会撞阵营（或影子阵营非法），自动校正为对立阵营。
+		if !config.IsValidGuildGvgFaction(st.ShadowGuild.Faction) {
+			st.ShadowGuild.Faction = 2
+		}
+		if config.IsValidGuildGvgFaction(st.Faction) && st.ShadowGuild.Faction == st.Faction {
+			st.ShadowGuild.Faction = 3 - st.Faction
+		}
 	}
 	for p := int32(1); p <= config.GuildGvgShadowFleetPosMax; p++ {
 		guardUID := gvgShadowGuardUID(g.ID, p)
@@ -117,10 +143,15 @@ func gvgEnsureShadow(g *model.GuildRecord, st *model.GuildGvgState, now int64) {
 			log.Printf("[GUILDGVG] 影子据点 guild=%d pos=%d uid=%d hp=%d fleetType=%d",
 				g.ID, p, guardUID, ship.ShipHP, ship.FleetType)
 		}
-		if sq := st.ShadowSquads[guardUID]; sq == nil {
+		sq := st.ShadowSquads[guardUID]
+		if sq == nil {
 			sq = gvgBuildShadowSquad(g, st, p, guardUID, now, cfg)
 			if sq != nil {
 				st.ShadowSquads[guardUID] = sq
+			}
+		} else if gvgShadowSquadNeeds3v3Migration(sq) {
+			if migrated := gvgMigrateShadowSquadTo3v3(g, st, p, guardUID, sq, now, cfg); migrated != nil {
+				st.ShadowSquads[guardUID] = migrated
 			}
 		}
 	}
@@ -131,13 +162,14 @@ func gvgShadowGuardUID(guildID, pos int32) int32 {
 	return config.GuildGvgShadowUIDBase + guildID*10 + pos
 }
 
-// gvgBuildShadowSquad 按 ArenamaderobotData 生成一组 8 人守军（两队各 4 人）。
+// gvgBuildShadowSquad 按 ArenamaderobotData 生成一组 6 人守军（原版 3v3 契约：
+// Set1 pos 1..3 + Set2 pos 5..7；客户端 EnemyConfigurationCtrl.InitEnemyInfo 仅处理 #Team==1/2/3）。
 //
 // 只选「真实存在且可渲染」的战姬：ArmorgirlData 必须命中且 showAG 非零。
 // 等级段限定在中段（25..45），让单人/小服有挑战但可完成；实际等级/星级/
 // 觉醒/军衔/技能等级全部取自配表行，绝不手填。
 func gvgBuildShadowSquad(g *model.GuildRecord, st *model.GuildGvgState, fleetPos, guardUID int32, now int64, cfg *config.ConfigManager) *model.GuildGvgSquad {
-	rows := gvgShadowRobotRows(g.ID, fleetPos, 8, cfg)
+	rows := gvgShadowRobotRows(g.ID, fleetPos, 6, cfg)
 	if len(rows) == 0 {
 		log.Printf("[GUILDGVG] 影子守军无法生成：ArenamaderobotData 无可用行 guild=%d fleet=%d", g.ID, fleetPos)
 		return nil
@@ -149,7 +181,12 @@ func gvgBuildShadowSquad(g *model.GuildRecord, st *model.GuildGvgState, fleetPos
 		ShadowRobotIDs: make(map[int32]int32, len(rows)),
 	}
 	for i, made := range rows {
-		pos := int32(i + 1)
+		var pos int32
+		if i < 3 {
+			pos = int32(i + 1) // 1..3
+		} else {
+			pos = int32(i - 3 + 5) // 5..7
+		}
 		info := gvgShadowArmorGirlInfo(made, cfg, pos)
 		if info == nil {
 			continue
@@ -158,7 +195,7 @@ func gvgBuildShadowSquad(g *model.GuildRecord, st *model.GuildGvgState, fleetPos
 			info.GetTableId(), info.GetId(), info.GetLevelExp().GetLevel(),
 			info.GetStar(), info.GetAwakeLevel(), pos, info.GetCombat(),
 		)
-		if pos <= 4 {
+		if i < 3 {
 			sq.Set1 = append(sq.Set1, raw)
 		} else {
 			sq.Set2 = append(sq.Set2, raw)
@@ -171,6 +208,116 @@ func gvgBuildShadowSquad(g *model.GuildRecord, st *model.GuildGvgState, fleetPos
 		return nil
 	}
 	return sq
+}
+
+// gvgShadowSquadNeeds3v3Migration 检查已落盘的模拟守军是否仍为旧版 4+4（或越界位置）。
+func gvgShadowSquadNeeds3v3Migration(sq *model.GuildGvgSquad) bool {
+	if sq == nil || len(sq.Set1) == 0 || len(sq.Set2) == 0 || len(sq.Set1) > 3 || len(sq.Set2) > 3 {
+		return true
+	}
+	seen1 := make(map[int32]bool, 3)
+	for _, raw := range sq.Set1 {
+		var gi pb.GvgArmorGirlInfo
+		if err := (proto.UnmarshalOptions{AllowPartial: true}).Unmarshal(raw, &gi); err != nil {
+			return true
+		}
+		p := gi.GetPos()
+		if p < 1 || p > 3 || seen1[p] || gi.GetTableId() <= 0 {
+			return true
+		}
+		seen1[p] = true
+	}
+	seen2 := make(map[int32]bool, 3)
+	for _, raw := range sq.Set2 {
+		var gi pb.GvgArmorGirlInfo
+		if err := (proto.UnmarshalOptions{AllowPartial: true}).Unmarshal(raw, &gi); err != nil {
+			return true
+		}
+		p := gi.GetPos()
+		if p < 5 || p > 7 || seen2[p] || gi.GetTableId() <= 0 {
+			return true
+		}
+		seen2[p] = true
+	}
+	for p := range sq.ShadowRobotIDs {
+		if (p < 1 || p > 3) && (p < 5 || p > 7) {
+			return true
+		}
+	}
+	return false
+}
+
+// gvgMigrateShadowSquadTo3v3 幂等裁剪/迁移旧存档中 4+4=8 的模拟守军至原版 3+3=6
+// （保留 pos 1..3 与 5..7 的既有守军与 ShadowRobotIDs，丢弃 pos 4/8；若裁剪后某队为空则重建）。
+func gvgMigrateShadowSquadTo3v3(g *model.GuildRecord, st *model.GuildGvgState, fleetPos, guardUID int32, old *model.GuildGvgSquad, now int64, cfg *config.ConfigManager) *model.GuildGvgSquad {
+	if old == nil {
+		return gvgBuildShadowSquad(g, st, fleetPos, guardUID, now, cfg)
+	}
+	type parsedAG struct {
+		oldPos int32
+		gi     *pb.GvgArmorGirlInfo
+	}
+	parseList := func(raws [][]byte) []parsedAG {
+		out := make([]parsedAG, 0, len(raws))
+		for _, raw := range raws {
+			gi := &pb.GvgArmorGirlInfo{}
+			if err := (proto.UnmarshalOptions{AllowPartial: true}).Unmarshal(raw, gi); err != nil {
+				continue
+			}
+			if gi.GetTableId() <= 0 {
+				continue
+			}
+			out = append(out, parsedAG{oldPos: gi.GetPos(), gi: gi})
+		}
+		sort.SliceStable(out, func(i, j int) bool { return out[i].oldPos < out[j].oldPos })
+		if len(out) > 3 {
+			out = out[:3]
+		}
+		return out
+	}
+
+	s1 := parseList(old.Set1)
+	s2 := parseList(old.Set2)
+	if len(s1) == 0 || len(s2) == 0 {
+		rebuilt := gvgBuildShadowSquad(g, st, fleetPos, guardUID, now, cfg)
+		if rebuilt != nil {
+			log.Printf("[GUILDGVG] 老影子守军损坏已重建 3+3 guild=%d fleet=%d uid=%d", g.ID, fleetPos, guardUID)
+		}
+		return rebuilt
+	}
+
+	migrated := &model.GuildGvgSquad{
+		UID:            guardUID,
+		Position:       fleetPos,
+		UpdateAt:       old.UpdateAt,
+		ShadowRobotIDs: make(map[int32]int32, len(s1)+len(s2)),
+	}
+	if migrated.UpdateAt == 0 {
+		migrated.UpdateAt = now
+	}
+	for i, item := range s1 {
+		newPos := int32(i + 1) // 1..3
+		migrated.Set1 = append(migrated.Set1, gvgMarshalGvgArmorGirlInfo(
+			item.gi.GetTableId(), item.gi.GetId(), item.gi.GetLevel(),
+			item.gi.GetStar(), item.gi.GetAwake(), newPos, item.gi.GetCombat(),
+		))
+		if rid := old.ShadowRobotIDs[item.oldPos]; rid > 0 {
+			migrated.ShadowRobotIDs[newPos] = rid
+		}
+	}
+	for i, item := range s2 {
+		newPos := int32(i + 5) // 5..7
+		migrated.Set2 = append(migrated.Set2, gvgMarshalGvgArmorGirlInfo(
+			item.gi.GetTableId(), item.gi.GetId(), item.gi.GetLevel(),
+			item.gi.GetStar(), item.gi.GetAwake(), newPos, item.gi.GetCombat(),
+		))
+		if rid := old.ShadowRobotIDs[item.oldPos]; rid > 0 {
+			migrated.ShadowRobotIDs[newPos] = rid
+		}
+	}
+	log.Printf("[GUILDGVG] 幂等迁移影子守军 4+4->3+3 guild=%d fleet=%d uid=%d set1=%d->%d set2=%d->%d",
+		g.ID, fleetPos, guardUID, len(old.Set1), len(migrated.Set1), len(old.Set2), len(migrated.Set2))
+	return migrated
 }
 
 // gvgShadowRobotRows 从 ArenamaderobotData 确定性地取 n 个可渲染战姬行。
@@ -240,23 +387,11 @@ func gvgShadowArmorGirlInfo(made *config.ArenaMadeRobotConfig, cfg *config.Confi
 	if !ok || agCfg == nil || agCfg.ShowAG == 0 {
 		return nil
 	}
-	level := made.AgLevel
-	if level <= 0 {
-		level = 1
-	}
-	star := made.AgStar
-	if star <= 0 {
-		star = 1
-	}
-	ag := &model.ArmorGirl{
-		GUID:       config.GuildGvgShadowUnitGUIDBase + pos*100000 + made.ArmorGirlID,
-		TableID:    made.ArmorGirlID,
-		Level:      level,
-		Star:       star,
-		AwakeLevel: made.AgAwake,
-		Rank:       made.AgRank,
-		Skills:     gvgShadowSkillModels(agCfg, made),
-	}
+	ag := armorGirlFromMadeRobot(
+		made,
+		config.GuildGvgShadowUnitGUIDBase+pos*100000+made.ArmorGirlID,
+		gvgShadowSkillModels(agCfg, made),
+	)
 	info := game.BuildArmorGirlInfo(ag, game.AttrDeps{})
 	if info == nil || info.GetTableId() <= 0 {
 		return nil
@@ -298,31 +433,47 @@ func gvgMarshalGvgArmorGirlInfo(tableID, id, level, star, awake, pos, combat int
 }
 
 // gvgShadowGuildInfo 组装 GUILDGVGINFO（模拟敌方公会）。
+// UpdatePolicyInfo 同步填入合法头像/头像框的模拟会长 ChatInfo，杜绝任何 icon=0 路径。
 func gvgShadowGuildInfo(st *model.GuildGvgState) *pb.GvgInfoWire {
 	if st == nil || st.ShadowGuild == nil {
 		return nil
 	}
 	sg := st.ShadowGuild
+	presidentUID := sg.ID
+	if fleet := st.ShadowFleets[1]; fleet != nil && fleet.UID > 0 {
+		presidentUID = fleet.UID
+	}
+	var ch ChatHandler
+	policyChat := ch.EncodeChatInfo(ChatInfoData{
+		ID:        presidentUID,
+		Icon:      gvgShadowAvatarIconForPos(1),
+		Head:      gvgDefaultAvatarFrame,
+		Level:     60,
+		Name:      "模拟军团长",
+		GuildName: sg.Name,
+	})
 	return &pb.GvgInfoWire{
-		ID:              sg.ID,
-		Name:            sg.Name,
-		Badge:           sg.Badge,
-		Border:          sg.Border,
-		Level:           sg.Level,
-		Score:           0,
-		Faction:         sg.Faction,
-		Policy:          sg.Policy,
-		Rank:            0,
-		SeasonScore:     0,
-		AttackMaxNum:    config.GuildGvgAttackMaxNum,
-		AttackNum:       0,
-		PosConfigMaxNum: int32(len(st.ShadowSquads)),
-		PosConfigNum:    int32(len(st.ShadowSquads)),
-		MyAttackNum:     0,
+		ID:               sg.ID,
+		Name:             sg.Name,
+		Badge:            sg.Badge,
+		Border:           sg.Border,
+		Level:            sg.Level,
+		Score:            0,
+		Faction:          sg.Faction,
+		Policy:           sg.Policy,
+		UpdatePolicyInfo: policyChat,
+		Rank:             0,
+		SeasonScore:      0,
+		AttackMaxNum:     config.GuildGvgAttackMaxNum,
+		AttackNum:        0,
+		PosConfigMaxNum:  int32(len(st.ShadowSquads)),
+		PosConfigNum:     int32(len(st.ShadowSquads)),
+		MyAttackNum:      0,
 	}
 }
 
 // gvgShadowChatInfo 构造模拟守军的 CHATINFO（不查玩家档案，纯合成）。
+// Icon 严格取自 AvatarData_Xls 合法行，Head 取自 AvatarframeData_Xls 2000。
 func (h *GuildHandler) gvgShadowChatInfo(uid, pos int32, shadow *model.GuildGvgShadowGuild) []byte {
 	name := "模拟守军"
 	if pos > 0 {
@@ -334,6 +485,8 @@ func (h *GuildHandler) gvgShadowChatInfo(uid, pos int32, shadow *model.GuildGvgS
 	}
 	return h.chat.EncodeChatInfo(ChatInfoData{
 		ID:        uid,
+		Icon:      gvgShadowAvatarIconForPos(pos),
+		Head:      gvgDefaultAvatarFrame,
 		Name:      name,
 		Level:     60,
 		GuildName: guildName,
@@ -409,63 +562,28 @@ func gvgBattleRewards(win, draw bool) []*pb.Reward {
 
 // gvgDamageInfo 把战斗遥测按阵营拆成 230030 的 damageInfo/enemyDamageInfo。
 func gvgDamageInfo(records []model.BattleDamageRecord, wantType int32) []*pb.DemageInfo {
-	if len(records) == 0 {
-		return nil
-	}
-	out := make([]*pb.DemageInfo, 0, len(records))
-	for _, r := range records {
-		if r.Type != wantType {
-			continue
-		}
-		displayID := r.DisplayID
-		if displayID <= 0 {
-			displayID = r.ID
-		}
-		out = append(out, &pb.DemageInfo{
-			Id:     proto.Int32(displayID),
-			Demage: proto.Int32(int32(r.Damage)),
-			Suffer: proto.Int32(int32(r.Suffer)),
-			Resume: proto.Int32(int32(r.Resume)),
-			Type:   proto.Int32(r.Type),
-			Pos:    proto.Int32(r.Pos),
-			Die:    proto.Int32(r.Die),
-		})
-	}
-	return out
-}
-
-// gvgSettleDamageDealt 从遥测里取「玩家对敌方造成的伤害」。
-func gvgSettleDamageDealt(records []model.BattleDamageRecord) int64 {
-	var enemySuffer, playerDamage int64
-	for _, r := range records {
-		if r.Type == 2 && r.Suffer > 0 {
-			enemySuffer += r.Suffer
-		} else if r.Type == 1 && r.Damage > 0 {
-			playerDamage += r.Damage
-		}
-	}
-	if enemySuffer > 0 {
-		return enemySuffer
-	}
-	return playerDamage
+	return mapBattleDamageInfos(records, wantType, false)
 }
 
 // gvgNormalizeChoiceRaws 解析客户端 230020 的 ARMORGIRLFORMATION 编队并规范化。
 //
 // 客户端当前把两队都放在 armorGirlSet1（position 1..8），armorGirlSet2 在
-// 请求构造里被注释；这里仍兼容「set1 只带一队 + set2 带另一队」的变体。
+// 请求构造里被注释；这里同时兼容「set1 带一队（pos 1..4）+ set2 带二队（pos 1..4 或 5..8）」。
 // 只保留 position 1..8 / armorGirlId>0 的唯一项，重复位置/战姬跳过。
 func gvgNormalizeChoiceRaws(set1, set2 [][]byte) [][]byte {
 	out := make([][]byte, 0, len(set1)+len(set2))
 	usedPos := make(map[int32]bool, 8)
 	usedGUID := make(map[int32]bool, 8)
-	add := func(raw []byte) {
+	add := func(raw []byte, shiftIfTeam2 bool) {
 		var f pb.ArmorGirlFormation
 		if err := (proto.UnmarshalOptions{AllowPartial: true}).Unmarshal(raw, &f); err != nil {
 			return
 		}
 		pos := f.GetPosition()
 		guid := f.GetArmorGirlId()
+		if shiftIfTeam2 && pos >= 1 && pos <= 4 {
+			pos += 4
+		}
 		if pos <= 0 || pos > 8 || guid <= 0 || usedPos[pos] || usedGUID[guid] {
 			return
 		}
@@ -481,10 +599,10 @@ func gvgNormalizeChoiceRaws(set1, set2 [][]byte) [][]byte {
 		out = append(out, normalized)
 	}
 	for _, raw := range set1 {
-		add(raw)
+		add(raw, false)
 	}
 	for _, raw := range set2 {
-		add(raw)
+		add(raw, true)
 	}
 	return out
 }

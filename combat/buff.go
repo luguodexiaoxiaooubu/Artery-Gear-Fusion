@@ -68,6 +68,9 @@ type CombatBuff struct {
 	// battle-start / wave-start / turn-end 及外部通用入口）给自身施加正面 Buff 时为 true；
 	// 下一次 tickFighterBuffsLocked 跳过递减并消费标记。
 	SkipFirstTick bool `json:"skip_first_tick,omitempty"`
+	// IndependentInstance 为 true 时不与已有同 StateID 实例合并，创建独立指针实例，
+	// 供事件驱动按指针精确清除的临时状态/护盾使用（如普莉希亚 β 盾）。
+	IndependentInstance bool `json:"independent_instance,omitempty"`
 	// Application 是本次施加事件的身份。它不改变战斗数值，也不落存档；
 	// 服务端用它区分「同一施加在 postbs/roundendbs 重复通知」与
 	// 不同来源、不同目标、不同叠层的合法同名状态。
@@ -146,6 +149,9 @@ type BuffSpec struct {
 	// （不含生命周期事件）在内部入口置 true；外部公开入口 ApplyBuff/ApplyShield
 	// 强制清洗为 false。最终是否跳期由 applyBuffInternal 内 shouldSkipFirstTickLocked 统一裁决。
 	SkipFirstTick bool
+	// IndependentInstance 为 true 时不与已有同 StateID 实例合并，创建独立指针实例，
+	// 供事件驱动按指针精确清除的临时状态/护盾使用。
+	IndependentInstance bool
 }
 
 // buffeffectid < 0 的伪效果常量：客户端硬编码在 CombatActorBase.lua:1363-1379，

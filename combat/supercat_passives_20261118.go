@@ -45,7 +45,7 @@ func superCatRollPermille(permille int32) bool {
 	if permille >= 1000 {
 		return true
 	}
-	if probabilityRollerCustom && probabilityRoller != nil {
+	if isProbabilityRollerCustom() {
 		pct := (permille + 5) / 10
 		if pct <= 0 {
 			pct = 1
@@ -85,7 +85,7 @@ func (e *CombatEngine) superCatRollPermyriadLocked(target *CombatFighter, bps in
 	if bps >= 10000 {
 		return true
 	}
-	if probabilityRollerCustom && probabilityRoller != nil {
+	if isProbabilityRollerCustom() {
 		pct := (bps + 50) / 100
 		if pct <= 0 {
 			pct = 1
@@ -200,23 +200,13 @@ func (e *CombatEngine) superCatApplyDebuff(caster, target *CombatFighter, stateI
 	if e == nil || caster == nil || target == nil || target.IsDead || dur <= 0 {
 		return false
 	}
-	if e.t68FixedResistBlocks(caster, target) {
-		e.queueBuffEffectLocked(buffEffectWire{Side: string(target.Side), Pos: target.Position, EffectID: PseudoBuffEffectResist})
-		return false
-	}
-	if e.debuffResistedLocked(caster, target, ActiveBuffSpec{StateID: stateID, IsDebuff: true, Probability: 100}, label+":resist", 0) {
-		e.queueBuffEffectLocked(buffEffectWire{Side: string(target.Side), Pos: target.Position, EffectID: PseudoBuffEffectResist})
-		return false
-	}
-	spec := BuffSpecFromConfig(stateID, dur)
-	if spec == nil {
-		return false
-	}
-	spec.WithSourceAtkSnapshot(caster.EffectiveAtk())
-	spec.Label = label
-	spec.SourceSide = caster.Side
-	spec.SourcePos = caster.Position
-	return e.applyBuffLocked(target.Side, target.Position, spec)
+	return e.applyStateWithResistGateLocked(caster, target, stateID, 100, dur, stateApplyOptions{
+		Cause:              label + ":resist",
+		Label:              label,
+		LegacyHostile:      true,
+		QueueResistFloat:   true,
+		IncludeAtkSnapshot: true,
+	})
 }
 
 func (e *CombatEngine) superCatLivingAllies(actor *CombatFighter) []*CombatFighter {

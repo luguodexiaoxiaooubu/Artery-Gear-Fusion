@@ -32,7 +32,7 @@ func (e *CombatEngine) t68FixedResistBlocks(caster, target *CombatFighter) bool 
 	if target == nil || target.FixedResist <= 0 {
 		return false
 	}
-	if e != nil && e.BattleType == T68ExerciseBattleType {
+	if e != nil && e.isExerciseBattle() {
 		return true // 演习：1217 不生效，固定抵抗照常
 	}
 	if t68HasInfiltrator(caster) {

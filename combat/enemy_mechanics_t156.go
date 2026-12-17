@@ -37,7 +37,9 @@ var (
 	reT156AllyCDAlts = regexp.MustCompile(`为除自身外\s*(\d+)\s*名己方目标减少全部技能冷却时间\s*(\d+)\s*回合`)
 	// reT156Conditional 条件/触发语义标记：命中即视为「不是 cast 时无条件效果」。
 	// 必须是**触发短语**，不能用裸「时/后」（会误伤「冷却时间」这类词）。
-	reT156Conditional = regexp.MustCompile(`受到攻击时|受到伤害时|受击时|回合开始时|回合结束时|战斗开始时|使用后|攻击后|行动后|击杀时|暴击时|若|每当|每回合|每有|强化为`)
+	// B-P0-07 & B-P2-01：补齐「击杀目标时」「每成功」「目标没有增益状态时」「解除成功时」「成功添加」，
+	// 拦截 15110402 / 15010292 / 15016476 / 15103504 的条件推条误伤。
+	reT156Conditional = regexp.MustCompile(`受到攻击时|受到伤害时|受击时|回合开始时|回合结束时|战斗开始时|使用后|攻击后|行动后|击杀时|击杀目标时|暴击时|若|每当|每回合|每有|每成功|目标没有增益状态时|解除成功时|成功添加|强化为`)
 )
 
 // t156Spec 是某技能某等级在**施放时**可无条件结算的原文效果。
@@ -117,7 +119,7 @@ func (e *CombatEngine) t156Applicable(actor *CombatFighter, sk *CombatSkill) (t1
 	if e == nil || actor == nil || sk == nil || sk.IsPassive || sk.OverviewID <= 0 || actor.IsDead {
 		return t156Spec{}, false
 	}
-	if actor.Side != SideEnemy {
+	if !actor.usesEnemySkillDefinitions() {
 		return t156Spec{}, false
 	}
 	mgr := config.GetConfigManager()
@@ -138,7 +140,7 @@ func (e *CombatEngine) t156EnemyCastGaugeLocked(actor *CombatFighter, sk *Combat
 		// 本通道只从敌方阵营施法者进入（见 t156Applicable），对手池即 e.Players。
 		// 走 addProceedingLocked（负增量）：与 t35 同一挂载点，钳制到 [0,1] 并随包下发
 		// beInfluence==1 的 BuffEffectDatabag；同时尊重 t72 束缚（免疫行动条增减）。
-		for _, tgt := range e.Players {
+		for _, tgt := range skillFullSortedFightersLocked(e.Players) {
 			if tgt == nil || tgt.IsDead {
 				continue
 			}
@@ -155,6 +157,18 @@ func (e *CombatEngine) t156EnemyCastGaugeLocked(actor *CombatFighter, sk *Combat
 func (e *CombatEngine) t156EnemyCastCooldownLocked(actor *CombatFighter, sk *CombatSkill, res ...*SkillExecutionResult) int {
 	sp, ok := e.t156Applicable(actor, sk)
 	if !ok || sp.AllyCD <= 0 {
+		return 0
+	}
+	// A-P0-08：若当前已提交的 SkillAll 冻结规则已持有同技能、同受众、同减量的主动画冷却减免（如 15111003），t156 让位避免双减 CD。
+	audience := "allies"
+	if sp.AllyCDPick > 0 {
+		audience = "other-allies"
+	}
+	if e.skillFWLive != nil && e.skillFWLive.SkillAllOwnsCastCDLocked(
+		SkillFWLiveSkillKey(actor.usesEnemySkillDefinitions(), sk.OverviewID, sk.SkillLevel),
+		sp.AllyCD,
+		audience,
+	) {
 		return 0
 	}
 	pool := make(map[int32]*CombatFighter, len(e.teamForSideLocked(actor.Side)))

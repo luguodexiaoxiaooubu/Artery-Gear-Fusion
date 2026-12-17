@@ -92,25 +92,14 @@ func (e *CombatEngine) applySupportRogueStrikeActionsLocked(u *SupportUnit, spec
 	}
 	if spec.StrikeHealDefPct > 0 {
 		for _, f := range allies {
-			if _, banned := e.buffStateInfluenceLocked(f, IsBanHealInfluence); banned {
-				continue
-			}
 			amount := int32(int64(f.EffectiveDef()) * int64(spec.StrikeHealDefPct) / 100)
 			if amount <= 0 {
 				continue
 			}
-			amount = e.applyHealReceivedModifiersLocked(f, amount)
-			before := f.HP
-			after := int64(before) + int64(amount)
-			maxHP := f.EffectiveMaxHP()
-			if after > int64(maxHP) {
-				after = int64(maxHP)
-			}
-			if after <= int64(before) {
+			actual, _ := e.applyFighterHealLocked(nil, f, nil, amount, "support_variant_heal")
+			if actual <= 0 {
 				continue
 			}
-			f.HP = int32(after)
-			actual := f.HP - before
 			stage.Targetlist = append(stage.Targetlist, &pb.TargetUnitDataBag{
 				DmgType: proto.Int32(5), FinalValue: proto.Int32(actual), PosIndex: proto.Int32(f.Position), FinalHp: proto.Int32(f.HP),
 				NumSide: proto.String(string(f.Side)), FinalShield: proto.Int32(f.Shield), MainTarget: proto.Bool(false),

@@ -423,7 +423,7 @@ func b06SnapshotSkills(skills map[int32]*CombatSkill) map[int32]*CombatSkill {
 	return out
 }
 
-// heroBatch06ShuraExitModeLocked 退出模式：恢复变形前技能表，冷却继承当前形态槽。
+// heroBatch06ShuraExitModeLocked 退出模式：恢复变形前技能表与基础 ShowID，冷却继承当前形态槽。
 // 返回是否真的退出（未处于模式 / CP>0 / 无快照 一律 false）。
 func (e *CombatEngine) heroBatch06ShuraExitModeLocked(holder *CombatFighter) bool {
 	if e == nil || holder == nil || holder.IsDead {
@@ -432,47 +432,22 @@ func (e *CombatEngine) heroBatch06ShuraExitModeLocked(holder *CombatFighter) boo
 	if holder.CP > 0 || !heroBatch06ShuraHoldsForm(holder) {
 		return false
 	}
-	origin := holder.MorphOriginSkills
-	if len(origin) == 0 {
+	if !e.revertFighterMorphToBaseLocked(holder) {
 		return false
-	}
-	restored := make(map[int32]*CombatSkill, len(origin))
-	for slot, sk := range origin {
-		if sk == nil {
-			continue
-		}
-		cp := *sk
-		if cur := holder.Skills[slot]; cur != nil {
-			cp.CurrentCD = cur.CurrentCD // 冷却随槽位带走：不返还、不清零
-		}
-		restored[slot] = &cp
-	}
-	if len(restored) == 0 {
-		return false
-	}
-	holder.Skills = restored
-	holder.MorphOriginSkills = nil
-	holder.SkillListPb = BuildSkillListPb(holder, e.Players, e.Enemies)
-	if rt := e.skillFWLive; rt != nil && rt.Definitions != nil {
-		rt.RefreshBindingLocked(holder)
-		e.SkillFWInstallLiveBattleLocked()
 	}
 	// 模式状态（隐形标记 50046310 与展示图标 50046320）若在身，随退出一并移除；不触碰能量与其他 buff。
-	kept := holder.Buffs[:0]
-	for _, b := range holder.Buffs {
-		if b != nil && (b.StateID == t225StAshura || b.StateID == b06ShuraModeIconState) {
-			continue
-		}
-		kept = append(kept, b)
-	}
-	holder.Buffs = kept
-	log.Printf("[Combat] b06 修罗模式退出 side=%s pos=%d cp=%d slots=%v", holder.Side, holder.Position, holder.CP, skillSlotsOf(holder.Skills))
+	e.removeFighterBuffsLocked(holder, "shura_mode_exit", func(b *CombatBuff) bool {
+		return b.StateID == t225StAshura || b.StateID == b06ShuraModeIconState
+	})
+	log.Printf("[Combat] b06 修罗模式退出 side=%s pos=%d cp=%d showID=%d slots=%v", holder.Side, holder.Position, holder.CP, holder.ShowID, skillSlotsOf(holder.Skills))
 	return true
 }
 
 const b06ShuraExitOverviewID int32 = 15004609 // 三天刃修罗_解除变身（skillType=2, 11004690 / 13004690 / atk_7）
 
 // heroBatch06ShuraModeExitSweepLocked 在任意角色回合结束时扫描双方持有者（原文「任意角色」）。
+// 若在回合边界（AdvanceTimeline -> onActorTurnEndLocked，如修罗自身回合末耗能归零）触发退出，
+// 登记 6016.Patchlist 补丁，禁止静默切回技能表与 ShowID 而不通知客户端。
 func (e *CombatEngine) heroBatch06ShuraModeExitSweepLocked() int {
 	if e == nil {
 		return 0
@@ -485,6 +460,7 @@ func (e *CombatEngine) heroBatch06ShuraModeExitSweepLocked() int {
 				continue
 			}
 			if e.heroBatch06ShuraExitModeLocked(f) {
+				e.recordTransformPatchLocked(f)
 				n++
 			}
 		}
@@ -492,9 +468,13 @@ func (e *CombatEngine) heroBatch06ShuraModeExitSweepLocked() int {
 	return n
 }
 
-// heroBatch06ShuraModeExitStagesForPushLocked 在 6018 行动段结算结束且无追加回合、战斗未终结时，
+// heroBatch06ShuraModeExitStagesForPushLocked 在 6018 行动段结算结束且无待消费追加回合、战斗未终结时，
 // 检查是否有能量归零的修罗仍处于形态技能表；若退出成功，同步生成 15004609（SPSKILL=5）解除变身段，
 // 驱动客户端 CombatActorBase:SetRoundSkillData -> ChangeFormSkill() 切回原姿态与原技能栏。
+// B9：当 extraTurnQueue 非空时暂缓退出（由 turn_boundary_t35.go 在进入追加回合时同步跳过静默扫退），
+// 待追加回合结束、extraTurnQueue 清空后由该回合 6018 正式下发 15004609 解除变身段；若在普通回合末
+// 耗能归零触发 sweep，则由 heroBatch06ShuraModeExitSweepLocked 写入 6016.Patchlist，杜绝静默退变身。
+// B21：未觉醒与觉醒修罗均固定使用 15004609 / 11004690（设备 Lua CombatActorBase.lua:515-520 仅白名单 15004609/15000909）。
 // 若本次主技能本身正是进入修罗模式的 15004603/15004607，本回合内不立刻同包自退（兼容 BaseCP=0 夹具，
 // 也避免同包既播变身又播变回）。
 func (e *CombatEngine) heroBatch06ShuraModeExitStagesForPushLocked(res *SkillExecutionResult) []*pb.CombatStageDataBag {

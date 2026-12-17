@@ -18,15 +18,21 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	defaultADBDevice          = "emulator-5556"
-	defaultDesktopLogMaxBytes = int64(50 << 20)
-	defaultAndroidLogMaxBytes = int64(25 << 20)
-	defaultServerLogBufBytes  = 16 << 10
-	defaultServerLogFlushMS   = 250
+	defaultADBDevice                  = "emulator-5556"
+	defaultDesktopLogMaxBytes         = int64(50 << 20)
+	defaultAndroidLogMaxBytes         = int64(25 << 20)
+	defaultDesktopCategoryLogMaxBytes = int64(20 << 20)
+	defaultAndroidCategoryLogMaxBytes = int64(10 << 20)
+	defaultDesktopLogMaxBackups       = 3
+	defaultAndroidLogMaxBackups       = 2
+	maxConfiguredLogBackups           = 50
+	defaultServerLogBufBytes          = 16 << 10
+	defaultServerLogFlushMS           = 250
 )
 
 var (
@@ -38,8 +44,11 @@ var (
 
 type rotatingRunLog struct {
 	mu            sync.Mutex
+	rotateMu      sync.RWMutex
+	rotatedCount  atomic.Int64
 	path          string
 	maxBytes      int64
+	maxBackups    int
 	written       int64
 	file          *os.File
 	buf           *bufio.Writer
@@ -50,13 +59,21 @@ type rotatingRunLog struct {
 }
 
 func newRotatingRunLog(path string, file *os.File, maxBytes int64) *rotatingRunLog {
-	return newRotatingRunLogBuffered(path, file, maxBytes, resolveServerLogBufBytes(), resolveServerLogFlushInterval())
+	return newRotatingRunLogWithBackups(path, file, maxBytes, resolveLogMaxBackups(), resolveServerLogBufBytes(), resolveServerLogFlushInterval())
 }
 
 func newRotatingRunLogBuffered(path string, file *os.File, maxBytes int64, bufBytes int, flushInterval time.Duration) *rotatingRunLog {
+	return newRotatingRunLogWithBackups(path, file, maxBytes, resolveLogMaxBackups(), bufBytes, flushInterval)
+}
+
+func newRotatingRunLogWithBackups(path string, file *os.File, maxBytes int64, maxBackups int, bufBytes int, flushInterval time.Duration) *rotatingRunLog {
+	if maxBackups < 0 {
+		maxBackups = 0
+	}
 	r := &rotatingRunLog{
 		path:          path,
 		maxBytes:      maxBytes,
+		maxBackups:    maxBackups,
 		file:          file,
 		flushInterval: flushInterval,
 	}
@@ -84,6 +101,47 @@ func resolveServerLogMaxBytes() int64 {
 		return defaultAndroidLogMaxBytes
 	}
 	return defaultDesktopLogMaxBytes
+}
+
+func resolveCategoryLogMaxBytes() int64 {
+	if raw := strings.TrimSpace(os.Getenv("AGF_CATEGORY_LOG_MAX_BYTES")); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			if n <= 0 {
+				return 0
+			}
+			return n
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("AGF_LOG_MAX_BYTES")); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			if n <= 0 {
+				return 0
+			}
+			return n
+		}
+	}
+	if runtime.GOOS == "android" {
+		return defaultAndroidCategoryLogMaxBytes
+	}
+	return defaultDesktopCategoryLogMaxBytes
+}
+
+func resolveLogMaxBackups() int {
+	if raw := strings.TrimSpace(os.Getenv("AGF_LOG_MAX_BACKUPS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			if n <= 0 {
+				return 0
+			}
+			if n > maxConfiguredLogBackups {
+				return maxConfiguredLogBackups
+			}
+			return n
+		}
+	}
+	if runtime.GOOS == "android" {
+		return defaultAndroidLogMaxBackups
+	}
+	return defaultDesktopLogMaxBackups
 }
 
 func resolveServerLogBufBytes() int {
@@ -146,6 +204,7 @@ func shouldImmediateFlushLog(p []byte) bool {
 	return containsASCIIFold(p, "panic") ||
 		containsASCIIFold(p, "fatal") ||
 		containsASCIIFold(p, "error") ||
+		bytes.Contains(p, []byte("[SLOW]")) ||
 		bytes.Contains(p, []byte("[SLOW_"))
 }
 
@@ -214,7 +273,34 @@ func (r *rotatingRunLog) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func archiveLogPath(path string, maxBackups int) error {
+	if maxBackups <= 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if maxBackups >= 2 {
+		_ = os.Remove(fmt.Sprintf("%s.prev.%d", path, maxBackups))
+		for i := maxBackups - 1; i >= 2; i-- {
+			src := fmt.Sprintf("%s.prev.%d", path, i)
+			dst := fmt.Sprintf("%s.prev.%d", path, i+1)
+			_ = os.Remove(dst)
+			_ = os.Rename(src, dst)
+		}
+		dst2 := path + ".prev.2"
+		_ = os.Remove(dst2)
+		_ = os.Rename(path+".prev", dst2)
+	}
+	prevPath := path + ".prev"
+	_ = os.Remove(prevPath)
+	return os.Rename(path, prevPath)
+}
+
 func (r *rotatingRunLog) rotateLocked() error {
+	r.rotateMu.Lock()
+	defer r.rotateMu.Unlock()
+
 	if r.buf != nil && r.file != nil && r.buf.Buffered() > 0 {
 		_ = r.buf.Flush()
 	}
@@ -222,9 +308,7 @@ func (r *rotatingRunLog) rotateLocked() error {
 		_ = r.file.Close()
 		r.file = nil
 	}
-	prevPath := r.path + ".prev"
-	_ = os.Remove(prevPath)
-	_ = os.Rename(r.path, prevPath)
+	_ = archiveLogPath(r.path, r.maxBackups)
 	f, err := os.OpenFile(r.path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0666)
 	if err != nil {
 		// Best-effort recovery: restore previous file if rename succeeded so future writes are not permanently stuck.
@@ -244,6 +328,7 @@ func (r *rotatingRunLog) rotateLocked() error {
 		r.buf.Reset(f)
 	}
 	r.written = 0
+	r.rotatedCount.Add(1)
 	return nil
 }
 
@@ -280,17 +365,96 @@ func (r *rotatingRunLog) Close() error {
 	return errors.Join(flushErr, closeErr)
 }
 
+var (
+	activeRuntimeMu sync.RWMutex
+	activeRuntime   *Runtime
+)
+
+func setActiveRuntime(r *Runtime) {
+	activeRuntimeMu.Lock()
+	activeRuntime = r
+	activeRuntimeMu.Unlock()
+}
+
+func clearActiveRuntime(r *Runtime) {
+	activeRuntimeMu.Lock()
+	if activeRuntime == r {
+		activeRuntime = nil
+	}
+	activeRuntimeMu.Unlock()
+}
+
+func currentActiveRuntime() *Runtime {
+	activeRuntimeMu.RLock()
+	rt := activeRuntime
+	activeRuntimeMu.RUnlock()
+	return rt
+}
+
 // Runtime owns the current run's logs, structured slog logger, and the optional ADB client bridge.
 type Runtime struct {
-	serverFile io.WriteCloser
-	clientFile *os.File
-	writer     *teeWriter
-	logger     *slog.Logger
-	lifecycle  sync.Mutex
-	cancel     context.CancelFunc
-	closed     bool
-	wg         sync.WaitGroup
-	closeOnce  sync.Once
+	dir            string
+	serverFile     io.WriteCloser
+	serverLog      *rotatingRunLog
+	battleFile     io.WriteCloser
+	clientLog      *rotatingRunLog
+	battleWriter   io.Writer
+	categoryRouter *categoryRouterWriter
+	categoryLogs   map[string]*rotatingRunLog
+	userRouter     *userLogRouterWriter
+	writer         *teeWriter
+	logger         *slog.Logger
+	lifecycle      sync.Mutex
+	cancel         context.CancelFunc
+	closed         bool
+	wg             sync.WaitGroup
+	closeOnce      sync.Once
+}
+
+// LogDir returns the directory holding this Runtime's log files.
+func (r *Runtime) LogDir() string {
+	if r == nil {
+		return ""
+	}
+	return r.dir
+}
+
+func (r *Runtime) isCategoryActive(category string) bool {
+	if r == nil {
+		return false
+	}
+	r.lifecycle.Lock()
+	defer r.lifecycle.Unlock()
+	if r.closed {
+		return false
+	}
+	switch category {
+	case CategoryServerTraffic:
+		return r.serverLog != nil || r.serverFile != nil
+	case CategoryClientRuntime:
+		return r.clientLog != nil
+	default:
+		return r.categoryLogs[category] != nil
+	}
+}
+
+func (r *Runtime) rotatingLogForCategory(category string) *rotatingRunLog {
+	if r == nil {
+		return nil
+	}
+	r.lifecycle.Lock()
+	defer r.lifecycle.Unlock()
+	if r.closed {
+		return nil
+	}
+	switch category {
+	case CategoryServerTraffic:
+		return r.serverLog
+	case CategoryClientRuntime:
+		return r.clientLog
+	default:
+		return r.categoryLogs[category]
+	}
 }
 
 type teeWriter struct {
@@ -387,15 +551,40 @@ func (r *Runtime) AddOutput(w io.Writer) {
 	r.writer.Add(w)
 }
 
-// Flush flushes any buffered server log bytes to disk.
+// Flush flushes any buffered server and categorized log bytes to disk.
 func (r *Runtime) Flush() error {
-	if r == nil || r.serverFile == nil {
+	if r == nil {
 		return nil
 	}
-	if flusher, ok := r.serverFile.(interface{ Flush() error }); ok {
-		return flusher.Flush()
+	var errs []error
+	if r.serverFile != nil {
+		if flusher, ok := r.serverFile.(interface{ Flush() error }); ok {
+			if err := flusher.Flush(); err != nil {
+				errs = append(errs, err)
+			}
+		}
 	}
-	return nil
+	if r.clientLog != nil {
+		if err := r.clientLog.Flush(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, spec := range orderedCategories {
+		if !spec.Routed {
+			continue
+		}
+		if rl := r.categoryLogs[spec.Name]; rl != nil {
+			if err := rl.Flush(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	if r.userRouter != nil {
+		if err := r.userRouter.Flush(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Logger returns the structured slog.Logger wired to the runtime outputs.
@@ -431,43 +620,169 @@ func logDir() string {
 	return "logs"
 }
 
-// Setup preserves the previous run's logs and starts a fresh pair.
+// Setup preserves the previous run's logs in the default log directory and starts a fresh set.
 func Setup() (*Runtime, error) {
-	dir := logDir()
+	return SetupWithDir(logDir())
+}
+
+// SetupWithDir preserves the previous run's logs in dir and initializes the
+// aggregate server log, client log, and all categorized rotating logs. If any
+// file cannot be validated or opened, all newly created files are rolled back.
+func SetupWithDir(dir string) (*Runtime, error) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		dir = logDir()
+	}
 	if err := os.MkdirAll(dir, 0777); err != nil {
 		return nil, fmt.Errorf("create log directory: %w", err)
 	}
+
+	// Pre-validate every target path before archiving or creating any file so a
+	// blocking directory/symlink never disturbs existing logs from the previous run.
+	for _, spec := range orderedCategories {
+		targetPath := filepath.Join(dir, spec.Filename)
+		if info, err := os.Lstat(targetPath); err == nil {
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("not a regular log file: %s", targetPath)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("inspect log path %s: %w", targetPath, err)
+		}
+	}
+
+	usersDir := filepath.Join(dir, userLogsSubdirName)
+	userLogsOn := resolveUserLogsEnabled()
+	if userLogsOn {
+		if info, err := os.Lstat(usersDir); err == nil {
+			if !info.IsDir() {
+				return nil, fmt.Errorf("user log path is not a directory: %s", usersDir)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("inspect user log path %s: %w", usersDir, err)
+		}
+	}
+
+	maxBackups := resolveLogMaxBackups()
+	serverMaxBytes := resolveServerLogMaxBytes()
+	categoryMaxBytes := resolveCategoryLogMaxBytes()
+	bufBytes := resolveServerLogBufBytes()
+	flushInterval := resolveServerLogFlushInterval()
+
+	type openedFile struct {
+		path string
+		file *os.File
+	}
+	opened := make([]openedFile, 0, len(orderedCategories))
+	rollback := func(baseErr error) error {
+		errs := []error{baseErr}
+		for i := len(opened) - 1; i >= 0; i-- {
+			errs = append(errs, opened[i].file.Close(), os.Remove(opened[i].path))
+		}
+		return errors.Join(errs...)
+	}
+
 	serverPath := filepath.Join(dir, "server_traffic.log")
 	clientPath := filepath.Join(dir, "client_runtime.log")
-	serverFile, err := openRunLog(serverPath)
+	battlePath := filepath.Join(dir, "combat_battles.log")
+
+	serverFile, err := openRunLogWithBackups(serverPath, maxBackups)
 	if err != nil {
-		return nil, fmt.Errorf("open server log %s: %w", serverPath, err)
+		return nil, rollback(fmt.Errorf("open server log %s: %w", serverPath, err))
 	}
-	clientFile, err := openRunLog(clientPath)
+	opened = append(opened, openedFile{path: serverPath, file: serverFile})
+
+	clientFile, err := openRunLogWithBackups(clientPath, maxBackups)
 	if err != nil {
-		// The fresh server file is empty and has not been published to log.
-		// Remove it so a retry keeps the archived run intact.
-		closeErr := serverFile.Close()
-		removeErr := os.Remove(serverPath)
-		return nil, errors.Join(fmt.Errorf("open client log %s: %w", clientPath, err), closeErr, removeErr)
+		return nil, rollback(fmt.Errorf("open client log %s: %w", clientPath, err))
 	}
-	serverLog := newRotatingRunLog(serverPath, serverFile, resolveServerLogMaxBytes())
-	tw := newTeeWriter(os.Stderr, serverLog)
+	opened = append(opened, openedFile{path: clientPath, file: clientFile})
+
+	catRawFiles := make(map[string]*os.File, len(orderedCategories))
+	for _, spec := range orderedCategories {
+		if !spec.Routed {
+			continue
+		}
+		catPath := filepath.Join(dir, spec.Filename)
+		f, openErr := openRunLogWithBackups(catPath, maxBackups)
+		if openErr != nil {
+			return nil, rollback(fmt.Errorf("open %s log %s: %w", spec.Name, catPath, openErr))
+		}
+		opened = append(opened, openedFile{path: catPath, file: f})
+		catRawFiles[spec.Name] = f
+	}
+
+	serverLog := newRotatingRunLogWithBackups(serverPath, serverFile, serverMaxBytes, maxBackups, bufBytes, flushInterval)
+	clientLog := newRotatingRunLogWithBackups(clientPath, clientFile, serverMaxBytes, maxBackups, 0, 0)
+	categoryLogs := make(map[string]*rotatingRunLog, len(catRawFiles))
+	sinks := make([]categorySink, 0, len(catRawFiles))
+	for _, spec := range orderedCategories {
+		if !spec.Routed {
+			continue
+		}
+		catPath := filepath.Join(dir, spec.Filename)
+		rl := newRotatingRunLogWithBackups(catPath, catRawFiles[spec.Name], categoryMaxBytes, maxBackups, bufBytes, flushInterval)
+		categoryLogs[spec.Name] = rl
+		sinks = append(sinks, categorySink{
+			spec:  spec,
+			file:  rl,
+			match: spec.Match,
+		})
+	}
+
+	router := &categoryRouterWriter{sinks: sinks}
+	var userRouter *userLogRouterWriter
+	writers := []io.Writer{os.Stderr, serverLog, router}
+	if userLogsOn {
+		if err := os.MkdirAll(usersDir, 0755); err != nil {
+			return nil, rollback(fmt.Errorf("create user log directory %s: %w", usersDir, err))
+		}
+		userRouter = newUserLogRouterWriter(
+			usersDir,
+			resolveUserLogMaxBytes(),
+			resolveUserLogMaxBackups(),
+			resolveUserLogMaxOpen(),
+			resolveUserLogBufBytes(),
+			flushInterval,
+			resolveUserLogIdleTimeout(),
+		)
+		writers = append(writers, userRouter)
+	}
+	tw := newTeeWriter(writers...)
 	logger := slog.New(newSlogHandler(tw))
 	slog.SetDefault(logger)
 	log.SetOutput(tw)
 	log.SetFlags(log.Ldate | log.Ltime)
-	log.Printf("[LOG] server=%s client=%s", serverPath, clientPath)
-	return &Runtime{serverFile: serverLog, clientFile: clientFile, writer: tw, logger: logger}, nil
+
+	rt := &Runtime{
+		dir:            dir,
+		serverFile:     serverLog,
+		serverLog:      serverLog,
+		battleFile:     categoryLogs[CategoryCombatBattles],
+		clientLog:      clientLog,
+		battleWriter:   router,
+		categoryRouter: router,
+		categoryLogs:   categoryLogs,
+		userRouter:     userRouter,
+		writer:         tw,
+		logger:         logger,
+	}
+	setActiveRuntime(rt)
+	log.Printf("[LOG] server=%s client=%s battle=%s categories=%d user_logs=%v max_bytes=%d max_backups=%d",
+		serverPath, clientPath, battlePath, len(sinks), userLogsOn, categoryMaxBytes, maxBackups)
+	return rt, nil
 }
 
 func openRunLog(path string) (*os.File, error) {
+	return openRunLogWithBackups(path, resolveLogMaxBackups())
+}
+
+func openRunLogWithBackups(path string, maxBackups int) (*os.File, error) {
 	info, err := os.Lstat(path)
 	if err == nil {
 		if !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("not a regular log file: %s", path)
 		}
-		if err := os.Rename(path, path+".prev"); err != nil {
+		if err := archiveLogPath(path, maxBackups); err != nil {
 			return nil, fmt.Errorf("archive previous log: %w", err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -483,6 +798,16 @@ func clientBridgeDisabled() (bool, string) {
 		return true, raw
 	default:
 		return false, raw
+	}
+}
+
+func shouldClearADBLogcat() (bool, string) {
+	raw := strings.TrimSpace(os.Getenv("AGF_ADB_CLEAR_LOGCAT"))
+	switch strings.ToLower(raw) {
+	case "0", "false", "off", "no":
+		return false, raw
+	default:
+		return true, raw
 	}
 }
 
@@ -635,36 +960,41 @@ func (r *Runtime) runClientBridge(ctx context.Context) {
 		}
 
 		if clearedDevice != device {
-			clearCtx, cancelClear := context.WithTimeout(ctx, 15*time.Second)
-			output, clearErr := exec.CommandContext(clearCtx, adb, "-s", device, "logcat", "-c").CombinedOutput()
-			cancelClear()
-			if clearErr != nil {
-				if ctx.Err() != nil {
-					return
+			if clear, rawVal := shouldClearADBLogcat(); !clear {
+				log.Printf("[CLIENT LOG] skip logcat -c on %s (AGF_ADB_CLEAR_LOGCAT=%s)", device, rawVal)
+				clearedDevice = device
+			} else {
+				clearCtx, cancelClear := context.WithTimeout(ctx, 15*time.Second)
+				output, clearErr := exec.CommandContext(clearCtx, adb, "-s", device, "logcat", "-c").CombinedOutput()
+				cancelClear()
+				if clearErr != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					msg := fmt.Sprintf("cannot clear logcat on %s: %v: %s", device, clearErr, strings.TrimSpace(string(output)))
+					if msg != lastWaitMsg {
+						log.Printf("[CLIENT LOG] %s (next retry in %s, max %s)", msg, retryDelay, maxRetry)
+						lastWaitMsg = msg
+					}
+					wait := retryDelay
+					retryDelay = nextClientBridgeBackoff(retryDelay, maxRetry)
+					if !waitRetry(ctx, wait) {
+						return
+					}
+					continue
 				}
-				msg := fmt.Sprintf("cannot clear logcat on %s: %v: %s", device, clearErr, strings.TrimSpace(string(output)))
-				if msg != lastWaitMsg {
-					log.Printf("[CLIENT LOG] %s (next retry in %s, max %s)", msg, retryDelay, maxRetry)
-					lastWaitMsg = msg
-				}
-				wait := retryDelay
-				retryDelay = nextClientBridgeBackoff(retryDelay, maxRetry)
-				if !waitRetry(ctx, wait) {
-					return
-				}
-				continue
+				clearedDevice = device
 			}
-			clearedDevice = device
 		}
 
 		retryDelay = baseRetry
 		lastWaitMsg = ""
-		if _, err := fmt.Fprintf(r.clientFile, "\n--- LOG BRIDGE STARTED AT %s DEVICE %s ---\n", time.Now().Format(time.RFC3339), device); err != nil {
+		if _, err := fmt.Fprintf(r.clientLog, "\n--- LOG BRIDGE STARTED AT %s DEVICE %s ---\n", time.Now().Format(time.RFC3339), device); err != nil {
 			log.Printf("[CLIENT LOG] write failed: %v", err)
 			return
 		}
 		log.Printf("[CLIENT LOG] collecting %s into client_runtime.log", device)
-		err = streamClientLog(ctx, r.clientFile, adb, "-s", device, "logcat", "-v", "time")
+		err = streamClientLog(ctx, r.clientLog, adb, "-s", device, "logcat", "-v", "time")
 		if ctx.Err() != nil {
 			return
 		}
@@ -713,9 +1043,13 @@ func copyClientLog(output io.Writer, input io.Reader) error {
 	return scanner.Err()
 }
 
-// Close stops ADB before closing either file; safe to call more than once.
+// Close stops ADB before closing all log files; safe to call more than once.
 func (r *Runtime) Close() {
+	if r == nil {
+		return
+	}
 	r.closeOnce.Do(func() {
+		clearActiveRuntime(r)
 		r.lifecycle.Lock()
 		r.closed = true
 		if r.cancel != nil {
@@ -725,8 +1059,26 @@ func (r *Runtime) Close() {
 		r.wg.Wait()
 		if r.writer != nil {
 			r.writer.Remove(r.serverFile)
+			r.writer.Remove(r.categoryRouter)
+			r.writer.Remove(r.battleWriter)
+			r.writer.Remove(r.userRouter)
 		}
-		_ = r.clientFile.Close()
-		_ = r.serverFile.Close()
+		if r.userRouter != nil {
+			_ = r.userRouter.Close()
+		}
+		if r.clientLog != nil {
+			_ = r.clientLog.Close()
+		}
+		if r.serverFile != nil {
+			_ = r.serverFile.Close()
+		}
+		for _, spec := range orderedCategories {
+			if !spec.Routed {
+				continue
+			}
+			if rl := r.categoryLogs[spec.Name]; rl != nil {
+				_ = rl.Close()
+			}
+		}
 	})
 }

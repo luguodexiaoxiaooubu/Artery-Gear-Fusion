@@ -151,6 +151,7 @@ func (s *Store) SetEquipOwners(uid, agGUID int32, wearIDs []int32) (EquipOwnerRe
 		pushAG(cp.AgID)
 		cp.AgID = target
 		cp.UpdateTime = s.NextEquipUpdateTime()
+		syncPendingRemouldUpdateTimeLocked(s.players[uid], cp.ID, cp.UpdateTime)
 		out = append(out, &cp)
 		changed = append(changed, &cp)
 	}

@@ -17,28 +17,30 @@ func (h *HomeHandler) HandleUpgradeResourceShip(uid int32) []byte {
 	var out []byte
 	_, err := h.store.WithHomeState(uid, func(st *storage.HomeState, p *model.Player) error {
 		h.ensureHomeSeeded(st)
+		now := nowSeconds()
 		sh := &st.ResourceShip
-		if sh.State != 0 || (sh.MaxLevel > 0 && sh.Level >= sh.MaxLevel) {
-			out = pb.MarshalUpgradeResourceShipRsp(int32(pb.Err_Locked), shipWire(sh))
+		if !sh.Unlock || sh.State != 0 || (sh.MaxLevel > 0 && sh.Level >= sh.MaxLevel) {
+			out = pb.MarshalUpgradeResourceShipRsp(int32(pb.Err_Locked), h.shipWireAt(sh, now))
 			return errAbort
 		}
-		_, ok := h.cfg.GetResourceShipLevel(sh.Level + 1)
-		if !ok {
-			out = pb.MarshalUpgradeResourceShipRsp(int32(pb.Err_Locked), shipWire(sh))
+		nextCfg, ok := h.cfg.GetResourceShipLevel(sh.Level + 1)
+		if !ok || nextCfg == nil {
+			out = pb.MarshalUpgradeResourceShipRsp(int32(pb.Err_Locked), h.shipWireAt(sh, now))
 			return errAbort
 		}
 		// 升级费与升级耗时均按当前等级行（UIHouseFactoryUpgradeCtrl:401-404、
 		// UIHomeMainCtrl:233、UIHouseCatFactoryCtrl:481 及 14006 加速计费同源）。
 		cur, cok := h.cfg.GetResourceShipLevel(sh.Level)
 		if !cok || cur == nil || !h.store.DeductHomeCostLocked(uid, p, homeItemCost(cur.UpgradeCost)) {
-			out = pb.MarshalUpgradeResourceShipRsp(int32(pb.Err_Insufficient), shipWire(sh))
+			out = pb.MarshalUpgradeResourceShipRsp(int32(pb.Err_Insufficient), h.shipWireAt(sh, now))
 			return errAbort
 		}
-		now := nowSeconds()
 		sh.State = 1
 		sh.UpgradeStartTime = now
 		sh.UpgradeEndTime = now + cur.UpgradeSecond
-		out = pb.MarshalUpgradeResourceShipRsp(int32(pb.Err_Success), shipWire(sh))
+		log.Printf("[HOME][FLEET] 14005 uid=%d resourceShip upgrade start lv=%d->%d dur=%ds end=%d",
+			uid, sh.Level, nextCfg.Level, cur.UpgradeSecond, sh.UpgradeEndTime)
+		out = pb.MarshalUpgradeResourceShipRsp(int32(pb.Err_Success), h.shipWireAt(sh, now))
 		return nil
 	})
 	if err != nil && out == nil {
@@ -50,6 +52,13 @@ func (h *HomeHandler) HandleUpgradeResourceShip(uid int32) []byte {
 
 // HandleUpgradeResourceShipFinish 14006 UpgradeResourceShipFinish{?type} →
 // {errorCode, resourceShipInfo, rewards, resourceShipGold, resourceShipDiamond}。
+//
+// 权威规则：
+//  1. 先校验 nextCfg 存在（满级 fail-closed，绝不先扣加速钻）；
+//  2. 未到点按加速扣钻（RequestCenter.lua:1203 固定发 type=1）；
+//  3. 升阶前按旧等级速率结算并自动领取金币/钻石，走 GrantRewardsLocked（网关发 10011），
+//     填充 rewards / resourceShipGold / resourceShipDiamond，防止旧周期按新等级速率错算；
+//  4. 升至 nextCfg.Level 并把保留余数钳制为 < 新等级最小产出间隔（防 10s→9s 跃变误多产 1 周期）。
 func (h *HomeHandler) HandleUpgradeResourceShipFinish(uid int32, body []byte) []byte {
 	req, perr := pb.ParseUpgradeResourceShipFinishReq(body)
 	if perr != nil {
@@ -59,38 +68,66 @@ func (h *HomeHandler) HandleUpgradeResourceShipFinish(uid int32, body []byte) []
 	var out []byte
 	_, err := h.store.WithHomeState(uid, func(st *storage.HomeState, p *model.Player) error {
 		h.ensureHomeSeeded(st)
+		now := nowSeconds()
 		sh := &st.ResourceShip
 		if sh.State == 0 {
-			out = pb.MarshalUpgradeResourceShipFinishRsp(int32(pb.Err_Locked), shipWire(sh), nil, uint32(sh.Gold), uint32(sh.Diamond))
+			out = pb.MarshalUpgradeResourceShipFinishRsp(int32(pb.Err_Locked), h.shipWireAt(sh, now), nil, 0, 0)
 			return errAbort
 		}
-		now := nowSeconds()
+		// fail-closed：先确认存在下一等级配表行，严禁满级先扣加速钻。
+		nextCfg, ok := h.cfg.GetResourceShipLevel(sh.Level + 1)
+		if !ok || nextCfg == nil {
+			out = pb.MarshalUpgradeResourceShipFinishRsp(int32(pb.Err_Locked), h.shipWireAt(sh, now), nil, 0, 0)
+			return errAbort
+		}
+		var speedup bool
+		var speedupCost int32
 		if sh.UpgradeEndTime > 0 && now < sh.UpgradeEndTime {
 			// t11：客户端 14006 发送侧写死 type=1（RequestCenter.lua:1203），故
 			// type 无意义，到点即免费完成、未到点一律按加速扣钻完成（费用不足
 			// 拒绝且零改动）。与 14003 同一公式（homeSpeedupCost）。
 			cur, cok := h.cfg.GetResourceShipLevel(sh.Level)
 			if !cok || cur == nil {
-				out = pb.MarshalUpgradeResourceShipFinishRsp(int32(pb.Err_Locked), shipWire(sh), nil, uint32(sh.Gold), uint32(sh.Diamond))
+				out = pb.MarshalUpgradeResourceShipFinishRsp(int32(pb.Err_Locked), h.shipWireAt(sh, now), nil, 0, 0)
 				return errAbort
 			}
-			coinID, amount, ok := homeSpeedupCost(sh.UpgradeEndTime, cur.UpgradeSecond, cur.FastUpgradeCost, now)
-			if !ok {
-				out = pb.MarshalUpgradeResourceShipFinishRsp(int32(pb.Err_Locked), shipWire(sh), nil, uint32(sh.Gold), uint32(sh.Diamond))
+			coinID, amount, sok := homeSpeedupCost(sh.UpgradeEndTime, cur.UpgradeSecond, cur.FastUpgradeCost, now)
+			if !sok {
+				out = pb.MarshalUpgradeResourceShipFinishRsp(int32(pb.Err_Locked), h.shipWireAt(sh, now), nil, 0, 0)
 				return errAbort
 			}
 			if !h.store.DeductHomeCostLocked(uid, p, &config.ItemCostConfig{MoneyCost: config.ItemCostEntries{{ItemID: coinID, CostNum: amount}}}) {
-				out = pb.MarshalUpgradeResourceShipFinishRsp(int32(pb.Err_Insufficient), shipWire(sh), nil, uint32(sh.Gold), uint32(sh.Diamond))
+				out = pb.MarshalUpgradeResourceShipFinishRsp(int32(pb.Err_Insufficient), h.shipWireAt(sh, now), nil, 0, 0)
 				return errAbort
 			}
+			speedup = true
+			speedupCost = amount
 		}
-		if cfgRow, ok := h.cfg.GetResourceShipLevel(sh.Level + 1); ok {
-			sh.Level = cfgRow.Level
+		// 升阶前按旧等级结算并自动领取金币/钻石。
+		oldLevel := sh.Level
+		var rewards []*pb.RewardWire
+		var harvestGold, harvestDiamond int32
+		if sh.Unlock {
+			rewards, harvestGold, harvestDiamond = h.settleResourceShip(sh, now)
+			if len(rewards) > 0 {
+				grant := make([]*pb.Reward, len(rewards))
+				for i, r := range rewards {
+					grant[i] = &pb.Reward{DefId: proto32(r.DefID), Count: proto32(r.Count)}
+				}
+				h.store.GrantRewardsLocked(uid, grant)
+			}
 		}
+		sh.Level = nextCfg.Level
 		sh.State = 0
 		sh.UpgradeStartTime = 0
 		sh.UpgradeEndTime = 0
-		out = pb.MarshalUpgradeResourceShipFinishRsp(int32(pb.Err_Success), shipWire(sh), nil, uint32(sh.Gold), uint32(sh.Diamond))
+		if nextInt := h.resourceShipMinInterval(sh.Level); nextInt > 0 && sh.LastReceiveTime > 0 && now-sh.LastReceiveTime >= nextInt {
+			sh.LastReceiveTime = now - (nextInt - 1)
+		}
+		log.Printf("[HOME][ECONOMY] 14006 uid=%d resourceShip upgrade finish lv=%d->%d speedup=%v speedupCost=%d harvestedGold=%d harvestedDiamond=%d",
+			uid, oldLevel, sh.Level, speedup, speedupCost, harvestGold, harvestDiamond)
+		out = pb.MarshalUpgradeResourceShipFinishRsp(int32(pb.Err_Success), h.shipWireAt(sh, now),
+			rewards, uint32(harvestGold), uint32(harvestDiamond))
 		_ = req
 		return nil
 	})
@@ -110,13 +147,15 @@ func (h *HomeHandler) HandleUpgradeResourceShipFinish(uid int32, body []byte) []
 // type：1 全部 / 2 猫球工厂 / 3 资源舰 / 4 预览不扣（CONST.UIHomeResourceCollectionType）。
 // required 1/4/5/6/7/8 全满（验收 A）；firstTime(9) 为 optional，仅首次收取写 true。
 //
-// 产出公式全部照表：
+// 产出与线格式语义（全部照配表与客户端 Lua 核实）：
 //   - 资源舰：ResourceshiplevelData.generateStatement → GeneratorData（interval 秒
 //     产 count 个，limit 存量上限），自 lastReceiveTime 起按整周期结算，受 limit 截断；
 //   - 猫球工厂：Catfactorylevel.generateExpLimit 是离线累计经验上限、perTimesExp 是
-//     每次产出经验、perTimes 是周期秒；结算后按 expList/armorGirlList 贪心兑换
-//     经验猫球实例，扣减 cat.Exp，填充 catFactoryRewards 并由 10011 增量推送 ArmorGirls；
-//     catFactoryExp 返回兑换后剩余经验值。
+//     每次产出经验、perTimes 是周期秒；仅当可兑换出 >=1 个经验猫球时才提交扣除并推进
+//     lastReceiveTime（不足 6000 时保留原 lastReceiveTime，不重置客户端储存时间）；
+//   - tag 4/5（resourceShipInfo/catFactory）：返回结算后的实时视图（未收取一侧亦带实时累积值）；
+//   - tag 6/7/8（catFactoryExp/resourceShipGold/resourceShipDiamond）：返回本次收取/预览的
+//     实际兑换经验与金币/钻石数量（供 UIResourceCollectionItem.lua:59-63 展示 "EXP:48000Max"）。
 func (h *HomeHandler) HandleReceiveHomeResource(uid int32, body []byte) []byte {
 	req, perr := pb.ParseReceiveHomeResourceReq(body)
 	if perr != nil {
@@ -135,12 +174,20 @@ func (h *HomeHandler) HandleReceiveHomeResource(uid int32, body []byte) []byte {
 			now := nowSeconds()
 			shCopy := st.ResourceShip
 			catCopy := st.CatFactory
-			previewShip := h.settleResourceShip(&shCopy, now)
-			h.settleCatFactory(&catCopy, now)
-			previewCat := h.exchangeCatFactoryExp(&catCopy)
+			var previewShip []*pb.RewardWire
+			var prevGold, prevDia int32
+			if shCopy.Unlock {
+				previewShip, prevGold, prevDia = h.settleResourceShip(&shCopy, now)
+			}
+			var previewCat []*pb.RewardWire
+			var prevCatExp int32
+			if catCopy.Unlock {
+				h.settleCatFactory(&catCopy, now)
+				previewCat, prevCatExp = h.exchangeCatFactoryExp(&catCopy)
+			}
 			out = pb.MarshalReceiveHomeResourceRsp(int32(pb.Err_Success),
-				previewShip, previewCat, shipWire(&st.ResourceShip), catWire(&st.CatFactory),
-				uint32(st.CatFactory.Exp), uint32(st.ResourceShip.Gold), uint32(st.ResourceShip.Diamond), false)
+				previewShip, previewCat, h.shipWireAt(&st.ResourceShip, now), h.catWireAt(&st.CatFactory, now),
+				uint32(prevCatExp), uint32(prevGold), uint32(prevDia), false)
 			return errAbort
 		})
 		if err != nil && out == nil {
@@ -162,19 +209,27 @@ func (h *HomeHandler) HandleReceiveHomeResource(uid int32, body []byte) []byte {
 		cat := &st.CatFactory
 		firstTime := !st.FirstResourceReceived && (wantShip || wantCat)
 
-		if wantShip {
-			if y := h.settleResourceShip(sh, now); len(y) > 0 {
+		var harvestGold, harvestDiamond, harvestCatExp int32
+		if wantShip && sh.Unlock {
+			if y, hg, hd := h.settleResourceShip(sh, now); len(y) > 0 {
 				shipRewards = y
+				harvestGold = hg
+				harvestDiamond = hd
 				for _, r := range y {
 					grant = append(grant, &pb.Reward{DefId: proto32(r.DefID), Count: proto32(r.Count)})
 				}
 			}
 		}
 		var catGrantIdx []int
-		if wantCat {
-			h.settleCatFactory(cat, now)
-			if cr := h.exchangeCatFactoryExp(cat); len(cr) > 0 {
+		if wantCat && cat.Unlock {
+			// 在副本上结算并尝试兑换：仅当真正兑换出 >=1 只经验猫球时才提交，
+			// 避免不足 6000 时误推进 LastReceiveTime 把客户端“已储存时间”归零。
+			catCopy := *cat
+			h.settleCatFactory(&catCopy, now)
+			if cr, hexp := h.exchangeCatFactoryExp(&catCopy); len(cr) > 0 {
+				*cat = catCopy
 				catRewards = cr
+				harvestCatExp = hexp
 				catGrantIdx = make([]int, len(cr))
 				for i, r := range cr {
 					catGrantIdx[i] = len(grant)
@@ -210,9 +265,11 @@ func (h *HomeHandler) HandleReceiveHomeResource(uid int32, body []byte) []byte {
 			taskEvents = append(taskEvents, storage.TaskEvent{Key: storage.TaskCounterHomeCollect, Delta: 1})
 			h.store.RecordTaskEventsLocked(uid, taskEvents)
 		}
+		log.Printf("[HOME][ECONOMY] 14012 uid=%d type=%d gold=%d diamond=%d catExp=%d catRewards=%d remCatExp=%d firstTime=%v",
+			uid, want, harvestGold, harvestDiamond, harvestCatExp, len(catRewards), cat.Exp, firstTime)
 		out = pb.MarshalReceiveHomeResourceRsp(int32(pb.Err_Success),
-			shipRewards, catRewards, shipWire(sh), catWire(cat),
-			uint32(cat.Exp), uint32(sh.Gold), uint32(sh.Diamond), firstTime)
+			shipRewards, catRewards, h.shipWireAt(sh, now), h.catWireAt(cat, now),
+			uint32(harvestCatExp), uint32(harvestGold), uint32(harvestDiamond), firstTime)
 		return nil
 	})
 	if err != nil && out == nil {
@@ -222,70 +279,154 @@ func (h *HomeHandler) HandleReceiveHomeResource(uid int32, body []byte) []byte {
 	return out
 }
 
-// settleResourceShip 按配表结算资源舰产出，返回本轮可领取奖励并清零舰仓未领存量。
+// resourceShipMinInterval 返回指定等级资源舰启用中产出器的最小周期秒数（无有效产出器返回 0）。
+func (h *HomeHandler) resourceShipMinInterval(level int32) int32 {
+	if h == nil || h.cfg == nil {
+		return 0
+	}
+	shipCfg, ok := h.cfg.GetResourceShipLevel(level)
+	if !ok || shipCfg == nil {
+		return 0
+	}
+	var minInt int32
+	for _, genID := range shipCfg.GenerateStatement {
+		gen, gok := h.cfg.GetGenerator(genID)
+		if !gok || gen == nil || gen.Interval <= 0 || gen.Count <= 0 {
+			continue
+		}
+		if minInt == 0 || gen.Interval < minInt {
+			minInt = gen.Interval
+		}
+	}
+	return minInt
+}
+
+// accrueResourceShip 纯只读计算资源舰截至 now 的实时存量、未满周期余数秒与满仓标志。
 //
-// 依据客户端 HomeCatFactoryDataManager.lua:111-184（GetResourceShipGoldAndDiamond）：
-//   - shipInfo.gold / shipInfo.diamond 是舰仓中尚未领取的存量余额；
-//   - 收取时先按 lastReceiveTime 累计满周期新产出（分别受 generator.limit 截断），
-//     再将舰仓存量一次性转为 REWARD 发放并置 0，避免达到 limit 后永久停产。
-func (h *HomeHandler) settleResourceShip(sh *storage.ResourceShipState, now int32) []*pb.RewardWire {
+// 口径来自 ResourceshiplevelData_Xls / GeneratorData_Xls 与
+// HomeCatFactoryDataManager.lua:111-184（GetResourceShipGoldAndDiamond）。
+func (h *HomeHandler) accrueResourceShip(sh *storage.ResourceShipState, now int32) (gold, diamond, remSec int32, capped bool) {
+	if h == nil || h.cfg == nil || sh == nil {
+		return 0, 0, 0, false
+	}
+	gold = sh.Gold
+	if gold < 0 {
+		gold = 0
+	}
+	diamond = sh.Diamond
+	if diamond < 0 {
+		diamond = 0
+	}
+	if !sh.Unlock {
+		return gold, diamond, 0, false
+	}
 	shipCfg, ok := h.cfg.GetResourceShipLevel(sh.Level)
-	if !ok {
-		return nil
+	if !ok || shipCfg == nil {
+		return gold, diamond, 0, false
+	}
+	var elapsed int32
+	if sh.LastReceiveTime > 0 && now > sh.LastReceiveTime {
+		elapsed = now - sh.LastReceiveTime
+	}
+	activeCount := 0
+	cappedCount := 0
+	var minLeft int32 = -1
+	for _, genID := range shipCfg.GenerateStatement {
+		gen, gok := h.cfg.GetGenerator(genID)
+		if !gok || gen == nil || gen.Interval <= 0 || gen.Count <= 0 {
+			continue
+		}
+		activeCount++
+		var cur int32
+		switch gen.ItemID {
+		case pb.CoinGold:
+			cur = gold
+		case pb.CoinDiamond:
+			cur = diamond
+		default:
+			continue
+		}
+		if gen.Limit > 0 && cur >= gen.Limit {
+			cappedCount++
+			continue
+		}
+		if elapsed <= 0 {
+			continue
+		}
+		cycles := elapsed / gen.Interval
+		left := elapsed % gen.Interval
+		total64 := int64(cur) + int64(cycles)*int64(gen.Count)
+		if gen.Limit > 0 && total64 >= int64(gen.Limit) {
+			switch gen.ItemID {
+			case pb.CoinGold:
+				gold = gen.Limit
+			case pb.CoinDiamond:
+				diamond = gen.Limit
+			}
+			cappedCount++
+			continue
+		}
+		switch gen.ItemID {
+		case pb.CoinGold:
+			gold = int32(total64)
+		case pb.CoinDiamond:
+			diamond = int32(total64)
+		}
+		if minLeft < 0 || left < minLeft {
+			minLeft = left
+		}
+	}
+	if activeCount > 0 && cappedCount == activeCount {
+		return gold, diamond, 0, true
+	}
+	if minLeft < 0 {
+		minLeft = 0
+	}
+	return gold, diamond, minLeft, false
+}
+
+// shipWireAt 返回包含自 LastReceiveTime 至 now 实时产出视图的 RESOURCESHIPINFO（不改动原状态）。
+func (h *HomeHandler) shipWireAt(sh *storage.ResourceShipState, now int32) *pb.ResourceShipInfoWire {
+	w := shipWire(sh)
+	if sh != nil && sh.Unlock {
+		g, d, _, _ := h.accrueResourceShip(sh, now)
+		w.Gold = g
+		w.Diamond = d
+	}
+	return w
+}
+
+// settleResourceShip 按配表结算资源舰产出，返回本轮可领取奖励及实领金钻数，并清零舰仓未领存量。
+//
+// 满仓时生产已停摆，LastReceiveTime 重置为 now；未满仓时保留未满周期余数秒，避免反复收取吞掉零头；
+// 无任何可领产出时原样保留 LastReceiveTime，不丢弃当前周期进度。
+func (h *HomeHandler) settleResourceShip(sh *storage.ResourceShipState, now int32) ([]*pb.RewardWire, int32, int32) {
+	if sh == nil || !sh.Unlock {
+		return nil, 0, 0
 	}
 	if sh.LastReceiveTime <= 0 {
 		sh.LastReceiveTime = now
-	} else if elapsed := now - sh.LastReceiveTime; elapsed > 0 {
-		var minLeft int32 = -1
-		for _, genID := range shipCfg.GenerateStatement {
-			gen, gok := h.cfg.GetGenerator(genID)
-			if !gok || gen.Interval <= 0 || gen.Count <= 0 {
-				continue
-			}
-			cycles := elapsed / gen.Interval
-			if cycles <= 0 {
-				if minLeft < 0 || elapsed < minLeft {
-					minLeft = elapsed
-				}
-				continue
-			}
-			got := cycles * gen.Count
-			switch gen.ItemID {
-			case pb.CoinGold:
-				if room := gen.Limit - sh.Gold; room > 0 {
-					if got > room {
-						got = room
-					}
-					sh.Gold += got
-				}
-			case pb.CoinDiamond:
-				if room := gen.Limit - sh.Diamond; room > 0 {
-					if got > room {
-						got = room
-					}
-					sh.Diamond += got
-				}
-			}
-			// 记录本条目下一个未满周期的剩余秒数，作为新的 lastReceiveTime 偏移。
-			if left := elapsed % gen.Interval; left > 0 && (minLeft < 0 || left < minLeft) {
-				minLeft = left
-			}
-		}
-		// lastReceiveTime 推进：把已结算的整周期去掉，保留余数，避免吞掉零头。
-		if minLeft >= 0 {
-			sh.LastReceiveTime = now - minLeft
-		} else {
-			sh.LastReceiveTime = now
-		}
+	}
+	gold, diamond, remSec, capped := h.accrueResourceShip(sh, now)
+	if gold <= 0 && diamond <= 0 {
+		return nil, 0, 0
 	}
 	var out []*pb.RewardWire
-	if sh.Gold > 0 {
-		out = append(out, &pb.RewardWire{DefID: pb.CoinGold, Count: sh.Gold, Type: 1})
+	var harvestGold, harvestDiamond int32
+	if gold > 0 {
+		out = append(out, &pb.RewardWire{DefID: pb.CoinGold, Count: gold, Type: 1})
+		harvestGold = gold
 		sh.Gold = 0
 	}
-	if sh.Diamond > 0 {
-		out = append(out, &pb.RewardWire{DefID: pb.CoinDiamond, Count: sh.Diamond, Type: 1})
+	if diamond > 0 {
+		out = append(out, &pb.RewardWire{DefID: pb.CoinDiamond, Count: diamond, Type: 1})
+		harvestDiamond = diamond
 		sh.Diamond = 0
 	}
-	return out
+	if capped {
+		sh.LastReceiveTime = now
+	} else {
+		sh.LastReceiveTime = now - remSec
+	}
+	return out, harvestGold, harvestDiamond
 }

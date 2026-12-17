@@ -179,12 +179,17 @@ func (s *Store) ArmorGirlInfoByGUID(uid, guid int32) (*pb.ArmorGirlInfo, bool) {
 		if bucket := s.playerArmorGirlWeapons[uid]; bucket != nil {
 			weapon = bucket[ag.GUID]
 		}
+		var inPVP int32
+		if s.isArmorGirlInPVPDefendLocked(uid, ag.GUID) {
+			inPVP = 1
+		}
 		info := game.BuildArmorGirlInfo(ag, game.AttrDeps{
 			WornEquipIDs:    WornEquipIDsFrom(s.playerEquips[uid], ag.GUID),
 			PlayerEquips:    s.playerEquips[uid],
 			SuperCatBall:    s.superCatBallByAgIDNoLock(uid, ag.GUID),
 			ExclusiveWeapon: game.WeaponPanelBonus(ag.TableID, weapon),
 			HomeRoomID:      s.armorGirlHomeRoomIDLocked(uid, ag.GUID),
+			InPVP:           inPVP,
 		})
 		return info, true
 	}
@@ -217,7 +222,8 @@ func (s *Store) RefreshAllCombat() int {
 	defer s.mu.Unlock()
 	changed := 0
 	total := 0
-	for _, list := range s.playerArmorGirls {
+	for uid, list := range s.playerArmorGirls {
+		uidChanged := false
 		for _, ag := range list {
 			if ag == nil {
 				continue
@@ -229,12 +235,16 @@ func (s *Store) RefreshAllCombat() int {
 				ag.CurPower = v
 				if before != v {
 					changed++
+					uidChanged = true
 				}
 			}
 		}
+		if uidChanged {
+			s.markPlayerDirtyLocked(uid)
+		}
 	}
 	if changed > 0 {
-		s.saveLocked()
+		s.saveDirtyLocked()
 	}
 	log.Printf("[STORE] 存量战姬战力重算完成：%d 只中 %d 只被纠正（权威口径 CountFightValue+装配）", total, changed)
 	return changed

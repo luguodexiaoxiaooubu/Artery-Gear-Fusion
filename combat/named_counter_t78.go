@@ -173,20 +173,19 @@ func (e *CombatEngine) t78QueueNamedActionCounterLocked(holder, attacker *Combat
 		// rate = AtkPct/100 + MaxHPPct/100 * MaxHP / Atk（线性，等价于先加基再乘减免）。
 		rate += act.MaxHPPct / 100.0 * float64(holder.MaxHP) / float64(atk)
 	}
-	dmg, _ := e.singleHitDamageLocked(holder, attacker, atk, rate)
-	if dmg < 1 {
-		dmg = 1
-	}
-	e.t60Actions = append(e.t60Actions, t60Action{
-		Stageparam: 3, ActorSide: holder.Side, ActorPos: holder.Position,
-		TargetSide: attacker.Side, TargetPos: attacker.Position,
-		DamageValue: dmg, FinalHp: attacker.HP, FinalShield: attacker.Shield,
-		SkillSumID: carrier.SumID, SkillBranchID: carrier.BranchID, SkillOvID: carrier.OverviewID,
+	out, _ := e.queueSingleHitActionLocked(singleHitActionSpec{
+		Stageparam:       3,
+		Actor:            holder,
+		Target:           attacker,
+		Skill:            carrier,
+		Atk:              atk,
+		Rate:             rate,
+		Kind:             oathAttackCounter,
+		NotifySpecialHit: true,
 	})
-	e.t114OnSpecialHitLocked(attacker, 3)
 	// 具名动作自带的追加效果（全部来自同一段原文；缺参数即为 0 ⇒ 不执行）。
 	if act.StunChance > 0 && act.StunDur > 0 {
-		if t296Roll(act.StunChance) {
+		if e.rollT296PercentLocked(attacker, act.StunChance, "t78:counter:stun:"+itoa32(carrier.OverviewID), uint16(attacker.Position)) {
 			if spec := BuffSpecFromConfig(t78StunStateID, act.StunDur); spec != nil {
 				e.applyBuffLocked(attacker.Side, attacker.Position, spec)
 			}
@@ -197,7 +196,7 @@ func (e *CombatEngine) t78QueueNamedActionCounterLocked(holder, attacker *Combat
 	}
 	t275LogOnce("t78:counter:queued:"+itoa32(carrier.OverviewID)+":"+name,
 		"[Combat] t78 文本内具名反击 skill=%d name=%s atk%%=%.1f hp%%=%.1f dmg=%d stun=%d%%/%d push=%.1f%%",
-		carrier.OverviewID, name, act.AtkPct, act.MaxHPPct, dmg, act.StunChance, act.StunDur, act.SelfProceedPct)
+		carrier.OverviewID, name, act.AtkPct, act.MaxHPPct, out.Dmg, act.StunChance, act.StunDur, act.SelfProceedPct)
 	return true
 }
 

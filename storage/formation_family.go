@@ -160,12 +160,40 @@ func (s *Store) EnsureAndRenameFormation(uid, squadID int32, name string) error 
 	return nil
 }
 
+// preserveSlotAutoSkillIndexes clones incoming slots and preserves the existing
+// squad slot's valid AutoSkillIndex (1..MaxAutoSkillPlanID) by ArmorGirlGUID when
+// the incoming 1004 request omits it (AutoSkillIndex == 0).
+func preserveSlotAutoSkillIndexes(prevSlots, nextSlots []*model.FormationSlot) []*model.FormationSlot {
+	prevAutoSkill := make(map[int32]int32, len(prevSlots))
+	for _, old := range prevSlots {
+		if old != nil && old.ArmorGirlGUID > 0 && validAutoSkillPlanID(old.AutoSkillIndex) {
+			prevAutoSkill[old.ArmorGirlGUID] = old.AutoSkillIndex
+		}
+	}
+	out := make([]*model.FormationSlot, 0, len(nextSlots))
+	for _, sl := range nextSlots {
+		if sl == nil {
+			continue
+		}
+		cp := *sl
+		if cp.AutoSkillIndex == 0 {
+			if idx, ok := prevAutoSkill[cp.ArmorGirlGUID]; ok {
+				cp.AutoSkillIndex = idx
+			}
+		}
+		out = append(out, &cp)
+	}
+	return out
+}
+
 // ReplaceFormationSquad 实现 1004：按 squadID 整体替换 slots+assist。
 //
 //   - 队名保护：客户端 1004 发送侧 squadName 恒为空（改名只走 1002），
 //     故 incoming 为空时保留原名；非空则视为显式改名并采用。
 //   - 缺失编队（合法特殊队号 51+ 首次提交，如肉鸽 RogueDataManager :550）
 //     按需创建，默认名与种子口径一致。
+//   - 选择号继承：客户端 1004 不填槽位 autoSkillIndex（收到 0），原小队同 GUID
+//     槽位若已设合法方案号（1..MaxAutoSkillPlanID）则继承保留，防止拖动换位清零选择。
 //
 // 返回值 created=true 表示新建。
 func (s *Store) ReplaceFormationSquad(uid int32, squad *model.Formation) (*model.Formation, bool, error) {
@@ -179,14 +207,11 @@ func (s *Store) ReplaceFormationSquad(uid int32, squad *model.Formation) (*model
 		nf := &model.Formation{
 			SquadID:   squad.SquadID,
 			SquadName: squad.SquadName,
-			Slots:     squad.Slots,
+			Slots:     preserveSlotAutoSkillIndexes(nil, squad.Slots),
 			Assist:    squad.Assist,
 		}
 		if nf.SquadName == "" {
 			nf.SquadName = defaultFormationName(squad.SquadID)
-		}
-		if nf.Slots == nil {
-			nf.Slots = []*model.FormationSlot{}
 		}
 		if nf.Assist == nil {
 			nf.Assist = []int32{}
@@ -198,10 +223,7 @@ func (s *Store) ReplaceFormationSquad(uid int32, squad *model.Formation) (*model
 	if squad.SquadName != "" {
 		f.SquadName = squad.SquadName
 	}
-	f.Slots = squad.Slots
-	if f.Slots == nil {
-		f.Slots = []*model.FormationSlot{}
-	}
+	f.Slots = preserveSlotAutoSkillIndexes(f.Slots, squad.Slots)
 	f.Assist = squad.Assist
 	if f.Assist == nil {
 		f.Assist = []int32{}

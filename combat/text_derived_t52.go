@@ -174,20 +174,10 @@ func (e *CombatEngine) t52PostHitWithCastLocked(actor, target *CombatFighter, su
 	}
 	if hasT52SuitBuff(actor, SuitBuffLifesteal) && !actor.IsDead {
 		heal := int32(float64(hpLoss) * T52LifestealRate)
-		if heal > 0 {
-			if _, banned := e.buffStateInfluenceLocked(actor, IsBanHealInfluence); !banned {
-				before := actor.HP
-				actor.HP += e.applyHealReceivedModifiersLocked(actor, heal)
-				if maxHP := actor.EffectiveMaxHP(); maxHP > 0 && actor.HP > maxHP {
-					actor.HP = maxHP
-				}
-				actual := actor.HP - before
-				if actual > 0 {
-					e.ensureDamageTelLocked().RecordHeal(actor, actor, int64(actual))
-					if res != nil {
-						res.TargetHits = append(res.TargetHits, e.healHit(actor, actual))
-					}
-				}
+		if actual, _ := e.applyFighterHealLocked(actor, actor, nil, heal, "t52_lifesteal"); actual > 0 {
+			e.ensureDamageTelLocked().RecordHeal(actor, actor, int64(actual))
+			if res != nil {
+				res.TargetHits = append(res.TargetHits, e.healHit(actor, actual))
 			}
 		}
 	}
@@ -195,37 +185,30 @@ func (e *CombatEngine) t52PostHitWithCastLocked(actor, target *CombatFighter, su
 	// 护盾全吸收时 hpBefore == target.HP，已在函数入口早退（hpLoss==0 不吸血）。
 	if !supportSkill && !healSkill && b03HasHamag(actor) && !actor.IsDead {
 		heal := int32(float64(hpLoss) * T52PomoLifestealRate)
-		if heal > 0 {
-			if _, banned := e.buffStateInfluenceLocked(actor, IsBanHealInfluence); !banned {
-				before := actor.HP
-				actor.HP += e.applyHealReceivedModifiersLocked(actor, heal)
-				if maxHP := actor.EffectiveMaxHP(); maxHP > 0 && actor.HP > maxHP {
-					actor.HP = maxHP
-				}
-				actual := actor.HP - before
-				if actual > 0 {
-					e.ensureDamageTelLocked().RecordHeal(actor, actor, int64(actual))
-					if res != nil {
-						res.TargetHits = append(res.TargetHits, e.healHit(actor, actual))
-					}
-				}
+		if actual, _ := e.applyFighterHealLocked(actor, actor, nil, heal, "t52_pomo_lifesteal"); actual > 0 {
+			e.ensureDamageTelLocked().RecordHeal(actor, actor, int64(actual))
+			if res != nil {
+				res.TargetHits = append(res.TargetHits, e.healHit(actor, actual))
 			}
 		}
 	}
-	if target.IsDead || target.MaxHP <= 0 {
+	if target.IsDead {
 		return
 	}
-	if cap := t61ReactionCapFor(target); cap > 0 {
-		lostPct := int32(float64(target.MaxHP-target.HP) / float64(target.MaxHP) * 100.0)
-		step := lostPct / T52ReactionEngineStepPct
-		if step > target.T52ReactionStep {
-			// t61：2/4/6 件每次受击最多 1/2/3 跳（text-derived，置信度低）。
-			delta := step - target.T52ReactionStep
-			if delta > cap {
-				delta = cap
-			}
-			gain := float32(delta) * T52ReactionEngineGain
-			target.T52ReactionStep += delta
+	effMax := target.EffectiveMaxHP()
+	if effMax <= 0 {
+		return
+	}
+	if sets := t61ReactionCapFor(target); sets > 0 {
+		// 1216 反应引擎（EquipsuitData[1216], num=[2,4,6]）：
+		// 「受到攻击时，每损失最大生命值的 10%，增加自身 5% 行动条」。
+		// 按本次实际 HP 损失 / EffectiveMaxHP() 计算档数，支持治疗回血后再次触发，
+		// 并按 2/4/6 件激活套数（1/2/3 组）叠加每档推进量（5%/10%/15%）。
+		lostPct := int32(int64(hpLoss) * 100 / int64(effMax))
+		steps := lostPct / T52ReactionEngineStepPct
+		if steps > 0 {
+			gain := float32(steps) * float32(sets) * T52ReactionEngineGain
+			target.T52ReactionStep += steps
 			e.addProceedingLocked(target, gain)
 		}
 	}

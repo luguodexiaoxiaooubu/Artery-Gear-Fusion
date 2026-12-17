@@ -20,9 +20,49 @@ import (
 type rtaBotTier uint8
 
 const (
-	rtaBotTierGrandmaster rtaBotTier = 0 // Wave 6 宗师档（9 策略 + 标准构筑 + 2-ply 战术 AI）
-	rtaBotTierApex        rtaBotTier = 1 // 巅峰最高难度档（6 套节奏榜 Meta + 合法顶配构筑 + 跨单位 2-ply/3-ply 战术 AI）
+	rtaBotTierGrandmaster rtaBotTier = 0 // Wave 6 宗师档（9 策略 + Lv0 深研标准构筑 + 2-ply 战术 AI）
+	rtaBotTierApex        rtaBotTier = 1 // 巅峰档（6 套节奏榜 Meta + Lv5 半深研顶配构筑 + 跨单位 2/3-ply 战术 AI）
+	rtaBotTierMythic      rtaBotTier = 2 // 神域满深研档（6 套节奏榜 Meta + Lv10 满深研顶配构筑 + 跨单位 2/3-ply 战术 AI）
+	rtaBotTierRookie      rtaBotTier = 3 // 新锐档（5★ Lv50 + 觉醒4 + 军衔4 + 6★Lv12 3档副词条 + 205速上限）
+	rtaBotTierVeteran     rtaBotTier = 4 // 精锐档（6★ Lv60 + 觉醒5 + 军衔5 + 6★Lv15 4档副词条 + 242速上限）
 )
+
+func (t rtaBotTier) isApexOrHigher() bool {
+	return t == rtaBotTierApex || t == rtaBotTierMythic
+}
+
+// tacticalLevel 返回战中战术 AI 等级（0=Rookie, 1=Veteran, 2=Grandmaster, 3=Apex, 4=Mythic）。
+func (t rtaBotTier) tacticalLevel() uint8 {
+	switch t {
+	case rtaBotTierRookie:
+		return 0
+	case rtaBotTierVeteran:
+		return 1
+	case rtaBotTierGrandmaster:
+		return 2
+	case rtaBotTierApex:
+		return 3
+	case rtaBotTierMythic:
+		return 4
+	default:
+		return 2
+	}
+}
+
+func (t rtaBotTier) stepDown() rtaBotTier {
+	switch t {
+	case rtaBotTierMythic:
+		return rtaBotTierApex
+	case rtaBotTierApex:
+		return rtaBotTierGrandmaster
+	case rtaBotTierGrandmaster:
+		return rtaBotTierVeteran
+	case rtaBotTierVeteran:
+		return rtaBotTierRookie
+	default:
+		return rtaBotTierRookie
+	}
+}
 
 const (
 	// 6 套源自节奏榜 PDF 的巅峰 Apex RTA 体系蓝图 ID
@@ -33,10 +73,15 @@ const (
 	rtaBotStrategyApexAssistSnipe     = "apex_assist_snipe"     // 巅峰·双维多利亚援护点杀流
 	rtaBotStrategyApexReactiveCounter = "apex_reactive_counter" // 巅峰·后手反制闪避游击阵
 
-	rtaBotApexGuildName = "巅峰拟态·EX"
-	rtaBotRyzaTableID   = int32(10040001) // 炼金术士·莱莎琳·斯托特（1 号位 30% 伤害分摊）
+	rtaBotRookieGuildName  = "新锐拟态·I"
+	rtaBotVeteranGuildName = "精锐拟态·II"
+	rtaBotApexGuildName    = "巅峰拟态·EX"
+	rtaBotMythicGuildName  = "深研拟态·MAX"
+	rtaBotRyzaTableID      = int32(10040001) // 炼金术士·莱莎琳·斯托特（被动 15400102 将自身 30% 伤害分摊给 1 号位友军，严禁站 1 号位）
+	rtaBotUrsulaTableID    = int32(10000144) // 乌苏拉（被动 15014402 使 1 号位友军为 4 号位友军分担 35% 伤害）
 
-	rtaBotJitterPhaseTier uint64 = 99
+	rtaBotJitterPhaseWildcard uint64 = 98
+	rtaBotJitterPhaseTier     uint64 = 99
 )
 
 type rtaApexMetaTag uint32
@@ -66,6 +111,24 @@ type rtaBotApexMetaEntry struct {
 	Tags          rtaApexMetaTag
 }
 
+var rtaBotRookieDisplayNames = []string{
+	"新锐拟态·初号阵列",
+	"新锐拟态·基准协议",
+	"新锐拟态·苍白回响",
+	"新锐拟态·试作回路",
+	"新锐拟态·青岚序列",
+	"新锐拟态·星火单元",
+}
+
+var rtaBotVeteranDisplayNames = []string{
+	"精锐拟态·战术核心",
+	"精锐拟态·钢铁律动",
+	"精锐拟态·绯红编队",
+	"精锐拟态·雷霆序列",
+	"精锐拟态·寒霜阵线",
+	"精锐拟态·破晓矩阵",
+}
+
 var rtaBotApexDisplayNames = []string{
 	"巅峰拟态·终焉裁决",
 	"巅峰拟态·星穹极境",
@@ -73,6 +136,15 @@ var rtaBotApexDisplayNames = []string{
 	"巅峰拟态·赤红战线",
 	"巅峰拟态·虚空王座",
 	"巅峰拟态·深渊零式",
+}
+
+var rtaBotMythicDisplayNames = []string{
+	"神域拟态·深研零式",
+	"神域拟态·绝对领域",
+	"神域拟态·终末星环",
+	"神域拟态·苍穹极点",
+	"神域拟态·真理王座",
+	"神域拟态·无限矩阵",
 }
 
 // rtaBotApexStrategies 为巅峰档专属 6 套节奏榜 Meta 蓝图列表。
@@ -253,8 +325,8 @@ func isRTABotApexStrategy(strategy string) bool {
 	return ok
 }
 
-// isRTABotApexBP 判断当前档案是否走 Apex BP/配速/顶配构筑管线：
-// 显式指定 Apex 蓝图或 Apex 档未覆写为 Standard 策略时返回 true；
+// isRTABotApexBP 判断当前档案是否走 Apex/Mythic BP/配速/顶配构筑管线：
+// 显式指定 Apex 蓝图或 Apex/Mythic 档未覆写为 Standard 策略时返回 true；
 // 若测试覆写了 Standard 策略（如 lowstar_perpetual / open_meta_wildcard），自动回落 Standard 保持零回归。
 func isRTABotApexBP(profile *rtaBotProfile) bool {
 	if profile == nil {
@@ -263,7 +335,64 @@ func isRTABotApexBP(profile *rtaBotProfile) bool {
 	if isRTABotApexStrategy(profile.Strategy) {
 		return true
 	}
-	return profile.Tier == rtaBotTierApex && profile.Strategy == ""
+	return profile.Tier.isApexOrHigher() && profile.Strategy == ""
+}
+
+func rtaBotBuildTierForProfile(profile *rtaBotProfile) game.RTABotBuildTier {
+	if profile == nil {
+		return game.RTABotBuildTierStandard
+	}
+	switch profile.Tier {
+	case rtaBotTierRookie:
+		return game.RTABotBuildTierRookie
+	case rtaBotTierVeteran:
+		return game.RTABotBuildTierVeteran
+	case rtaBotTierMythic:
+		if isRTABotApexBP(profile) {
+			return game.RTABotBuildTierMythic
+		}
+		return game.RTABotBuildTierStandard
+	case rtaBotTierApex:
+		if isRTABotApexBP(profile) {
+			return game.RTABotBuildTierApex
+		}
+		return game.RTABotBuildTierStandard
+	default:
+		if isRTABotApexBP(profile) {
+			return game.RTABotBuildTierApex
+		}
+		return game.RTABotBuildTierStandard
+	}
+}
+
+// rtaBotApexWildcardBoostIDs 为高段位 AdaptiveWildcard 模式（~25%）加权的非蓝图 Core[0..1] 强力对策与特色核心，
+// 避免高分段对局长期固化在相同的 11 张 Core[0..1] 战姬上。
+var rtaBotApexWildcardBoostIDs = map[int32]int32{
+	10000046: 26, // 三天刃修罗
+	10040001: 26, // 莱莎
+	10000144: 28, // 乌苏拉
+	10000219: 26, // 夜烬骑士普莉希亚
+	10000060: 26, // 零天刃出云
+	10000109: 26, // 战车戴安娜
+	10040016: 26, // 赤红之枪佐仓杏子
+	10000193: 26, // SP克拉丽丝
+	10000170: 22, // 葛里欣
+	10000156: 22, // 辉锑普莉希亚
+	10000008: 22, // 超武装菲蒂
+	10000162: 22, // 拉莉丝
+	10000158: 22, // 娅格林
+	10000185: 22, // 因子孔雀
+	10000218: 22, // 程青烟
+	10000129: 22, // 可琳姆
+	10000139: 22, // 玉藻前
+	10000178: 22, // 娜娜因
+	10040014: 22, // 巴麻美
+	10000168: 22, // 刘星瑶
+	10000221: 22, // 纱卡布拉
+	10000222: 22, // 狸鞠
+	10000115: 22, // 阿黛拉
+	10000192: 22, // 超武装格蕾丝
+	10000183: 22, // 洛蕾尔
 }
 
 // rtaBotApexMetaTable 收录节奏榜全部 7 名 RTA S、顶级 RTA A/Arena S、8 名专项对策卡及 3 名配表强 5★/SP（共 63 名，内部零 sameAg 冲突）。
@@ -430,37 +559,217 @@ var rtaApexCounterClusters = []rtaApexCounterCluster{
 	},
 }
 
-// rtaBotApexChancePct 返回分段加权的 Apex 遭遇百分比：
-// <1400: 40%，1400..1799: 60%，>=1800: 80%。
-func rtaBotApexChancePct(humanScore int32) int {
+// rtaBotTierWeightsPct 返回各分段对应的 (Apex百分比, Mythic百分比)：
+//   - <1400:      GM 60% / Apex 30% / Mythic 10%（高压合计 40%）
+//   - 1400..1799: GM 40% / Apex 35% / Mythic 25%（高压合计 60%）
+//   - 1800..2199: GM 20% / Apex 40% / Mythic 40%（高压合计 80%）
+//   - >=2200:     GM 10% / Apex 30% / Mythic 60%（高压合计 90%）
+func rtaBotTierWeightsPct(humanScore int32) (apexPct, mythicPct int) {
 	switch {
+	case humanScore >= 2200:
+		return 30, 60
 	case humanScore >= 1800:
-		return 80
+		return 40, 40
 	case humanScore >= 1400:
-		return 60
+		return 35, 25
 	default:
-		return 40
+		return 30, 10
 	}
 }
 
+// rtaBotApexChancePct 返回分段加权的高阶（Apex + Mythic）遭遇百分比。
+func rtaBotApexChancePct(humanScore int32) int {
+	apexPct, mythicPct := rtaBotTierWeightsPct(humanScore)
+	return apexPct + mythicPct
+}
+
 // rtaBotRollTierDeterministic 基于 SplitMix64 确定性决定单场难度档位。
-// tierOverride: 0=按分段加权自动, 1=强制 Grandmaster, 2=强制 Apex。
+// tierOverride: 0=按分段加权自动, 1=强制 Grandmaster(Lv0), 2=强制 Apex(Lv5), 3=强制 Mythic(Lv10), 4=强制 Rookie, 5=强制 Veteran。
 func rtaBotRollTierDeterministic(matchSeed int64, humanScore int32, tierOverride int) rtaBotTier {
 	switch tierOverride {
 	case 1:
 		return rtaBotTierGrandmaster
 	case 2:
 		return rtaBotTierApex
+	case 3:
+		return rtaBotTierMythic
+	case 4:
+		return rtaBotTierRookie
+	case 5:
+		return rtaBotTierVeteran
 	}
 	x := uint64(matchSeed) + 0x9e3779b97f4a7c15
 	x ^= rtaBotJitterPhaseTier
 	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
 	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
 	x = x ^ (x >> 31)
-	if int(x%100) < rtaBotApexChancePct(humanScore) {
+	roll := int(x % 100)
+	apexPct, mythicPct := rtaBotTierWeightsPct(humanScore)
+	if roll < mythicPct {
+		return rtaBotTierMythic
+	}
+	if roll < mythicPct+apexPct {
 		return rtaBotTierApex
 	}
 	return rtaBotTierGrandmaster
+}
+
+// rtaBotRollTierAdaptive 融合分段分数、人类前六战姬练度/速度/深研、定级进度与连败保护，
+// 在 5 档（Rookie/Veteran/Grandmaster/Apex/Mythic）中确定性抽取渐进难度档位。
+func rtaBotRollTierAdaptive(matchSeed int64, humanScore int32, tierOverride uint8, power rtaHumanPowerSummary) rtaBotTier {
+	switch tierOverride {
+	case 1:
+		return rtaBotTierGrandmaster
+	case 2:
+		return rtaBotTierApex
+	case 3:
+		return rtaBotTierMythic
+	case 4:
+		return rtaBotTierRookie
+	case 5:
+		return rtaBotTierVeteran
+	}
+
+	var bracket int
+	switch {
+	case humanScore >= 2100:
+		bracket = 4
+	case humanScore >= 1700:
+		bracket = 3
+	case humanScore >= 1400:
+		bracket = 2
+	case humanScore >= 1200:
+		bracket = 1
+	default:
+		bracket = 0
+	}
+
+	// 定级初期（前 3 场）与休闲/中期机库平滑保护，防止过早撞上终局深研对手。
+	if power.PlacementAll > 0 && power.PlacementNum < 3 {
+		bracket = 0
+	}
+	if power.HasData {
+		if power.Top6AvgCombat < 4800 && power.Top6MaxSpeed < 210000 {
+			if bracket > 0 {
+				bracket = 0
+			}
+		} else if power.Top6AvgCombat < 6200 && power.Top6MaxSpeed < 245000 {
+			if bracket > 1 {
+				bracket = 1
+			}
+		}
+	}
+
+	// 5 档权重表：[Rookie, Veteran, GM, Apex, Mythic]，每行严格求和 = 100。
+	weights := [5][5]int{
+		0: {65, 30, 5, 0, 0},
+		1: {20, 50, 25, 5, 0},
+		2: {0, 5, 55, 35, 5},
+		3: {0, 0, 20, 50, 30},
+		4: {0, 0, 5, 35, 60},
+	}[bracket]
+
+	x := uint64(matchSeed) + 0x9e3779b97f4a7c15
+	x ^= rtaBotJitterPhaseTier
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	x = x ^ (x >> 31)
+	roll := int(x % 100)
+
+	var tier rtaBotTier
+	acc := weights[0]
+	switch {
+	case roll < acc:
+		tier = rtaBotTierRookie
+	case roll < acc+weights[1]:
+		tier = rtaBotTierVeteran
+	case roll < acc+weights[1]+weights[2]:
+		tier = rtaBotTierGrandmaster
+	case roll < acc+weights[1]+weights[2]+weights[3]:
+		tier = rtaBotTierApex
+	default:
+		tier = rtaBotTierMythic
+	}
+
+	// 战力天花板硬守卫：深研未成型不刷 Mythic，低练度不刷 Apex。
+	if tier == rtaBotTierMythic && power.HasData && power.Top6AvgResearchLv < 3 && humanScore < 2000 {
+		tier = rtaBotTierApex
+	}
+	if tier == rtaBotTierApex && power.HasData && power.Top6AvgCombat < 5000 && power.Top6MaxSpeed < 220000 && humanScore < 1600 {
+		tier = rtaBotTierGrandmaster
+	}
+
+	// 连败保护（>= 2 连败自动降 1 档，最低降至 Rookie）。
+	if power.RecentLossStreak >= 2 {
+		tier = tier.stepDown()
+	}
+	return tier
+}
+
+// rtaBotAdaptiveMaxSpeed 基于人类前六最高速与档位计算平滑速度上限，防止非高分段被 +70 速单方面碾压。
+func rtaBotAdaptiveMaxSpeed(tier rtaBotTier, humanScore int32, power rtaHumanPowerSummary) int32 {
+	if !power.HasData || power.Top6MaxSpeed <= 0 {
+		return 0
+	}
+	if tier.isApexOrHigher() && humanScore >= 1800 {
+		return 0
+	}
+	var margin, floorSpd, ceilSpd int32
+	switch tier {
+	case rtaBotTierRookie:
+		margin, floorSpd, ceilSpd = 10000, 165000, 205000
+	case rtaBotTierVeteran:
+		margin, floorSpd, ceilSpd = 15000, 195000, 242000
+	case rtaBotTierGrandmaster:
+		margin, floorSpd, ceilSpd = 20000, 225000, 275000
+	case rtaBotTierApex:
+		margin, floorSpd, ceilSpd = 25000, 250000, 290000
+	case rtaBotTierMythic:
+		margin, floorSpd, ceilSpd = 30000, 260000, 305000
+	default:
+		return 0
+	}
+	capSpd := power.Top6MaxSpeed + margin
+	if capSpd < floorSpd {
+		capSpd = floorSpd
+	}
+	if capSpd > ceilSpd {
+		capSpd = ceilSpd
+	}
+	return capSpd
+}
+
+// rtaBotRollAdaptiveWildcard 确定性抽取高段位（Apex/Mythic）~25% 的百搭变阵开关。
+func rtaBotRollAdaptiveWildcard(matchSeed int64) bool {
+	if matchSeed == 0 {
+		return false
+	}
+	x := uint64(matchSeed) + 0x9e3779b97f4a7c15
+	x ^= rtaBotJitterPhaseWildcard
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	x = x ^ (x >> 31)
+	return x%100 < 25
+}
+
+// rtaBotPreBanSelfCorePenalty 保护 Bot 自身蓝图前两名核心，防止先手/后手误自 Ban 核心骨架。
+func rtaBotPreBanSelfCorePenalty(cfg *config.ConfigManager, bp *rtaBotBlueprint, candID int32, botFirst bool) int32 {
+	if bp == nil || candID <= 0 {
+		return 0
+	}
+	if len(bp.Core) >= 1 && rtaBotPairConflict(cfg, candID, bp.Core[0].TableID) {
+		if botFirst {
+			return -180
+		}
+		return -110
+	}
+	if len(bp.Core) >= 2 && rtaBotPairConflict(cfg, candID, bp.Core[1].TableID) {
+		if botFirst {
+			return -90
+		}
+		return -55
+	}
+	return 0
 }
 
 func rtaBotApexRoleOf(cfg *config.ConfigManager, tableID int32) rtaBotRole {
@@ -614,6 +923,11 @@ func rtaBotApexDecidePreBan(profile *rtaBotProfile, ctx rtaBotBPContext) []int32
 		score   int32
 	}
 	scored := make([]scoredBan, 0, len(cands))
+	var bpPtr *rtaBotBlueprint
+	if hasBP {
+		bpCopy := bp
+		bpPtr = &bpCopy
+	}
 	for _, id := range cands {
 		if !rtaBotIsLegalTableID(cfg, id) {
 			continue
@@ -636,8 +950,9 @@ func rtaBotApexDecidePreBan(profile *rtaBotProfile, ctx rtaBotBPContext) []int32
 			}
 		}
 		sc += rtaBotApexCounterStrategyThreat(id, strategy)
+		sc += rtaBotPreBanSelfCorePenalty(cfg, bpPtr, id, ctx.BotIsFirstPick)
 		if recentSet[id] {
-			sc -= 12
+			sc -= 45
 		}
 		sc += rtaBotSeedJitter(matchSeed, rtaBotJitterPhasePreBan, id, 8)
 		scored = append(scored, scoredBan{tableID: id, score: sc})
@@ -751,6 +1066,9 @@ func rtaBotApexChooseCounterStrategy(cfg *config.ConfigManager, baseStrategy str
 	}
 
 	switch {
+	case revive > 0 && healers > 0 && counterAssist == 0 && bruisers == 0 && speedSingle == 0:
+		// 人类亮出纯慢速复活奶开局（如蕾薇希雅/阿尔玛且无反击防线） -> 切极速抢控核爆直接抢节奏秒杀，或反制闪避/援护点杀
+		return pickAvailable(rtaBotStrategyApexSpdCleave, rtaBotStrategyApexReactiveCounter, rtaBotStrategyApexAssistSnipe)
 	case revive > 0:
 		// 人类亮出复活/不屈核心 -> 切反制闪避(短剑+拉莉丝) 或 双维多利亚援护点杀(猎犬蕾拉核心破坏)
 		return pickAvailable(rtaBotStrategyApexReactiveCounter, rtaBotStrategyApexAssistSnipe)
@@ -772,6 +1090,9 @@ func rtaBotApexChooseCounterStrategy(cfg *config.ConfigManager, baseStrategy str
 	case debuffCtrl > 0:
 		// 人类强控/Debuff 启动 -> 切秽土转生高抗续航(神乐+苏利尔) 或 后手反制(因子孔雀)
 		return pickAvailable(rtaBotStrategyApexImmortalRevive, rtaBotStrategyApexReactiveCounter)
+	case healers >= 2 || (healers >= 1 && openers == 0 && burst == 0 && bruisers == 0):
+		// 人类慢速拖回合纯奶/净化开局 -> 切极速抢控核爆阵直接爆破，或群驱封锁链压制
+		return pickAvailable(rtaBotStrategyApexSpdCleave, rtaBotStrategyApexStripLockdown)
 	default:
 		return baseStrategy
 	}
@@ -866,7 +1187,9 @@ func rtaBotApexDecidePick(profile *rtaBotProfile, ctx rtaBotBPContext) (model.RT
 	}
 
 	bp, hasBP := rtaBotApexBlueprintByID[strategy]
+	adaptiveWildcard := profile != nil && profile.AdaptiveWildcard
 	matchSeed := rtaBotMatchSeedOf(profile)
+	recentHeroSet := rtaBotRecentHeroSet(profile)
 	coreSlotByID := make(map[int32]rtaBotBlueprintSlot, 8)
 	coreIdxByID := make(map[int32]int, 8)
 	flexSlotByID := make(map[int32]rtaBotBlueprintSlot, 8)
@@ -928,6 +1251,9 @@ func rtaBotApexDecidePick(profile *rtaBotProfile, ctx rtaBotBPContext) (model.RT
 			}
 			spdPrio = rtaBotDefaultSpeedPriorityForRole(role)
 		}
+		if adaptiveWildcard && tableID == rtaBotUrsulaTableID && tier < 95 {
+			tier = 95
+		}
 		arch = game.ApexRTABotArchetypeFor(cfg, tableID)
 		if !slowBuild {
 			slowBuild = game.ApexRTABotSlowBuildFor(tableID)
@@ -935,10 +1261,21 @@ func rtaBotApexDecidePick(profile *rtaBotProfile, ctx rtaBotBPContext) (model.RT
 
 		sc := tier
 
-		// 1. Apex 蓝图核心与替补协同加权（保留 1-2 名核心骨架，3-5 楼留足空间给 10 簇实时克制）
+		// 1. Apex 蓝图核心与替补协同加权（保留 1-2 名核心骨架，3-5 楼留足空间给 10 簇实时克制；
+		//    AdaptiveWildcard 模式降低核心锁定权重并抬高高分段对策/特色面孔，提升高段位阵容新鲜度）
+		isMandatoryCore0 := false
 		if hasBP {
 			if sl, isCore := coreSlotByID[tableID]; isCore {
-				if coreIdxByID[tableID] < 2 {
+				if coreIdxByID[tableID] == 0 && !adaptiveWildcard {
+					isMandatoryCore0 = true
+				}
+				if adaptiveWildcard {
+					if coreIdxByID[tableID] < 2 {
+						sc += 22
+					} else {
+						sc += 16
+					}
+				} else if coreIdxByID[tableID] < 2 {
 					sc += 68
 				} else {
 					sc += 42
@@ -954,7 +1291,11 @@ func rtaBotApexDecidePick(profile *rtaBotProfile, ctx rtaBotBPContext) (model.RT
 				}
 				maxSpd = sl.MaxSpeed
 			} else if sl, isFlex := flexSlotByID[tableID]; isFlex {
-				sc += 30
+				if adaptiveWildcard {
+					sc += 18
+				} else {
+					sc += 30
+				}
 				if sl.Archetype != "" {
 					arch = sl.Archetype
 				}
@@ -966,6 +1307,16 @@ func rtaBotApexDecidePick(profile *rtaBotProfile, ctx rtaBotBPContext) (model.RT
 				}
 				maxSpd = sl.MaxSpeed
 			}
+		}
+		if adaptiveWildcard {
+			if boost, ok := rtaBotApexWildcardBoostIDs[tableID]; ok {
+				sc += boost
+			}
+		}
+
+		// 跨局防重复：对最近出现过的非强制核心战姬施加 -28 惩罚，促进连续对局轮换新阵容。
+		if len(recentHeroSet) > 0 && recentHeroSet[tableID] && !isMandatoryCore0 {
+			sc -= 28
 		}
 
 		// 2. 10 簇实时动态反制矩阵加权（tierlist_extract.md §5.1）
@@ -1057,8 +1408,12 @@ func rtaBotApexDecidePick(profile *rtaBotProfile, ctx rtaBotBPContext) (model.RT
 			sc += 12
 		}
 
-		// 6. 巅峰受控变阵抖动（±16，显著紧于宗师档 ±28/±34，稳定高强度又保留局间变化）
-		sc += rtaBotSeedJitter(matchSeed, rtaBotJitterPhasePick, tableID, 16)
+		// 6. 巅峰受控变阵抖动（普通 ±16，AdaptiveWildcard 拓宽至 ±26 鼓励百搭变阵）
+		jitterSpan := int32(16)
+		if adaptiveWildcard {
+			jitterSpan = 26
+		}
+		sc += rtaBotSeedJitter(matchSeed, rtaBotJitterPhasePick, tableID, jitterSpan)
 		return sc, arch, spdPrio, slowBuild, maxSpd
 	}
 
@@ -1126,7 +1481,7 @@ func rtaBotApexDecidePick(profile *rtaBotProfile, ctx rtaBotBPContext) (model.RT
 		TableID:       bestID,
 		Archetype:     bestArch,
 		SpeedPriority: bestSpdPrio,
-		Tier:          game.RTABotBuildTierApex,
+		Tier:          rtaBotBuildTierForProfile(profile),
 		SlowBuild:     bestSlow,
 		MaxSpeed:      bestMaxSpd,
 	})
@@ -1230,6 +1585,7 @@ func rtaBotApexDecideBan2(profile *rtaBotProfile, ctx rtaBotBPContext) int32 {
 		sc := rtaBotBuildPowerScore(hp) + rtaBotApexThreatScore(cfg, hp.TableID)
 		sc += rtaBotApexCounterStrategyThreat(hp.TableID, strategy)
 		sc += rtaBotApexNemesisBonus(hp.TableID, ctx.BotPicks, strategy)
+		sc += rtaBotBan2TacticalBonus(cfg, hp, ctx, strategy)
 
 		if entry, ok := rtaBotApexMetaByID[hp.TableID]; ok && entry.Tags&rtaApexTagRTAS != 0 {
 			sc += 34

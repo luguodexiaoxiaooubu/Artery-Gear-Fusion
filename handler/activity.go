@@ -218,6 +218,7 @@ func (h *ActivityHandler) HandleGetActivity(uid int32, req *pb.GetActivityReq) *
 		ActivityDailyTask:   h.buildTasks(uid, event, 0),
 		ActivityAchievement: h.buildTasks(uid, event, 1),
 	}
+	h.populateActivityGroupExtras(uid, event, group)
 	return &pb.GetActivityRsp{ErrorCode: int32(pb.Err_Success), Activity: group}
 }
 
@@ -232,7 +233,7 @@ func (h *ActivityHandler) HandleGetActivity(uid int32, req *pb.GetActivityReq) *
 //   - req 为 nil 或 ActivityID 为空 -> Err_ParamError（与 12003 id=0 同口径），绝不回 9998；
 //   - id==0 或 TimeeventData_Xls 无该 id -> 跳过（全未知时 Success + 空列表）；
 //   - 重复 id 只回一次（保持首次出现顺序）；
-//   - 与 12003 同一装配（buildChapters/buildTasks），但只读：绝不调用
+//   - 与 12003 同一装配（buildChapters/buildTasks/小游戏/积分兑换），但只读：绝不调用
 //     RecomputeActivityTasks，不写存档、不做 snapshotPlayerDelta（网关侧同样不调）。
 func (h *ActivityHandler) HandleGetActivityList(uid int32, req *pb.GetActivityListReq) *pb.GetActivityListRsp {
 	if req == nil || len(req.ActivityID) == 0 {
@@ -253,14 +254,62 @@ func (h *ActivityHandler) HandleGetActivityList(uid int32, req *pb.GetActivityLi
 		if !h.cfg.ActivityOpenAt(id, now) {
 			continue
 		}
-		out = append(out, &pb.ActivityGroup{
+		grp := &pb.ActivityGroup{
 			ID:                  event.ID,
 			Chapter:             h.buildChapters(uid, event),
 			ActivityDailyTask:   h.buildTasks(uid, event, 0),
 			ActivityAchievement: h.buildTasks(uid, event, 1),
-		})
+		}
+		h.populateActivityGroupExtras(uid, event, grp)
+		out = append(out, grp)
 	}
 	return &pb.GetActivityListRsp{ErrorCode: int32(pb.Err_Success), Activity: out}
+}
+
+// populateActivityGroupExtras 只读装配 ActivityGroup 的小游戏与积分兑换扩展字段（field 7/8/9/10），
+// 确保 12003 与 12018 严格同口径且零写存档副作用。
+func (h *ActivityHandler) populateActivityGroupExtras(uid int32, event *config.ActivityEventConfig, group *pb.ActivityGroup) {
+	if h == nil || h.store == nil || event == nil || group == nil {
+		return
+	}
+	afm := config.GetActivityFullManager()
+	switch event.MiniGameType {
+	case 1: // 拼图（王牌骑士 id=30）
+		ext := NewActivityExtHandler(h.store, h.cfg)
+		group.JigsawInfo = ext.BuildJigsawInfoProto(uid)
+	case 2: // 下楼梯（鹰身女妖 id=27 / 常驻 927）
+		if lg, ok := afm.GetLevelGameByEvent(event.ID); ok && lg != nil {
+			ext := NewActivityExtHandler(h.store, h.cfg)
+			group.LevelGame = ext.BuildLevelGameInfoProto(uid, lg)
+		}
+	case 3: // 推理沙盘（黑白骑士 id=33/34 / 常驻 933/934）
+		if rg, ok := afm.GetReasoningGroupByEvent(event.ID); ok && rg != nil {
+			ext := NewActivityExtHandler(h.store, h.cfg)
+			group.Sandbox = ext.BuildSandboxProto(uid, rg.ID)
+		}
+	}
+	if len(event.PointRank) > 0 {
+		claimed := h.store.ActExtAll(uid, m12KindPointRankRewd)
+		var pr []*pb.PointRank
+		seenPR := make(map[int32]bool)
+		for _, grpID := range event.PointRank {
+			if grpID <= 0 {
+				continue
+			}
+			for _, row := range afm.GetEventPointRanksByGroup(grpID) {
+				if row == nil || row.ID <= 0 || seenPR[row.ID] {
+					continue
+				}
+				seenPR[row.ID] = true
+				pr = append(pr, &pb.PointRank{
+					Id:    proto.Int32(row.ID),
+					IsGet: proto.Bool(claimed[row.ID] != 0),
+				})
+			}
+		}
+		sort.Slice(pr, func(i, j int) bool { return pr[i].GetId() < pr[j].GetId() })
+		group.PointRank = pr
+	}
 }
 
 // buildChapters 组装 ActivityChapter 列表（覆盖全部含关卡的活动子玩法 type=1/2/3/4/5/7/8）。

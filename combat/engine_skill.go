@@ -1,10 +1,10 @@
 package combat
 
 import (
-	"regexp"
 	"strings"
 
 	"server/config"
+	"server/skilltext"
 )
 
 // ExecuteSkill calculates damages for skill cast.
@@ -273,10 +273,8 @@ type extraTurnGrant struct {
 	Rule              t35ExtraTurnRule
 }
 
-var reSkillTextTag = regexp.MustCompile("<[^>]*>")
-
 func stripSkillTextTags(s string) string {
-	return strings.TrimSpace(reSkillTextTag.ReplaceAllString(s, ""))
+	return strings.TrimSpace(skilltext.StripMarkup(s))
 }
 
 // extraTurnGrantForSkill 从 SkilloverviewData.lvNDesc 原文解析追加回合语义。
@@ -309,6 +307,9 @@ func extraTurnGrantForSkill(sk *CombatSkill) extraTurnGrant {
 	if desc == "" {
 		return extraTurnGrant{}
 	}
+	// B-P1-06：双形态共文技能（15006603 攻城形态 vs 15006606 特种形态）先按形态切分对应行，
+	// 避免攻城形态 AoE 错吃特种形态的「击杀目标时获得〈追加回合〉」。
+	desc = t115FormClause(desc, sk.OverviewID)
 	clause := ""
 	for _, part := range strings.FieldsFunc(desc, func(r rune) bool {
 		return r == '；' || r == ';' || r == '。' || r == '\n' || r == '\r'
@@ -431,7 +432,11 @@ func (e *CombatEngine) applyTextExtraTurnGrantLocked(actor *CombatFighter, sk *C
 	if g.Rule.has(t35CondSelfEnergy) && !t35EnergyCondSatisfied(actor, g.Rule.EnergyOp, g.Rule.EnergyVal) {
 		return
 	}
-	switch g.Target {
+	e.queueExtraTurnForGrantTargetLocked(actor, g.Target, targets)
+}
+
+func (e *CombatEngine) queueExtraTurnForGrantTargetLocked(actor *CombatFighter, target extraTurnTarget, targets []*CombatFighter) {
+	switch target {
 	case extraTurnSelf:
 		e.t39QueueExtraTurnLocked(actor)
 	case extraTurnSingleOtherAlly:
@@ -442,14 +447,16 @@ func (e *CombatEngine) applyTextExtraTurnGrantLocked(actor *CombatFighter, sk *C
 			}
 		}
 	case extraTurnAllOtherAllies:
+		team := e.teamForSideLocked(actor.Side)
 		for _, pos := range combatPositions() {
-			if f := e.Players[pos]; f != nil && f != actor && !f.IsDead {
+			if f := team[pos]; f != nil && f != actor && !f.IsDead {
 				e.t39QueueExtraTurnLocked(f)
 			}
 		}
 	case extraTurnAllAllies:
+		team := e.teamForSideLocked(actor.Side)
 		for _, pos := range combatPositions() {
-			if f := e.Players[pos]; f != nil && !f.IsDead {
+			if f := team[pos]; f != nil && !f.IsDead {
 				e.t39QueueExtraTurnLocked(f)
 			}
 		}
@@ -463,9 +470,9 @@ func (e *CombatEngine) applyTextExtraTurnGrantLocked(actor *CombatFighter, sk *C
 	}
 }
 
-// queueExtraTurnDedupLocked 保留 5115 禁制、死亡边界与队列去重，仅当本次确实入队时返回 true。
+// queueExtraTurnDedupLocked 保留 5115/5116 禁制、死亡边界与队列去重，仅当本次确实入队时返回 true。
 func (e *CombatEngine) queueExtraTurnDedupLocked(f *CombatFighter) bool {
-	if e == nil || f == nil || f.IsDead || FighterForbidsExtraTurn(f) {
+	if e == nil || f == nil || f.IsDead || e.FighterForbidsExtraTurnLocked(f) {
 		return false
 	}
 	key := actorKey(f)

@@ -469,29 +469,29 @@ func (e *CombatEngine) l04BunnyS1PostLocked(actor *CombatFighter, sk *CombatSkil
 		if t == nil || t.IsDead {
 			continue
 		}
-		if prob > 0 && probabilityRoller(prob) {
+		if prob > 0 && e.rollActiveBuffProbabilityLocked(t, prob, "l04:bunny:s1:dispel", uint16(t.Position)) {
 			e.ExecuteDispelLocked(t, 1, 1)
 		}
 		if !t16IsDuelCarrier(actor) {
 			continue
 		}
-		if !probabilityRoller(l04BunnyChaseProb) {
+		if !e.rollActiveBuffProbabilityLocked(t, l04BunnyChaseProb, "l04:bunny:s1:chase", uint16(t.Position)) {
 			continue
 		}
 		// B03-G04（t25）：追击是「决斗狂热」三来源之一（专武 912/913 +10%、914 +20%）。
-		dmg, ok := e.l04DuelStrikeLocked(actor, t, l04DuelSrcChase)
-		if !ok || dmg <= 0 {
+		out, ok := e.l04DuelStrikeLocked(actor, t, l04DuelSrcChase)
+		if !ok || out.Dmg <= 0 {
 			continue
 		}
-		e.l04ApplyExtraHitLocked(actor, t, dmg)
+		e.l04ApplyExtraHitOutcomeLocked(actor, t, out)
 		res.TargetHits = append(res.TargetHits, TargetHit{
 			PosIndex:    t.Position,
-			DmgType:     DmgTypeOrdinary,
-			DamageValue: dmg,
+			DmgType:     out.DmgType,
+			DamageValue: out.Dmg,
 			FinalHp:     t.HP,
 			FinalShield: t.Shield,
 			SegCount:    1,
-			SegValues:   []int32{dmg},
+			SegValues:   []int32{out.Dmg},
 			MainTarget:  false,
 			Side:        t.Side,
 			IsDead:      t.IsDead,
@@ -514,50 +514,60 @@ func (e *CombatEngine) l04BunnyWeekS1PostLocked(actor *CombatFighter, sk *Combat
 		if chaseTarget == nil {
 			chaseTarget = t
 		}
-		if prob > 0 && probabilityRoller(prob) {
+		if prob > 0 && e.rollActiveBuffProbabilityLocked(t, prob, "l04:bunnyweek:s1:dispel", uint16(t.Position)) {
 			e.ExecuteDispelLocked(t, 1, 1)
 		}
 	}
-	if chaseTarget == nil || !t16IsDuelCarrier(actor) || !probabilityRoller(l04BunnyChaseProb) {
+	if chaseTarget == nil || !t16IsDuelCarrier(actor) || !e.rollActiveBuffProbabilityLocked(chaseTarget, l04BunnyChaseProb, "l04:bunnyweek:s1:chase", uint16(chaseTarget.Position)) {
 		return
 	}
-	dmg, ok := e.l04DuelStrikeLocked(actor, chaseTarget, l04DuelSrcChase)
-	if !ok || dmg <= 0 {
+	out, ok := e.l04DuelStrikeLocked(actor, chaseTarget, l04DuelSrcChase)
+	if !ok || out.Dmg <= 0 {
 		return
 	}
-	e.l04QueueDuelReactionLocked(actor, chaseTarget, 3, dmg)
+	e.l04QueueDuelReactionLocked(actor, chaseTarget, 3, out)
 }
 
 // l04ApplyExtraHitLocked 把一笔追加伤害落到目标身上（护盾吸收 → 掉血 → 死亡登记）。
 // 序列与主循环（engine_skill.go 的护盾/掉血/死亡点）同源，但不重复主循环的
 // 逐段乘区与状态机：追加伤害的数值已经由 singleHitDamageLocked 算好。
 func (e *CombatEngine) l04ApplyExtraHitLocked(actor, target *CombatFighter, dmg int32) {
-	if e == nil || target == nil || target.IsDead || dmg <= 0 {
+	e.l04ApplyExtraHitOutcomeLocked(actor, target, singleHitOutcome{Dmg: dmg, DmgType: DmgTypeOrdinary})
+}
+
+func (e *CombatEngine) l04ApplyExtraHitOutcomeLocked(actor, target *CombatFighter, out singleHitOutcome) {
+	if e == nil || target == nil || target.IsDead || out.Dmg <= 0 {
 		return
 	}
-	if _, inv := e.buffStateInfluenceLocked(target, IsInvincibleInfluence); inv || e.supportDamageImmuneLocked(target) {
+	dmgType := out.DmgType
+	if dmgType <= 0 {
+		dmgType = DmgTypeOrdinary
+	}
+	if e.damageNullifiedLocked(target) || e.supportDamageImmuneLocked(target) {
 		return
 	}
-	if target.Shield > 0 {
-		absorb := dmg
-		if absorb > target.Shield {
-			absorb = target.Shield
-		}
-		target.Shield -= absorb
-		dmg -= absorb
-		e.clipShieldBuffsLocked(target)
-	}
+	shieldAbsorb, dmg := e.absorbShieldLocked(target, out.Dmg, "b03_aux")
 	if dmg <= 0 {
+		if shieldAbsorb > 0 {
+			damageTrace{
+				Engine: e, Source: "b03_aux", Target: target, DmgType: dmgType,
+				ShieldAbsorb: shieldAbsorb, HpBefore: target.HP, HpAfter: target.HP,
+			}.emit()
+		}
 		return
 	}
+	hpBefore := target.HP
 	target.HP -= dmg
-	if target.HP > 0 {
-		return
+	if target.HP <= 0 {
+		target.HP = 0
+		target.IsDead = true
+		counted := e.registerKillLocked(target, true)
+		e.finishDeathLocked(target, true, counted)
 	}
-	target.HP = 0
-	target.IsDead = true
-	counted := e.registerKillLocked(target, true)
-	e.finishDeathLocked(target, true, counted)
+	damageTrace{
+		Engine: e, Source: "b03_aux", Target: target, DmgType: dmgType,
+		ShieldAbsorb: shieldAbsorb, HpBefore: hpBefore, HpAfter: target.HP,
+	}.emit()
 }
 
 // l04VicS1IsTwoTargetCast 判定 15007001「以黑月之名」本次施放是否为 2 体分支（非反击）。

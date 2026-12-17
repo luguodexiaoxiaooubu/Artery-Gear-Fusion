@@ -63,14 +63,16 @@ type phase3bS02EngineState struct {
 	castCounts       map[phase3bS02ActorSkillKey]int32
 	immortalStunPend map[part04BattleActorKey]bool
 	crackTurnCounts  map[part04BattleActorKey]int32
+	amberTurnCounts  map[part04BattleActorKey]int32
 	defZeroActive    map[part04BattleActorKey]bool
 }
 
-var phase3bS02States sync.Map // *CombatEngine -> *phase3bS02EngineState
-
 func (e *CombatEngine) phase3bS02StateLocked() *phase3bS02EngineState {
-	if v, ok := phase3bS02States.Load(e); ok {
-		return v.(*phase3bS02EngineState)
+	if e == nil {
+		return nil
+	}
+	if st := e.phase3bS02State.Load(); st != nil {
+		return st
 	}
 	st := &phase3bS02EngineState{
 		preSeq:           make(map[part04BattleActorKey]uint64),
@@ -79,10 +81,13 @@ func (e *CombatEngine) phase3bS02StateLocked() *phase3bS02EngineState {
 		castCounts:       make(map[phase3bS02ActorSkillKey]int32),
 		immortalStunPend: make(map[part04BattleActorKey]bool),
 		crackTurnCounts:  make(map[part04BattleActorKey]int32),
+		amberTurnCounts:  make(map[part04BattleActorKey]int32),
 		defZeroActive:    make(map[part04BattleActorKey]bool),
 	}
-	actual, _ := phase3bS02States.LoadOrStore(e, st)
-	return actual.(*phase3bS02EngineState)
+	if e.phase3bS02State.CompareAndSwap(nil, st) {
+		return st
+	}
+	return e.phase3bS02State.Load()
 }
 
 func init() {
@@ -152,18 +157,10 @@ func phase3bS02TakePreSeq(e *CombatEngine, actor *CombatFighter) (uint64, int) {
 	return seq, effLen
 }
 
-func phase3bS02StripAppliedAfterSeq(f *CombatFighter, preSeq uint64, pred func(*CombatBuff) bool) {
-	if f == nil || len(f.Buffs) == 0 {
-		return
-	}
-	kept := f.Buffs[:0]
-	for _, b := range f.Buffs {
-		if b != nil && b.Application.Seq > preSeq && pred(b) {
-			continue
-		}
-		kept = append(kept, b)
-	}
-	f.Buffs = kept
+func phase3bS02StripAppliedAfterSeq(e *CombatEngine, f *CombatFighter, preSeq uint64, pred func(*CombatBuff) bool) {
+	e.removeFighterBuffsLocked(f, "phase3b_s02_strip", func(b *CombatBuff) bool {
+		return b.Application.Seq > preSeq && pred(b)
+	})
 }
 
 func phase3bS02TargetDodgedOrDeflected(res *SkillExecutionResult, target *CombatFighter) bool {
@@ -190,23 +187,14 @@ func phase3bS02ApplyDebuffWithResist(e *CombatEngine, actor, target *CombatFight
 	if probPct < 100 && !e.rollActiveBuffProbabilityLocked(target, probPct, label+":prob", ordinal) {
 		return false
 	}
-	if e.t68FixedResistBlocks(actor, target) {
-		e.queueBuffEffectLocked(buffEffectWire{
-			Side:     string(target.Side),
-			Pos:      target.Position,
-			EffectID: PseudoBuffEffectResist,
-		})
-		return false
-	}
-	if e.debuffResistedLocked(actor, target, ActiveBuffSpec{}, label, ordinal) {
-		e.queueBuffEffectLocked(buffEffectWire{
-			Side:     string(target.Side),
-			Pos:      target.Position,
-			EffectID: PseudoBuffEffectResist,
-		})
-		return false
-	}
-	return part04ApplyBuffDirect(e, actor, target, stateID, dur, label)
+	return e.applyStateWithResistGateLocked(actor, target, stateID, probPct, dur, stateApplyOptions{
+		Cause:              label,
+		Ordinal:            ordinal,
+		Label:              label,
+		LegacyHostile:      true,
+		QueueResistFloat:   true,
+		IncludeAtkSnapshot: true,
+	})
 }
 
 func phase3bS02HasPostEffectFor(e *CombatEngine, startIdx int, side UnitSide, pos int32, effectID int32) bool {
@@ -255,7 +243,7 @@ func phase3bS02Skill15102702Rule() SkillFullModifierRule {
 		PostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, targets []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
 			preSeq, _ := phase3bS02TakePreSeq(e, actor)
 			for _, t := range targets {
-				phase3bS02StripAppliedAfterSeq(t, preSeq, func(b *CombatBuff) bool {
+				phase3bS02StripAppliedAfterSeq(e, t, preSeq, func(b *CombatBuff) bool {
 					return phase3bS02HasStateOrInfluence(b, phase3bS02StateCorrosion, 10001, 50999801)
 				})
 			}
@@ -284,7 +272,7 @@ func phase3bS02DispelGatedElectricRule() SkillFullModifierRule {
 					continue
 				}
 				if !phase3bS02HasPostEffectFor(e, effLen, t.Side, t.Position, BuffEffectDispelBuff) {
-					phase3bS02StripAppliedAfterSeq(t, preSeq, func(b *CombatBuff) bool {
+					phase3bS02StripAppliedAfterSeq(e, t, preSeq, func(b *CombatBuff) bool {
 						return phase3bS02HasStateOrInfluence(b, phase3bS02StateElectric, 10002, 50999802)
 					})
 				}
@@ -329,7 +317,7 @@ func phase3bS02MarkGatedDebuffRule(secondState, secondInf, secondItemShow int32)
 				}
 				wasMarked := snap[t]
 				if !wasMarked {
-					phase3bS02StripAppliedAfterSeq(t, preSeq, func(b *CombatBuff) bool {
+					phase3bS02StripAppliedAfterSeq(e, t, preSeq, func(b *CombatBuff) bool {
 						return !phase3bS02HasStateOrInfluence(b, phase3bS02StateMark, 5104, 50999604)
 					})
 				}
@@ -377,7 +365,7 @@ func phase3bS02OneOfTwoAccOrSpdRule() SkillFullModifierRule {
 				if t == nil {
 					continue
 				}
-				phase3bS02StripAppliedAfterSeq(t, preSeq, func(b *CombatBuff) bool {
+				phase3bS02StripAppliedAfterSeq(e, t, preSeq, func(b *CombatBuff) bool {
 					return phase3bS02HasStateOrInfluence(b, phase3bS02StateSpdDown, 109, 50999209) ||
 						phase3bS02HasStateOrInfluence(b, phase3bS02StateHitDown, 114, 50999214)
 				})
@@ -419,7 +407,7 @@ func phase3bS02FromCast2DebuffRule(debuffState, debuffInf, debuffItem int32) Ski
 				return
 			}
 			for _, t := range targets {
-				phase3bS02StripAppliedAfterSeq(t, preSeq, func(b *CombatBuff) bool {
+				phase3bS02StripAppliedAfterSeq(e, t, preSeq, func(b *CombatBuff) bool {
 					return phase3bS02HasStateOrInfluence(b, debuffState, debuffInf, debuffItem)
 				})
 			}
@@ -610,32 +598,13 @@ func phase3bS02IsDefZeroForEngineLocked(e *CombatEngine, f *CombatFighter) bool 
 	return st.defZeroActive[part04Key(e, f)]
 }
 
-// phase3bS02DefZeroActive reports whether any active CombatEngine has triggered
-// 15108711's DEF=0 condition for f (optional 1-line hookup in buff_query.go:EffectiveDef for exact 0 vs floor 1).
+// phase3bS02DefZeroActive reports whether 15108711's DEF=0 condition is currently active
+// on f (1-line hookup in buff_query.go:EffectiveDef for exact 0 vs floor 1).
 func phase3bS02DefZeroActive(f *CombatFighter) bool {
 	if f == nil || f.IsDead || skillFullFighterHoldsSkillLocked(f, 15108711) == nil {
 		return false
 	}
-	active := false
-	phase3bS02States.Range(func(k, v interface{}) bool {
-		eng, okE := k.(*CombatEngine)
-		st, okS := v.(*phase3bS02EngineState)
-		if !okE || !okS || eng == nil || eng.passivesDisabled {
-			return true
-		}
-		if eng.teamForSideLocked(f.Side)[f.Position] != f {
-			return true
-		}
-		st.mu.Lock()
-		on := st.defZeroActive[part04Key(eng, f)]
-		st.mu.Unlock()
-		if on {
-			active = true
-			return false
-		}
-		return true
-	})
-	return active
+	return f.phase3bDefZeroActive
 }
 
 // phase3bS02Sync15102606BuffsLocked grants/clears undispellable AtkUp+CritUp (150102604/150102605)
@@ -650,25 +619,20 @@ func (e *CombatEngine) phase3bS02Sync15102606BuffsLocked(holder *CombatFighter) 
 	solo := len(phase3OtherLivingAllies(e, holder)) == 0
 	hasAtk := false
 	hasCrit := false
-	kept := holder.Buffs[:0]
-	for _, b := range holder.Buffs {
-		if b == nil {
-			continue
-		}
+	e.removeFighterBuffsLocked(holder, "phase3b_s02_15102606_sync", func(b *CombatBuff) bool {
 		if b.StateID == phase3bS02State15102606AtkUp {
 			if !solo {
-				continue
+				return true
 			}
 			hasAtk = true
 		} else if b.StateID == phase3bS02State15102606CritUp {
 			if !solo {
-				continue
+				return true
 			}
 			hasCrit = true
 		}
-		kept = append(kept, b)
-	}
-	holder.Buffs = kept
+		return false
+	})
 	if !solo {
 		return
 	}
@@ -800,11 +764,43 @@ func (e *CombatEngine) phase3bS02OnActorTurnEndLocked(_ *CombatFighter) {
 			continue
 		}
 		e.phase3bS02TickCrackBossLocked(holder)
+		e.phase3bS02TickAmberKnight15009384Locked(holder)
 		e.phase3bS02TickDefZeroLocked(holder)
 	}
 }
 
+// phase3bS02TickAmberKnight15009384Locked implements Mode 4 #27 (G12-4 Amber Knight 15009384):
+// every 3 global turn ends, grant a random living ally CounterRateUp (50093842) for 1 turn.
+func (e *CombatEngine) phase3bS02TickAmberKnight15009384Locked(holder *CombatFighter) {
+	if e == nil || e.passivesDisabled || holder == nil || holder.IsDead {
+		return
+	}
+	sk := skillFullFighterHoldsSkillLocked(holder, 15009384)
+	if sk == nil || sk.SkillLevel <= 0 {
+		return
+	}
+	st := e.phase3bS02StateLocked()
+	k := part04Key(e, holder)
+	st.mu.Lock()
+	st.amberTurnCounts[k]++
+	cnt := st.amberTurnCounts[k]
+	st.mu.Unlock()
+	// [CALIBRATED-USER-AUTH-20261208] Mode 4 #27: periodic trigger every 3 global turns
+	if cnt%3 != 0 {
+		return
+	}
+	allies := part04SortedLivingTeam(e, holder.Side)
+	if len(allies) == 0 {
+		return
+	}
+	target := allies[e.rollUniformIndexLocked(holder, int32(len(allies)), SkillFWRollAxisTargetSelection, "part04:15009384:ally", "part04:15009384", uint16(cnt))]
+	part04ApplyBuffDirect(e, holder, target, phase3bS02StateCounter, 1, "part04:15009384:counter")
+}
+
 func (e *CombatEngine) phase3bS02TickCrackBossLocked(holder *CombatFighter) {
+	if e == nil || e.passivesDisabled || holder == nil {
+		return
+	}
 	sk := skillFullFighterHoldsSkillLocked(holder, 15106809, 15106810, 15106909, 15106910)
 	if sk == nil || sk.SkillLevel <= 0 {
 		return
@@ -851,6 +847,9 @@ func (e *CombatEngine) phase3bS02TickCrackBossLocked(holder *CombatFighter) {
 }
 
 func (e *CombatEngine) phase3bS02TickDefZeroLocked(holder *CombatFighter) {
+	if e == nil || e.passivesDisabled || holder == nil {
+		return
+	}
 	sk := skillFullFighterHoldsSkillLocked(holder, 15108711)
 	if sk == nil || sk.SkillLevel <= 0 {
 		return
@@ -863,6 +862,7 @@ func (e *CombatEngine) phase3bS02TickDefZeroLocked(holder *CombatFighter) {
 	prev := st.defZeroActive[k]
 	st.defZeroActive[k] = below50
 	st.mu.Unlock()
+	holder.phase3bDefZeroActive = below50
 	if prev != below50 {
 		e.skillFullRefreshFighterDerivedLocked(holder)
 	}
@@ -931,7 +931,7 @@ func phase3bS02OctopusFiveDebuffsRule() SkillFullModifierRule {
 				if t == nil {
 					continue
 				}
-				phase3bS02StripAppliedAfterSeq(t, preSeq, func(b *CombatBuff) bool {
+				phase3bS02StripAppliedAfterSeq(e, t, preSeq, func(b *CombatBuff) bool {
 					for _, id := range pool {
 						if b.StateID == id {
 							return true

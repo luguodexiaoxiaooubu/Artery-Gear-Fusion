@@ -104,19 +104,15 @@ func fighterHasActiveState(f *CombatFighter, stateID int32) bool {
 	return false
 }
 
-// removeBuffStateLocked deletes all buff entries with StateID == stateID from f.Buffs in place.
+// removeBuffStateLocked deletes all buff entries with StateID == stateID via the
+// canonical removeFighterBuffsLocked path so shield accounting stays synchronized.
 func removeBuffStateLocked(f *CombatFighter, stateID int32) {
 	if f == nil || stateID <= 0 || len(f.Buffs) == 0 {
 		return
 	}
-	kept := f.Buffs[:0]
-	for _, b := range f.Buffs {
-		if b != nil && b.StateID == stateID {
-			continue
-		}
-		kept = append(kept, b)
-	}
-	f.Buffs = kept
+	(*CombatEngine)(nil).removeFighterBuffsLocked(f, "remove_state", func(b *CombatBuff) bool {
+		return b.StateID == stateID
+	})
 }
 
 // fighterHasActiveInfluence reports whether f has any Duration>0 buff whose

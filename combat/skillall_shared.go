@@ -129,7 +129,7 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 		}
 		if !shared {
 			roll, rollIssues = rt.RNG.SkillFWDraw(effectRollKey, e.Chance, e.Source.Path)
-			if skillAllRollHookForTest != nil {
+			if e.Chance > 0 && skillAllRollHookForTest != nil {
 				if out, handled := skillAllRollHookForTest(e.Chance); handled {
 					roll.Outcome = out
 				}
@@ -217,6 +217,15 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 				kept = append(kept, d)
 			}
 			target.SkillAllDerived = kept
+			// HERO-P1-19: clearing a derived stack resets sibling DeriveAttr trigger limits
+			// (e.g. Madoka 15401103/04/11..14 12-stack battle cap) so the next cycle can restack.
+			if e.ApplyTag != "" && rt.allLimits != nil && res != nil {
+				for _, effSpec := range res.Plan.Definition.Effects {
+					if effSpec.Payload.All != nil && effSpec.Payload.All.Action == SkillFWOpDeriveAttr && effSpec.Payload.All.ApplyTag == e.ApplyTag {
+						delete(rt.allLimits, skillAllLimitKey{step.Owner, effSpec.Key, effSpec.Payload.All.TriggerClock})
+					}
+				}
+			}
 			applied = cleared
 		case SkillFWOpSummon:
 			var si []SkillFWIssue
@@ -277,6 +286,15 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 				lines = append(lines, SkillFWDeltaLine{Field: field, Op: SkillFWDeltaAdd, Buff: status})
 			}
 		case SkillFWOpDispel, SkillFWOpCleanse:
+			if e.Action == SkillFWOpDispel && e.Debuff && !e.IgnoreResistance {
+				resisted, ri := rt.skillAllResisted(owner, target, e, effectRollKey)
+				issues = append(issues, ri...)
+				if resisted {
+					fact.Condition.Reason = "resisted"
+					rt.Engine.queueBuffEffectLocked(buffEffectWire{Side: string(target.Side), Pos: target.Position, EffectID: PseudoBuffEffectResist})
+					break
+				}
+			}
 			typ := int32(1)
 			if e.Action == SkillFWOpCleanse {
 				typ = 2
@@ -297,7 +315,11 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 			if isExtend && target != owner && rt.Engine.fighterImmuneToCooldownExtendLocked(target) {
 				hasMatchingSlot := false
 				for _, slot := range skillFWLiveFighterSlots(target) {
-					if e.CDSkill != (SkillFWSkillKey{}) && target.Skills[slot] != rt.skillAllHeldSkill(target, e.CDSkill) {
+					sk := target.Skills[slot]
+					if sk == nil || sk.IsPassive {
+						continue
+					}
+					if e.CDSkill != (SkillFWSkillKey{}) && sk != rt.skillAllHeldSkill(target, e.CDSkill) {
 						continue
 					}
 					if e.CDSkill != (SkillFWSkillKey{}) || e.CDSlot == 0 || e.CDSlot == slot {
@@ -314,12 +336,25 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 				break
 			}
 			for _, slot := range skillFWLiveFighterSlots(target) {
-				if e.CDSkill != (SkillFWSkillKey{}) && target.Skills[slot] != rt.skillAllHeldSkill(target, e.CDSkill) {
+				sk := target.Skills[slot]
+				if sk == nil || sk.IsPassive {
+					continue
+				}
+				if e.CDSkill != (SkillFWSkillKey{}) && sk != rt.skillAllHeldSkill(target, e.CDSkill) {
 					continue
 				}
 				if e.CDSkill != (SkillFWSkillKey{}) || e.CDSlot == 0 || e.CDSlot == slot {
-					sk := target.Skills[slot]
 					old := sk.CurrentCD
+					// HERO-P2-10: 拉莉斯 EW S2（15016211..14）在 S2 自身施放期内击杀目标时，
+					// Slot 7 尚未写入 S2 本次冷却（old==0），登记延迟减 1 回合 CD 待 Slot 7 写冷却后回退。
+					if e.Event == "death" && e.CDSlot == 2 && e.CDMode != "reset" && value < 0 && old == 0 &&
+						target == owner && rt.currentResult != nil &&
+						rt.currentResult.Plan.Definition.Key.ID >= 15016211 && rt.currentResult.Plan.Definition.Key.ID <= 15016214 &&
+						rt.Engine != nil {
+						rt.Engine.heroAuditStateLocked().lalisS2PendingCD[rt.Engine.heroAuditActorRefLocked(target)] = true
+						applied += value
+						continue
+					}
 					if e.CDMode == "reset" {
 						sk.CurrentCD = 0
 					} else {
@@ -401,6 +436,7 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 			}
 			fact.Reactions = append(fact.Reactions, SkillFWReactionRequest{Kind: "named-skill", Parent: step.Spec.Key, InvocationID: invocation, CausalKey: key, Actor: step.Owner, Targets: []SkillFWActorRef{ref}, PayloadRef: e.Source.Path})
 		default:
+			skipDefaultLines := false
 			switch e.Action {
 			case SkillFWOpDamage:
 				field = SkillFWFieldDamage
@@ -415,6 +451,16 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 				field = SkillFWFieldShield
 				before = int64(target.Shield)
 			case SkillFWOpGauge:
+				if value < 0 && e.Debuff && !e.IgnoreResistance {
+					resisted, ri := rt.skillAllResisted(owner, target, e, effectRollKey)
+					issues = append(issues, ri...)
+					if resisted {
+						fact.Condition.Reason = "resisted"
+						rt.Engine.queueBuffEffectLocked(buffEffectWire{Side: string(target.Side), Pos: target.Position, EffectID: PseudoBuffEffectResist})
+						skipDefaultLines = true
+						break
+					}
+				}
 				field = SkillFWFieldGauge
 				before = int64(target.Proceeding * 1000)
 			case SkillFWOpResource:
@@ -424,7 +470,9 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 					value = min(value, max(0, int64(target.BaseCP-target.CP)))
 				}
 			}
-			lines = []SkillFWDeltaLine{{Field: field, Op: SkillFWDeltaAdd, Value: value}}
+			if !skipDefaultLines {
+				lines = []SkillFWDeltaLine{{Field: field, Op: SkillFWDeltaAdd, Value: value}}
+			}
 		}
 		if len(lines) > 0 {
 			delta := rt.DeltaLocked(res, ref, uint16(i), lines)
@@ -471,6 +519,19 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 			if rt.castDepth > 1 && applied != 0 && e.Action == SkillFWOpGauge && e.Phase == "after-action" && e.Source.State == SkillFWEvVerified &&
 				ref == res.Request.Actor && step.Owner == res.Request.Actor && (!res.Request.CastInput.isExtraCast() || rt.castDepth > 1) {
 				pending := applied
+				if rt.Engine.spLailaAdjustGaugePermilleLocked(pending) != pending {
+					pending *= 2
+				}
+				res.PendingSelfGauge += pending
+				res.PendingSelfGaugeActor = res.Request.Actor
+			}
+			// HERO-P0-07: after-state applied-count 自身推条（如死亡苏利尔 15010202/04 每挂 1 烧伤 +25%）
+			// 发生在行动条归零（Proceeding=0）之前；非额外行动且本回合将执行归零时，登记待补量在归零后补回，
+			// 避免被 Proceeding=0 抹除（额外回合不归零则直接保留当场生效量，不双推）。
+			if value != 0 && e.Action == SkillFWOpGauge && e.Phase == "after-state" && e.Value.Basis == "applied-count" && e.Source.State == SkillFWEvVerified &&
+				ref == res.Request.Actor && step.Owner == res.Request.Actor && !res.Request.CastInput.isExtraCast() && !res.SelfGaugeResetDone &&
+				!rt.Engine.isCurrentExtraTurnActorLocked(target) {
+				pending := value
 				if rt.Engine.spLailaAdjustGaugePermilleLocked(pending) != pending {
 					pending *= 2
 				}

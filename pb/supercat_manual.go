@@ -67,8 +67,7 @@ func MarshalSuperCatBall(scb *SuperCatBallWire) []byte {
 	if scb == nil {
 		return nil
 	}
-	b, _ := proto.Marshal(superCatBallToProto(scb))
-	return b
+	return marshalProtoOrLog("MarshalSuperCatBall", superCatBallToProto(scb))
 }
 
 // ============================================================================

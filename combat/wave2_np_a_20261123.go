@@ -5,6 +5,7 @@ import "sync"
 func init() {
 	RegisterSkillFullModifierPartition("PART01", wave2NpAPart01Rules)
 	RegisterSkillFullModifierPartition("PART02", wave2NpAPart02Rules)
+	installHoldBossCalibRules()
 }
 
 type wave2NpAEngineState struct {
@@ -12,17 +13,20 @@ type wave2NpAEngineState struct {
 	once6692 map[SkillFWActorRef]bool
 }
 
-var wave2NpAEngineStates sync.Map // *CombatEngine -> *wave2NpAEngineState
-
 func wave2NpAStateForEngine(e *CombatEngine) *wave2NpAEngineState {
-	if v, ok := wave2NpAEngineStates.Load(e); ok {
-		return v.(*wave2NpAEngineState)
+	if e == nil {
+		return nil
+	}
+	if st := e.wave2NpAState.Load(); st != nil {
+		return st
 	}
 	st := &wave2NpAEngineState{
 		once6692: make(map[SkillFWActorRef]bool),
 	}
-	actual, _ := wave2NpAEngineStates.LoadOrStore(e, st)
-	return actual.(*wave2NpAEngineState)
+	if e.wave2NpAState.CompareAndSwap(nil, st) {
+		return st
+	}
+	return e.wave2NpAState.Load()
 }
 
 var wave2NpAPart01Rules = map[int32]SkillFullModifierRule{
@@ -58,20 +62,29 @@ var wave2NpAPart01Rules = map[int32]SkillFullModifierRule{
 }
 
 var wave2NpAPart02Rules = map[int32]SkillFullModifierRule{
-	// 15008384: 20% chance to counterattack attacker on hit.
-	// CD reduction on 15008383 stays fail-closed (no turn count N in config/I18n).
+	// 15008384: 20% chance to counterattack attacker on hit + reduce 15008383 CD by 1 turn.
 	15008384: {
-		OnAttackedHit: func(e *CombatEngine, defender, attacker *CombatFighter, _, _ *CombatSkill, _ int32, _, _, landed bool, _ *SkillExecutionResult) {
+		OnAttackedHit: func(e *CombatEngine, defender, attacker *CombatFighter, _, _ *CombatSkill, _ int32, _, _, landed bool, res *SkillExecutionResult) {
 			if e == nil || e.passivesDisabled || !landed || defender == nil || defender.IsDead || attacker == nil || attacker.IsDead || attacker.Side == defender.Side {
 				return
 			}
 			if e.executingCounter || t225HasControl(defender) || t35CounterQueuedFor(e, defender) {
 				return
 			}
-			if !t35CounterRoll(20) {
+			if !e.rollT35CounterPercentLocked(defender, 20, "w2npa:15008384:counter", uint16(defender.Position)) {
 				return
 			}
-			e.t35QueueTextCounterLocked(defender, attacker)
+			if e.t35QueueTextCounterLocked(defender, attacker) {
+				// [CALIBRATED-USER-AUTH-20261208] Mode 4 #25: G8-5 锋拳 15008384 反击时减少「终结快攻」(15008383) CD 1 回合。
+				for _, slot := range skillFullSortedSkillSlots(defender) {
+					if s3 := defender.Skills[slot]; s3 != nil && s3.OverviewID == 15008383 && s3.CurrentCD > 0 {
+						s3.CurrentCD--
+						defender.SkillListPb = BuildSkillListPb(defender, e.Players, e.Enemies)
+						e.t47PushCDUpdateLocked(defender, s3, res)
+						break
+					}
+				}
+			}
 		},
 	},
 }
@@ -129,7 +142,56 @@ func (e *CombatEngine) wave2NpALethal15006692Locked(f *CombatFighter) bool {
 	}
 	f.HP = 1
 	f.IsDead = false
-	e.morphLocked(f, sk, nil)
+	// 15006695 has inheritCD=1: zero slot-3 CD before morph so deferred t35Draining also inherits CD=0.
+	for _, slot := range skillFullSortedSkillSlots(f) {
+		if msk := f.Skills[slot]; msk != nil && (msk.OverviewID == 15006693 || msk.OverviewID == 15006695) {
+			msk.CurrentCD = 0
+		}
+	}
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-BOSS-02 (D4-06): G15-4 攻城蜘蛛 15006692 致死免死变身恢复 50% 最大生命值。
+	var healed int32
+	if maxHP := f.EffectiveMaxHP(); maxHP > 0 {
+		if healAmt := int32(int64(maxHP) * 50 / 100); healAmt > 0 {
+			healed, _ = e.applyFighterHealLocked(f, f, sk, healAmt, "holdboss:15006692:morph_heal")
+		}
+	}
+	// B17: inside a skill stage, emit a real skillType=2 morph stage (15006692/11006692/13006692)
+	// in 6018 Fightlist so Unity CombatActorBase:SetRoundSkillData triggers ChangeFormSkill().
+	// Outside a stage (DOT/boundary), morph directly and emit a 6016 boundary Patchlist + heal wire.
+	morphCast, morphSlot := wave2NpBBuildMorphCastLocked(f, sk)
+	morphedViaStage := false
+	if e.inStage && morphCast != nil && morphSlot > 0 {
+		morphedViaStage = e.t35RunExtraLocked(t35ExtraReq{
+			actor:            f.ID,
+			actorRef:         t35ActorRefForEngineLocked(e, f),
+			actorRefRequired: true,
+			slot:             morphSlot,
+			targetPos:        f.Position,
+			stageparam:       4,
+			key:              t35EventKey("w2npa:15006692:morph", f.ID, sk.OverviewID) + "|wave=" + itoa32(e.Wave),
+			skill:            morphCast,
+		})
+	}
+	if !morphedViaStage {
+		useSk := sk
+		if morphCast != nil {
+			useSk = morphCast
+		}
+		e.morphLocked(f, useSk, nil)
+		if !e.inStage {
+			if healed > 0 && IsValidBuffEffectID(genericHealBuffEffectID) {
+				e.queueBuffEffectLocked(buffEffectWire{
+					Side:     string(f.Side),
+					Pos:      f.Position,
+					EffectID: genericHealBuffEffectID,
+					Param1:   float32(healed),
+					Param2:   float32(f.HP),
+					Param3:   float32(f.Shield),
+				})
+			}
+			wave2NpBRecordBoundaryPatchLocked(e, f)
+		}
+	}
 	for _, slot := range skillFullSortedSkillSlots(f) {
 		if msk := f.Skills[slot]; msk != nil && (msk.OverviewID == 15006695 || msk.OverviewID == 15006693) {
 			msk.CurrentCD = 0

@@ -23,6 +23,7 @@ package combat
 
 import (
 	"fmt"
+	"log"
 	"regexp"
 	"sort"
 
@@ -117,19 +118,31 @@ func t225PinRoll(fn func(pct int32) bool) func() {
 
 // —— 状态 ID（全部配表实查，见 CELLTRACE_T225.csv 的 state 列） ——
 const (
-	t225StAtkUp    int32 = 50001310 // 攻击力上升（50999001，buff_atkup；量级走 Itemshow 50% 口径）
-	t225StDefUp    int32 = 50001110 // 防御力上升（50999002，buff_defup）
-	t225StDefDown  int32 = 50001210 // 防御力下降（50999202，debuff_defdown）
-	t225StAtkDown  int32 = 50001801 // 攻击力下降（50999201，debuff_atkdown；门禁只用存在性）
-	t225StSpdUp    int32 = 50002110 // 速度上升（50999009，buff_spdup）
-	t225StHitUp    int32 = 50000397 // 命中率上升（50999014，buff_hitup）
-	t225StHitDown  int32 = 50000065 // 命中率下降（50999214，debuff_hitdown）
-	t225StCritUp   int32 = 50000009 // 暴击率上升（50999003，buff_critup）
-	t225StHidden   int32 = 50999005 // 隐匿（50999505，buff_hidden；buffstate id 即 50999005）
-	t225StStun     int32 = 50000201 // 眩晕（t35 已证，debuff_stun）
-	t225StAshura   int32 = 50046310 // 修罗模式（bsType=0：天然免驱散 + 无视不可强化门）
-	t225StShieldIS int32 = 50999701 // 防护罩 itemshow 族（门禁存在性用）
-	t225StPomo     int32 = 50081310 // 破魔（t35 已证）
+	t225StAtkUp      int32 = 50001310 // 攻击力上升（50999001，buff_atkup；量级走 Itemshow 50% 口径）
+	t225StDefUp      int32 = 50001110 // 防御力上升（50999002，buff_defup）
+	t225StDefDown    int32 = 50001210 // 防御力下降（50999202，debuff_defdown）
+	t225StAtkDown    int32 = 50000017 // 攻击力下降（50999201，debuff_atkdown；bsInfluence=101，旧误写 50001801 实为防御力下降）
+	t225StSpdUp      int32 = 50002110 // 速度上升（50999009，buff_spdup）
+	t225StHitUp      int32 = 50000397 // 命中率上升（50999014，buff_hitup）
+	t225StHitDown    int32 = 50000065 // 命中率下降（50999214，debuff_hitdown）
+	t225StCritUp     int32 = 50000009 // 暴击率上升（50999003，buff_critup）
+	t225StHidden     int32 = 50147221 // 隐匿（谢珀特被动族可解除隐匿：bsType=1，bsInfluence=5005，buffItemShow=50999505，bsIcon=buff_hidden；严禁使用 40900411 不可解除；旧误写 50999005 实为技能干扰）
+	t225StStun       int32 = 50000201 // 眩晕（t35 已证，debuff_stun）
+	t225StAshura     int32 = 50046310 // 修罗模式内部标记（bsType=0，buffItemShow=0 隐藏标记）
+	t225StAshuraBoss int32 = 50046042 // Boss 修罗模式可见状态（bsType=0，bsInfluence=1001，buffItemShow=50046310，bsIcon=buff_shyura_unchanging，攻+30%/速+20%）
+	t225StShieldIS   int32 = 50999701 // 防护罩 itemshow 族（门禁存在性用）
+	t225StPomo       int32 = 50081310 // 破魔（t35 已证）
+
+	t225InfAtkUp      int32 = 1
+	t225InfDefUp      int32 = 2
+	t225InfSpdUp      int32 = 9
+	t225InfHitUp      int32 = 14
+	t225InfAtkDown    int32 = 101
+	t225InfDefDown    int32 = 102
+	t225InfHitDown    int32 = 114
+	t225InfAshuraBoss int32 = 1001
+	t225InfMixed20001 int32 = 20001
+	t225ItemDefDown   int32 = 50999202
 )
 
 // —— 具名技能解析集（I18n skillName 实查，见输入 skillnames_t225.py 输出） ——
@@ -141,7 +154,7 @@ var (
 	t225ChunBai  = map[int32]bool{15022103: true, 15022111: true, 15022112: true, 15022113: true, 15022114: true}                                                                                                                                                                                                                                                                                                                                 // 纯白幻梦
 	t225MaoQiu   = map[int32]bool{15100302: true, 15100305: true, 15100306: true, 15100308: true, 15100310: true, 15107202: true, 15107206: true, 15107208: true, 15107302: true, 15107307: true, 15107309: true, 15107311: true, 15107313: true, 15107315: true, 15802202: true, 15802302: true, 15802702: true}                                                                                                                                 // 猫球炸弹
 	t225ChenXing = map[int32]bool{15200391: true, 15900301: true, 15900306: true, 15900310: true, 15900314: true, 15900317: true, 15900322: true, 15900397: true, 15900901: true, 15900904: true, 15900908: true, 15900912: true, 15900916: true, 15900920: true, 15900997: true, 15910301: true, 15910304: true, 15980301: true, 15980311: true, 15980312: true, 15980313: true, 15980314: true, 15980315: true, 15980316: true, 15980317: true} // 晨星黯淡之时
-	t225NiYing   = map[int32]bool{15014702: true, 15014704: true}                                                                                                                                                                                                                                                                                                                                                                                 // 霓影穿云（即 bearer 自身被动族：被动无 CD，门恒真）
+	t225NiYing   = map[int32]bool{15014702: true, 15014704: true}                                                                                                                                                                                                                                                                                                                                                                                 // 霓影穿云（15014702/15014704：initCD=0，lv1..6CD=7..5，未处于冷却时触发）
 )
 
 // t225SkillInSet 取 holder 技能表中 overview 落在 set 内的第一个技能（槽位升序，保证确定性）。
@@ -179,6 +192,43 @@ func t225SkillSlot(f *CombatFighter, set map[int32]bool) int32 {
 		}
 	}
 	return 0
+}
+
+// t225GrantStateExpect 在授出状态前按配置校验期望 bsType 与 bsInfluence（wantType<0 或
+// wantInfluence==0 表示不限制该维），防止错写减益或不可解除变体被静默授予。
+func t225GrantStateExpect(e *CombatEngine, target *CombatFighter, stateID int32, duration int32, wantType int32, wantInfluence int32, label string) bool {
+	if e == nil || target == nil || target.IsDead {
+		return false
+	}
+	if mgr := config.GetConfigManager(); mgr != nil && mgr.IsLoaded() {
+		cfg, ok := cachedBuffStateConfig(mgr, stateID)
+		if !ok || cfg == nil || (wantType >= 0 && cfg.Type != wantType) || (wantInfluence != 0 && cfg.Influence != wantInfluence) {
+			gotType, gotInf := int32(-1), int32(-1)
+			if ok && cfg != nil {
+				gotType, gotInf = cfg.Type, cfg.Influence
+			}
+			log.Printf("[Combat][state-audit] t225 reject state=%d label=%s wantType=%d wantInf=%d gotOK=%v gotType=%d gotInf=%d",
+				stateID, label, wantType, wantInfluence, ok, gotType, gotInf)
+			return false
+		}
+	}
+	return t225GrantState(e, target, stateID, duration, label)
+}
+
+// t225HasInfluence 按语义影响族（bsInfluence）判定单位当前是否持有指定状态家族（Duration>0）；
+// 当配置管理器未加载时，回退匹配规范状态 ID（fallbackStateID）。
+func t225HasInfluence(f *CombatFighter, influence, fallbackStateID int32) bool {
+	if f == nil || f.IsDead {
+		return false
+	}
+	if fighterHasStateInfluence(f, influence) {
+		return true
+	}
+	mgr := config.GetConfigManager()
+	if mgr == nil || !mgr.IsLoaded() {
+		return fallbackStateID != 0 && t35HasState(f, fallbackStateID)
+	}
+	return false
 }
 
 // t225GrantState 按 t7 口径授予（BuffSpecFromConfig 量级 + 调用方 duration/label）。
@@ -467,18 +517,17 @@ func (e *CombatEngine) t225Start10604(actor, holder *CombatFighter, sk *CombatSk
 	}
 }
 
-// t225Start14702：任意目标回合开始时，若霓影穿云未处于冷却中，获得隐匿 1 回合。
-// 霓影穿云即 bearer 自身被动族（15014702/15014704 无 CD，常真）。
+// t225Start14702：任意目标回合开始时，若霓影穿云未处于冷却中，获得可解除隐匿 1 回合。
+// 霓影穿云即 bearer 自身 S2（15014702/15014704：initCD=0，lv1..6CD=7..5；冷却中不授予）。
 func (e *CombatEngine) t225Start14702(actor, holder *CombatFighter, sk *CombatSkill) {
 	ready := t225SkillInSet(holder, t225NiYing)
 	if ready == nil || ready.CurrentCD > 0 {
 		return
 	}
-	t225GrantState(e, holder, t225StHidden, 1, "t225:14702:hidden")
+	t225GrantStateExpect(e, holder, t225StHidden, 1, 1, BuffInfluenceStealth, "t225:14702:hidden")
 }
 
-// t225Start16463：自身回合开始时，若自身存在护盾值，清除全部减益。
-// 攻击力大幅上升无配表载体（50999101 零行），只实现可证部分。
+// t225Start16463：自身回合开始时，若自身存在护盾值，清除全部减益并赋予攻击力大幅上升(40402106)和暴击率上升(50000009) 1 回合（D2-06）。
 func (e *CombatEngine) t225Start16463(actor, holder *CombatFighter, sk *CombatSkill) {
 	if !t225IsOwn(actor, holder) {
 		return
@@ -487,6 +536,8 @@ func (e *CombatEngine) t225Start16463(actor, holder *CombatFighter, sk *CombatSk
 		return
 	}
 	e.ExecuteDispelLocked(holder, 2, 0)
+	part04ApplyBuffDirect(e, holder, holder, 40402106, 1, "t225:15016463:atklarge")
+	part04ApplyBuffDirect(e, holder, holder, 50000009, 1, "t225:15016463:critup")
 }
 
 // t225Start17203：自身回合开始时，若能量达到 100，清除 1 个减益并重置旌展附行云。
@@ -580,7 +631,7 @@ func (e *CombatEngine) t225Start151104(actor, holder *CombatFighter, sk *CombatS
 		return
 	}
 	e.ExecuteDispelLocked(holder, 2, 1)
-	t225GrantState(e, holder, t225StAtkUp, 2, "t225:15110403:atkup")
+	t225GrantStateExpect(e, holder, t225StAtkUp, 2, 1, t225InfAtkUp, "t225:15110403:atkup")
 }
 
 // t225Start151112：回合开始时（按自身口径），若自身生命为 100%，重置自我赦免冷却。
@@ -680,7 +731,13 @@ func (e *CombatEngine) t225Start15900907(actor, holder *CombatFighter, sk *Comba
 // t225FoeSide 持有人对侧阵营（与 teamForSideLocked 同口径：SideEnemy 走敌方表，其余走玩家表）。
 func t225FoeSide(e *CombatEngine, holder *CombatFighter) UnitSide {
 	if holder != nil && holder.Side == SideEnemy {
-		return SidePlayerFor(e.UID)
+		if e != nil && e.playerSide != "" {
+			return e.playerSide
+		}
+		if e != nil {
+			return SidePlayerFor(e.UID)
+		}
+		return ""
 	}
 	return SideEnemy
 }
@@ -765,7 +822,7 @@ func (e *CombatEngine) t225End06002(actor, holder *CombatFighter, sk *CombatSkil
 	} else {
 		e.ExecuteDispelLocked(holder, 2, cnt)
 	}
-	t225GrantState(e, holder, t225StAtkUp, 2, "t225:15006002:atkup")
+	t225GrantStateExpect(e, holder, t225StAtkUp, 2, 1, t225InfAtkUp, "t225:15006002:atkup")
 }
 
 // t225End069：除自身外友方目标回合结束计数（11/12 每 5 次，13/14 每 3 次）：置援助标记。
@@ -841,7 +898,7 @@ func (e *CombatEngine) t225End14704(actor, holder *CombatFighter, sk *CombatSkil
 	}
 }
 
-// t225End17677：自身回合结束时轮流对 1-4 号位敌方目标造成 1 回合眩晕。
+// t225End17677：自身回合结束时轮流对 1-4 号位敌方目标造成 1 回合眩晕（走效果抵抗与免疫检定，D2-03）。
 func (e *CombatEngine) t225End17677(actor, holder *CombatFighter, sk *CombatSkill) {
 	if !t225IsOwn(actor, holder) {
 		return
@@ -853,15 +910,25 @@ func (e *CombatEngine) t225End17677(actor, holder *CombatFighter, sk *CombatSkil
 	if target == nil || target.IsDead {
 		return
 	}
-	t225GrantState(e, target, t225StStun, 1, "t225:15017677:stun")
+	part04ApplyDebuffWithResist(e, holder, target, t225StStun, 1, 100, false, "t225:15017677:stun")
 }
 
-// t225End17678：任意目标回合结束时，若自身处于眩晕/宕机，解除对应控制并挂易伤（易伤无 N，挂对应状态解除）。
+// t225End17678：自身回合结束轮流对 1-4 号位敌方目标造成 1 回合眩晕（过抵抗/免疫）；
+// 任意目标回合结束时，若自身处于眩晕/宕机/技能干扰，解除对应控制并赋予 50176837（到下回合开始前受伤害 +50%，D2-03）。
 func (e *CombatEngine) t225End17678(actor, holder *CombatFighter, sk *CombatSkill) {
-	if !t225HasControl(holder) {
+	if t225IsOwn(actor, holder) {
+		key := t225KeyOwnEndBase + 78
+		c := t225Bump(holder, key)
+		pos := int32(1 + (c-1)%4)
+		if target := e.fighterLocked(t225FoeSide(e, holder), pos); target != nil && !target.IsDead {
+			part04ApplyDebuffWithResist(e, holder, target, t225StStun, 1, 100, false, "t225:15017678:stun")
+		}
+	}
+	if !bossAuditHasKrakenControl(holder) {
 		return
 	}
-	t225RemoveControl(e, holder)
+	e.bossAuditRemoveKrakenControlLocked(holder)
+	part04ApplyBuffDirect(e, holder, holder, 50176837, 2, "boss:kraken:vuln")
 }
 
 // t225End1768488：两句拆分（原文两句不同轴）：
@@ -870,13 +937,13 @@ func (e *CombatEngine) t225End17678(actor, holder *CombatFighter, sk *CombatSkil
 func (e *CombatEngine) t225End1768488(actor, holder *CombatFighter, sk *CombatSkill) {
 	switch sk.OverviewID {
 	case 15017688:
-		if t35HasState(holder, t225StHitDown) {
-			t225GrantState(e, holder, t225StHitUp, 2, "t225:15017688:hitup")
+		if t225HasInfluence(holder, t225InfHitDown, t225StHitDown) {
+			t225GrantStateExpect(e, holder, t225StHitUp, 2, 1, t225InfHitUp, "t225:15017688:hitup")
 		}
 	case 15017689:
-		if t35HasState(holder, t225StAtkDown) || t35HasState(holder, t225StHitDown) {
-			t225GrantState(e, holder, t225StAtkUp, 2, "t225:15017689:atkup")
-			t225GrantState(e, holder, t225StHitUp, 2, "t225:15017689:hitup")
+		if t225HasInfluence(holder, t225InfAtkDown, t225StAtkDown) || t225HasInfluence(holder, t225InfHitDown, t225StHitDown) {
+			t225GrantStateExpect(e, holder, t225StAtkUp, 2, 1, t225InfAtkUp, "t225:15017689:atkup")
+			t225GrantStateExpect(e, holder, t225StHitUp, 2, 1, t225InfHitUp, "t225:15017689:hitup")
 		}
 	}
 	if !t225IsFoe(actor, holder) {
@@ -893,13 +960,13 @@ func (e *CombatEngine) t225End1768488(actor, holder *CombatFighter, sk *CombatSk
 func (e *CombatEngine) t225End1769899(actor, holder *CombatFighter, sk *CombatSkill) {
 	switch sk.OverviewID {
 	case 15017698:
-		if t35HasState(holder, t225StHitDown) {
-			t225GrantState(e, holder, t225StHitUp, 2, "t225:15017698:hitup")
+		if t225HasInfluence(holder, t225InfHitDown, t225StHitDown) {
+			t225GrantStateExpect(e, holder, t225StHitUp, 2, 1, t225InfHitUp, "t225:15017698:hitup")
 		}
 	case 15017699:
-		if t35HasState(holder, t225StAtkDown) || t35HasState(holder, t225StHitDown) {
-			t225GrantState(e, holder, t225StAtkUp, 2, "t225:15017699:atkup")
-			t225GrantState(e, holder, t225StHitUp, 2, "t225:15017699:hitup")
+		if t225HasInfluence(holder, t225InfAtkDown, t225StAtkDown) || t225HasInfluence(holder, t225InfHitDown, t225StHitDown) {
+			t225GrantStateExpect(e, holder, t225StAtkUp, 2, 1, t225InfAtkUp, "t225:15017699:atkup")
+			t225GrantStateExpect(e, holder, t225StHitUp, 2, 1, t225InfHitUp, "t225:15017699:hitup")
 		}
 	}
 }
@@ -997,6 +1064,11 @@ func (e *CombatEngine) t225End22113(actor, holder *CombatFighter, sk *CombatSkil
 
 // t225End15100：任意目标回合结束时，若自身减益数达标（N 原文），清除 2 个减益。
 func (e *CombatEngine) t225End15100(actor, holder *CombatFighter, sk *CombatSkill) {
+	// A-P0-07：15100213..15 / 15107009..11 / 15107109..11 已由同总线上的 t239OnActorTurnEndLocked 独占，
+	// 避免 8+ 减益时同一回合结束内先后触发两次各清 2 个（实清 4 个）。
+	if _, ownedByT239 := t239SpecFor(sk.OverviewID, sk.SkillLevel); ownedByT239 {
+		return
+	}
 	n, ok := t114MatchInt(sk.OverviewID, sk.SkillLevel, reT225DebuffGE)
 	if !ok || n <= 0 {
 		return
@@ -1074,11 +1146,11 @@ func (e *CombatEngine) t225End15900320(actor, holder *CombatFighter, sk *CombatS
 	if !t225IsFoe(actor, holder) {
 		return
 	}
-	if t35HasState(holder, t225StDefDown) {
+	if t225HasInfluence(holder, t225InfDefDown, t225StDefDown) || t35HasItemShow(holder, t225ItemDefDown) {
 		return
 	}
-	t225GrantState(e, holder, t225StAtkUp, 1, "t225:15900320:atkup")
-	t225GrantState(e, holder, t225StSpdUp, 1, "t225:15900320:spdup")
+	t225GrantStateExpect(e, holder, t225StAtkUp, 1, 1, t225InfAtkUp, "t225:15900320:atkup")
+	t225GrantStateExpect(e, holder, t225StSpdUp, 1, 1, t225InfSpdUp, "t225:15900320:spdup")
 }
 
 // t225End15900719：自身回合结束时，对生命比例高于 80% 的目标造成其当前生命 40% 的贯穿伤害。
@@ -1107,12 +1179,15 @@ func (e *CombatEngine) t225End15900719(actor, holder *CombatFighter, sk *CombatS
 	}
 }
 
-// t225End15900907：自身回合结束时，移除开回合挂的暴击下降（与 Start15900907 配对）。
+// t225End15900907：自身回合结束时，移除开回合挂的暴击下降并清空连击暴击率惩罚（D3-05）。
 func (e *CombatEngine) t225End15900907(actor, holder *CombatFighter, sk *CombatSkill) {
 	if !t225IsOwn(actor, holder) {
 		return
 	}
 	t225ReplaceLabelBuff(e, holder, "t225:15900907:critdown")
+	if st := e.part04RuntimeStateLocked(); st != nil {
+		delete(st.critChainPenalty, part04Key(e, holder))
+	}
 }
 
 // —— 共享小件 ——
@@ -1147,31 +1222,22 @@ func t225RemoveControl(e *CombatEngine, f *CombatFighter) {
 		return
 	}
 	mgr := config.GetConfigManager()
-	kept := f.Buffs[:0]
-	for _, b := range f.Buffs {
-		if b == nil {
-			continue
+	e.removeFighterBuffsLocked(f, "t225_remove_control", func(b *CombatBuff) bool {
+		if b.Duration <= 0 {
+			return false
 		}
-		drop := false
-		if b.Duration > 0 {
-			if b.StateID == t225StStun || b.StateID == 50999602 {
-				drop = true
-			} else if mgr != nil {
-				if cfg, ok := mgr.GetBuffState(b.StateID); ok && cfg != nil {
-					if cfg.Influence == BuffInfluenceStun || cfg.Influence == BuffInfluenceDowntime {
-						drop = true
-					}
+		if b.StateID == t225StStun || b.StateID == 50999602 {
+			return true
+		}
+		if mgr != nil {
+			if cfg, ok := mgr.GetBuffState(b.StateID); ok && cfg != nil {
+				if cfg.Influence == BuffInfluenceStun || cfg.Influence == BuffInfluenceDowntime {
+					return true
 				}
 			}
 		}
-		if !drop {
-			kept = append(kept, b)
-		}
-	}
-	for i := len(kept); i < len(f.Buffs); i++ {
-		f.Buffs[i] = nil
-	}
-	f.Buffs = kept
+		return false
+	})
 }
 
 // t225ReplaceLabelBuff 按 label 移除本文件挂的同源 buff（叠层/开回合挂点的刷新与恢复）。
@@ -1179,20 +1245,9 @@ func t225ReplaceLabelBuff(e *CombatEngine, f *CombatFighter, label string) {
 	if f == nil || label == "" {
 		return
 	}
-	kept := f.Buffs[:0]
-	for _, b := range f.Buffs {
-		if b == nil {
-			continue
-		}
-		if b.Label == label {
-			continue
-		}
-		kept = append(kept, b)
-	}
-	for i := len(kept); i < len(f.Buffs); i++ {
-		f.Buffs[i] = nil
-	}
-	f.Buffs = kept
+	e.removeFighterBuffsLocked(f, "t225_replace_label", func(b *CombatBuff) bool {
+		return b.Label == label
+	})
 }
 
 // t225CDCut 目标技能冷却（限 set 内技能），下限 0。
@@ -1247,6 +1302,10 @@ func t225HighestAtkAllyExclSelf(e *CombatEngine, holder *CombatFighter) *CombatF
 
 // t225ShortenDebuffs 缩短有限减益 1 回合，到期移除；原永久实例保持不变。
 func t225ShortenDebuffs(f *CombatFighter) {
+	t225ShortenDebuffsLocked(nil, f)
+}
+
+func t225ShortenDebuffsLocked(e *CombatEngine, f *CombatFighter) {
 	if f == nil {
 		return
 	}
@@ -1254,46 +1313,63 @@ func t225ShortenDebuffs(f *CombatFighter) {
 	if mgr == nil {
 		return
 	}
-	kept := f.Buffs[:0]
-	for _, b := range f.Buffs {
-		if b != nil && b.Duration > 0 {
-			cfg, ok := mgr.GetBuffState(b.StateID)
-			if ok && cfg != nil && cfg.Type != 3 && (cfg.Type == 2 || cfg.Type == 4 || isControlBuffState(b.StateID)) {
-				b.Duration--
-				if b.Duration == 0 {
-					continue
-				}
-			}
+	e.removeFighterBuffsLocked(f, "t225_shorten_debuff", func(b *CombatBuff) bool {
+		if b.Duration <= 0 {
+			return false
 		}
-		kept = append(kept, b)
-	}
-	f.Buffs = kept
+		cfg, ok := mgr.GetBuffState(b.StateID)
+		if ok && cfg != nil && cfg.Type != 3 && (cfg.Type == 2 || cfg.Type == 4 || isControlBuffState(b.StateID)) {
+			b.Duration--
+			return b.Duration == 0
+		}
+		return false
+	})
 }
 
-// t225DirectDamageLocked 无视防御的当前生命百分比伤害（贯穿：不走减伤；致死走统一死亡登记）。
+// t225DirectDamageLocked 无视防御的当前生命百分比伤害（贯穿：不走减伤；护盾吸收、致死、宕机解除与伤害统计走统一链路）。
+// [CALIBRATED-USER-AUTH-20261208] HOLD-ENG-05.
 func t225DirectDamageLocked(e *CombatEngine, holder, target *CombatFighter, pctMilli int32) {
 	if e == nil || holder == nil || target == nil || target.IsDead || pctMilli <= 0 {
 		return
 	}
-	if target.HP <= 0 || target.MaxHP <= 0 {
+	if target.HP <= 0 || target.EffectiveMaxHP() <= 0 {
 		return
 	}
-	if e.damageNullifiedLocked(target) {
+	if e.damageNullifiedLocked(target) || e.supportDamageImmuneLocked(target) {
 		return
 	}
 	dmg := int32(int64(target.HP) * int64(pctMilli) / 100000)
 	if dmg < 1 {
 		dmg = 1
 	}
-	if dmg > target.HP {
-		dmg = target.HP
+	hpBefore := target.HP
+	shieldAbsorb, hpDmg := e.absorbShieldLocked(target, dmg, "t225_direct")
+	if hpDmg > target.HP {
+		hpDmg = target.HP
 	}
-	target.HP -= dmg
-	if target.HP <= 0 {
-		target.HP = 0
-		counted := e.registerKillLocked(target, true)
-		e.finishDeathLocked(target, true, counted)
+	if hpDmg > 0 {
+		target.HP -= hpDmg
+		if target.HP <= 0 {
+			target.HP = 0
+			wasAlive := !target.IsDead
+			target.IsDead = true
+			counted := e.registerKillLocked(target, wasAlive)
+			e.finishDeathLocked(target, wasAlive, counted)
+		} else {
+			e.removeDowntimeOnDamageLocked(target)
+		}
 	}
+	if dealt := shieldAbsorb + hpDmg; dealt > 0 {
+		e.ensureDamageTelLocked().RecordDamage(holder, target, int64(dealt))
+		e.ensureDamageTelLocked().UpdateDead(target, target.IsDead)
+	}
+	if shieldAbsorb > 0 && !target.IsDead {
+		e.queueStageShieldSyncFallbackLocked(target)
+	}
+	damageTrace{
+		Engine: e, Source: "t225_dmg", Actor: holder, Target: target, DmgType: DmgTypeOrdinary,
+		Raw: dmg, ShieldAbsorb: shieldAbsorb, HpBefore: hpBefore, HpAfter: target.HP,
+	}.emit()
 }
 
 // —— 受击计数子句（由 t12OnHitTriggersLocked 尾部调用；victim=受击者=holder） ——
@@ -1559,7 +1635,10 @@ var (
 	reT225EveryNonBasicHit = regexp.MustCompile("每受到\\s*(\\d+)\\s*次非基础攻击")
 )
 
-// t225Hit04685：每受到 4 次攻击，获得修罗模式 1 回合（bsType=0 天然免驱散/无视不可强化门）。
+// t225Hit04685：每受到 N 次攻击（15004685=4 / 15004684=8），获得修罗模式 1 回合
+// （bsType=0 天然免驱散/无视不可强化门）：
+//   - 50046042（bsInfluence=1001, buffItemShow=50046310, bsIcon=buff_shyura_unchanging）：客户端 6018 Roundendbs 可见图标与攻+30%/速+20% 属性修正；
+//   - 50046310（buffItemShow=0 隐藏标记）：保留给 heroBatch06ShuraInMode 与既有状态门控兼容，不会在客户端产生重复图标。
 func (e *CombatEngine) t225Hit04685(victim *CombatFighter, hsk *CombatSkill) {
 	n, ok := t114MatchInt(hsk.OverviewID, hsk.SkillLevel, reT225EveryHit)
 	if !ok || n <= 0 {
@@ -1568,7 +1647,8 @@ func (e *CombatEngine) t225Hit04685(victim *CombatFighter, hsk *CombatSkill) {
 	if t225Bump(victim, t225KeyHitBase+1)%n != 0 {
 		return
 	}
-	t225GrantState(e, victim, t225StAshura, 1, "t225:15004685:ashura")
+	t225GrantStateExpect(e, victim, t225StAshuraBoss, 1, 0, t225InfAshuraBoss, "t225:15004685:ashura_boss")
+	t225GrantStateExpect(e, victim, t225StAshura, 1, 0, t225InfMixed20001, "t225:15004685:ashura")
 }
 
 // t225Hit06184：每受到 5 次攻击，获得 1 次额外回合。
@@ -1629,7 +1709,7 @@ func (e *CombatEngine) t225Hit1699x(victim, attacker *CombatFighter, atkSk, hsk 
 		return
 	}
 	// 15016997..15016999 原文：每受到4次非基础攻击的单体攻击后，赋予自身 防御力下降 状态，持续 2 回合。
-	t225GrantState(e, victim, t225StDefDown, 2, "t225:1501699x:defdown")
+	t225GrantStateExpect(e, victim, t225StDefDown, 2, 2, t225InfDefDown, "t225:1501699x:defdown")
 }
 
 // t225Hit15900320：每受到 4 次（321 为 3 次）攻击，缩短自身减益 1 回合。
@@ -1641,7 +1721,7 @@ func (e *CombatEngine) t225Hit15900320(victim, attacker *CombatFighter, hsk *Com
 	if t225Bump(victim, t225KeyHitBase+5)%n != 0 {
 		return
 	}
-	t225ShortenDebuffs(victim)
+	t225ShortenDebuffsLocked(e, victim)
 }
 
 // —— 施放观测子句（由 engine_skill.go 施放点调用；调用方已保证 !isExtraAction） ——

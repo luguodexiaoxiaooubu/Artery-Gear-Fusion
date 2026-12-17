@@ -1,14 +1,15 @@
 package game
 
-// Apex（巅峰/最高难度）单人 RTA 100% 合法顶配构筑器。
+// Apex（巅峰，Lv5 装备半深研）与 Mythic（神域，Lv10 装备满深研）单人 RTA 100% 合法顶配构筑器。
 //
 // 严格遵守全游戏合法规则（零假属性、零越界词条、零零6★套装、零联动誓约）：
 //   1. 誓约 Lv10 + 3 条互斥 Lv10 誓约洗练词条：严格门控于 FavorOathEnabled() && OathOpen==1 && HasOathLevels(id)
 //      （全池 151/172 名非联动战姬开启；21 名 1004xxxx 联动战姬严守 FavorTime=0 / Favorability=0 / FavorRemouldAttrs=nil）；
-//   2. 副词条 100% 5 档顶值（rollPcts={100,100,100,100}，速度 5 档顶值 18000，严格落于 EquipextrapropData [lo, hi]）；
-//   3. 暴击溢出自动回收：基于生产 buildArmorGirlAttrs 实时统计非副词条基线暴击 + 逐槽累计暴击，
+//   2. 副词条 100% 5 档顶值（rollPcts={100,100,100,100}，速度 5 档顶值 16000，严格落于 EquipextrapropData [lo, hi]）；
+//   3. 科研舰装备深研（EquipresearchlvData_Xls）：Apex 全 6 件 Lv5 半深研，Mythic 全 6 件 Lv10 满深研（绑定穿戴者属性/职业 + 5 档金词条）；
+//   4. 暴击溢出自动回收：基于生产 buildArmorGirlAttrs 实时统计非副词条基线暴击 + 逐槽累计暴击，
 //      总暴击 >= 1000 (100%) 后剩余部位停止 roll 暴击并重定向至次优战斗词条；
-//   4. 节奏榜单卡硬规则与 BiS 套装/猫球/誓约覆写：
+//   5. 节奏榜单卡硬规则与 BiS 套装/猫球/誓约覆写：
 //      - 8 名禁暴硬锁（10000143/10000197/10000147/10000068/10000130/10040051/10000167/10040041）：零 crit/cMul 主副词条、套装与誓约；
 //      - 2 名必暴免暴率硬锁（10000191 因子北斗 / 10000155 库努特）：零 crit 主副词条、1203 套装与暴击誓约，最大化爆伤；
 //      - 10000198 超武装希尔维娅控血上限（<= 19,500，避开 HP%/HP 主副词条、1201 套装与坚韧誓约以吃满 S2 推条）；
@@ -24,7 +25,6 @@ import (
 const (
 	rtaBotApexCritCap        int32 = 1000     // 100.0% 面板暴击率阈值
 	rtaBotApexHPCeilingHero  int32 = 10000198 // 荣耀骑士.希尔维娅（超武装希尔维娅）：控血 <= 19,500 吃满 S2 推条
-	rtaBotApexATKFloorHero   int32 = 10000197 // 疾影闪禽.米尔维斯（因子米尔维斯）：ATK >= 5,185 吃满 R5 被动
 	rtaBotApexOathMaxLevel   int32 = 10
 	rtaBotApexOathRippleLv   int32 = 10
 	rtaBotApexRippleCodeCrit int32 = 6 // 200x0610: crit +20%
@@ -185,7 +185,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrSpd, agAttrCmul, agAttrAtkVary, agAttrAcc, agAttrAtk, agAttrHPVary, agAttrDefVary},
 		noCritRate:  true,
@@ -194,7 +194,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrDefVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrDefVary},
 		slot4Alt:    agAttrDefVary,
 		subPriority: []int32{agAttrDefVary, agAttrCrit, agAttrCmul, agAttrSpd, agAttrDef, agAttrRes, agAttrAcc, agAttrAtkVary, agAttrAtk},
 		avoidHP:     true,
@@ -203,7 +203,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrSpd, agAttrCrit, agAttrCmul, agAttrAtkVary, agAttrAtk, agAttrHPVary, agAttrDefVary},
 	},
@@ -211,7 +211,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1216,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout2Plus2Plus2(1216, 1216, 1216),
-		slotMain:    [7]int32{4: agAttrAtkVary, 5: agAttrHPVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrAtkVary, 5: agAttrCmul, 6: agAttrHPVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrCrit, agAttrCmul, agAttrAtkVary, agAttrHPVary, agAttrDefVary, agAttrAtk, agAttrHP, agAttrDef},
 	},
@@ -219,7 +219,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAcc, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrAcc},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrAcc, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef, agAttrRes},
 	},
@@ -227,7 +227,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1218,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1218),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrSpd, agAttrCrit, agAttrCmul, agAttrAtkVary, agAttrAtk, agAttrHPVary, agAttrDefVary},
 	},
@@ -235,7 +235,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1205,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1205, 1208),
-		slotMain:    [7]int32{4: agAttrHPVary, 5: agAttrRes, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrHPVary, 5: agAttrHPVary, 6: agAttrRes},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrHPVary, agAttrRes, agAttrDefVary, agAttrHP, agAttrDef, agAttrAcc, agAttrAtkVary},
 		noCrit:      true,
@@ -246,7 +246,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrCrit, agAttrCmul, agAttrSpd, agAttrAtkVary, agAttrHPVary, agAttrAtk, agAttrDefVary},
 	},
@@ -254,7 +254,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1212,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1212, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrCrit, agAttrCmul, agAttrAtkVary, agAttrSpd, agAttrHPVary, agAttrAtk, agAttrDefVary},
 	},
@@ -271,7 +271,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrSpd, agAttrCrit, agAttrCmul, agAttrAtkVary, agAttrHPVary, agAttrAtk, agAttrDefVary},
 	},
@@ -279,7 +279,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1212,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1212, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrCrit, agAttrCmul, agAttrAtkVary, agAttrSpd, agAttrHPVary, agAttrAtk, agAttrDefVary},
 	},
@@ -287,7 +287,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAcc, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrAcc},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrAcc, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef, agAttrRes},
 	},
@@ -303,7 +303,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1212,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1212, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrCrit, agAttrCmul, agAttrAtkVary, agAttrHPVary, agAttrSpd, agAttrDefVary, agAttrAtk},
 	},
@@ -311,7 +311,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrSpd, agAttrCrit, agAttrCmul, agAttrAtkVary, agAttrAtk, agAttrHPVary, agAttrDefVary},
 	},
@@ -319,7 +319,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrRes, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrRes},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrRes, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef},
 	},
@@ -336,7 +336,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAcc, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrAcc},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrAcc, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef, agAttrRes},
 	},
@@ -344,7 +344,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAcc, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrAcc},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrAcc, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef, agAttrRes},
 	},
@@ -352,7 +352,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1212,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1212, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrHPVary},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrHPVary, agAttrCrit, agAttrCmul, agAttrSpd, agAttrHP, agAttrDefVary, agAttrRes},
 	},
@@ -360,7 +360,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAcc, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrAcc},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrAcc, agAttrHPVary, agAttrDefVary, agAttrAtkVary, agAttrHP},
 	},
@@ -368,7 +368,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1216,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1216, 1208),
-		slotMain:    [7]int32{4: agAttrAtkVary, 5: agAttrHPVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrAtkVary, 5: agAttrCmul, 6: agAttrHPVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrCrit, agAttrCmul, agAttrAtkVary, agAttrHPVary, agAttrDefVary, agAttrAtk, agAttrHP},
 	},
@@ -376,7 +376,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1211,
 		suit2:       1218,
 		slotSuits:   makeSuitLayout4Plus2(1211, 1218),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrCrit, agAttrCmul, agAttrAtkVary, agAttrSpd, agAttrAtk, agAttrHPVary, agAttrDefVary},
 	},
@@ -384,7 +384,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrSpd, agAttrCrit, agAttrCmul, agAttrAtkVary, agAttrAtk, agAttrHPVary, agAttrDefVary},
 	},
@@ -392,7 +392,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrRes, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrRes},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrRes, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef},
 	},
@@ -400,7 +400,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrSpd, agAttrCrit, agAttrCmul, agAttrAtkVary, agAttrAtk, agAttrHPVary},
 	},
@@ -408,7 +408,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAcc, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrAcc},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrAcc, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef, agAttrRes},
 	},
@@ -416,7 +416,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrRes, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrRes},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrRes, agAttrHPVary, agAttrDefVary, agAttrCrit, agAttrAtkVary, agAttrHP},
 	},
@@ -424,7 +424,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrCrit, agAttrCmul, agAttrSpd, agAttrAtkVary, agAttrHPVary, agAttrDefVary, agAttrAtk},
 	},
@@ -432,7 +432,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAcc, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrAcc},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrAcc, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef, agAttrRes},
 	},
@@ -448,7 +448,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAcc, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrAcc},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrAcc, agAttrHPVary, agAttrDefVary, agAttrCrit, agAttrAtkVary},
 	},
@@ -456,7 +456,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1212,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1212, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrHPVary},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrCrit, agAttrCmul, agAttrHPVary, agAttrAtkVary, agAttrDefVary, agAttrSpd, agAttrAcc},
 	},
@@ -464,7 +464,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrRes, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrRes},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrRes, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef},
 	},
@@ -472,7 +472,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrRes, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrRes},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrRes, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef},
 	},
@@ -480,7 +480,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1211,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1211, 1208),
-		slotMain:    [7]int32{4: agAttrAtkVary, 5: agAttrAcc, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrAtkVary, 5: agAttrCmul, 6: agAttrAcc},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrCrit, agAttrCmul, agAttrAcc, agAttrAtkVary, agAttrAtk, agAttrHPVary, agAttrDefVary},
 	},
@@ -488,7 +488,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrSpd, agAttrCrit, agAttrCmul, agAttrAtkVary, agAttrAtk, agAttrHPVary},
 	},
@@ -496,7 +496,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAcc, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrAcc},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrAcc, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef, agAttrRes},
 	},
@@ -504,7 +504,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAcc, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrAcc},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrAcc, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef, agAttrRes},
 	},
@@ -512,7 +512,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAcc, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAcc},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrSpd, agAttrCrit, agAttrCmul, agAttrAcc, agAttrAtkVary, agAttrAtk},
 	},
@@ -520,7 +520,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1216,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout2Plus2Plus2(1216, 1216, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrCrit, agAttrCmul, agAttrSpd, agAttrAtkVary, agAttrHPVary, agAttrAtk, agAttrDefVary},
 	},
@@ -528,7 +528,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrRes, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrRes},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrHPVary, agAttrRes, agAttrDefVary, agAttrHP, agAttrDef},
 	},
@@ -536,7 +536,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrRes, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrRes},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrRes, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef},
 	},
@@ -544,7 +544,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrRes, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrRes},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrRes, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef},
 	},
@@ -552,7 +552,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrRes, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrRes},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrHPVary, agAttrRes, agAttrDefVary, agAttrHP, agAttrDef},
 	},
@@ -560,7 +560,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrRes, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrRes},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrRes, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef},
 	},
@@ -568,7 +568,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1218,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1218),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAcc, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrAcc},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrAcc, agAttrHPVary, agAttrDefVary, agAttrRes, agAttrHP},
 	},
@@ -576,7 +576,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1205,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1205),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrRes, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrRes},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrRes, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef},
 	},
@@ -584,7 +584,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAcc, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrAcc},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrAcc, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef},
 	},
@@ -594,7 +594,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1211,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1211, 1208),
-		slotMain:    [7]int32{4: agAttrAtkVary, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrAtkVary, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrCrit, agAttrCmul, agAttrAtkVary, agAttrAtk, agAttrSpd, agAttrHPVary},
 	},
@@ -602,7 +602,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1216,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1216, 1208),
-		slotMain:    [7]int32{4: agAttrHPVary, 5: agAttrRes, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrHPVary, 5: agAttrHPVary, 6: agAttrRes},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrHPVary, agAttrDefVary, agAttrRes, agAttrHP, agAttrDef, agAttrAcc},
 	},
@@ -610,7 +610,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1211,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1211, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrCrit, agAttrCmul, agAttrAtkVary, agAttrHPVary, agAttrSpd, agAttrAtk},
 	},
@@ -618,7 +618,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1216,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout2Plus2Plus2(1216, 1216, 1216),
-		slotMain:    [7]int32{4: agAttrHPVary, 5: agAttrRes, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrHPVary, 5: agAttrHPVary, 6: agAttrRes},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrHPVary, agAttrDefVary, agAttrRes, agAttrHP, agAttrDef},
 	},
@@ -626,7 +626,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrRes, 6: agAttrHPVary},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrHPVary, 6: agAttrRes},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrSpd, agAttrRes, agAttrHPVary, agAttrDefVary, agAttrHP, agAttrDef},
 	},
@@ -634,7 +634,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1212,
 		suit2:       1218,
 		slotSuits:   makeSuitLayout4Plus2(1212, 1218),
-		slotMain:    [7]int32{4: agAttrHPVary, 5: agAttrHPVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrHPVary, 5: agAttrCmul, 6: agAttrHPVary},
 		slot4Alt:    agAttrHPVary,
 		subPriority: []int32{agAttrCmul, agAttrHPVary, agAttrDefVary, agAttrAtkVary, agAttrHP, agAttrDef, agAttrAtk},
 		noCritRate:  true,
@@ -669,7 +669,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1208,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1208),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrCrit, agAttrCmul, agAttrSpd, agAttrAtkVary, agAttrAtk, agAttrHPVary},
 	},
@@ -677,7 +677,7 @@ var rtaBotApexHeroRecipes = map[int32]rtaBotEquipRecipe{
 		suit4:       1210,
 		suit2:       1216,
 		slotSuits:   makeSuitLayout4Plus2(1210, 1216),
-		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrAtkVary, 6: agAttrCmul},
+		slotMain:    [7]int32{4: agAttrSpd, 5: agAttrCmul, 6: agAttrAtkVary},
 		slot4Alt:    agAttrAtkVary,
 		subPriority: []int32{agAttrCrit, agAttrCmul, agAttrSpd, agAttrAtkVary, agAttrAcc, agAttrHPVary},
 	},
@@ -762,7 +762,7 @@ func botApexEquipRecipeFor(arch RTABotBuildArchetype, agCfg *config.ArmorGirlCon
 		}
 		for s := 4; s <= 6; s++ {
 			if recipe.slotMain[s] == agAttrCrit {
-				if s == 6 {
+				if s == 5 {
 					recipe.slotMain[s] = agAttrCmul
 				} else {
 					recipe.slotMain[s] = agAttrAtkVary
@@ -1171,9 +1171,10 @@ func computeBotUnitCritWithoutSubAttrs(
 	return lastAttrValue(panel.Last, agAttrCrit)
 }
 
-// buildBotEquipsApex 为 Apex 战姬构造 6 件 100% 合法 6★ Q5 Lv15 装备：
+// buildBotEquipsApex 为 Apex/Mythic 战姬构造 6 件 100% 合法 6★ Q5 Lv15 装备：
 //   - 支持灵活 6 槽套装（4+2 / 2+2+2 / 6件套）；
 //   - 副词条 100% 5 档合法顶值（rollPcts={100,100,100,100}）；
+//   - 若 researchLv > 0（Apex=5 / Mythic=10），为每件装备合法写入匹配的 Element/Career/AwakeAttr/AwakeLevel；
 //   - 追踪累计暴击率，总暴击 >= 1000 后自动重定向至次优战斗词条；
 //   - 严格守卫禁暴（8名）、必暴免暴率（2名）、控血（10000198）。
 func buildBotEquipsApex(
@@ -1182,6 +1183,7 @@ func buildBotEquipsApex(
 	meta rtaBotUnitMeta,
 	recipe rtaBotEquipRecipe,
 	speedPlan rtaBotSpeedPlan,
+	researchLv int32,
 	favorTime int64,
 	favorability int32,
 	favorRemould []*model.FavorProp,
@@ -1262,7 +1264,7 @@ func buildBotEquipsApex(
 		if quality <= 0 {
 			quality = 5
 		}
-		out = append(out, &model.PlayerEquip{
+		eq := &model.PlayerEquip{
 			ID:           eqID,
 			TableID:      rs.tableID,
 			AgID:         meta.guid,
@@ -1280,9 +1282,97 @@ func buildBotEquipsApex(
 				Lock:      false,
 			},
 			ExtraAttrs: extraAttrs,
-		})
+		}
+		if researchLv > 0 && meta.agCfg != nil &&
+			meta.agCfg.Element >= 1 && meta.agCfg.Element <= 3 &&
+			meta.agCfg.Career >= 1 && meta.agCfg.Career <= 5 {
+			critCapped := recipe.noCrit || recipe.noCritRate || runningCrit >= rtaBotApexCritCap
+			awakeAttr := chooseBotEquipResearchAttr(
+				cfg, rs.eqCfg, rs.suitID, rs.slot, extraAttrs, recipe.subPriority,
+				speedPlan, recipe.noCrit, critCapped, recipe.avoidHP, researchLv,
+			)
+			if awakeAttr > 0 {
+				eq.Element = meta.agCfg.Element
+				eq.Career = meta.agCfg.Career
+				eq.AwakeAttr = awakeAttr
+				eq.AwakeLevel = researchLv
+				if awakeAttr == agAttrCrit {
+					for _, sub := range extraAttrs {
+						if !sub.Lock && sub.PropEnum == agAttrCrit && sub.Value > 0 {
+							boosted := CalcEquipAttrValueWithResearchLv(cfg, eq, agAttrCrit, sub.Value)
+							if boosted > sub.Value {
+								runningCrit += boosted - sub.Value
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+		out = append(out, eq)
 	}
 	return out
+}
+
+func chooseBotEquipResearchAttr(
+	cfg *config.ConfigManager,
+	eqCfg *config.EquipConfig,
+	suitID, slot int32,
+	extraAttrs []model.EquipSubAttr,
+	priority []int32,
+	speedPlan rtaBotSpeedPlan,
+	noCrit, skipCritRate, avoidHP bool,
+	researchLv int32,
+) int32 {
+	if cfg == nil || eqCfg == nil || len(extraAttrs) == 0 || researchLv <= 0 {
+		return 0
+	}
+	if suitID <= 0 && len(eqCfg.SuitID) > 0 {
+		suitID = eqCfg.SuitID[0]
+	}
+	goldSet := make(map[int32]bool, len(extraAttrs))
+	for _, sub := range extraAttrs {
+		if sub.Lock || sub.Intensify != rtaBotSubAttrTier || sub.PropEnum <= 0 {
+			continue
+		}
+		goldSet[sub.PropEnum] = true
+	}
+	canPick := func(enum int32, allowCrit bool) bool {
+		if !goldSet[enum] {
+			return false
+		}
+		if noCrit && (enum == agAttrCrit || enum == agAttrCmul) {
+			return false
+		}
+		if avoidHP && (enum == agAttrHPVary || enum == agAttrHP) {
+			return false
+		}
+		if enum == agAttrCrit && !allowCrit {
+			return false
+		}
+		if speedPlan.active && enum == agAttrSpd && !speedPlan.slotResearchSpd[slot] {
+			return false
+		}
+		return canResearchBotEquipAttr(cfg, eqCfg, suitID, enum, researchLv)
+	}
+
+	if speedPlan.active && speedPlan.slotResearchSpd[slot] && canPick(agAttrSpd, false) {
+		return agAttrSpd
+	}
+	for _, enum := range priority {
+		if canPick(enum, false) {
+			return enum
+		}
+	}
+	for _, sub := range extraAttrs {
+		if canPick(sub.PropEnum, false) {
+			return sub.PropEnum
+		}
+	}
+	if !skipCritRate && canPick(agAttrCrit, true) {
+		return agAttrCrit
+	}
+	return 0
 }
 
 // buildBotSubAttrsApex 构造 Apex 100% 5 档合法顶值副词条（rollPcts={100,100,100,100}），

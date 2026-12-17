@@ -3,6 +3,8 @@ package combat
 import (
 	"regexp"
 	"strconv"
+
+	"server/skilltext"
 )
 
 // B02-G01（t2）：10000001 云雀妮欧 / 10000003 重装兔梅尔 / 10000005 猫球糖糖 /
@@ -207,7 +209,7 @@ func (e *CombatEngine) b02TargetAmpLocked(actor *CombatFighter, sk *CombatSkill,
 // b02MeierKillChaseLocked 313/314 击杀派发爆裂赋能炮追击（调用方持 e.mu，!isExtraAction 域）。
 // 倍率/推条/福音走 302 同款载体（LaterNamedExtraFor + t227ExtraRate + t227CarrierSpecs 恒 2 回合节流外）：
 // 击杀追击原文无节流句 ⇒ 不复用 302 的 2 回合节流，只复用数值载体。
-func (e *CombatEngine) b02MeierKillChaseLocked(actor *CombatFighter, sk *CombatSkill, directKills int) {
+func (e *CombatEngine) b02MeierKillChaseLocked(actor *CombatFighter, sk *CombatSkill, directKills int, postAction *float32) {
 	if e == nil || actor == nil || sk == nil || actor.IsDead || directKills <= 0 {
 		return
 	}
@@ -230,6 +232,12 @@ func (e *CombatEngine) b02MeierKillChaseLocked(actor *CombatFighter, sk *CombatS
 		return
 	}
 	e.t227RunNamedExtraLocked(actor, syn, 0, "b02-meier-killchase")
+	// HERO-P1-01: 15000313/14 击杀追击「爆裂赋能炮」同样执行 15000302 全队推条与自挂〈福音〉，
+	// 确保追击后若战前未持福音也能正常触发 15000314 最高攻友方加攻。
+	if sp, okSp := skilltext.LaterNamedExtraFor(15000302, lv); okSp && sp.PushAllies > 0 {
+		e.t227PushAlliesLocked(actor, actor, sp.PushAllies, postAction)
+	}
+	e.t227GrantSelfBuffLocked(actor, t227CarrierSpecs(15000302, lv), "b02:15000302")
 	e.b02Meier314ChaseBuffLocked(actor)
 }
 
@@ -246,7 +254,7 @@ func (e *CombatEngine) b02Meier314ChaseBuffLocked(holder *CombatFighter) {
 		return
 	}
 	var best *CombatFighter
-	for _, f := range e.teamForSideLocked(holder.Side) {
+	for _, f := range skillFullSortedFightersLocked(e.teamForSideLocked(holder.Side)) {
 		if f == nil || f.IsDead || f == holder {
 			continue
 		}

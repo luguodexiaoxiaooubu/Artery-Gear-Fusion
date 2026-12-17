@@ -23,9 +23,23 @@
 
 # External game config tables and generated runtime tables (BYOD)
 /data/config/*.json
+/data/config/*.lua
 !/data/config/function_open_override.json
 /data/config/generated/
 /data/config/lua/
+/cdn/
+
+# Client APK / signing / apktool artifacts
+*.apk
+*.apk.idsig
+*.keystore
+*.jks
+/tools/apktool*.jar
+
+# Desktop GUI runtime prefs/cache
+/.agfnew_desktop_cache/
+/.agfnew_desktop_prefs.json
+/.agfnew_desktop_version.json
 
 # Logs and temporary files
 /logs/

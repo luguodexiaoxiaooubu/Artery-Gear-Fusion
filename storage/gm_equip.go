@@ -19,8 +19,8 @@ const (
 	GMCustomEquipMaxSubAttrs int32 = 4
 	GMCustomEquipMaxCount    int32 = 20
 	GMCustomEquipMaxAttrVal  int32 = 10_000_000
-	gmEquipCanonicalMinID    int32 = 50000540
-	gmEquipCanonicalMaxID    int32 = 50000550
+	gmEquipCanonicalMinID    int32 = config.CanonicalSubAttrMinID
+	gmEquipCanonicalMaxID    int32 = config.CanonicalSubAttrMaxID
 )
 
 // GMCustomEquipSubAttr describes one custom sub-attribute in a GM equip grant.
@@ -148,11 +148,20 @@ func (s *Store) GrantGMCustomEquips(
 	}
 
 	var mainProp, mainValue int32
-	fixedMain := normalized.MainAttrType > 0 || !game.IsRandomMainAttrSlot(def.Type)
+	_, _, hasConfigFixedMain := cfg.ResolveEquipMainAttr(normalized.TableID, nil)
+	fixedMain := normalized.MainAttrType > 0 || !game.IsRandomMainAttrSlot(def.Type) || hasConfigFixedMain
 	if fixedMain {
 		mainProp, mainValue, err = resolveGMMainAttr(normalized, def, cfg, nil)
 		if err != nil {
 			return empty, false, err
+		}
+		if config.StrictLegalEquipEnabled() {
+			if !isStrictLegalMainAttrForSlot(def, cfg, mainProp) {
+				return empty, false, fmt.Errorf("%w：严格模式下部位 %d 不允许主属性 %s", ErrGMInvalidItem, def.Type, config.PropEnumName(mainProp))
+			}
+			if capVal, capOK := strictLegalMainAttrCap(def.Star, mainProp, normalized.Level); !capOK || mainValue > capVal {
+				return empty, false, fmt.Errorf("%w：严格模式下主属性 %s 数值 %d 超过 %d★+%d 上限 %d", ErrGMInvalidItem, config.PropEnumName(mainProp), mainValue, def.Star, normalized.Level, capVal)
+			}
 		}
 	}
 
@@ -221,6 +230,16 @@ func (s *Store) GrantGMCustomEquips(
 			if err != nil {
 				s.mu.Unlock()
 				return empty, false, err
+			}
+			if config.StrictLegalEquipEnabled() {
+				if !isStrictLegalMainAttrForSlot(def, cfg, curMainProp) {
+					s.mu.Unlock()
+					return empty, false, fmt.Errorf("%w：严格模式下部位 %d 不允许主属性 %s", ErrGMInvalidItem, def.Type, config.PropEnumName(curMainProp))
+				}
+				if capVal, capOK := strictLegalMainAttrCap(def.Star, curMainProp, normalized.Level); !capOK || curMainVal > capVal {
+					s.mu.Unlock()
+					return empty, false, fmt.Errorf("%w：严格模式下主属性 %s 数值 %d 超过 %d★+%d 上限 %d", ErrGMInvalidItem, config.PropEnumName(curMainProp), curMainVal, def.Star, normalized.Level, capVal)
+				}
 			}
 		}
 
@@ -350,6 +369,10 @@ func normalizeGMCustomEquipRequest(
 	if !ok || def == nil {
 		return req, nil, fmt.Errorf("%w：装备模板 %d 不在 EquiplistData_Xls", ErrGMUnknownReward, req.TableID)
 	}
+	strictLegal := config.StrictLegalEquipEnabled()
+	if strictLegal && (def.Star <= 0 || def.Star > config.StrictLegalMaxEquipStar) {
+		return req, nil, fmt.Errorf("%w：严格模式仅允许 1..%d★ 装备，模板 %d 为 %d★", ErrGMInvalidItem, config.StrictLegalMaxEquipStar, req.TableID, def.Star)
+	}
 	if len(def.SuitID) == 0 {
 		return req, nil, fmt.Errorf("%w：装备 %d 没有可用套装", ErrGMUnknownReward, req.TableID)
 	}
@@ -415,6 +438,16 @@ func normalizeGMCustomEquipRequest(
 	if req.MainAttrType == 0 && req.MainAttrValue > 0 {
 		return req, nil, fmt.Errorf("%w：指定自定义主属性数值时必须同时选择主属性类型", ErrGMInvalidItem)
 	}
+	if strictLegal && req.MainAttrType > 0 {
+		if !isStrictLegalMainAttrForSlot(def, cfg, req.MainAttrType) {
+			return req, nil, fmt.Errorf("%w：严格模式下部位 %d 不允许主属性 %s", ErrGMInvalidItem, def.Type, config.PropEnumName(req.MainAttrType))
+		}
+		if req.MainAttrValue > 0 {
+			if capVal, capOK := strictLegalMainAttrCap(def.Star, req.MainAttrType, req.Level); !capOK || req.MainAttrValue > capVal {
+				return req, nil, fmt.Errorf("%w：严格模式下主属性 %s 数值 %d 超过 %d★+%d 上限 %d", ErrGMInvalidItem, config.PropEnumName(req.MainAttrType), req.MainAttrValue, def.Star, req.Level, capVal)
+			}
+		}
+	}
 
 	if req.SubAttrCount < 0 || req.SubAttrCount > GMCustomEquipMaxSubAttrs {
 		return req, nil, fmt.Errorf("%w：副词条数量必须在 0..%d 之间", ErrGMInvalidMutation, GMCustomEquipMaxSubAttrs)
@@ -437,6 +470,11 @@ func normalizeGMCustomEquipRequest(
 		if sub.Intensify != 0 && (sub.Intensify < game.SubAttrTierMin || sub.Intensify > game.SubAttrTierMax) {
 			return req, nil, fmt.Errorf("%w：第 %d 条副属性档位必须在 2..5 之间", ErrGMInvalidItem, i+1)
 		}
+		if strictLegal {
+			if subCap, capOK := cfg.CanonicalSubAttrMax(sub.PropEnum); !capOK || sub.Value > subCap {
+				return req, nil, fmt.Errorf("%w：严格模式下第 %d 条副属性（%s）数值 %d 超过 6★ 正规上限 %d", ErrGMInvalidItem, i+1, config.PropEnumName(sub.PropEnum), sub.Value, subCap)
+			}
+		}
 		cleanedSubs = append(cleanedSubs, GMCustomEquipSubAttr{
 			PropEnum:  sub.PropEnum,
 			PropType:  config.PropEnumName(sub.PropEnum),
@@ -458,7 +496,14 @@ func resolveGMMainAttr(
 ) (int32, int32, error) {
 	propEnum := req.MainAttrType
 	if propEnum == 0 {
-		if game.IsRandomMainAttrSlot(def.Type) {
+		if resolvedProp, resolvedVal, ok := cfg.ResolveEquipMainAttr(req.TableID, nil); ok && resolvedProp > 0 && resolvedVal > 0 {
+			propEnum = resolvedProp
+			if req.MainAttrValue == 0 {
+				if def.Star > 6 || !matchesStandardL0MainAttr(def.Star, propEnum, resolvedVal) {
+					return propEnum, scaleBaseMainAttrGrowth(resolvedVal, req.Level), nil
+				}
+			}
+		} else if game.IsRandomMainAttrSlot(def.Type) {
 			pool := game.RandomMainAttrCandidatesForSlot(def.Type)
 			filtered := make([]int32, 0, len(pool))
 			for _, candidate := range pool {
@@ -478,16 +523,7 @@ func resolveGMMainAttr(
 				propEnum = rolledEnum
 			}
 		} else {
-			resolvedProp, resolvedVal, ok := cfg.ResolveEquipMainAttr(req.TableID, nil)
-			if !ok || resolvedProp <= 0 || resolvedVal <= 0 {
-				return 0, 0, fmt.Errorf("%w：无法从配表解析装备 %d 的主属性", ErrGMInvalidItem, req.TableID)
-			}
-			propEnum = resolvedProp
-			if req.MainAttrValue == 0 {
-				if def.Star > 6 || !matchesStandardL0MainAttr(def.Star, propEnum, resolvedVal) {
-					return propEnum, scaleBaseMainAttrGrowth(resolvedVal, req.Level), nil
-				}
-			}
+			return 0, 0, fmt.Errorf("%w：无法从配表解析装备 %d 的主属性", ErrGMInvalidItem, req.TableID)
 		}
 	}
 
@@ -496,11 +532,9 @@ func resolveGMMainAttr(
 	}
 
 	// Auto-compute value for (star, propEnum, level).
-	if !game.IsRandomMainAttrSlot(def.Type) {
-		if resolvedProp, resolvedVal, ok := cfg.ResolveEquipMainAttr(req.TableID, nil); ok && resolvedProp == propEnum && resolvedVal > 0 {
-			if def.Star > 6 || !matchesStandardL0MainAttr(def.Star, propEnum, resolvedVal) {
-				return propEnum, scaleBaseMainAttrGrowth(resolvedVal, req.Level), nil
-			}
+	if resolvedProp, resolvedVal, ok := cfg.ResolveEquipMainAttr(req.TableID, nil); ok && resolvedProp == propEnum && resolvedVal > 0 {
+		if def.Star > 6 || !matchesStandardL0MainAttr(def.Star, propEnum, resolvedVal) {
+			return propEnum, scaleBaseMainAttrGrowth(resolvedVal, req.Level), nil
 		}
 	}
 
@@ -532,7 +566,7 @@ type gmSubAttrRowMatch struct {
 
 // resolveGMSubAttrPropAndTier finds a valid EquipextrapropData_Xls row ID and
 // intensify tier (2..5) matching (propEnum, value). Canonical playable 6★ rows
-// (50000540..50000550) and playable rows (>=50000540) are preferred over special
+// (50000408..50000418) and playable rows are preferred over special
 // developer/NPC rows so client tooltips and workshop bounds stay authentic.
 func resolveGMSubAttrPropAndTier(cfg *config.ConfigManager, propEnum, value, desiredTier int32) (int32, int32) {
 	props := cfg.GetEquipExtraProps()
@@ -590,18 +624,25 @@ func resolveGMSubAttrPropAndTier(cfg *config.ConfigManager, propEnum, value, des
 		return best, found
 	}
 
-	// 1. Canonical 6★ rows (50000540..50000550)
+	// 1. Canonical 6★ rows (50000408..50000418)
 	if canonicalID >= gmEquipCanonicalMinID && canonicalID <= gmEquipCanonicalMaxID {
 		if m, ok := matchInSet([]int32{canonicalID}); ok {
 			return m.propID, m.intensify
 		}
 	}
 
-	// 2. Playable rows (>= 50000540)
+	// 2. Playable rows: strict mode permits only legal <=6★ rows; non-strict permits all normal >=50000078 rows.
+	strictLegal := config.StrictLegalEquipEnabled()
 	playable := make([]int32, 0, len(ids))
 	special := make([]int32, 0, 16)
 	for _, id := range ids {
-		if id >= gmEquipCanonicalMinID {
+		if strictLegal {
+			if cfg.IsStrictLegalSubAttrPropID(id) {
+				playable = append(playable, id)
+			}
+			continue
+		}
+		if id >= 50000078 {
 			playable = append(playable, id)
 		} else {
 			special = append(special, id)
@@ -610,9 +651,11 @@ func resolveGMSubAttrPropAndTier(cfg *config.ConfigManager, propEnum, value, des
 	if m, ok := matchInSet(playable); ok {
 		return m.propID, m.intensify
 	}
-	// 3. Special rows (< 50000540, e.g. high values like 305% crit / 175 spd)
-	if m, ok := matchInSet(special); ok {
-		return m.propID, m.intensify
+	if !strictLegal {
+		// 3. Special rows (< 50000078, e.g. high values like 305% crit / 175 spd)
+		if m, ok := matchInSet(special); ok {
+			return m.propID, m.intensify
+		}
 	}
 
 	// 4. Value outside every table row (extreme custom GM value): pick canonical row
@@ -707,6 +750,9 @@ func rollGMHighSubAttrs(cfg *config.ConfigManager, count, mainPropEnum int32) []
 }
 
 func gmCanonicalPropIDForEnum(cfg *config.ConfigManager, propEnum int32) int32 {
+	if id := cfg.CanonicalSubAttrPropID(propEnum); id > 0 {
+		return id
+	}
 	props := cfg.GetEquipExtraProps()
 	var best int32
 	for id, row := range props {

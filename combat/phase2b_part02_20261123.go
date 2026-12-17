@@ -105,14 +105,9 @@ func init() {
 				if appliedAtkDown {
 					part01ApplySelfBuff(e, actor, 40102124, 2, "part02mod:15011101:atkup")
 				} else if len(actor.Buffs) > 0 {
-					kept := actor.Buffs[:0]
-					for _, b := range actor.Buffs {
-						if b != nil && b.StateID == 40102124 && b.Application.Seq > preSeq {
-							continue
-						}
-						kept = append(kept, b)
-					}
-					actor.Buffs = kept
+					e.removeFighterBuffsLocked(actor, "part02mod:15011101:strip", func(b *CombatBuff) bool {
+						return b.StateID == 40102124 && b.Application.Seq > preSeq
+					})
 				}
 			},
 		},
@@ -175,16 +170,16 @@ func part02Dedup15007804SpeedBuffsLocked(e *CombatEngine, actor *CombatFighter) 
 		}
 		if ally == actor {
 			if part02HasBuffState(ally, 40102116) && part02HasBuffState(ally, 40102114) {
-				part02RemoveBuffStateLocked(ally, 40102114)
+				part02RemoveBuffStateLocked(e, ally, 40102114)
 			}
 		} else {
 			if part02HasBuffState(ally, 40102114) && part02HasBuffState(ally, 40102116) {
-				part02RemoveBuffStateLocked(ally, 40102116)
+				part02RemoveBuffStateLocked(e, ally, 40102116)
 			}
 		}
-		part02DedupBuffStateEntries(ally, 40102114)
-		part02DedupBuffStateEntries(ally, 40102116)
-		part02DedupBuffStateEntries(ally, 40102124)
+		part02DedupBuffStateEntries(e, ally, 40102114)
+		part02DedupBuffStateEntries(e, ally, 40102116)
+		part02DedupBuffStateEntries(e, ally, 40102124)
 	}
 }
 
@@ -192,39 +187,34 @@ func part02HasBuffState(f *CombatFighter, stateID int32) bool {
 	return fighterHasActiveState(f, stateID)
 }
 
-func part02RemoveBuffStateLocked(f *CombatFighter, stateID int32) {
-	removeBuffStateLocked(f, stateID)
+func part02RemoveBuffStateLocked(e *CombatEngine, f *CombatFighter, stateID int32) {
+	if f == nil || stateID <= 0 {
+		return
+	}
+	e.removeFighterBuffsLocked(f, "part02_remove_state", func(b *CombatBuff) bool {
+		return b.StateID == stateID
+	})
 }
 
-func part02DedupBuffStateEntries(f *CombatFighter, stateID int32) {
+func part02DedupBuffStateEntries(e *CombatEngine, f *CombatFighter, stateID int32) {
 	if f == nil || stateID <= 0 || len(f.Buffs) < 2 {
 		return
 	}
-	bestIdx := -1
-	for i, b := range f.Buffs {
+	var best *CombatBuff
+	for _, b := range f.Buffs {
 		if b == nil || b.StateID != stateID {
 			continue
 		}
-		if bestIdx < 0 {
-			bestIdx = i
-			continue
-		}
-		best := f.Buffs[bestIdx]
-		if b.Duration > best.Duration || (b.Duration == best.Duration && b.Application.Seq > best.Application.Seq) {
-			bestIdx = i
+		if best == nil || b.Duration > best.Duration || (b.Duration == best.Duration && b.Application.Seq > best.Application.Seq) {
+			best = b
 		}
 	}
-	if bestIdx < 0 {
+	if best == nil {
 		return
 	}
-	kept := f.Buffs[:0]
-	for i, b := range f.Buffs {
-		if b != nil && b.StateID == stateID && i != bestIdx {
-			continue
-		}
-		kept = append(kept, b)
-	}
-	f.Buffs = kept
+	e.removeFighterBuffsLocked(f, "part02_dedup_state", func(b *CombatBuff) bool {
+		return b.StateID == stateID && b != best
+	})
 }
 
 func part02PushHighestAtkAllyLocked(e *CombatEngine, actor *CombatFighter, delta float32) {

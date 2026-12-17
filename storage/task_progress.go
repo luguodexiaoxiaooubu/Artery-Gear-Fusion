@@ -61,8 +61,12 @@ const (
 	TaskCounterEquipIntensify = "equip_intensify"
 	// TaskCounterEquipMelt 是「装备熔铸次数」（funType=84 大巧不工）。
 	TaskCounterEquipMelt = "equip_melt"
-	// TaskCounterEquipMeltGold 是「熔铸出金色词条次数」（funType=88 等价交换）。
+	// TaskCounterEquipMeltGold 是「通过熔铸获得含 1 条金色词条装备件数」（funType=88 等价交换 I–VI；保留原键名兼容老存档与测试）。
 	TaskCounterEquipMeltGold = "equip_melt_gold"
+	// TaskCounterEquipMeltGold2 是「通过熔铸获得含 2 条金色词条装备件数」（funType=88 点铁成金 I–V）。
+	TaskCounterEquipMeltGold2 = "equip_melt_gold_2"
+	// TaskCounterEquipMeltGold3 是「通过熔铸获得含 3 条金色词条装备件数」（funType=88 黄金屋 I–III）。
+	TaskCounterEquipMeltGold3 = "equip_melt_gold_3"
 	// TaskCounterEquipDisassemble 是「装备分解件数」（funType=89 真金百炼）。
 	TaskCounterEquipDisassemble = "equip_disassemble"
 	// TaskCounterEquipDisassembleGold 是「分解掉的、6 星且含金词条的装备件数」，
@@ -108,8 +112,12 @@ const (
 	TaskCounterWorldBossSweep = "worldboss_sweep"
 	// TaskCounterWorldBoss 是「完成总力挑战总次数（含手动+扫荡）」（funType=80）。
 	TaskCounterWorldBoss = "worldboss_total"
-	// TaskCounterMazeStep 是「远途试炼/迷宫关卡数」（funType=102/103）。
+	// TaskCounterMazeStep 保留历史键名（不用于 102/103）；102/103 已拆分至远途试炼专用计数器。
 	TaskCounterMazeStep = "maze_step"
+	// TaskCounterRogueClear 是「远途试炼通关次数」（funType=102，周常 103024「完成1次远途试炼」）。
+	TaskCounterRogueClear = "rogue_clear"
+	// TaskCounterRogueEnemyKill 是「远途试炼击杀敌人数」（funType=103，周常 103025「在远途试炼中击杀20个敌人」）。
+	TaskCounterRogueEnemyKill = "rogue_enemy_kill"
 	// TaskCounterAgWearEquip 是「战姬穿戴装备次数」（funType=76 专武）。
 	TaskCounterAgWearEquip = "ag_wear_equip"
 	// TaskCounterGoldSpent 是「金币消耗量」（供将来可能的消费类任务使用）。
@@ -268,6 +276,39 @@ func (s *Store) RecordTaskEventsLocked(uid int32, events []TaskEvent) []*model.P
 	return newly
 }
 
+// RecordCurrencySpendTaskLocked 在调用方已持有 s.mu 写锁时记录金币/钻石/能源消耗任务并重算任务进度。
+func (s *Store) RecordCurrencySpendTaskLocked(uid, defID, amount int32) []*model.PlayerTaskProgress {
+	if amount <= 0 {
+		return nil
+	}
+	var key string
+	switch defID {
+	case pb.CoinGold:
+		key = TaskCounterGoldSpent
+	case pb.CoinDiamond:
+		key = TaskCounterDiamondSpent
+	case pb.CoinStrength:
+		key = TaskCounterEnergySpent
+	default:
+		return nil
+	}
+	return s.RecordTaskEventsLocked(uid, []TaskEvent{{Key: key, Delta: amount}})
+}
+
+// BattleEnemyKillsLocked 在调用方已持有 s.mu 写锁时读取并消费本场战斗遥测记录的击杀敌人数。
+func (s *Store) BattleEnemyKillsLocked(uid, sectionID int32) int32 {
+	tel := s.battleTelemetry[uid]
+	if tel == nil || tel.EnemyKills <= 0 {
+		return 0
+	}
+	if sectionID > 0 && tel.SectionID != 0 && tel.SectionID != sectionID {
+		return 0
+	}
+	kills := tel.EnemyKills
+	tel.EnemyKills = 0
+	return kills
+}
+
 // taskCounterValueLocked 读单个计数器值（调用方持读写锁均可，但不得再取锁）。
 func (s *Store) taskCounterValueLocked(uid int32, key string) int32 {
 	bucket := s.taskCounters[uid]
@@ -322,10 +363,14 @@ func (s *Store) taskProgressFactsLocked(uid int32) taskProgressFacts {
 	if st := s.passStates[uid]; st != nil {
 		facts.loginDays = st.LoginDays
 	}
-	// t77：funType=46「进行N次演习」= 竞技场 PVP 场次，与 handler/experience.go
-	// 的 ft46 判定同源（t59 定案），避免 8003 与 10028 给出互相矛盾的进度。
+	// t77 + GP-2：funType=46「进行N次演习」= 竞技场 PVP 总场次（pvp.Attack 在胜负两路均累加，
+	// 兼容旧存档 Attack < Wins 时取 max(Attack, Wins)），与 PVPExerciseCount 同源。
 	if pl := s.players[uid]; pl != nil && pl.Combat != nil && pl.Combat.PVP != nil {
-		if v := pl.Combat.PVP.Wins + pl.Combat.PVP.Attack; v > 0 {
+		v := pl.Combat.PVP.Attack
+		if pl.Combat.PVP.Wins > v {
+			v = pl.Combat.PVP.Wins
+		}
+		if v > 0 {
 			facts.pvpExercise = v
 		}
 	}
@@ -1080,8 +1125,26 @@ func taskProgressObserved(cfg *config.TaskConfig, counters taskCounterSet, facts
 		return get(TaskCounterWorldBoss), true
 	case 84: // 大巧不工（进行N次装备熔铸）
 		return get(TaskCounterEquipMelt), true
-	case 88: // 等价交换（通过熔铸获得N件含金色词条的装备）
-		return get(TaskCounterEquipMeltGold), true
+	case 88: // 等价交换 / 点铁成金 / 黄金屋（通过熔铸获得含有N条金色词条的装备M件）
+		// TaskData_Xls 101312..101325 全 14 行均为 parameter=[N, M]：
+		//   - Parameter[0] = N（1/2/3）：熔铸后装备含有的金色词条条数；
+		//   - Parameter[1] = M（1..10 / 1..5 / 1..3）：目标装备件数（由 taskProgressMaxOf 取末位 Parameter[len-1]）。
+		// 按 Parameter[0] 分档读取对应计数器：
+		//   <=1 读 TaskCounterEquipMeltGold（"equip_melt_gold"，兼容老存档）、
+		//     2 读 TaskCounterEquipMeltGold2（"equip_melt_gold_2"）、
+		//   >=3 读 TaskCounterEquipMeltGold3（"equip_melt_gold_3"）。
+		goldTier := int32(1)
+		if len(cfg.Parameter) > 0 {
+			goldTier = cfg.Parameter[0]
+		}
+		switch {
+		case goldTier >= 3:
+			return get(TaskCounterEquipMeltGold3), true
+		case goldTier == 2:
+			return get(TaskCounterEquipMeltGold2), true
+		default:
+			return get(TaskCounterEquipMeltGold), true
+		}
 	case 89: // 真金百炼（分解N件含金色词条的6星装备）。
 		// t35 复审 L-1：原实现用未过滤的 EquipDisassemble 顶替，分解任意装备都算。
 		// 改为专用计数器：CommitEquipSale 在删除前按「6 星 + 含金词条」逐件判定，
@@ -1101,8 +1164,10 @@ func taskProgressObserved(cfg *config.TaskConfig, counters taskCounterSet, facts
 		return get(TaskCounterCatBallProblem), true
 	case 100: // 猫球突破N次
 		return get(TaskCounterSuperCatUpStar), true
-	case 102, 103: // 远途试炼
-		return get(TaskCounterMazeStep), true
+	case 102: // 远途试炼：完成N次远途试炼（周常 103024）
+		return get(TaskCounterRogueClear), true
+	case 103: // 远途试炼：在远途试炼中击杀N个敌人（周常 103025）
+		return get(TaskCounterRogueEnemyKill), true
 	}
 	return 0, false
 }

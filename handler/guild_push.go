@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"log"
 	"slices"
 
 	"google.golang.org/protobuf/proto"
@@ -168,12 +169,78 @@ func (h *GuildHandler) BuildProtoGuildPlayer(uid int32) *pb.GuildPlayer {
 	return out
 }
 
-// BuildLoginPushes 返回登录后公会域需要补的推送（客户端靠 17000/17035 恢复红点）。
-//
-// 说明：官方在进入大厅后推 GuildPush（17000）+ GuildRedPointPush（17035）。
-// 17000 GuildPush 的字段定义在 protobuf 还原中整体缺失（t1 矩阵登记），这里用
-// 「17027 GuildPlayerPush（guildPlayer，required 已齐）+ 17035 红点」替代，
-// 保留既有推送契约以兼容测试，同时 10002 主回包由 BuildProtoGuildPlayer 直接提供权威值。
+// BuildGuildPush 构造 17000 CmdEnum_GuildPush（wire 格式为 Guild_pb.GetGuildInfo_S2C，
+// 见 client_dump/protos/Guild.proto:99-107；客户端 DataManager.OnGuildPushCallBack 消费）：
+//   - 在盟：errorCode=9、guildInfo（含完整 userInfos）、guildId=g.ID、signReward=(0/1)
+//   - 无盟：errorCode=9、randomGuildInfo、guildId=0
+func (h *GuildHandler) BuildGuildPush(uid int32) GuildPush {
+	return h.buildGuildPushWithSign(uid, -1, nil, nil)
+}
+
+func (h *GuildHandler) buildGuildPushWithSign(uid int32, signRewardOverride int32, completionRewards, everydayRewards [][]byte) GuildPush {
+	if h == nil || h.store == nil || uid <= 0 {
+		return GuildPush{}
+	}
+	var pairs []guildWirePair
+	var random []guildWirePair
+	var guildID int32
+	var signedToday bool
+	now := guildNow()
+	dayKey := guildDayKey(now)
+	h.store.GuildRead(func(gw *storage.GuildWorld) {
+		g := gw.GuildOf(uid)
+		if g == nil {
+			random = collectGuildWires(randomGuilds(gw, 1, 0), false)
+			return
+		}
+		guildID = g.ID
+		if m := g.Members[uid]; m != nil {
+			signedToday = m.SignDay == dayKey
+		}
+		pairs = collectGuildWires([]*model.GuildRecord{g}, true)
+	})
+	h.fillChats(pairs)
+	h.fillChats(random)
+
+	b := pb.NewWireBuf(1024)
+	b.Varint(1, int64(errOK))
+	if guildID > 0 && len(pairs) > 0 {
+		b.Msg(2, pb.MarshalGuildInfo(pairs[0].info))
+	}
+	for _, p := range random {
+		if p.info != nil {
+			b.Msg(3, pb.MarshalGuildInfo(p.info))
+		}
+	}
+	b.Varint(4, int64(guildID))
+	if guildID > 0 {
+		var signState int32
+		if signRewardOverride >= 0 {
+			signState = signRewardOverride
+		} else if signedToday {
+			signState = 1
+		}
+		b.Varint(5, int64(signState))
+		for _, raw := range completionRewards {
+			if len(raw) > 0 {
+				b.Msg(6, raw)
+			}
+		}
+		for _, raw := range everydayRewards {
+			if len(raw) > 0 {
+				b.Msg(7, raw)
+			}
+		}
+	}
+	return GuildPush{
+		Cmd:  pb.CmdEnum_CmdEnum_GuildPush,
+		Body: b.Bytes(),
+	}
+}
+
+// BuildLoginPushes 返回登录后公会域需要补的推送（17000 GuildPush + 17035 GuildRedPointPush）。
+// 10002 主回包已由 BuildProtoGuildPlayer 提供 GuildPlayer 权威值，客户端注册回调为 17000/17035
+// （17027 GuildPlayerPush 在客户端无任何注册回调）。
 func buildGuildRedPointPushBytes(m *model.GuildMember, g *model.GuildRecord) []byte {
 	if m == nil {
 		return nil
@@ -184,14 +251,17 @@ func buildGuildRedPointPushBytes(m *model.GuildMember, g *model.GuildRecord) []b
 	var supportRP, applyRP, bossRP int32
 	if g != nil {
 		for _, t := range g.Tasks {
-			if t != nil && t.State == 1 {
+			if t != nil && taskStateForMember(t, m.UID) == 1 {
 				taskRP = 1
 				break
 			}
 		}
 		if m.MaxSupportNum == 0 || m.NowSupportNum < m.MaxSupportNum {
-			if len(g.Supports) > 0 {
-				supportRP = 1
+			for reqUID, st := range g.Supports {
+				if st != nil && supportStateForViewer(reqUID, st, m.UID) == 0 {
+					supportRP = 1
+					break
+				}
 			}
 		}
 		if m.PermissionLevel >= 1 && len(g.Applies) > 0 {
@@ -206,7 +276,7 @@ func buildGuildRedPointPushBytes(m *model.GuildMember, g *model.GuildRecord) []b
 			}
 		}
 	}
-	body, _ := proto.Marshal(&pb.GuildRedPointPush{
+	body, err := proto.Marshal(&pb.GuildRedPointPush{
 		SignRedPoint:         proto.Int32(int32(redPointSign(m))),
 		TaskRedPoint:         proto.Int32(taskRP),
 		SupportRedPoint:      proto.Int32(supportRP),
@@ -214,6 +284,10 @@ func buildGuildRedPointPushBytes(m *model.GuildMember, g *model.GuildRecord) []b
 		InviteRedPoint:       proto.Int32(0),
 		BossTaskRedPoint:     proto.Int32(bossRP),
 	})
+	if err != nil {
+		log.Printf("[Guild] buildGuildRedPointPushBytes marshal failed (uid=%d): %v", m.UID, err)
+		return nil
+	}
 	return body
 }
 
@@ -260,41 +334,121 @@ func (h *GuildHandler) BuildGuildRedPointPush(uid int32) []byte {
 }
 
 func (h *GuildHandler) BuildLoginPushes(uid int32) []GuildPush {
+	if h == nil || h.store == nil || uid <= 0 {
+		return nil
+	}
 	m, gid := h.store.GuildMembership(uid)
 	if m == nil || gid == 0 {
 		return nil
 	}
-	guildName := ""
-	var redPointBody []byte
-	h.store.GuildRead(func(w *storage.GuildWorld) {
-		if g := w.Guild(gid); g != nil {
-			guildName = g.Name
-			redPointBody = buildGuildRedPointPushBytes(m, g)
-		}
-	})
+	guildPush := h.BuildGuildPush(uid)
+	redPointBody := h.BuildGuildRedPointPush(uid)
 	if len(redPointBody) == 0 {
 		redPointBody = buildGuildRedPointPushBytes(m, nil)
 	}
-	pw := memberToWire(m)
-	h.fillPlayerChats(guildName, []*pb.GuildPlayerWire{pw})
+	out := make([]GuildPush, 0, 2)
+	if len(guildPush.Body) > 0 {
+		out = append(out, guildPush)
+	}
+	if len(redPointBody) > 0 {
+		out = append(out, GuildPush{Cmd: pb.Cmd_GuildRedPointPush, Body: redPointBody})
+	}
+	return out
+}
 
-	playerPush := pb.NewWireBuf(128)
-	playerPush.Varint(1, int64(errOK)).
-		Msg(2, pb.MarshalGuildPlayer(pw))
+// GuildMemberUIDs 返回指定公会当前全部成员 UID（升序），排除 excludeUIDs。
+func (h *GuildHandler) GuildMemberUIDs(guildID int32, excludeUIDs ...int32) []int32 {
+	if h == nil || h.store == nil || guildID <= 0 {
+		return nil
+	}
+	var out []int32
+	h.store.GuildRead(func(w *storage.GuildWorld) {
+		g := w.Guild(guildID)
+		if g == nil {
+			return
+		}
+		out = collectFilteredMemberUIDs(g, excludeUIDs)
+	})
+	return out
+}
 
-	return []GuildPush{
-		{Cmd: pb.Cmd_GuildPlayerPush, Body: playerPush.Bytes()},
-		{Cmd: pb.Cmd_GuildRedPointPush, Body: redPointBody},
+// OtherGuildMemberUIDs 返回 uid 所在公会除 uid 及 excludeUIDs 外的其他成员 UID（升序）。
+func (h *GuildHandler) OtherGuildMemberUIDs(uid int32, excludeUIDs ...int32) []int32 {
+	if h == nil || h.store == nil || uid <= 0 {
+		return nil
+	}
+	var out []int32
+	h.store.GuildRead(func(w *storage.GuildWorld) {
+		g := w.GuildOf(uid)
+		if g == nil {
+			return
+		}
+		excluded := make([]int32, 0, len(excludeUIDs)+1)
+		excluded = append(excluded, uid)
+		excluded = append(excluded, excludeUIDs...)
+		out = collectFilteredMemberUIDs(g, excluded)
+	})
+	return out
+}
+
+func collectFilteredMemberUIDs(g *model.GuildRecord, excludeUIDs []int32) []int32 {
+	if g == nil || len(g.Members) == 0 {
+		return nil
+	}
+	var skip map[int32]bool
+	if len(excludeUIDs) > 0 {
+		skip = make(map[int32]bool, len(excludeUIDs))
+		for _, ex := range excludeUIDs {
+			if ex > 0 {
+				skip[ex] = true
+			}
+		}
+	}
+	out := make([]int32, 0, len(g.Members))
+	for memberUID, m := range g.Members {
+		if memberUID <= 0 || m == nil || skip[memberUID] {
+			continue
+		}
+		out = append(out, memberUID)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// GuildBroadcastPeerUIDs 返回本次公会操作成功后需要经 TCP 广播 17000 GuildPush 刷新成员列表的
+// 同盟其他成员 UID（不含 callerUID 与已在 directPeerUIDs 中收到完整推送的直接目标）。
+func (h *GuildHandler) GuildBroadcastPeerUIDs(callerUID int32, cmd pb.CmdEnum, rsp []byte, beforeGuildID int32, directPeerUIDs []int32) []int32 {
+	if h == nil || h.store == nil || len(rsp) == 0 {
+		return nil
+	}
+	f, err := pb.ParseFields(rsp)
+	if err != nil || f.Int32(1) != errOK {
+		return nil
+	}
+	switch cmd {
+	case pb.Cmd_GuildJoinApply:
+		// 仅 Free 自由入会（auditMethod == 0）会立即变更成员表。
+		if f.Int32(2) != 0 {
+			return nil
+		}
+		return h.OtherGuildMemberUIDs(callerUID)
+	case pb.Cmd_GuildPassJoinApply, pb.Cmd_GuildTick, pb.Cmd_GuildPermissionChange:
+		return h.OtherGuildMemberUIDs(callerUID, directPeerUIDs...)
+	case pb.Cmd_GuildPassInviteMe, pb.Cmd_GuildBulletinChange, pb.Cmd_GuildChange:
+		return h.OtherGuildMemberUIDs(callerUID)
+	case pb.Cmd_GuildQuit:
+		if beforeGuildID <= 0 {
+			return nil
+		}
+		return h.GuildMemberUIDs(beforeGuildID, callerUID)
+	default:
+		return nil
 	}
 }
 
 // guildMutatingCmds 是「会改变公会/成员状态」的请求集合：成功后需要向发起端补一次
-// 自同步推送（GuildPlayerPush 17027 + GuildRedPointPush 17035），否则客户端公会页
-// 停留在旧快照（人数、红点、任务进度不刷新）。
-//
-// 多人兼容语义：官方按公会广播给所有在线成员；本外置服务端只回给发起连接（t10 的
-// 会话注册表掌握在线连接，跨成员广播需在路由层 fan-out）。同公会其他成员下一次
-// 17005 GuildTick / 17031 GetGuildInfo 拉取即可拿到最新状态。
+// 自同步推送（17000 GuildPush + 17035 GuildRedPointPush），使客户端立即刷新公会视图与红点。
+// 跨成员实时同步由网络层按 directPeerUIDs 与 GuildBroadcastPeerUIDs 经 TCP fan-out。
 var guildMutatingCmds = map[pb.CmdEnum]bool{
 	pb.Cmd_GuildCreate:              true,
 	pb.Cmd_GuildQuit:                true,
@@ -324,7 +478,7 @@ var guildMutatingCmds = map[pb.CmdEnum]bool{
 	pb.Cmd_GuildGvgSettleAccounts:   true,
 }
 
-// postPushes 在地道地返回成功码时补自同步推送；失败响应不带推送（客户端走错误提示）。
+// postPushes 在成功返回时补自同步推送（230000 -> 17000 -> 17035）；失败响应不带推送。
 func (h *GuildHandler) postPushes(uid int32, cmd pb.CmdEnum, rsp []byte) []GuildPush {
 	if len(rsp) == 0 {
 		return nil
@@ -335,12 +489,30 @@ func (h *GuildHandler) postPushes(uid int32, cmd pb.CmdEnum, rsp []byte) []Guild
 	}
 
 	var pushes []GuildPush
-	if guildMutatingCmds[cmd] {
-		pushes = h.BuildLoginPushes(uid)
-	}
 	if guildGvgBootstrapCommand(cmd) {
 		if push, ok := h.BuildGuildGvgBootstrapPush(uid); ok {
 			pushes = append(pushes, push)
+		}
+	}
+	if guildMutatingCmds[cmd] {
+		switch cmd {
+		case pb.Cmd_GuildCreate, pb.Cmd_GuildPassInviteMe:
+			// 17001/17017 主回包携带自动签到奖励（fields 3/4/5），透传到 17000 GetGuildInfo_S2C
+			// 的 fields 5/6/7，避免 GuildDataManager.SetGuildData 覆盖掉签到奖励弹窗数据。
+			if m, gid := h.store.GuildMembership(uid); m != nil && gid > 0 {
+				signOverride := int32(-1)
+				if f.Has(3) {
+					signOverride = f.Int32(3)
+				}
+				if gp := h.buildGuildPushWithSign(uid, signOverride, f.Msgs(4), f.Msgs(5)); len(gp.Body) > 0 {
+					pushes = append(pushes, gp)
+				}
+				if rp := h.BuildGuildRedPointPush(uid); len(rp) > 0 {
+					pushes = append(pushes, GuildPush{Cmd: pb.Cmd_GuildRedPointPush, Body: rp})
+				}
+			}
+		default:
+			pushes = append(pushes, h.BuildLoginPushes(uid)...)
 		}
 	}
 	return pushes

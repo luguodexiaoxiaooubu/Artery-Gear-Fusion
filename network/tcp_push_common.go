@@ -1,6 +1,8 @@
 package network
 
 import (
+	"errors"
+	"io"
 	"log"
 	"net"
 	"sync"
@@ -15,6 +17,41 @@ import (
 )
 
 // 本文件由 tcp_server.go 机械切分而来（零语义变更），承载通用推送与货币/背包增量（19002/2008/12014/4055/10011）。
+
+var errSessionCancelled = errors.New("tcp session cancelled")
+
+// writeTCPPacketIfSessionActive writes a single framed TCP packet only if
+// expectedSession is still the active, uncancelled session for state.
+// Lock order: state.writeMu -> state.sessionDoneMu (leaf lock).
+func writeTCPPacketIfSessionActive(conn net.Conn, state *tcpConnState, expectedSession <-chan struct{}, msgID int32, body []byte) (int, error) {
+	if conn == nil {
+		return 0, net.ErrClosed
+	}
+	if state != nil {
+		state.writeMu.Lock()
+		defer state.writeMu.Unlock()
+		if !state.isSessionActive(expectedSession) {
+			return 0, errSessionCancelled
+		}
+	} else if expectedSession != nil {
+		select {
+		case <-expectedSession:
+			return 0, errSessionCancelled
+		default:
+		}
+	}
+	if _, isWrapped := conn.(*tcpWriteConn); !isWrapped {
+		_ = conn.SetWriteDeadline(time.Now().Add(tcpPacketWriteTimeout))
+	}
+	bp, buf := acquireWriteBuf(8 + len(body))
+	defer releaseWriteBuf(bp)
+	pkt := encodeTCPPacketInto(buf, msgID, body)
+	n, err := conn.Write(pkt)
+	if err == nil && n != len(pkt) {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
 
 // pushPromotionInfoPush 下发 19002 PromotionInfoPush，幂等（每连接最多一次）。
 //
@@ -64,8 +101,8 @@ func pushPromotionInfoPush(conn net.Conn, state *tcpConnState) bool {
 //
 // 【为什么必须有、且必须排在 2008 之前】
 // 客户端给关卡建格前先问 ChapterSectionConfigDataManager.CheckIsDisplay
-// （APK 运行版 work/_apk_uisection.lua:694）：display==0 ⇒ 连格子都不建；
-// 查不到条目 ⇒ 默认可见（ChapterSectionConfigDataManager.lua:108-156）。
+// （ChapterSectionConfigDataManager.lua:108-156）：display==0 ⇒ 连格子都不建；
+// 查不到条目 ⇒ 默认可见。
 // SetUnDisplayData 是整表替换（:12-17）⇒ 每次都是全量快照，不能增量。
 // 登录期先给可见性表、再发 2008：2008 到达时客户端重建章节图，已解锁的下一关
 // 才会当场出现（先 2008 后 2012 会让新解锁节点在重建那一刻缺失一次）。
@@ -252,6 +289,25 @@ func pushArmorGirlHeartPush(conn net.Conn, state *tcpConnState, store *storage.S
 	return true
 }
 
+// recordLoginDayIfNeeded records today's 05:00-reset service login day at most
+// once per service day per connection session. The common same-day path is
+// lock-free (pure time comparison against state.loginDayRecordedKey), while a
+// long-lived connection crossing 05:00 CST still records the new day.
+func recordLoginDayIfNeeded(state *tcpConnState, h *handler.PassHandler) {
+	if state == nil || h == nil || state.uid <= 0 {
+		return
+	}
+	today := handler.CurrentSignClaimDay()
+	if state.loginDayRecordedKey == today {
+		return
+	}
+	if res := h.RecordLoginDay(state.uid, time.Now()); res.Recorded {
+		log.Printf("[TCP] login day recorded uid=%d day=%s week=%s loginDays=%d weekDays=%d",
+			state.uid, res.DayKey, res.WeekKey, res.LoginDays, res.WeekDays)
+	}
+	state.loginDayRecordedKey = today
+}
+
 // pushPassHomePush 下发 310000 BattlePassPush（新版舰队计划主页数据），
 // 同一 uid 每连接最多一次。
 //
@@ -270,10 +326,7 @@ func pushPassHomePush(conn net.Conn, state *tcpConnState, h *handler.PassHandler
 	// 按这份事实算出来的，先发后记会让本次登录看到的进度少一天。
 	// 只在这条「10002 已服务」的 TCP 成功登录路径记录；失败登录不会走到这里。
 	// 幂等交给 storage.PassRecordLoginDay 的服务日键（同服务日 HTTP+TCP 只算一天）。
-	if res := h.RecordLoginDay(state.uid, time.Now()); res.Recorded {
-		log.Printf("[TCP] login day recorded uid=%d day=%s week=%s loginDays=%d weekDays=%d",
-			state.uid, res.DayKey, res.WeekKey, res.LoginDays, res.WeekDays)
-	}
+	recordLoginDayIfNeeded(state, h)
 	if state.passHomePushUID == state.uid {
 		return false
 	}
@@ -483,6 +536,37 @@ func (s *TCPServer) itemSyncSince(uid int32, before map[int32]pb.PlayerChangeIte
 	return out
 }
 
+func (s *TCPServer) armorGirlSignatures(uid int32) map[int32]storage.ArmorGirlSignature {
+	if s == nil || s.store == nil || uid <= 0 {
+		return nil
+	}
+	return s.store.ArmorGirlSignatures(uid)
+}
+
+func (s *TCPServer) changedArmorGirlsSince(uid int32, before map[int32]storage.ArmorGirlSignature, skip []*pb.ArmorGirlInfo) []*pb.ArmorGirlInfo {
+	if s == nil || s.store == nil || uid <= 0 || len(before) == 0 {
+		return nil
+	}
+	seen := make(map[int32]bool, len(skip))
+	for _, ag := range skip {
+		if ag != nil {
+			seen[ag.GetId()] = true
+		}
+	}
+	after := s.store.ArmorGirlSignatures(uid)
+	var out []*pb.ArmorGirlInfo
+	for _, guid := range storage.ChangedArmorGirlGUIDs(before, after) {
+		if seen[guid] {
+			continue
+		}
+		if info, ok := s.store.ArmorGirlInfoByGUID(uid, guid); ok && info != nil {
+			out = append(out, info)
+			seen[guid] = true
+		}
+	}
+	return out
+}
+
 func (s *TCPServer) pushHandlerSync(conn net.Conn, state *tcpConnState, uid int32, sync *handler.HandlerSync) bool {
 	return s.pushHandlerSyncAndGuild(conn, state, uid, sync, nil)
 }
@@ -492,6 +576,7 @@ func (s *TCPServer) pushHandlerSyncAndGuild(conn net.Conn, state *tcpConnState, 
 		return false
 	}
 	var pcBytes []byte
+	var pushedCurr []pb.PlayerChangeReward
 	var currencyCount, itemsCount, equipsCount, agsCount int
 	if sync != nil && !sync.Empty() {
 		if pc := buildPlayerChangeFromSync(s.store, uid, sync, nil); pc != nil {
@@ -500,6 +585,7 @@ func (s *TCPServer) pushHandlerSyncAndGuild(conn net.Conn, state *tcpConnState, 
 				log.Printf("[TCP] skip 10011 PlayerChangeInfo uid=%d: %v", uid, err)
 			} else {
 				pcBytes = payload
+				pushedCurr = pc.Currency
 				currencyCount, itemsCount, equipsCount, agsCount = len(pc.Currency), len(pc.Items), len(pc.Equips), len(pc.ArmorGirls)
 			}
 		}
@@ -511,6 +597,7 @@ func (s *TCPServer) pushHandlerSyncAndGuild(conn net.Conn, state *tcpConnState, 
 		return false
 	}
 	writeTCPPacket(conn, state, pb.CmdPlayerChangeInfo, pcBytes)
+	state.notePushedCurrency(pushedCurr)
 	log.Printf("[TCP] Pushed 10011 (handler sync) uid=%d currency=%d items=%d equips=%d ags=%d guildBytes=%d",
 		uid, currencyCount, itemsCount, equipsCount, agsCount, len(guildBytes))
 	return true
@@ -549,9 +636,9 @@ func unregisterGuildPushServer(store *storage.Store, srv *TCPServer) {
 	}
 }
 
-func pushGuildPlayerChangeToStorePeers(store *storage.Store, guildHandler *handler.GuildHandler, peerUIDs []int32) int {
-	if store == nil || guildHandler == nil || len(peerUIDs) == 0 {
-		return 0
+func activeGuildPushServers(store *storage.Store) []*TCPServer {
+	if store == nil {
+		return nil
 	}
 	guildPushHubMu.Lock()
 	bucket := guildPushServers[store]
@@ -562,6 +649,49 @@ func pushGuildPlayerChangeToStorePeers(store *storage.Store, guildHandler *handl
 		}
 	}
 	guildPushHubMu.Unlock()
+	return servers
+}
+
+// splitGuildCallerPushes partitions handler-emitted guild pushes for HTTP/TCP caller parity:
+//   - preMain: 230000 GuildGvgPush (emitted before main response)
+//   - postDelta: pushes emitted strictly after 10011 PlayerChangeInfo in order 17000 -> 17035 -> others.
+//
+// For 17031 GetGuildInfo, the main response is already GetGuildInfo_S2C (with auto-sign rewards),
+// so redundant 17000 pushes are filtered out to preserve GuildDataManager.SetSignRewardData.
+func splitGuildCallerPushes(cmd pb.CmdEnum, pushes []handler.GuildPush) (preMain []handler.GuildPush, postDelta []handler.GuildPush) {
+	var guild17000 []handler.GuildPush
+	var redPoint17035 []handler.GuildPush
+	var other []handler.GuildPush
+	for _, gp := range pushes {
+		if gp.Cmd == 0 || len(gp.Body) == 0 {
+			continue
+		}
+		switch gp.Cmd {
+		case pb.CmdEnum_CmdEnum_GuildGvgPush:
+			preMain = append(preMain, gp)
+		case pb.CmdEnum_CmdEnum_GuildPush:
+			if cmd == pb.Cmd_GetGuildInfo {
+				continue
+			}
+			guild17000 = append(guild17000, gp)
+		case pb.Cmd_GuildRedPointPush:
+			redPoint17035 = append(redPoint17035, gp)
+		default:
+			other = append(other, gp)
+		}
+	}
+	postDelta = make([]handler.GuildPush, 0, len(guild17000)+len(redPoint17035)+len(other))
+	postDelta = append(postDelta, guild17000...)
+	postDelta = append(postDelta, redPoint17035...)
+	postDelta = append(postDelta, other...)
+	return preMain, postDelta
+}
+
+func pushGuildPlayerChangeToStorePeers(store *storage.Store, guildHandler *handler.GuildHandler, peerUIDs []int32) int {
+	if store == nil || guildHandler == nil || len(peerUIDs) == 0 {
+		return 0
+	}
+	servers := activeGuildPushServers(store)
 	if len(servers) == 0 {
 		return 0
 	}
@@ -584,9 +714,9 @@ func pushGuildPlayerChangeToStorePeers(store *storage.Store, guildHandler *handl
 	return delivered
 }
 
-func (s *TCPServer) pushGuildPacketToUID(uid int32, push handler.GuildPush) int {
-	if s == nil || uid <= 0 || push.Cmd == 0 || len(push.Body) == 0 {
-		return 0
+func (s *TCPServer) collectGuildPushConns(uid int32) map[net.Conn]*tcpConnState {
+	if s == nil || uid <= 0 {
+		return nil
 	}
 	seen := make(map[net.Conn]*tcpConnState)
 	s.guildConnMu.Lock()
@@ -604,31 +734,144 @@ func (s *TCPServer) pushGuildPacketToUID(uid int32, push handler.GuildPush) int 
 		}
 	}
 	s.chatMu.Unlock()
+	return seen
+}
+
+func (s *TCPServer) pushGuildPacketsToUID(uid int32, pushes []handler.GuildPush) int {
+	if s == nil || uid <= 0 || len(pushes) == 0 {
+		return 0
+	}
+	seen := s.collectGuildPushConns(uid)
+	if len(seen) == 0 {
+		return 0
+	}
+	targets := make([]chatBroadcastTarget, 0, len(seen))
+	for conn, state := range seen {
+		targets = append(targets, chatBroadcastTarget{conn: conn, state: state})
+	}
+	return fanoutTCPTargets(targets, func(t chatBroadcastTarget) int {
+		delivered := 0
+		for _, push := range pushes {
+			if push.Cmd == 0 || len(push.Body) == 0 {
+				continue
+			}
+			if _, err := writeTCPPacketWithTimeout(t.conn, t.state, int32(push.Cmd), push.Body, tcpBroadcastWriteTimeout); err == nil {
+				delivered++
+			} else {
+				break
+			}
+		}
+		return delivered
+	})
+}
+
+func (s *TCPServer) pushGuildPacketToUID(uid int32, push handler.GuildPush) int {
+	if push.Cmd == 0 || len(push.Body) == 0 {
+		return 0
+	}
+	return s.pushGuildPacketsToUID(uid, []handler.GuildPush{push})
+}
+
+func hasOnlineGuildPushConn(servers []*TCPServer, uid int32) bool {
+	for _, srv := range servers {
+		if len(srv.collectGuildPushConns(uid)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// pushGuildMutationToStorePeers synchronizes cross-player guild mutations over TCP
+// (shared by both HTTP and TCP gateways):
+//   - Direct targets (17014/17005/17003/17006):
+//   - 17014 approve: 230000 -> 10011 -> 17000 -> 17035
+//   - 17006 role change: 10011 -> 17000 -> 17035
+//   - 17005 kick / 17003 disband: 10011 -> 17000(guildId=0, randomGuildInfo)
+//   - Other online guild peers (17009 Free / 17014 / 17017 / 17002 / 17005 / 17006 / 17004 / 17012):
+//   - 17000 GuildPush to refresh UIGuildHomeCtrl member/guild view live.
+func pushGuildMutationToStorePeers(
+	store *storage.Store,
+	guildHandler *handler.GuildHandler,
+	callerUID int32,
+	cmd pb.CmdEnum,
+	rsp []byte,
+	beforeGuildID int32,
+	directPeerUIDs []int32,
+) int {
+	if store == nil || guildHandler == nil {
+		return 0
+	}
+	servers := activeGuildPushServers(store)
+	if len(servers) == 0 {
+		return 0
+	}
 
 	delivered := 0
-	for conn, state := range seen {
-		if _, err := writeTCPPacket(conn, state, int32(push.Cmd), push.Body); err == nil {
-			delivered++
+	directSeen := make(map[int32]bool, len(directPeerUIDs))
+	for _, uid := range directPeerUIDs {
+		if uid <= 0 || directSeen[uid] {
+			continue
+		}
+		directSeen[uid] = true
+		if !hasOnlineGuildPushConn(servers, uid) {
+			continue
+		}
+		var packets []handler.GuildPush
+		if cmd == pb.Cmd_GuildPassJoinApply {
+			if gvgPush, ok := guildHandler.BuildGuildGvgBootstrapPush(uid); ok && len(gvgPush.Body) > 0 {
+				packets = append(packets, gvgPush)
+			}
+		}
+		if body := guildHandler.MarshalGuildPlayerChangeInfo(uid); len(body) > 0 {
+			packets = append(packets, handler.GuildPush{
+				Cmd:  pb.CmdEnum(pb.CmdPlayerChangeInfo),
+				Body: body,
+			})
+		}
+		if guildPush := guildHandler.BuildGuildPush(uid); len(guildPush.Body) > 0 {
+			packets = append(packets, guildPush)
+		}
+		if cmd == pb.Cmd_GuildPassJoinApply || cmd == pb.Cmd_GuildPermissionChange {
+			if rp := guildHandler.BuildGuildRedPointPush(uid); len(rp) > 0 {
+				packets = append(packets, handler.GuildPush{
+					Cmd:  pb.Cmd_GuildRedPointPush,
+					Body: rp,
+				})
+			}
+		}
+		for _, srv := range servers {
+			delivered += srv.pushGuildPacketsToUID(uid, packets)
+		}
+	}
+
+	broadcastUIDs := guildHandler.GuildBroadcastPeerUIDs(callerUID, cmd, rsp, beforeGuildID, directPeerUIDs)
+	broadcastSeen := make(map[int32]bool, len(broadcastUIDs))
+	for _, uid := range broadcastUIDs {
+		if uid <= 0 || uid == callerUID || directSeen[uid] || broadcastSeen[uid] {
+			continue
+		}
+		broadcastSeen[uid] = true
+		if !hasOnlineGuildPushConn(servers, uid) {
+			continue
+		}
+		guildPush := guildHandler.BuildGuildPush(uid)
+		if len(guildPush.Body) == 0 {
+			continue
+		}
+		for _, srv := range servers {
+			delivered += srv.pushGuildPacketToUID(uid, guildPush)
 		}
 	}
 	return delivered
 }
 
 // pushGuildGvgToStorePeers synchronizes a newly admitted member's GVG snapshot
-// to that member's active TCP connections after the matching 10011 update.
+// to that member's active TCP connections.
 func pushGuildGvgToStorePeers(store *storage.Store, guildHandler *handler.GuildHandler, peerUIDs []int32) int {
 	if store == nil || guildHandler == nil || len(peerUIDs) == 0 {
 		return 0
 	}
-	guildPushHubMu.Lock()
-	bucket := guildPushServers[store]
-	servers := make([]*TCPServer, 0, len(bucket))
-	for srv := range bucket {
-		if srv != nil {
-			servers = append(servers, srv)
-		}
-	}
-	guildPushHubMu.Unlock()
+	servers := activeGuildPushServers(store)
 	if len(servers) == 0 {
 		return 0
 	}

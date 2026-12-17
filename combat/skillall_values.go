@@ -165,6 +165,19 @@ func (rt *SkillFWLiveRuntime) skillAllConditionLocked(c SkillAllCondition, owner
 			}
 		}
 		return false
+	case "enemy-any-debuff-count-at-least":
+		if owner == nil {
+			return false
+		}
+		for _, foe := range rt.FightersLocked() {
+			if foe == nil || foe.IsDead {
+				continue
+			}
+			if (foe.Side == SideEnemy) != (owner.Side == SideEnemy) && t225CountDebuffs(foe) >= int(c.Value) {
+				return true
+			}
+		}
+		return false
 	case "ally-has-state", "other-ally-has-state":
 		if owner == nil {
 			return false

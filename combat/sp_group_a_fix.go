@@ -227,7 +227,7 @@ func (e *CombatEngine) spPavlisCheckChaseLocked(holder *CombatFighter) {
 // spBeidouLethalIndomLocked resolves SP Beidou S3 RANK6 (15019110) fatal-damage survival:
 // restore 1 HP, grant 〈不屈〉 for 1 turn, reset 「都牟刈之刃」 CD, 7-round cooldown.
 func (e *CombatEngine) spBeidouLethalIndomLocked(f *CombatFighter) bool {
-	if e == nil || f == nil || f.HP > 0 || !f.IsDead {
+	if e == nil || e.passivesDisabled || f == nil || f.HP > 0 || !f.IsDead || e.fighterHasPassiveLockLocked(f) {
 		return false
 	}
 	sk := t12SkillByOverview(f, 15019110)

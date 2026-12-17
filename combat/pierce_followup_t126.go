@@ -201,12 +201,15 @@ func (e *CombatEngine) t126PiercedDefForTargetLocked(actor, target *CombatFighte
 	if sk == nil || sk.IsPassive || eDef <= 0 {
 		return eDef
 	}
-	pct := t126SkillBasePiercePctForTarget(sk, target, eDef)
-	if sk.OverviewID == 15011314 {
+	pct := 0.0
+	if !skillFullOwnsDefPierce(sk.OverviewID) {
+		pct = t126SkillBasePiercePctForTarget(sk, target, eDef)
+	}
+	if sk.OverviewID == 15011303 || (sk.OverviewID >= 15011311 && sk.OverviewID <= 15011314) {
 		spec, ok := t11303SpecFor(sk.OverviewID, sk.SkillLevel)
-		// The module already consumed this clause; without it, the text
-		// applies only at the threshold from the same skill specification.
-		if t11314OwnsActivePierceModule(actor) || !ok || actor == nil || actor.T11302Stacks < spec.Th6 {
+		// HERO-P1-12: S3 自身的 6 层贯穿（基础 20% / EW 30%）与〈贯穿模块〉状态（固定 20%）相互独立，
+		// 持有〈贯穿模块〉时绝不得清零 S3 自身 6 层贯穿。
+		if !ok || actor == nil || actor.T11302Stacks < spec.Th6 {
 			pct = 0
 		}
 	}

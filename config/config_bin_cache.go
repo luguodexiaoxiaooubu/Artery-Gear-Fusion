@@ -22,8 +22,8 @@ import (
 const ConfigCacheDirEnvKey = "AGF_CONFIG_CACHE_DIR"
 
 const (
-	// v2: BattleConfig added FieldRule/FieldRuleB in eababb9.
-	configBinCacheSchemaVersion uint32 = 2
+	// v3: HOLD-CFG-05/06/08/09 added fields on EnemyConfig, SkillOverviewConfig, SkillSumConfig, GoodsConfig, SectionConfig.
+	configBinCacheSchemaVersion uint32 = 3
 	configBinCacheMaxPayload    uint64 = 256 << 20 // 256 MiB hard safety cap
 	configBinCachePrefix               = "agf_config_cache_"
 )
@@ -321,12 +321,21 @@ func saveConfigBinCache(cacheDir, fingerprint string, payload *configBinCachePay
 	}
 
 	dstPath := configBinCacheFilePath(cacheDir, fingerprint)
+	if _, statErr := os.Stat(dstPath); statErr == nil {
+		// Another goroutine/process already published the cache for this exact
+		// fingerprint; never remove dstPath (another reader may hold it open on
+		// Windows). Defer cleans up tmpPath.
+		return nil
+	}
 	if err := os.Rename(tmpPath, dstPath); err != nil {
-		// Windows os.Rename may fail if destination already exists.
-		_ = os.Remove(dstPath)
-		if err2 := os.Rename(tmpPath, dstPath); err2 != nil {
-			return err2
+		// On Windows, concurrent os.Rename onto the same destination can fail
+		// if another writer published dstPath or a reader already holds it open.
+		// Never remove dstPath; if dstPath now exists, treat as success and let
+		// defer clean up tmpPath.
+		if _, statErr := os.Stat(dstPath); statErr == nil {
+			return nil
 		}
+		return err
 	}
 	cleanupTmp = false
 	return nil
@@ -341,66 +350,86 @@ func loadConfigBinCache(cacheDir, expectedFingerprint string) (*configBinCachePa
 		}
 		return nil, false, err
 	}
-	defer f.Close()
+	corrupt := false
+	defer func() {
+		_ = f.Close()
+		if corrupt {
+			_ = os.Remove(path)
+		}
+	}()
 
 	var magic [8]byte
 	if _, err := io.ReadFull(f, magic[:]); err != nil {
+		corrupt = true
 		return nil, false, fmt.Errorf("read cache magic: %w", err)
 	}
 	if magic != configBinCacheMagic {
+		corrupt = true
 		return nil, false, fmt.Errorf("invalid cache magic")
 	}
 
 	var schema uint32
 	if err := binary.Read(f, binary.BigEndian, &schema); err != nil {
+		corrupt = true
 		return nil, false, fmt.Errorf("read cache schema: %w", err)
 	}
 	if schema != configBinCacheSchemaVersion {
+		corrupt = true
 		return nil, false, fmt.Errorf("cache schema mismatch: got %d want %d", schema, configBinCacheSchemaVersion)
 	}
 
 	var fpLen uint16
 	if err := binary.Read(f, binary.BigEndian, &fpLen); err != nil {
+		corrupt = true
 		return nil, false, fmt.Errorf("read cache fingerprint len: %w", err)
 	}
 	fpBytes := make([]byte, fpLen)
 	if _, err := io.ReadFull(f, fpBytes); err != nil {
+		corrupt = true
 		return nil, false, fmt.Errorf("read cache fingerprint: %w", err)
 	}
 	if string(fpBytes) != expectedFingerprint {
+		corrupt = true
 		return nil, false, fmt.Errorf("cache fingerprint mismatch")
 	}
 
 	var wantChecksum [32]byte
 	if _, err := io.ReadFull(f, wantChecksum[:]); err != nil {
+		corrupt = true
 		return nil, false, fmt.Errorf("read cache checksum: %w", err)
 	}
 
 	var payloadLen uint64
 	if err := binary.Read(f, binary.BigEndian, &payloadLen); err != nil {
+		corrupt = true
 		return nil, false, fmt.Errorf("read cache payload len: %w", err)
 	}
 	if payloadLen == 0 || payloadLen > configBinCacheMaxPayload {
+		corrupt = true
 		return nil, false, fmt.Errorf("invalid cache payload length: %d", payloadLen)
 	}
 
 	payloadBytes := make([]byte, payloadLen)
 	if _, err := io.ReadFull(f, payloadBytes); err != nil {
+		corrupt = true
 		return nil, false, fmt.Errorf("read cache payload: %w", err)
 	}
 	// Reject trailing bytes beyond declared payload length.
 	var extra [1]byte
 	if n, err := f.Read(extra[:]); n > 0 || (err != nil && err != io.EOF) {
+		corrupt = true
 		return nil, false, fmt.Errorf("unexpected trailing bytes in config cache")
 	}
 
 	gotChecksum := sha256.Sum256(payloadBytes)
 	if gotChecksum != wantChecksum {
+		corrupt = true
 		return nil, false, fmt.Errorf("cache payload checksum mismatch")
 	}
 
 	var payload configBinCachePayload
 	if err := gob.NewDecoder(bytes.NewReader(payloadBytes)).Decode(&payload); err != nil {
+		corrupt = true
 		return nil, false, fmt.Errorf("gob decode config cache: %w", err)
 	}
 	return &payload, true, nil

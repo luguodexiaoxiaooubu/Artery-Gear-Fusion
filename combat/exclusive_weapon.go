@@ -258,10 +258,30 @@ func exclusiveWeaponPiercedDef(actor, target *CombatFighter, eDef int32) int32 {
 	return eDef
 }
 
-// exclusiveWeaponCritMul 应用密刺幻影 lv20+ 暴击伤害 +30%（版本 S2 精确装配）。
-// 被动技能在引擎内无伤害执行路径，本钩子为 latent（分支数据已就绪，待触发路径）。
+// exclusiveWeaponRandomSingleTargetLocked 为 1012 专武 lv1..lv20（15001211..13）
+// 原文「随机单体敌方」挑衅选取随机 1 名存活目标（引擎确定性 RNG）。
+func (e *CombatEngine) exclusiveWeaponRandomSingleTargetLocked(liveTargets []*CombatFighter) []*CombatFighter {
+	if len(liveTargets) == 0 {
+		return nil
+	}
+	if len(liveTargets) == 1 || e == nil {
+		return liveTargets[:1]
+	}
+	if picked := e.heroAuditPickOneRandomLocked(liveTargets, "ew:1012:random-taunt", 0); picked != nil {
+		return []*CombatFighter{picked}
+	}
+	return liveTargets[:1]
+}
+
+// exclusiveWeaponCritMul 应用密刺幻影 lv20+ 暴击伤害 +30%（15001313/15001314）。
 func exclusiveWeaponCritMul(actor *CombatFighter, sk *CombatSkill, critMul float64) float64 {
-	if actor != nil && sk != nil && actor.WeaponID == weaponIDPhantom &&
+	if actor == nil || sk == nil {
+		return critMul
+	}
+	if bonus := dkSoulCritBonus(sk.OverviewID); bonus > 0 {
+		return critMul + bonus
+	}
+	if actor.WeaponID == weaponIDPhantom &&
 		exclusiveWeaponTier(actor.WeaponTier) >= 2 &&
 		inWeaponVersionRange(sk.OverviewID, weaponPhantomS2Min, weaponPhantomS2Max) {
 		critMul += 0.30
@@ -269,11 +289,41 @@ func exclusiveWeaponCritMul(actor *CombatFighter, sk *CombatSkill, critMul float
 	return critMul
 }
 
-// exclusiveWeaponExtraDamage 应用追加行动伤害修正（反击/援助/追击段内）：
-//   - 1002 tier3：自身援护/反击/追加攻击伤害 +20%；
-//   - 1003 全等阶：福音 S3 命中后下一次追加攻击 +40%（消费 GospelChaseBonus）。
-//
-// supportSkill（治疗分支）不参与；常规行动（!isExtraAction）不参与。
+// exclusiveWeaponExtraDamageLocked 应用追加行动伤害修正（反击/援助/追击段内）：
+//   - 1002 tier3（或持有 15000214）：自身援护/反击/追加攻击伤害 +20%；
+//   - 1003 全等阶（或持有 15000311..14）：福音 S3 命中后整次下一次追加攻击对全部目标 +40%
+//     （在首目标激活 gospelChaseCastActive 并在本施放结束清空，避免 AoE 第 2..4 目标漏增伤）。
+func (e *CombatEngine) exclusiveWeaponExtraDamageLocked(actor *CombatFighter, isExtraAction, supportSkill bool, dmg int32) int32 {
+	if !isExtraAction || supportSkill || actor == nil || dmg <= 0 {
+		return dmg
+	}
+	isHound30 := (actor.WeaponID == weaponIDHound && exclusiveWeaponTier(actor.WeaponTier) == 3) ||
+		heroAuditHasSkill(actor, weaponHoundS3Max) != nil
+	if isHound30 {
+		dmg = int32(float64(dmg) * 1.2)
+		if dmg < 1 {
+			dmg = 1
+		}
+		return dmg
+	}
+	isMelEW := actor.WeaponID == weaponIDMel || heroAuditHasSkill(actor, 15000311, 15000312, 15000313, 15000314) != nil
+	if isMelEW {
+		st := e.heroAuditStateLocked()
+		if actor.GospelChaseBonus {
+			actor.GospelChaseBonus = false
+			st.gospelChaseCastActive = true
+		}
+		if st.gospelChaseCastActive {
+			dmg = int32(float64(dmg) * 1.4)
+			if dmg < 1 {
+				dmg = 1
+			}
+		}
+	}
+	return dmg
+}
+
+// exclusiveWeaponExtraDamage 保留旧纯函数签名兼容单测直接调用。
 func exclusiveWeaponExtraDamage(actor *CombatFighter, isExtraAction, supportSkill bool, dmg int32) int32 {
 	if !isExtraAction || supportSkill || actor == nil || dmg <= 0 {
 		return dmg
@@ -306,11 +356,25 @@ func (e *CombatEngine) applyExclusiveWeaponKillAoELocked(actor *CombatFighter, s
 	if e == nil || actor == nil || sk == nil || res == nil {
 		return
 	}
-	if actor.WeaponID != weaponIDHound {
+	// HERO-P1-02: 以版本技能 ID (15000211..14) 或 WeaponID==1002 统一识别猎犬专武等阶，
+	// 并接入属性克制、通用增伤与 EW+30 (+20% 追加攻击伤害)。
+	inRange := inWeaponVersionRange(sk.OverviewID, weaponHoundS3Min, weaponHoundS3Max)
+	if actor.WeaponID != weaponIDHound && !inRange {
 		log.Printf("[WEAPON] 猎犬击杀追加：施法者 weaponID=%d 非 1002，跳过（版本技能与武器装配不一致）", actor.WeaponID)
 		return
 	}
-	tier := exclusiveWeaponTier(actor.WeaponTier)
+	var tier int
+	if inRange {
+		tier = int(sk.OverviewID - weaponHoundS3Min)
+		if tier < 0 {
+			tier = 0
+		}
+		if tier >= len(weaponHoundChaseRate) {
+			tier = len(weaponHoundChaseRate) - 1
+		}
+	} else {
+		tier = exclusiveWeaponTier(actor.WeaponTier)
+	}
 	rate := weaponHoundChaseRate[tier]
 	eAtk := actor.EffectiveAtk()
 	// 存活敌方按站位升序（map 迭代随机，必须排序保证 TargetHits 确定性）。
@@ -335,16 +399,24 @@ func (e *CombatEngine) applyExclusiveWeaponKillAoELocked(actor *CombatFighter, s
 		if _, marked := e.buffStateInfluenceLocked(target, IsMarkInfluence); marked {
 			mitigation *= 1.15
 		}
+		if !superCatIgnoresElementCounter(actor, target) && elementRelationFor(actor, target) == 1 {
+			mitigation *= elementAdvantageMultiplier()
+		}
+		amp := e.skillFullDamageAmpLocked(actor, target, sk, true) * heroAuditDuelOutgoingMul(actor, target) * heroAuditDuelNonAGVulnMul(target)
+		if tier == 3 {
+			// I18nData_Xls.lua:20261/20269: EW+30 自身进行援护/反击/追加攻击时伤害提高 20%。
+			amp *= 1.20
+		}
 		// 不可暴击：dmgType 恒 1，无 rollCrit。
-		dmg := int32(float64(eAtk) * rate * mitigation)
+		dmg := int32(float64(eAtk) * rate * mitigation * amp)
 		if dmg < 1 {
 			dmg = 1
 		}
 		rawDmg := dmg
 		shieldAbsorbW := int32(0)
 		landedDamage := false
-		// t71：设备型支援免伤立场（"不会受到伤害"无类型排除）在此独立伤害环同判。
-		if _, inv := e.buffStateInfluenceLocked(target, IsInvincibleInfluence); inv || e.supportDamageImmuneLocked(target) {
+		// t71/t80：无敌（5001）、限次无敌（5051）与设备型支援免伤立场在此独立伤害环同判。
+		if e.damageNullifiedLocked(target) || e.supportDamageImmuneLocked(target) {
 			dmg = 0
 		} else {
 			// 防守端通用规则（与段循环同口径：51300004 减伤、护盾吸收）。
@@ -375,17 +447,8 @@ func (e *CombatEngine) applyExclusiveWeaponKillAoELocked(actor *CombatFighter, s
 		if dmg > 0 {
 			landedDamage = true
 		}
-		if dmg > 0 && target.Shield > 0 {
-			absorb := dmg
-			if absorb > target.Shield {
-				absorb = target.Shield
-			}
-			target.Shield -= absorb
-			shieldAbsorbW = absorb
-			dmg -= absorb
-			// t13/B4：吸收量同步回护盾 buff 记账值（到期重算不得复活已耗盾量）。
-			e.clipShieldBuffsLocked(target)
-		}
+		// t13/B4：护盾吸收统一经 absorbShieldLocked 扣减并裁剪护盾 buff 账本、输出 [SHIELD] 轨迹。
+		shieldAbsorbW, dmg = e.absorbShieldLocked(target, dmg, "exclusive_weapon")
 		hpBeforeW := target.HP
 		target.HP -= dmg
 		if target.HP <= 0 {
@@ -464,4 +527,14 @@ func (e *CombatEngine) applyExclusiveWeaponDeathPushLocked(dead *CombatFighter) 
 		tier := exclusiveWeaponTier(f.WeaponTier)
 		e.addProceedingLocked(f, weaponPhantomDeathPush[tier])
 	}
+}
+
+// exclusiveWeaponHostileMatchesAGClause defines the unified PvE/PvP target policy for exclusive
+// weapon clauses worded with 「敌方战姬」 (e.g. Lalis EW 15016211..14 「敌方战姬阵亡时减 S2 CD」
+// and Lobelia EW+20 15004213/14 「敌方存在热熔属性战姬时自推 8%」).
+// [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-07: In PvE stages, 「敌方战姬」 applies uniformly
+// to ALL hostile combatants (both PvP ArmorGirls and PvE mech mobs/bosses), ensuring player EWs
+// remain fully functional across PvE and PvP without inconsistent IsArmorGirl filtering.
+func exclusiveWeaponHostileMatchesAGClause(target *CombatFighter) bool {
+	return target != nil
 }

@@ -72,7 +72,11 @@ func dispelStealClausesForSkill(overviewID, level int32) []dispelStealClause {
 		// 15000802 第三句：「解除全体敌方目标的〈防护罩〉状态」。
 		// 有驱散动词 + 防护罩 + 无方向词（增益/减益）→ 全体增益侧移除。
 		// t248 因无方向词整句丢弃，此处补条目（公共 parser 小 hunk 见施工报告）。
+		// B-P0-02：必须先过滤否定修饰词（如 15017687「不可解除的防护罩」）与自身方向（如 15016675「解除自身防护罩」），
+		// 严禁把自盾或不可解除盾误判为扒光敌方全队护盾。
 		if strings.Contains(clause, "防护罩") && reT248Verb.MatchString(clause) &&
+			!t199IsNonActionDispelClause(clause) &&
+			!strings.Contains(clause, "自身") && !strings.Contains(clause, "自己") &&
 			!strings.Contains(clause, "增益") && !strings.Contains(clause, "强化") &&
 			!strings.Contains(clause, "减益") && !strings.Contains(clause, "弱化") {
 			out = append(out, dispelStealClause{TargetType: 1, Count: 0, Probability: 100, ShieldStrip: true})
@@ -148,14 +152,14 @@ func (e *CombatEngine) dispelStealMultiLocked(actor *CombatFighter, sk *CombatSk
 	}
 	rt := e.SkillFWLiveLocked()
 	label := "dispel-steal:" + itoa32(sk.OverviewID)
-	for _, cl := range clauses {
+	for clIdx, cl := range clauses {
 		switch {
 		case cl.Steal:
 			for _, t := range liveTargets {
 				if t == nil || t.IsDead {
 					continue
 				}
-				if !t52Roll(cl.Probability) {
+				if !e.rollT52PercentLocked(t, cl.Probability, label+":steal:"+itoa32(int32(clIdx)), uint16(t.Position)) {
 					continue
 				}
 				e.stealBuffsLocked(actor, t, int32(cl.Count), label)
@@ -165,7 +169,7 @@ func (e *CombatEngine) dispelStealMultiLocked(actor *CombatFighter, sk *CombatSk
 				if t == nil || t.IsDead {
 					continue
 				}
-				if !t52Roll(cl.Probability) {
+				if !e.rollT52PercentLocked(t, cl.Probability, label+":shieldstrip:"+itoa32(int32(clIdx)), uint16(t.Position)) {
 					continue
 				}
 				line := SkillFWDeltaLine{
@@ -179,7 +183,7 @@ func (e *CombatEngine) dispelStealMultiLocked(actor *CombatFighter, sk *CombatSk
 			if actor.IsDead {
 				continue
 			}
-			if !t52Roll(cl.Probability) {
+			if !e.rollT52PercentLocked(actor, cl.Probability, label+":self:"+itoa32(int32(clIdx)), uint16(actor.Position)) {
 				continue
 			}
 			if cl.Shorten > 0 {
@@ -193,7 +197,7 @@ func (e *CombatEngine) dispelStealMultiLocked(actor *CombatFighter, sk *CombatSk
 					if t == nil || t.IsDead {
 						continue
 					}
-					if !t52Roll(cl.Probability) {
+					if !e.rollT52PercentLocked(t, cl.Probability, label+":dispel:"+itoa32(int32(clIdx)), uint16(t.Position)) {
 						continue
 					}
 					if cl.Shorten > 0 {
@@ -213,7 +217,7 @@ func (e *CombatEngine) dispelStealMultiLocked(actor *CombatFighter, sk *CombatSk
 					if t == nil || t.IsDead {
 						continue
 					}
-					if !t52Roll(cl.Probability) {
+					if !e.rollT52PercentLocked(t, cl.Probability, label+":cleanse:"+itoa32(int32(clIdx)), uint16(t.Position)) {
 						continue
 					}
 					e.applyActiveDispelDeltaLocked(actor, t, sk, 2, cl.Count, label)

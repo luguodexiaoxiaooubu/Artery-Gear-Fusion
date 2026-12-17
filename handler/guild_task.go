@@ -23,7 +23,7 @@ func (h *GuildHandler) handleTaskList(uid int32, body []byte) []byte {
 		}
 		ensureGuildDaily(g, now)
 		ensureGuildTasks(g, now)
-		tasks = taskWires(g)
+		tasks = taskWiresForMember(g, uid)
 	})
 	b := pb.NewWireBuf(256)
 	b.Varint(1, int64(code))
@@ -57,7 +57,7 @@ func (h *GuildHandler) handleTaskReward(uid int32, body []byte) []byte {
 			code = errNotFindGuildTask
 			return
 		}
-		switch t.State {
+		switch taskStateForMember(t, uid) {
 		case 2:
 			code = errGuildTaskReceived
 			return
@@ -65,7 +65,14 @@ func (h *GuildHandler) handleTaskReward(uid int32, body []byte) []byte {
 			code = errNotAchievedGuildTask
 			return
 		}
-		t.State = 2
+		if t.ClaimedBy == nil {
+			t.ClaimedBy = map[int32]bool{}
+		}
+		t.ClaimedBy[uid] = true
+		// 保持任务本身 State=1（已完成），仅在 ClaimedBy[uid] 记已领，避免一人领取阻断其余同盟成员。
+		if t.State < 1 {
+			t.State = 1
+		}
 		if cfgRow, ok := config.GetGuildTask(taskID); ok {
 			playerCb = cfgRow.PlayerContribution
 			guildCb = cfgRow.GuildContribution
@@ -76,12 +83,7 @@ func (h *GuildHandler) handleTaskReward(uid int32, body []byte) []byte {
 				}
 			}
 		}
-		for _, tw := range taskWires(g) {
-			if tw.TaskID == taskID {
-				task = tw
-				break
-			}
-		}
+		task = taskStateToWireForMember(t, uid)
 	})
 	if code == errOK && (len(rewardsToGrant) > 0 || playerCb > 0 || guildCb > 0 || guildExp > 0) {
 		h.store.GrantGuildContribAndRewards(uid, playerCb, guildCb, guildExp, config.GetConfigManager(), rewardsToGrant)

@@ -67,7 +67,6 @@ type StatScale struct {
 // fail-open 原因（写进 Reason，供一次性日志与审计核对）。
 const (
 	StatScaleNoText       = "no_text"
-	StatScaleNoDamageTerm = "no_damage_clause"
 	StatScaleTargetHPTerm = "target_hp_basis" // B 类混合项（目标最大生命值/已损失/当前）
 	StatScaleCapped       = "capped"          // 最多/至多/上限
 	// StatScaleRelative：文案含**目标相对**口径（「自身速度每比目标高 1 点，额外提高 0.25%

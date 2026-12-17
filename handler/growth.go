@@ -287,6 +287,9 @@ func (h *ArmorGirlHandler) HandleArmorGirlRank(uid int32, req *pb.ArmorGirlRankR
 		if h.store.ArmorGirlHomeRoomID(uid, id) > 0 {
 			return &pb.ArmorGirlRankRsp{ErrorCode: errAGLackMaterial}
 		}
+		if h.store.IsArmorGirlInPVPDefend(uid, id) {
+			return &pb.ArmorGirlRankRsp{ErrorCode: errAGLackMaterial}
+		}
 		// 客户端已注释原版 available=6 拒绝分支，支持素材自带 rank 继承（UIAGRankUpgradeCtrl.lua:734 m_NextRank = m_NextRank + ag.rank + 1）。
 		if !rankMaterialAllowed(target, targetMeta, mat) {
 			return &pb.ArmorGirlRankRsp{ErrorCode: errAGLackMaterial}
@@ -463,6 +466,9 @@ func (h *ArmorGirlHandler) HandleArmorGirlUpStarBatch(uid int32, req *pb.ArmorGi
 				return &pb.ArmorGirlUpStarBatchRsp{ErrorCode: errAGLackMaterial}
 			}
 			if h.store.ArmorGirlHomeRoomID(uid, id) > 0 {
+				return &pb.ArmorGirlUpStarBatchRsp{ErrorCode: errAGLackMaterial}
+			}
+			if h.store.IsArmorGirlInPVPDefend(uid, id) {
 				return &pb.ArmorGirlUpStarBatchRsp{ErrorCode: errAGLackMaterial}
 			}
 			// 同星级即可当狗粮（不同角色也行）；旧实现误要求同 tableId。

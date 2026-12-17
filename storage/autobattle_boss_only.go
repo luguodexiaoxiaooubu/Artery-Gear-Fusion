@@ -4,7 +4,7 @@ package storage
 //
 // 数据落点：AutoBattleConfig.BossOnly（domainAutoBattleConfigs 的一行，dkey=uid），
 // 随 storeSnapshot 全量快照进 SQLite；不再写 data/autobattle_boss_only.json。
-// 旧 JSON 文件已彻底下线：运行期不读不写、不再导入（见 autobattle_paths.go）。
+// 旧 JSON 文件已彻底下线：运行期不读不写、不再导入。
 //
 // 取值语义与客户端 AutoConf.bossOnly 完全一致（client_dump/lua/UI/UIMap/UIAutoCombatCtrl.lua:1942
 // 的注释「1,boss释放 0直接释放」；消费点在 CombatMainController.lua:2435-2447）：
@@ -26,19 +26,6 @@ func normalizeBossOnly(v int32) int32 {
 	}
 	return 0
 }
-
-// SetAutoBattleBossOnlyPathForTest 重定向旧版必杀限制文件（只影响 Load 期一次性导入）。
-func SetAutoBattleBossOnlyPathForTest(path string) {
-	setLegacyPathOverride(legacyAutoBattleBossOnlyFile, path)
-}
-
-// AutoBattleBossOnlyPathForTest 返回当前必杀限制旧文件路径（单测断言隔离生效）。
-func AutoBattleBossOnlyPathForTest() string {
-	return abLegacyPath(legacyAutoBattleBossOnlyFile)
-}
-
-// ResetAutoBattleBossOnlyCacheForTest 保留旧测试 API：开关已随快照入库，无缓存可清。
-func ResetAutoBattleBossOnlyCacheForTest() {}
 
 // GetAutoBattleBossOnly 读取账号级必杀限制（0=直接释放 / 1=仅对 BOSS 释放）。
 // 无设置行或字段缺失一律返回 0（默认直接释放，行为同接线之前）。

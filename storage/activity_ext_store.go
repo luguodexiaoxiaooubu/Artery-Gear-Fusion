@@ -1,5 +1,10 @@
 package storage
 
+import (
+	"server/config"
+	"server/pb"
+)
+
 // 活动扩展域（M20 解谜 / M23 回归累充累消 / M24 全服Boss+角色任务+奖励树）的持久化。
 //
 // 设计取舍：这些系统在服务端没有配表（Jigsaw/Alchemy/GlobalBoss/CumRecharge/
@@ -103,4 +108,75 @@ func (s *Store) ActExtSet(uid int32, kind string, id, val int32) {
 	m := s.actExtLocked(uid).bucketLocked(kind)
 	m[id] = val
 	s.savePlayerLocked(uid)
+}
+
+// ClaimTreeNodeResult 承载 290002 单锁原子领奖结果。
+type ClaimTreeNodeResult struct {
+	AlreadyClaimed bool
+	MissingPrev    bool
+	GrantResult    *GrantResult
+	ClaimedIDs     map[int32]int32
+}
+
+// ClaimTreeNodeReward 在单把 s.mu 写锁内原子完成积分树节点领奖：
+//  1. 校验节点未领取与全部前置 lastNodes 已领取；
+//  2. 校验玩家存在并走 GrantRoutedRewardsLocked 发放真实奖励；
+//  3. 仅当实际发奖非空（len(res.Rewards) > 0）时才将 nodeID 置为已领并落盘，
+//     发奖空/失败时零副作用，绝不永久锁死重试。
+func (s *Store) ClaimTreeNodeReward(
+	uid int32,
+	kind string,
+	nodeID int32,
+	lastNodes []int32,
+	cfg *config.ConfigManager,
+	rewards []*pb.Reward,
+) ClaimTreeNodeResult {
+	cloneMap := func(src map[int32]int32) map[int32]int32 {
+		out := make(map[int32]int32, len(src))
+		for k, v := range src {
+			out[k] = v
+		}
+		return out
+	}
+	if s == nil || uid <= 0 || nodeID <= 0 {
+		return ClaimTreeNodeResult{ClaimedIDs: map[int32]int32{}}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing := s.actExtReadLocked(uid, kind)
+	if existing[nodeID] != 0 {
+		return ClaimTreeNodeResult{
+			AlreadyClaimed: true,
+			ClaimedIDs:     cloneMap(existing),
+		}
+	}
+	for _, prev := range lastNodes {
+		if existing[prev] == 0 {
+			return ClaimTreeNodeResult{
+				MissingPrev: true,
+				ClaimedIDs:  cloneMap(existing),
+			}
+		}
+	}
+	if s.players[uid] == nil || len(rewards) == 0 {
+		return ClaimTreeNodeResult{
+			ClaimedIDs: cloneMap(existing),
+		}
+	}
+	res := s.GrantRoutedRewardsLocked(uid, cfg, rewards)
+	if res == nil || len(res.Rewards) == 0 {
+		return ClaimTreeNodeResult{
+			GrantResult: res,
+			ClaimedIDs:  cloneMap(existing),
+		}
+	}
+	bucket := s.actExtLocked(uid).bucketLocked(kind)
+	bucket[nodeID] = 1
+	s.savePlayerLocked(uid)
+	return ClaimTreeNodeResult{
+		GrantResult: res,
+		ClaimedIDs:  cloneMap(bucket),
+	}
 }

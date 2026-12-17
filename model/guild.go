@@ -48,23 +48,26 @@ type GuildApply struct {
 
 // GuildTaskState 是 GUILDTASKINFO（公会任务：17028/17034/17029）的持久化形态。
 type GuildTaskState struct {
-	TaskID      int32 `json:"task_id"`
-	State       int32 `json:"state"` // 0=进行中 1=可领取 2=已领取
-	CurSchedule int32 `json:"cur_schedule"`
-	MaxSchedule int32 `json:"max_schedule"`
-	RefreshTime int64 `json:"refresh_time"`
+	TaskID      int32          `json:"task_id"`
+	State       int32          `json:"state"` // 0=进行中 1=可领取 2=已领取（兼容旧存档）
+	CurSchedule int32          `json:"cur_schedule"`
+	MaxSchedule int32          `json:"max_schedule"`
+	RefreshTime int64          `json:"refresh_time"`
+	ClaimedBy   map[int32]bool `json:"claimed_by,omitempty"` // 按成员 uid 隔离本周领奖状态
 }
 
 // GuildSupportState 是 GUILDSUPPORTINFO（公会助战：17023/17024/17030）的持久化形态。
 type GuildSupportState struct {
-	ItemID           int32 `json:"item_id"` // 助战战姬/道具 id（客户端 17030 传入并回显）
-	SupportNum       int32 `json:"support_num"`
-	SingleSupportNum int32 `json:"single_support_num"`
-	SupportMaxNum    int32 `json:"support_max_num"`
-	State            int32 `json:"state"`
-	ReceivedNum      int32 `json:"received_num"`
-	ExclID           int32 `json:"excl_id"`
-	RefreshTime      int64 `json:"refresh_time"`
+	ItemID           int32          `json:"item_id"` // 助战战姬/道具 id（客户端 17030 传入并回显）
+	SupportNum       int32          `json:"support_num"`
+	SingleSupportNum int32          `json:"single_support_num"`
+	SupportMaxNum    int32          `json:"support_max_num"`
+	State            int32          `json:"state"`
+	ReceivedNum      int32          `json:"received_num"`
+	ExclID           int32          `json:"excl_id"`
+	RefreshTime      int64          `json:"refresh_time"`
+	RequesterUID     int32          `json:"requester_uid,omitempty"`
+	Supporters       map[int32]bool `json:"supporters,omitempty"` // 本日已对该请求捐献的成员 uid
 }
 
 // GuildBossEntry 是 GUILDBOSSINFO（GuildBoss.proto:13-22）的持久化形态。
@@ -72,11 +75,13 @@ type GuildBossEntry struct {
 	TableID int32 `json:"table_id"`
 	IsLock  bool  `json:"is_lock"`
 	// IsComplete 表示该难度已被击破；RemainHP 在 HPScale>=2 时是千分比 0..1000。
-	IsComplete bool    `json:"is_complete"`
-	RemainHP   int64   `json:"remain_hp"`
-	RemainTime int64   `json:"remain_time"`
-	LockAG     []int32 `json:"lock_ag"`
-	LockEquip  []int32 `json:"lock_equip"`
+	IsComplete      bool    `json:"is_complete"`
+	RemainHP        int64   `json:"remain_hp"`
+	RemainTime      int64   `json:"remain_time"`
+	LockAG          []int32 `json:"lock_ag"`
+	LockEquip       []int32 `json:"lock_equip"`
+	PursuitActive   bool    `json:"pursuit_active,omitempty"`
+	PursuitExpireAt int64   `json:"pursuit_expire_at,omitempty"`
 }
 
 // GuildBossTaskState 是 GUILDBOSSTASKINFO（GuildBoss.proto:35-41）的持久化形态。
@@ -94,6 +99,21 @@ type GuildBossLogEntry struct {
 	BossID   int32  `json:"boss_id"`
 	First    bool   `json:"first"`
 	KillTime int64  `json:"kill_time"`
+}
+
+// GuildBossPlayerProgress 是单个指挥官在同盟推演（M18）中的个人挑战进度。
+type GuildBossPlayerProgress struct {
+	UID         int32                     `json:"uid"`
+	FreeCount   int32                     `json:"free_count"`
+	RefreshTime int64                     `json:"refresh_time"`
+	PayCount    int32                     `json:"pay_count"`
+	BuyCount    int32                     `json:"buy_count"`
+	Bosses      map[int32]*GuildBossEntry `json:"bosses"`
+	Hurt        int64                     `json:"hurt"`
+	RemainHP    int64                     `json:"remain_hp"`
+	SettleAt    int64                     `json:"settle_at"`
+	StageSetID  int32                     `json:"stage_set_id,omitempty"`
+	HPScale     int32                     `json:"hp_scale,omitempty"`
 }
 
 // GuildBossState 是公会 Boss 活动（M18 20000-20007）的持久化状态。
@@ -118,6 +138,11 @@ type GuildBossState struct {
 	// HPScale 是内部血量口径版本：0/1=旧绝对值（1,000,000），2=千分比（0..1000）。
 	// 迁移完成后恒为 2；20000/20007 对外统一换算为 0..100 百分比。
 	HPScale int32 `json:"hp_scale,omitempty"`
+	// PlayerProgress 按指挥官 uid 隔离 Boss 血量/次数/解锁/追击状态（Help_content_101203 page1 desc3）；
+	// Tasks 与 Logs 仍由全同盟共享（同盟战况 desc2）。
+	PlayerProgress map[int32]*GuildBossPlayerProgress `json:"player_progress,omitempty"`
+	// LegacyMigrated 标记老存档顶级共享字段（Bosses/FreeCount 等）是否已一次性迁移完毕。
+	LegacyMigrated bool `json:"legacy_migrated,omitempty"`
 }
 
 // GuildGvgSquad 是公会战进攻/防守阵容（230008 写入，230007/230017 回显）。
@@ -160,6 +185,7 @@ type GuildGvgShadowGuild struct {
 // 唯一权威来源：6001 只认这里的 ArmorGirlSet1（绝不回退默认编队），
 // 230030 只认 TargetUID/FleetPos，避免跨局误判。
 type GuildGvgPendingAttack struct {
+	AttackerUID   int32    `json:"attacker_uid,omitempty"`
 	TargetUID     int32    `json:"target_uid,omitempty"`
 	FleetPos      int32    `json:"fleet_pos,omitempty"`
 	Round         int32    `json:"round,omitempty"`
@@ -174,6 +200,9 @@ type GuildGvgPendingAttack struct {
 type GvgBattleResult struct {
 	Win        bool  `json:"win,omitempty"`
 	Draw       bool  `json:"draw,omitempty"`
+	TwoWave    bool  `json:"two_wave,omitempty"`
+	Win1       bool  `json:"win1,omitempty"`
+	Win2       bool  `json:"win2,omitempty"`
 	BattleID   int32 `json:"battle_id,omitempty"`
 	Wave       int32 `json:"wave,omitempty"`
 	Team1Alive bool  `json:"team1_alive,omitempty"`
@@ -242,18 +271,25 @@ type GuildGvgState struct {
 	//
 	// 老存档反序列化为零值；ensureGvg 在开关开启时惰性补齐。关闭开关只
 	// 停止生成/使用影子数据，不清除已落盘字段（可无损回滚）。
-	SoloMode      bool                          `json:"solo_mode,omitempty"`
-	ShadowGuild   *GuildGvgShadowGuild          `json:"shadow_guild,omitempty"`
-	ShadowFleets  map[int32]*GuildGvgBattleship `json:"shadow_fleets,omitempty"`
-	ShadowSquads  map[int32]*GuildGvgSquad      `json:"shadow_squads,omitempty"`
-	PendingAttack *GuildGvgPendingAttack        `json:"pending_attack,omitempty"`
-	// PendingRoundReward 是下一次 230001 需要展示的轮次奖励数量（1080 奖章）。
-	// 只做展示去重，真实入包已在 230030 完成，绝不二次发奖。
+	SoloMode     bool                          `json:"solo_mode,omitempty"`
+	ShadowGuild  *GuildGvgShadowGuild          `json:"shadow_guild,omitempty"`
+	ShadowFleets map[int32]*GuildGvgBattleship `json:"shadow_fleets,omitempty"`
+	ShadowSquads map[int32]*GuildGvgSquad      `json:"shadow_squads,omitempty"`
+	// PendingAttacks 按进攻者 uid 隔离 230020 进攻意图，避免多人同盟并发互踩。
+	PendingAttacks map[int32]*GuildGvgPendingAttack `json:"pending_attacks,omitempty"`
+	// PendingAttack 为老存档遗留单槽位字段，ensureGvg 幂等迁移进 PendingAttacks 后清空。
+	PendingAttack *GuildGvgPendingAttack `json:"pending_attack,omitempty"`
+	// MemberPendingRoundRewards / MemberRoundRewardDelivered* 按玩家 uid 隔离下一次
+	// 230001 展示的轮次奖励弹窗（只做展示去重，真实入包已在 230030 完成）。
+	MemberPendingRoundRewards       map[int32]int32 `json:"member_pending_round_rewards,omitempty"`
+	MemberRoundRewardDelivered      map[int32]bool  `json:"member_round_reward_delivered,omitempty"`
+	MemberRoundRewardDeliveredRound map[int32]int32 `json:"member_round_reward_delivered_round,omitempty"`
+	// 以下三项为老存档遗留全公会单例字段，ensureGvg 幂等迁移至按人 map 后清空。
 	PendingRoundReward        int32 `json:"pending_round_reward,omitempty"`
 	RoundRewardDelivered      bool  `json:"round_reward_delivered,omitempty"`
 	RoundRewardDeliveredRound int32 `json:"round_reward_delivered_round,omitempty"`
 	// SoloRoundID 是影子舰队血量/进攻次数所归属的 GuildgvgroundsData 轮次 id。
-	// 轮次切换时重置 MyAttackNum 并回满 5 个据点（单人畅打口径）。
+	// 轮次切换时重置全员 Attacks 并回满 5 个据点（单人/多人同盟按轮重置）。
 	SoloRoundID int32 `json:"solo_round_id,omitempty"`
 }
 
@@ -303,6 +339,7 @@ type GuildRecord struct {
 	TaskRefreshTime int64                        `json:"task_refresh_time"`
 	Supports        map[int32]*GuildSupportState `json:"supports"`
 	Icons           map[int32]bool               `json:"icons"` // 已解锁公会头像
+	Buffs           map[int32]int32              `json:"buffs,omitempty"`
 	Boss            *GuildBossState              `json:"boss"`
 	Gvg             *GuildGvgState               `json:"gvg"`
 }
@@ -379,6 +416,18 @@ func (g *GuildRecord) GvgState() *GuildGvgState {
 	}
 	if g.Gvg.ShadowSquads == nil {
 		g.Gvg.ShadowSquads = map[int32]*GuildGvgSquad{}
+	}
+	if g.Gvg.PendingAttacks == nil {
+		g.Gvg.PendingAttacks = map[int32]*GuildGvgPendingAttack{}
+	}
+	if g.Gvg.MemberPendingRoundRewards == nil {
+		g.Gvg.MemberPendingRoundRewards = map[int32]int32{}
+	}
+	if g.Gvg.MemberRoundRewardDelivered == nil {
+		g.Gvg.MemberRoundRewardDelivered = map[int32]bool{}
+	}
+	if g.Gvg.MemberRoundRewardDeliveredRound == nil {
+		g.Gvg.MemberRoundRewardDeliveredRound = map[int32]int32{}
 	}
 	return g.Gvg
 }

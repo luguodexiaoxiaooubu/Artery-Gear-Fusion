@@ -23,6 +23,7 @@ package storage
 
 import (
 	"log"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	"server/config"
@@ -52,6 +53,9 @@ func (s *Store) BuildClimbingTowers(uid int32) *pb.ClimbingTowers {
 	if !ok || pve == nil {
 		pve = s.initDefaultPveState(uid)
 		s.playerPveStates[uid] = pve
+	}
+	if s.ensureT5PveLocked(pve, time.Now().Unix()) {
+		s.savePlayerLocked(uid)
 	}
 	cfg := config.GetConfigManager()
 	leves := cfg.SpireGroupLeves(config.SpireGroupHeatCrack)
@@ -92,6 +96,9 @@ func (s *Store) BuildColorTowerGroup(uid int32) *pb.ColorTowerGroup {
 	if !ok || pve == nil {
 		pve = s.initDefaultPveState(uid)
 		s.playerPveStates[uid] = pve
+	}
+	if s.ensureT5PveLocked(pve, time.Now().Unix()) {
+		s.savePlayerLocked(uid)
 	}
 	cfg := config.GetConfigManager()
 	normal, _ := cfg.ThreeColorTowerGroups()
@@ -171,7 +178,7 @@ func (s *Store) recordSpireClearLocked(pve *model.PlayerPveState, sectionID int3
 				ClearFloors:    []int32{},
 				RewardedFloors: []int32{},
 				DailyResetTime: now,
-				Time:           nextDailyResetUnix(now),
+				Time:           nextMonthlyResetUnix(now),
 			}
 		}
 		pve.Spire.ClearFloors = appendUniqueInt32(pve.Spire.ClearFloors, sectionID)

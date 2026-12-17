@@ -22,7 +22,24 @@ var t103ExtraAttackDamageSkills = map[int32]bool{
 
 var reT103ExtraAtkDmgPct = regexp.MustCompile(`自身进行追加攻击时，伤害提高\s*([0-9]+(?:\.[0-9]+)?)\s*%`)
 
-// t103ExtraAttackBonus 追加攻击伤害加成（反击/援助/追击段内）。
+// t103ExtraAttackBonusLocked 追加攻击伤害加成（HERO-P2-05：严格限定追加攻击 stageparam==4，
+// 排除反击 stageparam==3 与援助 stageparam==2）。
+func (e *CombatEngine) t103ExtraAttackBonusLocked(actor *CombatFighter, isExtraAction, supportSkill bool, dmg int32) int32 {
+	if !isExtraAction || supportSkill || actor == nil || dmg <= 0 {
+		return dmg
+	}
+	if e != nil {
+		if e.executingCounter || e.executingAssist {
+			return dmg
+		}
+		if st := e.heroAuditState.Load(); st != nil && st.extraActionStageParam != 0 && st.extraActionStageParam != 4 {
+			return dmg
+		}
+	}
+	return t103ExtraAttackBonus(actor, isExtraAction, supportSkill, dmg)
+}
+
+// t103ExtraAttackBonus 追加攻击伤害加成（纯函数兼容壳，供单测直接调用）。
 // 常规行动（!isExtraAction）与治疗分支（supportSkill）不参与 —— 与既有专武追加倍率同一口径。
 func t103ExtraAttackBonus(actor *CombatFighter, isExtraAction, supportSkill bool, dmg int32) int32 {
 	if !isExtraAction || supportSkill || actor == nil || dmg <= 0 {

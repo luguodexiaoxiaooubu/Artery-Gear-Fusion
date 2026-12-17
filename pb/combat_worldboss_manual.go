@@ -199,13 +199,12 @@ func BuildWorldBossMainS2C(errCode int32, info *WBMainInfo) []byte {
 	if errCode == int32(Err_Success) {
 		msg.MainInfo = wbMainInfoToProto(info)
 	}
-	b, _ := protoMarshalPartial.Marshal(msg)
-	return b
+	return marshalProtoPartialOrLog("BuildWorldBossMainS2C", msg)
 }
 
 // BuildWorldBossRankListS2C 编码 WorldBossRankList_S2C。
 func BuildWorldBossRankListS2C(errCode int32, maxHit, week, season []*WBRankInfo, ownMax, ownWeek, ownSeason, ownMaxRank, ownWeekRank, ownSeasonRank int32) []byte {
-	b, _ := protoMarshalPartial.Marshal(&WorldBossRankList_S2C{
+	return marshalProtoPartialOrLog("BuildWorldBossRankListS2C", &WorldBossRankList_S2C{
 		ErrorCode:      proto.Int32(errCode),
 		MaxHitList:     wbRankInfosToProto(maxHit),
 		WeekList:       wbRankInfosToProto(week),
@@ -217,12 +216,11 @@ func BuildWorldBossRankListS2C(errCode int32, maxHit, week, season []*WBRankInfo
 		OwnWeekRank:    proto.Int32(ownWeekRank),
 		OwnSeasonRank:  proto.Int32(ownSeasonRank),
 	})
-	return b
 }
 
 // BuildHistoryRankListS2C 编码 HistoryRankList_S2C（type/index 回显 required）。
 func BuildHistoryRankListS2C(errCode int32, list []*WBRankInfo, ownScore, ownRank, typ, index int32) []byte {
-	b, _ := protoMarshalPartial.Marshal(&HistoryRankList_S2C{
+	return marshalProtoPartialOrLog("BuildHistoryRankListS2C", &HistoryRankList_S2C{
 		ErrorCode: proto.Int32(errCode),
 		RankList:  wbRankInfosToProto(list),
 		OwnScore:  proto.Int32(ownScore),
@@ -230,16 +228,14 @@ func BuildHistoryRankListS2C(errCode int32, list []*WBRankInfo, ownScore, ownRan
 		Type:      proto.Int32(typ),
 		Index:     proto.Int32(index),
 	})
-	return b
 }
 
 // BuildGetRankTeamInfoS2C 编码 GetRankTeamInfo_S2C。
 func BuildGetRankTeamInfoS2C(errCode int32, team []*WBAGInfo) []byte {
-	b, _ := proto.Marshal(&GetRankTeamInfo_S2C{
+	return marshalProtoOrLog("BuildGetRankTeamInfoS2C", &GetRankTeamInfo_S2C{
 		ErrorCode: proto.Int32(errCode),
 		Team:      wbAGInfosToProto(team),
 	})
-	return b
 }
 
 // BuildBattleLogS2C 编码 BattleLog_S2C。
@@ -257,8 +253,7 @@ func BuildBattleLogS2C(errCode int32, logs []*WBBattleLog) []byte {
 			Time:   proto.Int32(l.Time),
 		})
 	}
-	b, _ := proto.Marshal(msg)
-	return b
+	return marshalProtoOrLog("BuildBattleLogS2C", msg)
 }
 
 // BuildLinkViewS2C 编码 linkView_S2C（errorCode required，其余 optional）。
@@ -271,8 +266,7 @@ func BuildLinkViewS2C(errCode int32, icon, head int32, firstList []int32, name, 
 		msg.Name = proto.String(name)
 		msg.FailName = proto.String(failName)
 	}
-	b, _ := proto.Marshal(msg)
-	return b
+	return marshalProtoOrLog("BuildLinkViewS2C", msg)
 }
 
 // BuildWorldBossSettleS2C 编码 WorldBossSettleAccounts_S2C。
@@ -288,8 +282,7 @@ func BuildWorldBossSettleS2C(errCode int32, isNew bool, score, hurt, addition in
 		msg.MainInfo = wbMainInfoToProto(info)
 		msg.Exp = proto.Int32(exp)
 	}
-	b, _ := protoMarshalPartial.Marshal(msg)
-	return b
+	return marshalProtoPartialOrLog("BuildWorldBossSettleS2C", msg)
 }
 
 // BuildWorldBossSweepS2C 编码 WorldBossSweep_S2C（rewardGroup 是 repeated SWEEPREWARDGROUP）。
@@ -304,18 +297,16 @@ func BuildWorldBossSweepS2C(errCode int32, rewardGroups [][]*Reward, info *WBMai
 		msg.MainInfo = wbMainInfoToProto(info)
 		msg.Exp = proto.Int32(exp)
 	}
-	b, _ := protoMarshalPartial.Marshal(msg)
-	return b
+	return marshalProtoPartialOrLog("BuildWorldBossSweepS2C", msg)
 }
 
 // BuildWorldBossSeasonSettlePush 编码 WorldBossSeasonSettle_S2C_Push（全 required）。
 func BuildWorldBossSeasonSettlePush(startSeason, lastSeason, lastRank, lastSeasonScore int32, rewards []*Reward) []byte {
-	b, _ := proto.Marshal(&WorldBossSeasonSettle_S2C_Push{
+	return marshalProtoOrLog("BuildWorldBossSeasonSettlePush", &WorldBossSeasonSettle_S2C_Push{
 		StartSeason:     proto.Int32(startSeason),
 		LastSeason:      proto.Int32(lastSeason),
 		LastRank:        proto.Int32(lastRank),
 		LastSeasonScore: proto.Int32(lastSeasonScore),
 		Rewards:         rewardsToREWARDs(rewards),
 	})
-	return b
 }

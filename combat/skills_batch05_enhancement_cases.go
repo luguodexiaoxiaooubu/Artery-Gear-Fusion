@@ -92,9 +92,7 @@ func (e *CombatEngine) skillsBatch05RunHolderPreCastLocked(actor *CombatFighter,
 		}
 		return
 	}
-	if e.passivesDisabled {
-		return
-	}
+	// HERO-P1-11: 15019703/06/07/09 为主动 S3 技能，前置清 2 减益与全队治疗不受 e.passivesDisabled 拦截。
 	if !skillsBatch05FlavorSkills[sk.OverviewID] {
 		return
 	}
@@ -189,26 +187,14 @@ func (e *CombatEngine) skillsBatch05ShootingPostCastLocked(actor *CombatFighter,
 		if len(e.ExecuteDispelLocked(target, 1, 1)) == 0 {
 			continue
 		}
-		probe := ActiveBuffSpec{
-			ItemShowID: skillsBatch05CorrosionShow,
-			StateID:    skillsBatch05CorrosionState,
-			Duration:   1,
-			IsDebuff:   true,
-		}
-		if e.t68FixedResistBlocks(actor, target) || debuffResisted(actor, target, probe) {
-			e.queueBuffEffectLocked(buffEffectWire{
-				Side: string(target.Side), Pos: target.Position, EffectID: PseudoBuffEffectResist,
-			})
-			continue
-		}
-		spec := BuffSpecFromConfig(skillsBatch05CorrosionState, 1)
-		if spec == nil {
-			continue
-		}
-		spec.SourceSide = actor.Side
-		spec.SourcePos = actor.Position
-		spec.Label = "batch05:15105298:corrosion"
-		e.applyBuffLocked(target.Side, target.Position, spec)
+		e.applyStateWithResistGateLocked(actor, target, skillsBatch05CorrosionState, 0, 1, stateApplyOptions{
+			ItemShowID:       skillsBatch05CorrosionShow,
+			Cause:            "batch05:15105298:corrosion:resist",
+			Ordinal:          uint16(target.Position),
+			Label:            "batch05:15105298:corrosion",
+			LegacyHostile:    true,
+			QueueResistFloat: true,
+		})
 	}
 }
 

@@ -73,9 +73,9 @@ func RogueEnsureWeeklyState(cfg *config.ConfigManager, st *model.RogueState, now
 		return false
 	}
 	g := cfg.RogueGlobal()
-	defaultMulti := g.MultiRewardTimes
+	defaultMulti := g.MultiRewardCount
 	if defaultMulti <= 0 {
-		defaultMulti = 3
+		defaultMulti = 6
 	}
 	nextReset := RogueNextWeeklyResetUnix(now)
 
@@ -93,7 +93,7 @@ func RogueEnsureWeeklyState(cfg *config.ConfigManager, st *model.RogueState, now
 		if st.RefreshTime <= 0 {
 			st.RefreshTime = nextReset
 		}
-		if st.MultiRewardTimes == 0 && len(st.ClaimedPoint) == 0 {
+		if st.MultiRewardTimes == 0 && len(st.ClaimedPoint) == 0 && st.RoguePoints == 0 {
 			st.MultiRewardTimes = defaultMulti
 		}
 	}
@@ -334,7 +334,28 @@ func RogueRollEventGroupForNode(cfg *config.ConfigManager, nodeID int32, rnd *ma
 	return list[0]
 }
 
-// RogueBlessWeightBoostByGroup 统计当前局内持有的增幅核心（201001..201005）对指定祝福流派的额外权重。
+// rogueSupportGroupWeightBoost 从配表 RogueuniqueincreaseData_Xls 查询对应职业流派的权重增幅常量
+// （201001..201005 均配置为 effectInfo.weight=40；RoguesupportagData_Xls 与 RogueconfigData_Xls
+// 未单独定义支援战姬权重列，故复用配表既有职业超频增幅常量）。
+func rogueSupportGroupWeightBoost(cfg *config.ConfigManager, skillGroup int32) int32 {
+	if cfg == nil || skillGroup <= 0 {
+		return 0
+	}
+	for _, ui := range cfg.RogueAllUniqueIncreases() {
+		if ui != nil && ui.EffectGroup == skillGroup && ui.EffectWeight > 0 {
+			return ui.EffectWeight
+		}
+	}
+	for _, ui := range cfg.RogueAllUniqueIncreases() {
+		if ui != nil && ui.EffectGroup > 0 && ui.EffectWeight > 0 {
+			return ui.EffectWeight
+		}
+	}
+	return 0
+}
+
+// RogueBlessWeightBoostByGroup 统计当前局内持有的增幅核心（201001..201005）
+// 与当前支援战姬（RoguesupportagData.skillGroup）对指定祝福流派的额外权重。
 func RogueBlessWeightBoostByGroup(cfg *config.ConfigManager, st *model.RogueState) map[int32]int32 {
 	boost := make(map[int32]int32, 6)
 	if cfg == nil || st == nil {
@@ -346,6 +367,13 @@ func RogueBlessWeightBoostByGroup(cfg *config.ConfigManager, st *model.RogueStat
 			continue
 		}
 		boost[c.EffectGroup] += c.EffectWeight
+	}
+	if st.SupportID > 0 {
+		if sup, ok := cfg.RogueSupportAG(st.SupportID); ok && sup != nil && sup.SkillGroup > 0 {
+			if w := rogueSupportGroupWeightBoost(cfg, sup.SkillGroup); w > 0 {
+				boost[sup.SkillGroup] += w
+			}
+		}
 	}
 	return boost
 }
@@ -395,6 +423,10 @@ func weightedPickIntsNoReplace(items []int32, weights []int32, count int32, rnd 
 
 // RogueBuildEventParamState 根据 RogueeventData 为单个事件生成权威候选（祝福/奇物/丢弃/升级列表）。
 func RogueBuildEventParamState(cfg *config.ConfigManager, st *model.RogueState, eventID int32, rnd *mathrand.Rand) *model.RogueEventParamState {
+	return rogueBuildEventParamStateEx(cfg, st, eventID, rnd, nil, nil)
+}
+
+func rogueBuildEventParamStateEx(cfg *config.ConfigManager, st *model.RogueState, eventID int32, rnd *mathrand.Rand, excludeBless, excludeCores map[int32]bool) *model.RogueEventParamState {
 	if rnd == nil {
 		rnd = RogueNewRand(0)
 	}
@@ -419,8 +451,10 @@ func RogueBuildEventParamState(cfg *config.ConfigManager, st *model.RogueState, 
 			wantCount = ev.EventParm3[0]
 		}
 		boost := RogueBlessWeightBoostByGroup(cfg, st)
-		unowned, unownedW := []int32{}, []int32{}
-		owned, ownedW := []int32{}, []int32{}
+		unownedFresh, unownedFreshW := []int32{}, []int32{}
+		unownedUsed, unownedUsedW := []int32{}, []int32{}
+		ownedFresh, ownedFreshW := []int32{}, []int32{}
+		ownedUsed, ownedUsedW := []int32{}, []int32{}
 		for _, sg := range cfg.RogueAllSkillGroups() {
 			if sg == nil {
 				continue
@@ -432,17 +466,36 @@ func RogueBuildEventParamState(cfg *config.ConfigManager, st *model.RogueState, 
 				continue
 			}
 			w := int32(100) + boost[sg.Group]
+			used := excludeBless != nil && excludeBless[sg.ID]
 			if containsInt32Rogue(st.BlessList, sg.ID) {
-				owned = append(owned, sg.ID)
-				ownedW = append(ownedW, w)
+				if used {
+					ownedUsed = append(ownedUsed, sg.ID)
+					ownedUsedW = append(ownedUsedW, w)
+				} else {
+					ownedFresh = append(ownedFresh, sg.ID)
+					ownedFreshW = append(ownedFreshW, w)
+				}
 			} else {
-				unowned = append(unowned, sg.ID)
-				unownedW = append(unownedW, w)
+				if used {
+					unownedUsed = append(unownedUsed, sg.ID)
+					unownedUsedW = append(unownedUsedW, w)
+				} else {
+					unownedFresh = append(unownedFresh, sg.ID)
+					unownedFreshW = append(unownedFreshW, w)
+				}
 			}
 		}
-		picked := weightedPickIntsNoReplace(unowned, unownedW, wantCount, rnd)
-		if int32(len(picked)) < wantCount && len(owned) > 0 {
-			more := weightedPickIntsNoReplace(owned, ownedW, wantCount-int32(len(picked)), rnd)
+		picked := weightedPickIntsNoReplace(unownedFresh, unownedFreshW, wantCount, rnd)
+		if int32(len(picked)) < wantCount && len(ownedFresh) > 0 {
+			more := weightedPickIntsNoReplace(ownedFresh, ownedFreshW, wantCount-int32(len(picked)), rnd)
+			picked = append(picked, more...)
+		}
+		if int32(len(picked)) < wantCount && len(unownedUsed) > 0 {
+			more := weightedPickIntsNoReplace(unownedUsed, unownedUsedW, wantCount-int32(len(picked)), rnd)
+			picked = append(picked, more...)
+		}
+		if int32(len(picked)) < wantCount && len(ownedUsed) > 0 {
+			more := weightedPickIntsNoReplace(ownedUsed, ownedUsedW, wantCount-int32(len(picked)), rnd)
 			picked = append(picked, more...)
 		}
 		p.ParamList = picked
@@ -452,8 +505,10 @@ func RogueBuildEventParamState(cfg *config.ConfigManager, st *model.RogueState, 
 		if len(ev.EventParm2) >= 1 && ev.EventParm2[0] > 0 {
 			wantCount = ev.EventParm2[0]
 		}
-		unowned, unownedW := []int32{}, []int32{}
-		allMatch, allW := []int32{}, []int32{}
+		unownedFresh, unownedFreshW := []int32{}, []int32{}
+		unownedUsed, unownedUsedW := []int32{}, []int32{}
+		ownedFresh, ownedFreshW := []int32{}, []int32{}
+		ownedUsed, ownedUsedW := []int32{}, []int32{}
 		for _, ui := range cfg.RogueAllUniqueIncreases() {
 			if ui == nil {
 				continue
@@ -461,28 +516,46 @@ func RogueBuildEventParamState(cfg *config.ConfigManager, st *model.RogueState, 
 			if len(ev.EventParm1) > 0 && !containsInt32Rogue(ev.EventParm1, ui.FunctionGroup) {
 				continue
 			}
-			allMatch = append(allMatch, ui.ID)
-			allW = append(allW, 100)
-			if !containsInt32Rogue(st.RunCores, ui.ID) {
-				unowned = append(unowned, ui.ID)
-				unownedW = append(unownedW, 100)
+			used := excludeCores != nil && excludeCores[ui.ID]
+			if containsInt32Rogue(st.RunCores, ui.ID) {
+				if used {
+					ownedUsed = append(ownedUsed, ui.ID)
+					ownedUsedW = append(ownedUsedW, 100)
+				} else {
+					ownedFresh = append(ownedFresh, ui.ID)
+					ownedFreshW = append(ownedFreshW, 100)
+				}
+			} else {
+				if used {
+					unownedUsed = append(unownedUsed, ui.ID)
+					unownedUsedW = append(unownedUsedW, 100)
+				} else {
+					unownedFresh = append(unownedFresh, ui.ID)
+					unownedFreshW = append(unownedFreshW, 100)
+				}
 			}
 		}
-		picked := weightedPickIntsNoReplace(unowned, unownedW, wantCount, rnd)
-		if len(picked) == 0 && len(allMatch) > 0 {
-			picked = weightedPickIntsNoReplace(allMatch, allW, wantCount, rnd)
+		picked := weightedPickIntsNoReplace(unownedFresh, unownedFreshW, wantCount, rnd)
+		if int32(len(picked)) < wantCount && len(ownedFresh) > 0 {
+			more := weightedPickIntsNoReplace(ownedFresh, ownedFreshW, wantCount-int32(len(picked)), rnd)
+			picked = append(picked, more...)
+		}
+		if int32(len(picked)) < wantCount && len(unownedUsed) > 0 {
+			more := weightedPickIntsNoReplace(unownedUsed, unownedUsedW, wantCount-int32(len(picked)), rnd)
+			picked = append(picked, more...)
+		}
+		if int32(len(picked)) < wantCount && len(ownedUsed) > 0 {
+			more := weightedPickIntsNoReplace(ownedUsed, ownedUsedW, wantCount-int32(len(picked)), rnd)
+			picked = append(picked, more...)
 		}
 		p.ParamList = picked
 
-	case 6: // AbandonBless
+	case 6: // AbandonBless（严格遵守 eventParm1/eventParm2 流派与星级条件，无匹配时不回退低星）
 		wantCount := int32(1)
 		if len(ev.EventParm3) >= 1 && ev.EventParm3[0] > 0 {
 			wantCount = ev.EventParm3[0]
 		}
 		cands := filterOwnedBlessings(cfg, st, ev.EventParm1, ev.EventParm2, false)
-		if len(cands) == 0 {
-			cands = filterOwnedBlessings(cfg, st, nil, nil, false)
-		}
 		p.ParamBlessList = pickBlessBeans(cands, wantCount, rnd)
 
 	case 7: // AbandonQiWu
@@ -496,18 +569,33 @@ func RogueBuildEventParamState(cfg *config.ConfigManager, st *model.RogueState, 
 		}
 		p.ParamList = weightedPickIntsNoReplace(st.RunCores, w, wantCount, rnd)
 
-	case 10: // UpBless
+	case 10: // UpBless（严格遵守 eventParm1/eventParm2 流派与星级条件，无匹配时不回退低星）
 		wantCount := int32(1)
 		if len(ev.EventParm3) >= 1 && ev.EventParm3[0] > 0 {
 			wantCount = ev.EventParm3[0]
 		}
 		cands := filterOwnedBlessings(cfg, st, ev.EventParm1, ev.EventParm2, true)
-		if len(cands) == 0 {
-			cands = filterOwnedBlessings(cfg, st, nil, nil, true)
-		}
 		p.ParamBlessList = pickBlessBeans(cands, wantCount, rnd)
 	}
 	return p
+}
+
+func rogueBlessMaxTier(cfg *config.ConfigManager, sg *config.RogueSkillGroupConfig) int32 {
+	if sg == nil {
+		return 1
+	}
+	if cfg != nil {
+		if mt := cfg.RogueSkillGroupMaxTier(sg.ID); mt > 0 {
+			return mt
+		}
+	}
+	if sg.ChangeAvailable == 1 {
+		if sg.Star >= 3 {
+			return 3
+		}
+		return 2
+	}
+	return 1
 }
 
 func filterOwnedBlessings(cfg *config.ConfigManager, st *model.RogueState, groups, starRange []int32, onlyUpgradeable bool) []*model.RogueBlessBeanState {
@@ -539,14 +627,7 @@ func filterOwnedBlessings(cfg *config.ConfigManager, st *model.RogueState, group
 			curType = st.BlessTypes[id]
 		}
 		if onlyUpgradeable {
-			maxTier := int32(1)
-			if sg.ChangeAvailable == 1 {
-				if sg.Star >= 3 {
-					maxTier = 3
-				} else {
-					maxTier = 2
-				}
-			}
+			maxTier := rogueBlessMaxTier(cfg, sg)
 			if curType >= maxTier {
 				continue
 			}
@@ -572,8 +653,75 @@ func pickBlessBeans(cands []*model.RogueBlessBeanState, count int32, rnd *mathra
 	return cp
 }
 
-// RogueBuildCurNodeState 在 ConfirmNode 选定 nodeID 后生成完整的运行期 RogueNodeState。
+// rogueEventSeqIsValid 按事件序列的前置条件计算 BranchIsValid / GroupEventIsValid：
+//   - eventType=6 (AbandonBless) / 10 (UpBless): 必须存在至少 1 个满足流派+星级+可升级条件的已持有祝福；
+//   - eventType=7 (AbandonQiWu): 必须至少持有 1 个局内增幅核心；
+//   - eventType=9 (AbandonRogueConst): 当前 1803 肉鸽币余额必须 >= 该分支/事件组累计扣币额。
+func rogueEventSeqIsValid(cfg *config.ConfigManager, params []*model.RogueEventParamState, coinBalance int32) bool {
+	if cfg == nil {
+		return true
+	}
+	var needCoin int32
+	for _, p := range params {
+		if p == nil {
+			continue
+		}
+		ev, ok := cfg.RogueEvent(p.EventID)
+		if !ok || ev == nil {
+			continue
+		}
+		switch ev.EventType {
+		case 6, 10:
+			if len(p.ParamBlessList) == 0 {
+				return false
+			}
+		case 7:
+			if len(p.ParamList) == 0 {
+				return false
+			}
+		case 9:
+			if len(ev.EventParm1) > 0 && ev.EventParm1[0] > 0 {
+				needCoin += ev.EventParm1[0]
+			}
+		}
+	}
+	if needCoin > 0 && coinBalance < needCoin {
+		return false
+	}
+	return true
+}
+
+func buildRogueEventParamChain(cfg *config.ConfigManager, st *model.RogueState, evIDs []int32, rnd *mathrand.Rand) []*model.RogueEventParamState {
+	usedBless := make(map[int32]bool)
+	usedCores := make(map[int32]bool)
+	out := make([]*model.RogueEventParamState, 0, len(evIDs))
+	for _, evID := range evIDs {
+		p := rogueBuildEventParamStateEx(cfg, st, evID, rnd, usedBless, usedCores)
+		out = append(out, p)
+		if ev, ok := cfg.RogueEvent(evID); ok && ev != nil {
+			switch ev.EventType {
+			case 4:
+				for _, bid := range p.ParamList {
+					usedBless[bid] = true
+				}
+			case 5:
+				for _, cid := range p.ParamList {
+					usedCores[cid] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+// RogueBuildCurNodeState 在 ConfirmNode 选定 nodeID 后生成完整的运行期 RogueNodeState（默认余额按 0 校验）。
 func RogueBuildCurNodeState(cfg *config.ConfigManager, st *model.RogueState, nodeID int32, rnd *mathrand.Rand) *model.RogueNodeState {
+	return RogueBuildCurNodeStateWithCoin(cfg, st, nodeID, 0, rnd)
+}
+
+// RogueBuildCurNodeStateWithCoin 在 ConfirmNode 选定 nodeID 后按当前 1803 肉鸽币余额与局内祝福/奇物状态
+// 生成完整的运行期 RogueNodeState（含真实 GroupEventIsValid / BranchIsValid 及多步链去重候选）。
+func RogueBuildCurNodeStateWithCoin(cfg *config.ConfigManager, st *model.RogueState, nodeID int32, coinBalance int32, rnd *mathrand.Rand) *model.RogueNodeState {
 	eg := RogueRollEventGroupForNode(cfg, nodeID, rnd)
 	node := &model.RogueNodeState{ID: nodeID}
 	if eg == nil {
@@ -582,13 +730,11 @@ func RogueBuildCurNodeState(cfg *config.ConfigManager, st *model.RogueState, nod
 	}
 	node.NodeEventID = eg.ID
 	if eg.EventType == 1 {
-		node.GroupEventIsValid = true
 		if len(eg.EventParm1) > 0 {
 			node.GroupEventID = eg.EventParm1[0]
 		}
-		for _, evID := range eg.EventParm1 {
-			node.GroupParams = append(node.GroupParams, RogueBuildEventParamState(cfg, st, evID, rnd))
-		}
+		node.GroupParams = buildRogueEventParamChain(cfg, st, eg.EventParm1, rnd)
+		node.GroupEventIsValid = rogueEventSeqIsValid(cfg, node.GroupParams, coinBalance)
 		return node
 	}
 
@@ -600,13 +746,12 @@ func RogueBuildCurNodeState(cfg *config.ConfigManager, st *model.RogueState, nod
 			continue
 		}
 		branchID++
+		params := buildRogueEventParamChain(cfg, st, evIDs, rnd)
 		br := &model.RogueBranchState{
 			BranchID:      branchID,
 			GroupEventID:  evIDs[0],
-			BranchIsValid: true,
-		}
-		for _, evID := range evIDs {
-			br.GroupParams = append(br.GroupParams, RogueBuildEventParamState(cfg, st, evID, rnd))
+			GroupParams:   params,
+			BranchIsValid: rogueEventSeqIsValid(cfg, params, coinBalance),
 		}
 		node.BranchEvents = append(node.BranchEvents, br)
 	}
@@ -721,14 +866,7 @@ func RogueUpgradeBlessByEvent(cfg *config.ConfigManager, st *model.RogueState, b
 	}
 	before := st.BlessTypes[blessID]
 	after := before + 1
-	maxTier := int32(1)
-	if sg.ChangeAvailable == 1 {
-		if sg.Star >= 3 {
-			maxTier = 3
-		} else {
-			maxTier = 2
-		}
-	}
+	maxTier := rogueBlessMaxTier(cfg, sg)
 	if after > maxTier {
 		after = maxTier
 	}
@@ -755,14 +893,7 @@ func RogueShopUpgradeBless(cfg *config.ConfigManager, st *model.RogueState, bles
 		st.BlessTypes = make(map[int32]int32)
 	}
 	before := st.BlessTypes[blessID]
-	maxTier := int32(1)
-	if sg.ChangeAvailable == 1 {
-		if sg.Star >= 3 {
-			maxTier = 3
-		} else {
-			maxTier = 2
-		}
-	}
+	maxTier := rogueBlessMaxTier(cfg, sg)
 	if !change {
 		if before > 0 {
 			return 0, nil, false
@@ -811,7 +942,12 @@ func RogueBlessRefundCoin(cfg *config.ConfigManager, ev *config.RogueEventConfig
 		rateTenths = ev.EventParm1[0]
 	}
 	var sum int32
+	seen := make(map[int32]bool, len(blessIDs))
 	for _, bid := range blessIDs {
+		if bid <= 0 || seen[bid] {
+			continue
+		}
+		seen[bid] = true
 		if sg, ok := cfg.RogueSkillGroup(bid); ok && sg != nil && sg.GetCost > 0 {
 			sum += (sg.GetCost * rateTenths) / 10
 		}

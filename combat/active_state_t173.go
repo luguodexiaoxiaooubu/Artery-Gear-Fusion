@@ -72,7 +72,7 @@ func t173Parse(overviewID, level int32) t173ParseState {
 		t173Cache.Store(key, st)
 		return st
 	}
-	plain := reSkillTextTag.ReplaceAllString(desc, "")
+	plain := stripSkillTextTags(desc)
 	if i := reT173NL.FindStringIndex(plain); i != nil {
 		plain = plain[:i[0]]
 	}
@@ -99,6 +99,20 @@ func t173PerTargetRoll(overviewID, level int32) bool {
 	return t173Parse(overviewID, level).perTarget
 }
 
+// t173DebuffPerTargetRoll 判定主动状态落子是否按每个目标独立掷骰。
+// [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-03：除原文显式含「各自/各有」技能外，
+// 全部多目标 AoE 减益（TargetAmount < 0 或 TargetAmount > 1，例如匿刃幽灵 S2 15004802）
+// 统一改为逐目标独立掷骰，消除全体减益一荣俱荣/一损俱损单掷骰。
+func t173DebuffPerTargetRoll(sk *CombatSkill, sp ActiveBuffSpec) bool {
+	if sk == nil {
+		return false
+	}
+	if t173PerTargetRoll(sk.OverviewID, sk.SkillLevel) {
+		return true
+	}
+	return sp.IsDebuff && (sk.TargetAmount < 0 || sk.TargetAmount > 1)
+}
+
 // t173ApplyNamedCDLocked 结算「有 N% 的概率减少「X」冷却时间 M 回合」。
 // 返回实际减少的技能数（0 = 本技能无该句 / 掷骰未过 / 持有者没有该技能）。
 func (e *CombatEngine) t173ApplyNamedCDLocked(actor *CombatFighter, sk *CombatSkill) int {
@@ -113,7 +127,7 @@ func (e *CombatEngine) t173ApplyNamedCDLocked(actor *CombatFighter, sk *CombatSk
 	if len(ids) == 0 {
 		return 0
 	}
-	if st.namedProb < 100 && !probabilityRoller(st.namedProb) {
+	if st.namedProb < 100 && !e.rollActiveBuffProbabilityLocked(actor, st.namedProb, "t173:namedcd:"+itoa32(sk.OverviewID), 0) {
 		return 0
 	}
 	n := 0

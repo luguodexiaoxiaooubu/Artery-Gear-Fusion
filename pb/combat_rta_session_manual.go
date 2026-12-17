@@ -152,8 +152,7 @@ func RTAPreliminaryReq(data []byte) (*RTAPickAG, error) {
 
 // BuildRTAErrorS2C 编码只有 required errorCode 一条的回包。
 func BuildRTAErrorS2C(errCode int32) []byte {
-	b, _ := proto.Marshal(&RTACancelMatch_S2C{ErrorCode: proto.Int32(errCode)})
-	return b
+	return marshalProtoOrLog("BuildRTAErrorS2C", &RTACancelMatch_S2C{ErrorCode: proto.Int32(errCode)})
 }
 
 // BuildRTALoginS2C 编码 300001 回包（errorCode=1, inRoom=2）。
@@ -162,35 +161,31 @@ func BuildRTALoginS2C(errCode int32, inRoom bool) []byte {
 	if errCode == int32(Err_Success) {
 		msg.InRoom = proto.Bool(inRoom)
 	}
-	b, _ := proto.Marshal(msg)
-	return b
+	return marshalProtoOrLog("BuildRTALoginS2C", msg)
 }
 
 // BuildRTAReconnectS2C 编码 300017 回包（status=1, time=2）。
 func BuildRTAReconnectS2C(status, remain int32) []byte {
-	b, _ := proto.Marshal(&Reconnect_S2C{
+	return marshalProtoOrLog("BuildRTAReconnectS2C", &Reconnect_S2C{
 		Status: proto.Int32(status),
 		Time:   proto.Int32(remain),
 	})
-	return b
 }
 
 // BuildRTAExpressionS2C 编码 300016 回包（name=1, side=2）。
 func BuildRTAExpressionS2C(name, side string) []byte {
-	b, _ := proto.Marshal(&RTAExpression_S2C{
+	return marshalProtoOrLog("BuildRTAExpressionS2C", &RTAExpression_S2C{
 		Name: proto.String(name),
 		Side: proto.String(side),
 	})
-	return b
 }
 
 // BuildRTAPreliminaryPush 编码 300018 的推送形状（position=1, agInfo=2）。
 func BuildRTAPreliminaryPush(position int32, pick *RTAPickAG) []byte {
-	b, _ := protoMarshalPartial.Marshal(&Preliminary_S2C_Push{
+	return marshalProtoPartialOrLog("BuildRTAPreliminaryPush", &Preliminary_S2C_Push{
 		Position: proto.Int32(position),
 		AgInfo:   rtaPickAGToProto(pick),
 	})
-	return b
 }
 
 // BuildGetBattleLogS2C 编码 300011 回包（errorCode=1, repeated battleLog=2）。
@@ -213,17 +208,15 @@ func BuildGetBattleLogS2C(errCode int32, logs []*RTABattleLogEntry) []byte {
 			PlacementNum: proto.Int32(l.PlacementNum),
 		})
 	}
-	b, _ := protoMarshalPartial.Marshal(msg)
-	return b
+	return marshalProtoPartialOrLog("BuildGetBattleLogS2C", msg)
 }
 
 // BuildGetRTARankListS2C 编码 300012 回包（errorCode=1, repeated PLAYERLOGINFO rankList=2）。
 func BuildGetRTARankListS2C(errCode int32, list []*RTAPlayerLog) []byte {
-	b, _ := proto.Marshal(&GetRTARankList_S2C{
+	return marshalProtoOrLog("BuildGetRTARankListS2C", &GetRTARankList_S2C{
 		ErrorCode: proto.Int32(errCode),
 		RankList:  rtaPlayerLogsToProto(list),
 	})
-	return b
 }
 
 // BuildGetHallOfFameS2C 编码 300013 回包（errorCode=1, repeated HALLOFFAME hof=2）。
@@ -238,6 +231,5 @@ func BuildGetHallOfFameS2C(errCode int32, seasons []*RTAHallOfFameEntry) []byte 
 			PlayerInfo: rtaPlayerLogsToProto(s.Players),
 		})
 	}
-	b, _ := proto.Marshal(msg)
-	return b
+	return marshalProtoOrLog("BuildGetHallOfFameS2C", msg)
 }

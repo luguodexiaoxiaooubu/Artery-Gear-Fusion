@@ -7,6 +7,7 @@ package handler
 import (
 	"server/config"
 	"server/game"
+	"server/model"
 	"server/pb"
 	"server/storage"
 )
@@ -18,7 +19,7 @@ func profileErrCode(err error) int32 {
 	switch err {
 	case nil:
 		return int32(pb.Err_Success)
-	case storage.ErrProfileDuplicate:
+	case storage.ErrProfileDuplicate, storage.ErrProfileLocked:
 		return int32(pb.Err_Locked)
 	case storage.ErrProfileNoStock:
 		return int32(pb.ErrorEnum_ErrorEnum_InsufficientToConsume)
@@ -119,30 +120,175 @@ func (h *ProfileHandler) HandleChangeSkinBG(uid int32, body []byte) []byte {
 	}
 	return pb.MarshalChangeSkinBGRsp(int32(pb.Err_Success), v)
 }
-func (h *ProfileHandler) HandleChangeDIYGroup(uid int32, body []byte) []byte {
-	g, err := pb.ParseChangeDIYGroupReq(body)
-	if err != nil {
-		return pb.MarshalChangeDIYGroupRsp(int32(pb.Err_ParamError), nil)
+
+// defaultUniversalDIYCGIDs mirrors HandbookUnlockGroup_Xls[99999999].cgIds
+// (4 initial CGs + 4 free default backgrounds) as fallback when config tables are not loaded.
+var defaultUniversalDIYCGIDs = map[int32]bool{
+	10100011: true,
+	10100012: true,
+	10100013: true,
+	10100014: true,
+	30301006: true,
+	30301012: true,
+	30301045: true,
+	30301046: true,
+}
+
+func playerOwnsDIYArmorGirl(store *storage.Store, uid, agTableID int32, curGroup *model.DIYGroup) bool {
+	if agTableID <= 0 {
+		return false
 	}
-	if g.GetArmorGirlId() > 0 && (g.GetType() == 1 || g.GetType() == 0) && g.GetFashionId() > 0 {
-		agTableID := g.GetArmorGirlId()
-		reqFashionID := g.GetFashionId()
-		cfg := config.GetConfigManager()
-		if cfg != nil {
-			if sup, ok := cfg.GetSupportAG(agTableID); ok && sup != nil {
-				if reqFashionID != sup.ShowAG {
-					return pb.MarshalChangeDIYGroupRsp(errAGFashionNotExist, nil)
-				}
-			} else {
-				resolvedID, failCode := resolveArmorGirlFashionID(agTableID, reqFashionID)
-				if failCode != 0 {
-					return pb.MarshalChangeDIYGroupRsp(failCode, nil)
-				}
-				curDIYFashionID := h.store.GetDIYGroupFashionID(uid, g.GetId())
-				if !playerOwnsFashion(h.store, uid, agTableID, curDIYFashionID, resolvedID, true) {
-					return pb.MarshalChangeDIYGroupRsp(errAGFashionNotExist, nil)
+	if curGroup != nil && (curGroup.Type == 0 || curGroup.Type == 1) && curGroup.ArmorGirlID == agTableID {
+		return true
+	}
+	if store == nil || uid <= 0 {
+		return false
+	}
+	for _, ag := range store.GetPlayerArmorGirls(uid) {
+		if ag != nil && ag.TableID == agTableID {
+			return true
+		}
+	}
+	if gid, ok := config.HandbookAGGroupIDForTableID(agTableID); ok && gid > 0 {
+		if snap, ok := store.HandbookSnapshot(uid); ok {
+			for _, grp := range snap {
+				if grp != nil && grp.ID == gid {
+					return true
 				}
 			}
+		}
+	}
+	return false
+}
+
+func playerOwnsDIYSupportAG(store *storage.Store, uid, supportID int32, curGroup *model.DIYGroup, cfg *config.ConfigManager) bool {
+	if supportID <= 0 {
+		return false
+	}
+	if curGroup != nil && (curGroup.Type == 0 || curGroup.Type == 1) && curGroup.ArmorGirlID == supportID {
+		return true
+	}
+	if store == nil || uid <= 0 {
+		return false
+	}
+	for _, sg := range store.GetPlayerSupportGirls(uid) {
+		if sg != nil && sg.ID == supportID {
+			return true
+		}
+	}
+	var wantGID int32
+	if gid, ok := config.HandbookSupportGroupIDForID(supportID); ok && gid > 0 {
+		wantGID = gid
+	} else if cfg != nil {
+		if gid, ok := cfg.SupportHandbookGroupFor(supportID); ok && gid > 0 {
+			wantGID = gid
+		}
+	}
+	if wantGID > 0 {
+		if snap, ok := store.HandbookSnapshot(uid); ok {
+			for _, grp := range snap {
+				if grp != nil && grp.ID == wantGID {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func playerOwnsDIYCGOrBG(store *storage.Store, uid, targetID int32, curGroup *model.DIYGroup, isCG bool, cfg *config.ConfigManager) bool {
+	if targetID <= 0 {
+		return false
+	}
+	if curGroup != nil {
+		if isCG && curGroup.Type == 2 && curGroup.CGID == targetID {
+			return true
+		}
+		if !isCG && (curGroup.Type == 0 || curGroup.Type == 1) && curGroup.BackgroundID == targetID {
+			return true
+		}
+	}
+	if cfg != nil && cfg.HandbookEventGroupCount() > 0 {
+		for _, grp := range buildHandbookGroupsFor(uid, store, cfg) {
+			if grp == nil {
+				continue
+			}
+			if ug, ok := cfg.GetHandbookUnlockGroup(grp.GetId()); ok && ug != nil && containsInt32(ug.CGIDs, targetID) {
+				return true
+			}
+		}
+		return false
+	}
+	return defaultUniversalDIYCGIDs[targetID]
+}
+
+func (h *ProfileHandler) HandleChangeDIYGroup(uid int32, body []byte) []byte {
+	g, err := pb.ParseChangeDIYGroupReq(body)
+	if err != nil || g == nil || g.GetId() < 1 || g.GetId() > 5 {
+		return pb.MarshalChangeDIYGroupRsp(int32(pb.Err_ParamError), nil)
+	}
+	typ := g.GetType()
+	if typ < 0 || typ > 2 {
+		return pb.MarshalChangeDIYGroupRsp(int32(pb.Err_ParamError), nil)
+	}
+	cfg := config.GetConfigManager()
+	curGroup, _ := h.store.GetDIYGroup(uid, g.GetId())
+	if typ == 0 || typ == 1 {
+		agTableID := g.GetArmorGirlId()
+		reqFashionID := g.GetFashionId()
+		bgID := g.GetBackgroundId()
+		if agTableID < 0 || reqFashionID < 0 || bgID < 0 {
+			return pb.MarshalChangeDIYGroupRsp(int32(pb.Err_ParamError), nil)
+		}
+		if agTableID == 0 && reqFashionID > 0 {
+			return pb.MarshalChangeDIYGroupRsp(errAGFashionNotExist, nil)
+		}
+		if agTableID > 0 {
+			if cfg != nil {
+				if sup, ok := cfg.GetSupportAG(agTableID); ok && sup != nil {
+					if !playerOwnsDIYSupportAG(h.store, uid, agTableID, curGroup, cfg) {
+						return pb.MarshalChangeDIYGroupRsp(int32(pb.Err_Locked), nil)
+					}
+					if reqFashionID > 0 && reqFashionID != sup.ShowAG {
+						return pb.MarshalChangeDIYGroupRsp(errAGFashionNotExist, nil)
+					}
+				} else {
+					if cfg.IsLoaded() {
+						if _, ok := cfg.GetArmorGirl(agTableID); !ok {
+							return pb.MarshalChangeDIYGroupRsp(int32(pb.ErrorEnum_ErrorEnum_ArmorGirlIsNull), nil)
+						}
+					}
+					if !playerOwnsDIYArmorGirl(h.store, uid, agTableID, curGroup) {
+						return pb.MarshalChangeDIYGroupRsp(int32(pb.ErrorEnum_ErrorEnum_ArmorGirlIsNull), nil)
+					}
+					if reqFashionID > 0 {
+						resolvedID, failCode := resolveArmorGirlFashionID(agTableID, reqFashionID)
+						if failCode != 0 {
+							return pb.MarshalChangeDIYGroupRsp(failCode, nil)
+						}
+						curDIYFashionID := int32(0)
+						if curGroup != nil && (curGroup.Type == 0 || curGroup.Type == 1) {
+							curDIYFashionID = curGroup.FashionID
+						}
+						if !playerOwnsFashion(h.store, uid, agTableID, curDIYFashionID, resolvedID, true) {
+							return pb.MarshalChangeDIYGroupRsp(errAGFashionNotExist, nil)
+						}
+					}
+				}
+			} else if !playerOwnsDIYArmorGirl(h.store, uid, agTableID, curGroup) {
+				return pb.MarshalChangeDIYGroupRsp(int32(pb.ErrorEnum_ErrorEnum_ArmorGirlIsNull), nil)
+			}
+		}
+		if bgID > 0 && !playerOwnsDIYCGOrBG(h.store, uid, bgID, curGroup, false, cfg) {
+			return pb.MarshalChangeDIYGroupRsp(int32(pb.Err_Locked), nil)
+		}
+	} else if typ == 2 {
+		cgID := g.GetCgId()
+		if cgID < 0 {
+			return pb.MarshalChangeDIYGroupRsp(int32(pb.Err_ParamError), nil)
+		}
+		if cgID > 0 && !playerOwnsDIYCGOrBG(h.store, uid, cgID, curGroup, true, cfg) {
+			return pb.MarshalChangeDIYGroupRsp(int32(pb.Err_Locked), nil)
 		}
 	}
 	cur, err := h.store.UpsertDIYGroup(uid, g)
@@ -306,7 +452,7 @@ func (h *ProfileHandler) BuildFunctionOpenPush(uid int32) []byte {
 	if !ok || p == nil {
 		return nil
 	}
-	openIDs := game.FunctionOpenIDs(p.Level, game.CompletedSectionIDs(h.store.GetPlayerPveState(uid)))
+	openIDs := game.FunctionOpenIDs(p.Level, game.CompletedSectionIDs(h.store.PeekPlayerPveState(uid)))
 	openIDs = game.ApplyFunctionOpenOverride(openIDs, config.FunctionOpenOverrideIDs())
 	if len(openIDs) == 0 {
 		return nil

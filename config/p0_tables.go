@@ -179,19 +179,22 @@ type GoodsConfig struct {
 	SellEndTime     int64        `json:"sellEndTime"`
 	StagAmount      LooseIntList `json:"stagAmount"`
 	StagCostAmount  LooseIntList `json:"stagcostAmount"`
-	StagSwitch      int32        `json:"stagSwitch"`
-	FalseCost       LooseIntList `json:"falseCost"`
-	GiftType        int32        `json:"giftType"`
-	GiftTypeNum     int32        `json:"giftTypeNum"`
-	GiftSellStart   int64        `json:"giftSellStartTime"`
-	RedPoint        int32        `json:"redPoint"`
-	Gifticon        string       `json:"gifticon"`
-	GiftIconHide    int32        `json:"GiftIconHide"`
+	// StagID / StagIDs（HOLD-CFG-08 / CFG-P2-06）：GoodsData_Xls.json 导出缺失 stagId/stagcostAmount，
+	// 加载期直接从原始 GoodsData_Xls.lua 补齐（StagID 为首档货币 ID，StagIDs 为各阶梯完整货币列表）。
+	StagID        int32        `json:"stagId"`
+	StagIDs       LooseIntList `json:"-"`
+	StagSwitch    int32        `json:"stagSwitch"`
+	FalseCost     LooseIntList `json:"falseCost"`
+	GiftType      int32        `json:"GiftType"`
+	GiftTypeNum   int32        `json:"GiftTypeNum"`
+	GiftSellStart int64        `json:"giftSellStartTime"`
+	RedPoint      int32        `json:"redPoint"`
+	Gifticon      string       `json:"gifticon"`
+	GiftIconHide  int32        `json:"GiftIconHide"`
 }
 
-// spStoreStagCostTable 记录 GoodsData_Xls.lua (sha256 04dbce341353726a30dd6c954896c26a08f334530f74d83b80989f854c95fcc7,
-// :1246-1252) 中 stagSwitch=2 的阶梯价格表。服务端 GoodsData_Xls.json 导出未含 stagcostAmount 列，
-// 故与 rank_skills_t314.go 同口径从原始客户端 Lua 显式映射。
+// spStoreStagCostTable 作为极简测试环境缺失 GoodsData_Xls.lua 时的运行时兜底表
+// （真源来自 client_dump/configs_lua/GoodsData_Xls.lua:1246-1252；存在 Lua 时由 enrichGoodsStagFromLua 直接加载覆盖）。
 var spStoreStagCostTable = map[int32][]int32{
 	91700001: {90, 120, 150, 180},
 	91700002: {90, 120, 150, 180},
@@ -200,6 +203,64 @@ var spStoreStagCostTable = map[int32][]int32{
 	91700005: {90, 120, 150, 180},
 	91700006: {90, 120, 150, 180},
 	91700007: {90, 120, 150, 180},
+}
+
+// enrichGoodsStagFromLua 直接从原始 GoodsData_Xls.lua 补齐被 JSON 导出管线丢弃的
+// stagcostAmount 与 stagId（不修改 server/data/config/GoodsData_Xls.json）。
+// 仅在缺失 Lua 文件的极简环境中保留既有 spStoreStagCostTable 兜底。
+func enrichGoodsStagFromLua(dir string, goods map[int32]*GoodsConfig) (int, string) {
+	if len(goods) == 0 {
+		return 0, ""
+	}
+	luaPath := resolveLuaXlsPath(dir, "AGF_GOODS_LUA", "GoodsData_Xls.lua")
+	if luaPath == "" {
+		return 0, ""
+	}
+	filled := 0
+	if err := scanLuaXlsRows(luaPath, func(id int32, kv map[string]string) {
+		g, ok := goods[id]
+		if !ok || g == nil {
+			return
+		}
+		rowFilled := false
+		if rawCost, has := kv["stagcostAmount"]; has {
+			if costs := looseIntsIn(rawCost); len(costs) > 0 {
+				g.StagCostAmount = LooseIntList(costs)
+				rowFilled = true
+			}
+		}
+		if rawStagID, has := kv["stagId"]; has {
+			if ids := looseIntsIn(rawStagID); len(ids) > 0 {
+				g.StagIDs = LooseIntList(ids)
+				g.StagID = ids[0]
+				rowFilled = true
+			}
+		}
+		if rowFilled {
+			filled++
+		}
+	}); err != nil {
+		log.Printf("[CONFIG] GoodsData_Xls.lua 补齐 stagId/stagcostAmount 失败（%s）: %v", luaPath, err)
+		return 0, luaPath
+	}
+	return filled, luaPath
+}
+
+// GoodsStagCurrencyID 返回阶梯商品第 tier 档对应的消耗货币 ID（优先 Lua StagIDs/StagID，回退 CostID[0]）。
+func GoodsStagCurrencyID(goods *GoodsConfig, tier int) int32 {
+	if goods == nil {
+		return 0
+	}
+	if tier >= 0 && tier < len(goods.StagIDs) && goods.StagIDs[tier] > 0 {
+		return goods.StagIDs[tier]
+	}
+	if goods.StagID > 0 {
+		return goods.StagID
+	}
+	if len(goods.CostID) > 0 {
+		return goods.CostID[0]
+	}
+	return 0
 }
 
 // GoodsTotalCost 计算商品购买总价（支持 stagSwitch==2 分段阶梯价与普通定额单价）。
@@ -412,6 +473,29 @@ type HandbookEntryConfig struct {
 	Number      string       `json:"number"`
 	Desc        string       `json:"desc"`
 	RelateEntry LooseIntList `json:"relateEntry"`
+	// HOLD-CFG-09 (CFG-P2-08): 词条解锁条件类型与目标参数。
+	//   unlock=0: 默认解锁（params=0）
+	//   unlock=1: 通关指定关卡（params=SectionID）
+	//   unlock=3: 拥有指定战姬（params=ArmorGirlID）
+	Unlock int32 `json:"unlock"`
+	Params int32 `json:"params"`
+}
+
+// IsUnlocked 按 HandbookentryData.unlock / params 判定词条是否满足解锁条件。
+func (c *HandbookEntryConfig) IsUnlocked(passedSections map[int32]bool, ownedAGs map[int32]bool) bool {
+	if c == nil {
+		return false
+	}
+	switch c.Unlock {
+	case 0:
+		return true
+	case 1:
+		return c.Params <= 0 || (passedSections != nil && passedSections[c.Params])
+	case 3:
+		return c.Params <= 0 || (ownedAGs != nil && ownedAGs[c.Params])
+	default:
+		return c.Params <= 0
+	}
 }
 
 // AgStarConfig 对应 AgstarData_Xls（战姬星级成长）。
@@ -493,7 +577,7 @@ var (
 
 // StoreLimitTable 返回货架门槛表（优先复用 ConfigManager 已载入快照，未加载时惰性回落）。
 func StoreLimitTable() (map[int32]*StoreLimitConfig, error) {
-	if mgr := globalConfigMgr; mgr != nil {
+	if mgr := PeekLoadedConfigManager(); mgr != nil {
 		mgr.mu.RLock()
 		tbl := mgr.storeLimits
 		mgr.mu.RUnlock()
@@ -533,7 +617,7 @@ func StoreLimit(id int32) (*StoreLimitConfig, bool) { return GetStoreLimit(id) }
 
 // AllStoreLimits 返回全部门槛行，按 ID 升序（诊断/对账用）。
 func AllStoreLimits() []*StoreLimitConfig {
-	if mgr := globalConfigMgr; mgr != nil {
+	if mgr := PeekLoadedConfigManager(); mgr != nil {
 		mgr.mu.RLock()
 		if len(mgr.storeLimits) > 0 {
 			if mgr.sortedStaticCachesReady {
@@ -600,22 +684,6 @@ func (m *ConfigManager) GetMail(id int32) (*MailConfig, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	c, ok := m.mails[id]
-	return c, ok
-}
-
-// GetHandbookEntry 返回图鉴条目行。
-func (m *ConfigManager) GetHandbookEntry(id int32) (*HandbookEntryConfig, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	c, ok := m.handbookEntries[id]
-	return c, ok
-}
-
-// GetAgStar 返回战姬星级成长行。
-func (m *ConfigManager) GetAgStar(id int32) (*AgStarConfig, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	c, ok := m.agStars[id]
 	return c, ok
 }
 
@@ -702,6 +770,17 @@ func AgRankRowsByTable(agID int32) []*AgRankConfig {
 	return m.AgRankRows(agID)
 }
 
+// GetHandbookEntry 返回图鉴词条配置行（HandbookentryData_Xls）。
+func (m *ConfigManager) GetHandbookEntry(id int32) (*HandbookEntryConfig, bool) {
+	if m == nil {
+		return nil, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	c, ok := m.handbookEntries[id]
+	return c, ok
+}
+
 // HandbookEntryIDs 返回全部图鉴条目 id（升序，便于稳定下发）。
 func (m *ConfigManager) HandbookEntryIDs() []int32 {
 	m.mu.RLock()
@@ -710,10 +789,6 @@ func (m *ConfigManager) HandbookEntryIDs() []int32 {
 		return cloneSlice(m.handbookEntryIDsSorted)
 	}
 	return sortedMapKeys(m.handbookEntries)
-}
-
-func (m *ConfigManager) loadP0TablesLocked(dir string) error {
-	return m.loadP0TablesLockedWithCache(dir, false, false)
 }
 
 func (m *ConfigManager) loadP0TablesLockedWithCache(dir string, skipGoods, skipItemShow bool) error {
@@ -727,6 +802,9 @@ func (m *ConfigManager) loadP0TablesLockedWithCache(dir string, skipGoods, skipI
 	}
 	if len(goods) == 0 {
 		return fmt.Errorf("GoodsData_Xls is empty: 3002 BuyGoods has no pricing source")
+	}
+	if filled, src := enrichGoodsStagFromLua(dir, goods); filled > 0 {
+		log.Printf("[CONFIG] GoodsData stagId/stagcostAmount 已从 Lua 补齐 %d 行（源 %s）", filled, src)
 	}
 	var stores map[int32]*StoreConfig
 	if err := loadJSONMap(filepath.Join(dir, "StoreData_Xls.json"), &stores); err != nil {
@@ -898,31 +976,6 @@ func (m *ConfigManager) TaskChainHeadsByType(typ int32) []int32 {
 		out = append(out, id)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
-}
-
-// TaskChain 从 headID 出发沿 nextTask 走到链尾，返回 id 序列（去环）。
-//
-// 用于「领完链头后物化下一条」以及测试里核对链完整性。
-// headID 不在表里时返回 nil。
-func (m *ConfigManager) TaskChain(headID int32) []int32 {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]int32, 0, 8)
-	seen := make(map[int32]struct{}, 8)
-	cur := headID
-	for cur > 0 {
-		if _, dup := seen[cur]; dup {
-			break
-		}
-		t, ok := m.tasks[cur]
-		if !ok || t == nil {
-			break
-		}
-		seen[cur] = struct{}{}
-		out = append(out, cur)
-		cur = t.NextTask
-	}
 	return out
 }
 

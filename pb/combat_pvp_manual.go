@@ -284,8 +284,7 @@ func BuildPvPMainS2C(v *PvPMainS2C) []byte {
 			Status: proto.Bool(h.Status),
 		})
 	}
-	b, _ := protoMarshalPartial.Marshal(msg)
-	return b
+	return marshalProtoPartialOrLog("BuildPvPMainS2C", msg)
 }
 
 // BuildPvPRefreshS2C 编码 PvPRefresh_S2C（errorCode required，其余 optional）。
@@ -299,26 +298,23 @@ func BuildPvPRefreshS2C(errCode int32, list []*PvPEnemyAg, refreshTime, refreshT
 		msg.RefreshTimes = proto.Int32(refreshTimes)
 		msg.Wins = proto.Int32(wins)
 	}
-	b, _ := protoMarshalPartial.Marshal(msg)
-	return b
+	return marshalProtoPartialOrLog("BuildPvPRefreshS2C", msg)
 }
 
 // BuildSetDefendFormationS2C 编码 SetDefendArmorGirlFormation_S2C。
 func BuildSetDefendFormationS2C(errCode int32, set []*ArmorGirlFormation) []byte {
-	b, _ := proto.Marshal(&SetDefendArmorGirlFormation_S2C{
+	return marshalProtoOrLog("BuildSetDefendFormationS2C", &SetDefendArmorGirlFormation_S2C{
 		ErrorCode:    proto.Int32(errCode),
 		ArmorGirlSet: normalizeArmorGirlFormations(set),
 	})
-	return b
 }
 
 // BuildSetAttackFormationS2C 编码 SetAttackArmorGirlFormation_S2C。
 func BuildSetAttackFormationS2C(errCode, squadID int32) []byte {
-	b, _ := proto.Marshal(&SetAttackArmorGirlFormation_S2C{
+	return marshalProtoOrLog("BuildSetAttackFormationS2C", &SetAttackArmorGirlFormation_S2C{
 		ErrorCode: proto.Int32(errCode),
 		SquadId:   proto.Int32(squadID),
 	})
-	return b
 }
 
 // BuildPvPSettleS2C 编码 PvPSettleAccounts_S2C。
@@ -334,8 +330,7 @@ func BuildPvPSettleS2C(errCode int32, score, honour int32, demage []*DemageInfo,
 		msg.IsHuman = proto.Bool(isHuman)
 		msg.Diamond = proto.Int32(diamond)
 	}
-	b, _ := protoMarshalPartial.Marshal(msg)
-	return b
+	return marshalProtoPartialOrLog("BuildPvPSettleS2C", msg)
 }
 
 func pvpRankMessagesToProto(list []*PvPRankMessage) []*RankMessage {
@@ -363,7 +358,7 @@ func pvpRankMessagesToProto(list []*PvPRankMessage) []*RankMessage {
 
 // BuildPvPRankS2C 编码 PvPRank_S2C（rank=4 / selfLevelRank=5 required）。
 func BuildPvPRankS2C(errCode int32, seasonRank, levelRank []*PvPRankMessage, rank, selfLevelRank int32, selfRankReward, selfSeasonRankReward []int32) []byte {
-	b, _ := protoMarshalPartial.Marshal(&PvPRank_S2C{
+	return marshalProtoPartialOrLog("BuildPvPRankS2C", &PvPRank_S2C{
 		ErrorCode:            proto.Int32(errCode),
 		SeasonRank:           pvpRankMessagesToProto(seasonRank),
 		LevelRank:            pvpRankMessagesToProto(levelRank),
@@ -372,16 +367,14 @@ func BuildPvPRankS2C(errCode int32, seasonRank, levelRank []*PvPRankMessage, ran
 		SelfRankReward:       selfRankReward,
 		SelfSeasonRankReward: selfSeasonRankReward,
 	})
-	return b
 }
 
 // BuildPvPAutoS2C 编码 PvPAuto_S2C（errorCode + auto 均 required）。
 func BuildPvPAutoS2C(errCode int32, auto bool) []byte {
-	b, _ := proto.Marshal(&PvPAuto_S2C{
+	return marshalProtoOrLog("BuildPvPAutoS2C", &PvPAuto_S2C{
 		ErrorCode: proto.Int32(errCode),
 		Auto:      proto.Bool(auto),
 	})
-	return b
 }
 
 // BuildPvPBattleHistoryS2C 编码 PvPBattleHistory_S2C（required 字段密集）。
@@ -431,8 +424,7 @@ func BuildPvPBattleHistoryS2C(errCode int32, ag []*PvPHistoryAg, attackPercentag
 	} else {
 		msg.Best = &BestStatistics{}
 	}
-	b, _ := protoMarshalPartial.Marshal(msg)
-	return b
+	return marshalProtoPartialOrLog("BuildPvPBattleHistoryS2C", msg)
 }
 
 // BuildPvPChallengeTimesBuyS2C 编码 PvPChallengeTimesBuy_S2C。
@@ -444,24 +436,22 @@ func BuildPvPChallengeTimesBuyS2C(errCode, challengeTimes, challengeBuyTimes int
 		msg.ChallengeTimes = proto.Int32(challengeTimes)
 		msg.ChallengeBuyTimes = proto.Int32(challengeBuyTimes)
 	}
-	b, _ := proto.Marshal(msg)
-	return b
+	return marshalProtoOrLog("BuildPvPChallengeTimesBuyS2C", msg)
 }
 
 // BuildPvPRankUpPush 编码 PvPRankUp_S2C_Push（全 required）。
 func BuildPvPRankUpPush(typ, startRank, endRank int32, rewards []*Reward) []byte {
-	b, _ := proto.Marshal(&PvPRankUp_S2C_Push{
+	return marshalProtoOrLog("BuildPvPRankUpPush", &PvPRankUp_S2C_Push{
 		Type:      proto.Int32(typ),
 		StartRank: proto.Int32(startRank),
 		EndRank:   proto.Int32(endRank),
 		Rewards:   rewardsToREWARDs(rewards),
 	})
-	return b
 }
 
 // BuildPvPSeasonOverPush 编码 PvPSeasonOver_S2C_Push（9 个 required）。
 func BuildPvPSeasonOverPush(typ, startSeason, startRank, startIntegral, lastSeason, lastRank, lastIntegral, lastSeasonScore, lastSeasonRank int32, rewards []*Reward) []byte {
-	b, _ := proto.Marshal(&PvPSeasonOver_S2C_Push{
+	return marshalProtoOrLog("BuildPvPSeasonOverPush", &PvPSeasonOver_S2C_Push{
 		Type:            proto.Int32(typ),
 		StartSeason:     proto.Int32(startSeason),
 		StartRank:       proto.Int32(startRank),
@@ -473,7 +463,6 @@ func BuildPvPSeasonOverPush(typ, startSeason, startRank, startIntegral, lastSeas
 		LastSeasonRank:  proto.Int32(lastSeasonRank),
 		Rewards:         rewardsToREWARDs(rewards),
 	})
-	return b
 }
 
 // PvPGroupEntry 对应 PVPGROUP（全 required）。
@@ -498,8 +487,7 @@ func BuildPvPGroupPush(groups []*PvPGroupEntry) []byte {
 			No:      proto.Int32(g.No),
 		})
 	}
-	b, _ := proto.Marshal(msg)
-	return b
+	return marshalProtoOrLog("BuildPvPGroupPush", msg)
 }
 
 // normalizeArmorGirlFormations 归一化 repeated ARMORGIRLFORMATION（与 Msg.proto 一致）。

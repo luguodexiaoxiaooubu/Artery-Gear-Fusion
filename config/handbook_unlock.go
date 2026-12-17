@@ -22,6 +22,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // HandbookUnlockGroupConfig 是一行图鉴事件解锁组。
@@ -29,30 +30,33 @@ import (
 //   - ID         解锁组 id，即客户端 HANDBOOKGROUP.id，同时也是主线/活动关卡的
 //     sectionId（第一章 7 组 16100101/16900101..16900105/16100110
 //     与 2008 ChapterInfo.sections、2003/2010 结算的 sectionId 一一对应）
-//   - ContentType 该组的全部 content 类型（1=AG 2=时装箱 10=CG 11=EVENT …），仅供排查；
+//   - ContentType 该组的全部 content 类型（1=AG 2=时装箱 7=词条 10=CG 11=EVENT …），仅供排查；
 //     服务端不按它判定，判定只看 HasContent()
 //   - EventIDs   unlockContentType11 的事件 id 列表（HandbookeventData_Xls.id）。
 //     客户端拿到组后把这些 id 全部写成已解锁。
 //   - CGIDs      unlockContentType10 的 CG 事件 id 列表（HandbookcgeventData_Xls.id）。
 //     第九章 16100810 / 第三章 16100210 / 4 个活动关等 type10-only 组只有这一列；
 //     旧加载器把 EventIDs 为空的行删掉，导致通关后登录/10017/10011 都不下发。
+//   - EntryIDs   unlockContentType7 的词条 id 列表（HandbookentryData_Xls.id）。
+//     1-7 (16100107) / 4-10 (16100410) / 5-10 (16100510) 等纯词条组只有这一列。
 type HandbookUnlockGroupConfig struct {
 	ID          int32   `json:"id"`
 	ContentType []int32 `json:"contentType"`
 	EventIDs    []int32 `json:"eventIds"`
 	CGIDs       []int32 `json:"cgIds"`
+	EntryIDs    []int32 `json:"entryIds"`
 }
 
-// HasContent 报告该组是否至少解锁一个图鉴内容（EVENT 或 CG）。
+// HasContent 报告该组是否至少解锁一个图鉴内容（EVENT、CG 或词条 ENTRY）。
 //
 // 客户端 HandbookDataManager.AddData 按 UnlockData_Xls[type] 展开，EventIDs 为空
-// 但 CGIDs 非空的组同样必须下发；加载器/组装器/增量器一律以本方法为准，
-// 不再使用 len(EventIDs)>0（P0 根因）。
+// 但 CGIDs 或 EntryIDs 非空的组同样必须下发；加载器/组装器/增量器一律以本方法为准，
+// 不再使用 len(EventIDs)>0（P0/P1-A 根因）。
 func (g *HandbookUnlockGroupConfig) HasContent() bool {
 	if g == nil {
 		return false
 	}
-	return len(g.EventIDs) > 0 || len(g.CGIDs) > 0
+	return len(g.EventIDs) > 0 || len(g.CGIDs) > 0 || len(g.EntryIDs) > 0
 }
 
 func (m *ConfigManager) loadHandbookUnlockGroupsLocked(dir string) error {
@@ -209,6 +213,68 @@ func HandbookSupportGroupIDForID(supportID int32) (int32, bool) {
 func HandbookOathPlotGroupIDForAG(tableID int32) (int32, bool) {
 	gid, ok := handbookOathPlotGroupByAGTableID[tableID]
 	return gid, ok
+}
+
+var (
+	handbookGroupSetsOnce    sync.Once
+	handbookAGGroupIDSet     map[int32]bool
+	handbookOathGroupIDSet   map[int32]bool
+	handbookSupportGroupOnce sync.Once
+	handbookSupportGroupSet  map[int32]bool
+)
+
+func ensureHandbookGroupSets() {
+	handbookGroupSetsOnce.Do(func() {
+		agSet := make(map[int32]bool, len(handbookAGGroupByTableID))
+		for _, gid := range handbookAGGroupByTableID {
+			if gid > 0 {
+				agSet[gid] = true
+			}
+		}
+		oathSet := make(map[int32]bool, len(handbookOathPlotGroupByAGTableID))
+		for _, gid := range handbookOathPlotGroupByAGTableID {
+			if gid > 0 {
+				oathSet[gid] = true
+			}
+		}
+		handbookAGGroupIDSet = agSet
+		handbookOathGroupIDSet = oathSet
+	})
+}
+
+// IsAGHandbookGroupID 报告 gid 是否属于 UnlockData_Xls 的战姬拥有图鉴组（unlockContentType1）。
+func IsAGHandbookGroupID(gid int32) bool {
+	if gid <= 0 {
+		return false
+	}
+	ensureHandbookGroupSets()
+	return handbookAGGroupIDSet[gid]
+}
+
+// IsOathPlotHandbookGroupID 报告 gid 是否属于 UnlockData_Xls 的誓约剧情图鉴组（unlockContentType14）。
+func IsOathPlotHandbookGroupID(gid int32) bool {
+	if gid <= 0 {
+		return false
+	}
+	ensureHandbookGroupSets()
+	return handbookOathGroupIDSet[gid]
+}
+
+// IsSupportHandbookGroupID 报告 gid 是否属于支援战姬静态映射的图鉴组（unlockContentType5）。
+func IsSupportHandbookGroupID(gid int32) bool {
+	if gid <= 0 {
+		return false
+	}
+	handbookSupportGroupOnce.Do(func() {
+		supSet := make(map[int32]bool, len(handbookSupportGroupByID))
+		for _, sgid := range handbookSupportGroupByID {
+			if sgid > 0 {
+				supSet[sgid] = true
+			}
+		}
+		handbookSupportGroupSet = supSet
+	})
+	return handbookSupportGroupSet[gid]
 }
 
 // ---- 非 section 同号的特殊图鉴组（P1 真源核实）----

@@ -84,7 +84,8 @@ func (e *CombatEngine) t226AllyDeathProceedLocked(holder, dying *CombatFighter) 
 		for _, id := range skilltext.SkillNameIDs(name) {
 			dispIDs[id] = true
 		}
-		for _, s := range holder.Skills {
+		for _, slot := range skillFWLiveFighterSlots(holder) {
+			s := holder.Skills[slot]
 			if s == nil {
 				continue
 			}
@@ -102,12 +103,11 @@ func (e *CombatEngine) t226AnyDeathCompositeLocked(holder, dying *CombatFighter)
 	}
 	sk := t12SkillByOverview(holder, t226AnyDeathCompositeSkill)
 	if sk == nil {
-		// B03-G01（lane01/t2）：卡布拉 S2 觉醒/专武版同族同效（同槽位至多其一在位）。
-		for ov := range b03KabulaS2Family {
-			if ov == t226AnyDeathCompositeSkill {
-				continue
-			}
-			if sk = t12SkillByOverview(holder, ov); sk != nil {
+		// B03-G01（lane01/t2）：卡布拉 S2 觉醒/专武版同族同效（同槽位至多其一在位），按槽位升序扫描避免 map 序漂移。
+		for _, slot := range skillFWLiveFighterSlots(holder) {
+			cand := holder.Skills[slot]
+			if cand != nil && cand.OverviewID != t226AnyDeathCompositeSkill && b03KabulaS2Family[cand.OverviewID] {
+				sk = cand
 				break
 			}
 		}
@@ -194,12 +194,8 @@ func (e *CombatEngine) t226EnemyDeathHealLocked(holder, dying *CombatFighter) {
 		if a == nil || a.IsDead || a.Side != holder.Side {
 			return
 		}
-		if a.IsBanHeal() {
-			return
-		}
-		a.HP += e.applyHealReceivedModifiersLocked(a, amount)
-		if a.HP > a.MaxHP {
-			a.HP = a.MaxHP
+		if actual, _ := e.applyFighterHealLocked(holder, a, nil, amount, "t226_death_heal"); actual > 0 {
+			e.ensureDamageTelLocked().RecordHeal(holder, a, int64(actual))
 		}
 	})
 }

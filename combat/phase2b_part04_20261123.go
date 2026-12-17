@@ -105,7 +105,7 @@ func phase2bRikuS1Rule() SkillFullModifierRule {
 				return
 			}
 			if part04HasInfluence(target, 5003) {
-				part04StripInfluencesLocked(target, 5003)
+				part04StripInfluencesLocked(e, target, 5003)
 			} else {
 				e.ExecuteDispelLocked(target, 1, 1)
 			}
@@ -125,16 +125,13 @@ func phase2bRikuS1Rule() SkillFullModifierRule {
 				}
 				// Strip any Desc2 debuffs stamped by active_buffs.go so only the 1-of-5 debuff lands.
 				if mgr != nil {
-					kept := target.Buffs[:0]
-					for _, b := range target.Buffs {
-						if b != nil && b.Application.Seq > preSeq {
-							if cfg, ok := mgr.GetBuffState(b.StateID); ok && cfg != nil && cfg.Type == 2 {
-								continue
-							}
+					e.removeFighterBuffsLocked(target, "phase2b:15022201:strip", func(b *CombatBuff) bool {
+						if b.Application.Seq <= preSeq {
+							return false
 						}
-						kept = append(kept, b)
-					}
-					target.Buffs = kept
+						cfg, ok := mgr.GetBuffState(b.StateID)
+						return ok && cfg != nil && cfg.Type == 2
+					})
 				}
 				if part04DeflectCountFromRes(res, target.Side, target.Position) {
 					continue
@@ -215,6 +212,11 @@ func (e *CombatEngine) phase2bLilaAllyCritLocked(actor *CombatFighter, dmgType i
 			continue
 		}
 		if _, _, ok := phase2bHasAnySkill(ally, 15400302, 15400304, 15400311, 15400312, 15400313, 15400314); ok {
+			// [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-04: 面对多目标 AoE 暴击时，莉拉 S2
+			// (15400302/04/11..14) 友方暴击推条 +10% / +1 CP 每次技能施放最多触发 1 次。
+			if !e.heroAuditClaimCastTriggerLocked(ally, "lila_15400302") {
+				continue
+			}
 			e.addProceedingLocked(ally, 0.10)
 			e.t35AddCPLocked(ally, 1)
 		}
@@ -310,11 +312,16 @@ func (e *CombatEngine) phase2bMaltilianPostAttackPushLocked(actor *CombatFighter
 
 // phase2bHomuraBattleStartLocked 处理 15401202/11..14（晓美焰 S2/EW）：
 // 战斗开始时赋予自身〈绝对秩序〉(50412210) 2 回合。
+// HERO-P2-07a: 与 skills_bulk_part04_full_verified 的 SkillAll battle-start 双向去重，
+// 若持有者已有 50412210 则不再重复挂载。
 func (e *CombatEngine) phase2bHomuraBattleStartLocked(f *CombatFighter) {
 	if e == nil || e.passivesDisabled || f == nil || f.IsDead {
 		return
 	}
 	if _, _, ok := phase2bHasAnySkill(f, 15401202, 15401211, 15401212, 15401213, 15401214); !ok {
+		return
+	}
+	if f.HasBuff(50412210) {
 		return
 	}
 	if !e.t216BattleStartStampOnce(f, 15401202, 'b') {

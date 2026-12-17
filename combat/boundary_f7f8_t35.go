@@ -1,8 +1,6 @@
 package combat
 
 import (
-	"log"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -118,7 +116,7 @@ var t35BoundaryRules = map[int32]t35BRule{
 	// 敌方角色的 1 个增益状态」——这是**净化**子句，不是状态赋予，不能走 Desc2 状态通道。
 	15008284: {Trig: t35BTrigEnemyStart, Cond: t35BCondEnemyShockAny, Eff: t35BEffDispelRandomEnemyBuff},
 	15005684: {Trig: t35BTrigSelfEnd, Cond: t35BCondEnemyShockAtLeast, CondN: 3, Eff: t35BEffExtraTurn},
-	15980141: {Trig: t35BTrigSelfEnd, Cond: t35BCondNoOtherAllyAlive, Eff: t35BEffAllCDDown},
+	// D1-07: 15980141 原文「在自身受到攻击后…每回合限 1 次」已迁至 boss_audit_fixes_20261208.go OnAttackedHit。
 	// ---- t35 batch2：F7 剩余有证子句（RESIDUAL_TRIGGERS.md F7 表逐句核对） ----
 	15980341: {Trig: t35BTrigEnemyEnd, Cond: t35BCondSelfNoDebuff, Eff: t35BEffStateSelf},
 	15003482: {Trig: t35BTrigSelfEnd, Cond: t35BCondNone, Eff: t35BEffStateRandomAlly},
@@ -184,15 +182,7 @@ const (
 const t35CPThresholdEnvKey = "AGF_T35_CP_THRESHOLD"
 
 func t35CPThresholdEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(t35CPThresholdEnvKey))) {
-	case "", "1", "true", "on", "yes":
-		return true
-	case "0", "false", "off", "no", "disable", "disabled":
-		return false
-	}
-	// 拼错值或其它杂值：按默认开处理（与「未设置」同路），并在日志留痕便于排查。
-	log.Printf("[B03L03] %s=%q 非已知取值，按默认（开）处理", t35CPThresholdEnvKey, os.Getenv(t35CPThresholdEnvKey))
-	return true
+	return envSwitchT35CPThreshold.enabled()
 }
 
 var (
@@ -386,10 +376,11 @@ func (e *CombatEngine) t35ToggleDesc2ItemLocked(holder *CombatFighter, sk *Comba
 		if duration <= 0 {
 			duration = 1
 		}
-		if spec.IsDebuff && e.debuffResistedLocked(holder, holder, spec, "t35:centaur:resist", 0) {
-			return
-		}
-		e.applyBuffLocked(holder.Side, holder.Position, BuffSpecFromConfig(spec.StateID, duration))
+		e.applyStateWithResistGateLocked(holder, holder, spec.StateID, spec.Probability, duration, stateApplyOptions{
+			ItemShowID:    spec.ItemShowID,
+			Cause:         "t35:centaur:resist",
+			LegacyHostile: spec.IsDebuff,
+		})
 		return
 	}
 	t97LogOnce("t35b-centaur-nospec:"+itoa32(sk.OverviewID)+":"+itoa32(itemShowID), "[Combat] 15980343 边界状态无 Desc2 载体，跳过")
@@ -399,17 +390,9 @@ func (e *CombatEngine) t35RemoveOwnDesc2ItemLocked(holder *CombatFighter, stateI
 	if holder == nil || stateID == 0 || len(holder.Buffs) == 0 {
 		return
 	}
-	kept := make([]*CombatBuff, 0, len(holder.Buffs))
-	for _, buff := range holder.Buffs {
-		if buff == nil {
-			continue
-		}
-		if buff.StateID == stateID && buff.Duration > 0 && !isUnchangingBuffState(buff.StateID) {
-			continue
-		}
-		kept = append(kept, buff)
-	}
-	holder.Buffs = kept
+	e.removeFighterBuffsLocked(holder, "t35_remove_own_desc2", func(buff *CombatBuff) bool {
+		return buff.StateID == stateID && buff.Duration > 0 && !isUnchangingBuffState(buff.StateID)
+	})
 }
 
 // t35ApplyBoundaryRuleLocked 执行一条边界子句：条件 → 效果。
@@ -486,6 +469,10 @@ func (e *CombatEngine) t35ApplyBoundaryRuleLocked(holder *CombatFighter, sk *Com
 			holder.CP = 0
 		}
 	case t35BEffStateSelf:
+		if sk != nil && sk.OverviewID == 15910605 {
+			e.bossAudit15910605TurnEndLocked(holder)
+			return
+		}
 		e.t35ApplyDesc2StatesLocked(holder, sk, []*CombatFighter{holder})
 	case t35BEffStateRandomAlly:
 		targets := e.t35RandomLivingAlliesLocked(holder, 1)
@@ -525,17 +512,17 @@ func (e *CombatEngine) t35ApplyBoundaryRuleLocked(holder *CombatFighter, sk *Com
 		if sk.OverviewID == 15002684 {
 			// 15002684（灼热之心）Desc2 误填 50999001（攻击力上升），原版 I18n 为「对自身及全体敌方单位造成〈烧伤〉状态，持续 2 回合」。
 			const burnStateID int32 = 50000351
-			spec := ActiveBuffSpec{StateID: burnStateID, ItemShowID: 50999803, Duration: 2, Probability: 100, IsDebuff: true}
+			gate := resistGateSpec{StateID: burnStateID, ItemShowID: 50999803, Duration: 2, Probability: 100, LegacyHostile: true}
 			for ti, t := range targets {
 				if t == nil || t.IsDead {
 					continue
 				}
 				if t != holder {
-					if e.t68FixedResistBlocks(holder, t) {
+					switch e.stateResistBlockLocked(holder, t, gate, "t35:15002684:burn", uint16(ti)) {
+					case resistBlockedFixed:
 						e.queueBuffEffectLocked(buffEffectWire{Side: string(t.Side), Pos: t.Position, EffectID: PseudoBuffEffectResist})
 						continue
-					}
-					if e.debuffResistedLocked(holder, t, spec, "t35:15002684:burn", uint16(ti)) {
+					case resistBlockedEffectHit:
 						continue
 					}
 				}
@@ -559,21 +546,17 @@ func (e *CombatEngine) t35ApplyBoundaryRuleLocked(holder *CombatFighter, sk *Com
 			if f == nil || f.IsDead {
 				continue
 			}
-			kept := f.Buffs[:0]
-			for _, b := range f.Buffs {
-				if b != nil && b.Duration > 0 {
+			e.removeFighterBuffsLocked(f, "t35_shorten_debuff", func(b *CombatBuff) bool {
+				if b.Duration > 0 {
 					if cfg, ok := mgr.GetBuffState(b.StateID); ok && cfg != nil && (cfg.Type == 2 || cfg.Type == 4) {
 						b.Duration--
 						// A finite status reaching zero expires; zero on a retained
 						// instance would instead mean permanent to the consumers.
-						if b.Duration == 0 {
-							continue
-						}
+						return b.Duration == 0
 					}
 				}
-				kept = append(kept, b)
-			}
-			f.Buffs = kept
+				return false
+			})
 		}
 	case t35BEffRemoveOwnDesc2State:
 		e.t35RemoveOwnDesc2StatesLocked(holder, sk)
@@ -778,10 +761,8 @@ func (e *CombatEngine) t35RegisterHitDefStacksLocked(victim, attacker *CombatFig
 // reT35DRPct 解析「N% 伤害减免」减伤比（15009684：25%，文本解析，不写死）。
 var reT35DRPct = regexp.MustCompile("(\\d+(?:\\.\\d+)?)\\s*%\\s*伤害减免")
 
-// t84DRKey 15009684 减伤窗口记录键：战斗实例 + 持有者。战斗结束无集中回收点，
-// 条目在读取过期时自删（t84DR84ActiveLocked），未命中即无窗口。
+// t84DRKey 15009684 减伤窗口记录键：当前战斗引擎内的持有者坐标（随 CombatEngine 生命周期回收）。
 type t84DRKey struct {
-	eng  *CombatEngine
 	side UnitSide
 	pos  int32
 }
@@ -791,10 +772,26 @@ type t84DRRec struct {
 	pctPermille int32
 }
 
-var (
-	t84DRMu    sync.Mutex
-	t84DRTable = map[t84DRKey]t84DRRec{}
-)
+type t84DREngineState struct {
+	mu    sync.Mutex
+	table map[t84DRKey]t84DRRec
+}
+
+func (e *CombatEngine) t84DRStateForEngine() *t84DREngineState {
+	if e == nil {
+		return nil
+	}
+	if st := e.t84DRState.Load(); st != nil {
+		return st
+	}
+	st := &t84DREngineState{
+		table: make(map[t84DRKey]t84DRRec),
+	}
+	if e.t84DRState.CompareAndSwap(nil, st) {
+		return st
+	}
+	return e.t84DRState.Load()
+}
 
 // t84RecordDRLocked 登记 15009684 腐蚀减伤窗口（F-70-1）：减伤比从本技能本等级原文解析
 // （解析失败记 log 一次且不登记，不猜）；窗口起点=当前 e.Round。调用方持 e.mu。
@@ -807,12 +804,13 @@ func (e *CombatEngine) t84RecordDRLocked(holder *CombatFighter, sk *CombatSkill)
 		t97LogOnce("t84-drpct:"+itoa32(sk.OverviewID), "[Combat] 15009684 减伤比原文未解析，跳过登记")
 		return
 	}
-	t84DRMu.Lock()
-	t84DRTable[t84DRKey{eng: e, side: holder.Side, pos: holder.Position}] = t84DRRec{
+	st := e.t84DRStateForEngine()
+	st.mu.Lock()
+	st.table[t84DRKey{side: holder.Side, pos: holder.Position}] = t84DRRec{
 		grantRound:  e.Round,
 		pctPermille: int32(pct * 10),
 	}
-	t84DRMu.Unlock()
+	st.mu.Unlock()
 }
 
 // t84DR84ActiveLocked 15009684 减伤窗口是否对目标生效（F-70-1，伤害链消费）：
@@ -823,33 +821,34 @@ func (e *CombatEngine) t84DR84ActiveLocked(target *CombatFighter) (int32, bool) 
 	if e == nil || target == nil || target.IsDead {
 		return 0, false
 	}
-	key := t84DRKey{eng: e, side: target.Side, pos: target.Position}
-	t84DRMu.Lock()
-	rec, ok := t84DRTable[key]
+	st := e.t84DRState.Load()
+	if st == nil {
+		return 0, false
+	}
+	key := t84DRKey{side: target.Side, pos: target.Position}
+	st.mu.Lock()
+	rec, ok := st.table[key]
 	if !ok {
-		t84DRMu.Unlock()
+		st.mu.Unlock()
 		return 0, false
 	}
 	if e.Round < rec.grantRound || e.Round > rec.grantRound+1 {
-		delete(t84DRTable, key)
-		t84DRMu.Unlock()
+		delete(st.table, key)
+		st.mu.Unlock()
 		return 0, false
 	}
 	if e.Round == rec.grantRound+1 && e.actedThisRound[actorKey(target)] {
-		delete(t84DRTable, key)
-		t84DRMu.Unlock()
+		delete(st.table, key)
+		st.mu.Unlock()
 		return 0, false
 	}
-	t84DRMu.Unlock()
+	st.mu.Unlock()
 	return rec.pctPermille, true
 }
 
-// t84ClearDRTableForTest 清空减伤窗口记录（测试隔离；生产条目读取过期自删）。
-func t84ClearDRTableForTest() {
-	t84DRMu.Lock()
-	t84DRTable = map[t84DRKey]t84DRRec{}
-	t84DRMu.Unlock()
-}
+// t84ClearDRTableForTest 保留供既有测试调用兼容；减伤窗口现已挂在各 CombatEngine 实例上，
+// 不同战斗实例天然隔离且随引擎 GC 回收，无需清理全局表。
+func t84ClearDRTableForTest() {}
 
 // reT84DefUpPct 解析「防御力增加 N%」（15003202：lv1-6 为 10/11/12/14/16/20，文本解析）。
 var reT84DefUpPct = regexp.MustCompile("防御力增加\\s*(" + t97NumPat + ")\\s*%")
@@ -896,21 +895,9 @@ func (e *CombatEngine) t35ResetHitDefStacksLocked(holder *CombatFighter, sk *Com
 	// 配表 bsType=0，按通用驱散口径属“不可解除”；但「自身的回合结束时重置”是文本明令的
 	// 该机制自身生命周期（非外部驱散），且约束到自源+本技能 Desc2+有时长三重范围内。
 	// 前例：t85 冰凝 1109 满层转眩晕同样无条件移除触发状态。永久实例仍保留。
-	kept := holder.Buffs[:0]
-	for _, b := range holder.Buffs {
-		if b == nil {
-			continue
-		}
-		if !want[b.StateID] || b.Duration <= 0 {
-			kept = append(kept, b)
-			continue
-		}
-		if b.SourceSide != holder.Side || b.SourcePos != holder.Position {
-			kept = append(kept, b)
-			continue
-		}
-	}
-	holder.Buffs = kept
+	e.removeFighterBuffsLocked(holder, "t35_reset_hit_def_stacks", func(b *CombatBuff) bool {
+		return want[b.StateID] && b.Duration > 0 && b.SourceSide == holder.Side && b.SourcePos == holder.Position
+	})
 }
 
 // t35BoundaryCondLocked 求值条件；cnt 用于「每存在 1 名」型推进量与阈值比较。
@@ -1106,10 +1093,12 @@ func (e *CombatEngine) t35ApplyDesc2StatesLocked(holder *CombatFighter, sk *Comb
 			if t == nil || t.IsDead {
 				continue
 			}
-			if spec.IsDebuff && e.debuffResistedLocked(holder, t, spec, "t35:desc2-states:resist", uint16(si*16+ti)) {
-				continue
-			}
-			e.applyBuffLocked(t.Side, t.Position, BuffSpecFromConfig(spec.StateID, dur))
+			e.applyStateWithResistGateLocked(holder, t, spec.StateID, prob, dur, stateApplyOptions{
+				ItemShowID:    spec.ItemShowID,
+				Cause:         "t35:desc2-states:resist",
+				Ordinal:       uint16(si*16 + ti),
+				LegacyHostile: spec.IsDebuff,
+			})
 		}
 	}
 }

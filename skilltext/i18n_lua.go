@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"regexp"
 	"sort"
@@ -13,17 +14,10 @@ import (
 	"sync/atomic"
 )
 
-// i18nLineRe 匹配 I18nData_Xls.lua 里的一条技能文案行：
-//
-//	["Skilloverview_lv1Desc_15000403"]={id="Skilloverview_lv1Desc_15000403",value="..."},
-//
-// 只认 lv1..lv8 的 Desc（lvNDesc 与 lvNDesc2 的键名不同，后者不在本解析器范围）。
-var i18nLineRe = regexp.MustCompile("\\[\"Skilloverview_lv([1-8])Desc_([0-9]+)\"\\]=\\{id=\"[^\"]*\",value=\"((?:[^\"\\\\]|\\\\.)*)\"\\}")
-
 // ParseI18nLua 流式扫描 I18nData_Xls.lua（不整篇载入内存、返回前不保留原文件），
-// 抽取每条技能的 lvNDesc 并交给 Parse。
+// 统一复用 parseLuaKVLine + parseDescKey 抽取每条技能的 lv1..lv8 Desc 并交给 Parse。
 //
-// 只读取、不写盘；fileName 仅用于错误信息。
+// 只读取、不写盘。
 func ParseI18nLua(r io.Reader, src Source) ([]Entry, error) {
 	if r == nil {
 		return nil, fmt.Errorf("skilltext: nil reader")
@@ -34,19 +28,18 @@ func ParseI18nLua(r io.Reader, src Source) ([]Entry, error) {
 	var out []Entry
 	for sc.Scan() {
 		line := sc.Text()
-		if !strings.Contains(line, "Skilloverview_lv") {
+		if !strings.Contains(line, skillDescKeyPrefix) {
 			continue
 		}
-		m := i18nLineRe.FindStringSubmatch(line)
-		if m == nil {
+		key, rawVal, ok := parseLuaKVLine(line)
+		if !ok {
 			continue
 		}
-		lvl, err1 := strconv.ParseInt(m[1], 10, 32)
-		id, err2 := strconv.ParseInt(m[2], 10, 32)
-		if err1 != nil || err2 != nil {
+		id, lvl, ok := parseDescKey(key)
+		if !ok || lvl < 1 || lvl > 8 {
 			continue
 		}
-		out = append(out, Parse(TextKey{Kind: "Skilloverview", ID: int32(id), Level: int32(lvl)}, src, unescapeLuaString(m[3])))
+		out = append(out, Parse(TextKey{Kind: "Skilloverview", ID: id, Level: int32(lvl)}, src, unescapeLuaString(rawVal)))
 	}
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("skilltext: scan: %w", err)
@@ -70,7 +63,7 @@ func LoadI18nFile(path string, src Source) ([]Entry, error) {
 	return ParseI18nLua(f, src)
 }
 
-// unescapeLuaString 还原 Lua 字符串里的常见转义：\\\" -> \"、\\n -> 换行、\\\\ -> \\。
+// unescapeLuaString 还原 Lua 字符串里的常见转义：\\\" -> \"、\\n -> 换行、\\t -> 制表符、\\\\ -> \\。
 // 未知转义原样保留（宁可留着原文，也不要猜）。
 func unescapeLuaString(s string) string {
 	if !strings.Contains(s, "\\") {
@@ -90,6 +83,9 @@ func unescapeLuaString(s string) string {
 			i++
 		case 'n':
 			b.WriteByte('\n')
+			i++
+		case 't':
+			b.WriteByte('\t')
 			i++
 		case '\\':
 			b.WriteByte('\\')
@@ -112,6 +108,10 @@ func unescapeLuaString(s string) string {
 
 type sharedI18nData struct {
 	candKey          string
+	rateEntries      []Entry
+	rateFileCount    int
+	rateSkippedDup   int
+	rateConflicts    int
 	fusionCritPct    map[int32]float64
 	itemShowNames    map[int32]string
 	itemShowDescs    map[int32]string
@@ -151,10 +151,12 @@ var gmI18nTextPrefixes = []string{
 	"Chapter_chapterTitle_",
 	"Timeeventchapter_chapterTitle_",
 	"Timeevent_name_",
+	"IllustratedBookPlot_name_",
 	"ui_WorldBoss_name",
 	"Arenaseason_worldboss_",
 	"Arenaseason_arenaname_",
 	"element_",
+	"equipment_type",
 }
 
 func isGMI18nTextKey(key string) bool {
@@ -176,12 +178,20 @@ var (
 	sharedI18nMu        sync.RWMutex
 	sharedI18nCached    *sharedI18nData
 	sharedI18nScanCount atomic.Int64
+	sharedI18nEpoch     atomic.Uint64
 )
+
+// SharedI18nEpoch 返回共享 I18n 缓存的单调递增代次（重置或重建时递增），
+// 供 config 层 buffStateModsCache 等派生缓存用作失效键。
+func SharedI18nEpoch() uint64 {
+	return sharedI18nEpoch.Load()
+}
 
 func resetSharedI18nCacheForTest() {
 	sharedI18nMu.Lock()
 	sharedI18nCached = nil
 	sharedI18nMu.Unlock()
+	sharedI18nEpoch.Add(1)
 }
 
 func getSharedI18n() *sharedI18nData {
@@ -203,6 +213,7 @@ func getSharedI18n() *sharedI18nData {
 	data := buildSharedI18nData(key, cands)
 	sharedI18nCached = data
 	sharedI18nScanCount.Add(1)
+	sharedI18nEpoch.Add(1)
 	return data
 }
 
@@ -283,12 +294,15 @@ func buildSharedI18nData(candKey string, candidates []string) *sharedI18nData {
 	}
 
 	skillName16Seen := make(map[string]map[int32]struct{}, 4096)
-	paths, _, _ := dedupI18nShards(candidates)
-	for _, p := range paths {
+	rateSeen := make(map[uint64]string, 16384)
+	paths, sources, skippedDup := dedupI18nShards(candidates)
+	d.rateSkippedDup = skippedDup
+	for i, p := range paths {
 		f, err := os.Open(p)
 		if err != nil {
 			continue
 		}
+		d.rateFileCount++
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 		for sc.Scan() {
@@ -314,7 +328,9 @@ func buildSharedI18nData(candKey string, candidates []string) *sharedI18nData {
 				}
 				id := int32(id64)
 				if _, dup := d.itemShowDescs[id]; !dup {
-					d.itemShowDescs[id] = unescapeLuaString(rawVal)
+					if val := unescapeLuaString(rawVal); val != "" {
+						d.itemShowDescs[id] = val
+					}
 				}
 				if _, seen := d.fusionCritPct[id]; seen {
 					continue
@@ -349,6 +365,15 @@ func buildSharedI18nData(candKey string, candidates []string) *sharedI18nData {
 					if cur[lv] == "" {
 						cur[lv] = val
 						d.skillDesc16[id] = cur
+					}
+					rk := rateIntKey(id, int32(lv))
+					if prevSrc, dup := rateSeen[rk]; dup {
+						d.rateConflicts++
+						tk := TextKey{Kind: "Skilloverview", ID: id, Level: int32(lv)}
+						log.Printf("[SkillText] 分片冲突保留首值: key=%s 首源=%s 后源=%s", tk.String(), prevSrc, p)
+					} else {
+						rateSeen[rk] = p
+						d.rateEntries = append(d.rateEntries, Parse(TextKey{Kind: "Skilloverview", ID: id, Level: int32(lv)}, sources[i], val))
 					}
 				}
 				dk := rateIntKey(id, int32(lv))
@@ -459,9 +484,58 @@ func buildSharedI18nData(candKey string, candidates []string) *sharedI18nData {
 	for _, lst := range t78IDs {
 		sort.Slice(lst, func(i, j int) bool { return lst[i] < lst[j] })
 	}
+	sort.SliceStable(d.rateEntries, func(i, j int) bool {
+		if d.rateEntries[i].Key.ID != d.rateEntries[j].Key.ID {
+			return d.rateEntries[i].Key.ID < d.rateEntries[j].Key.ID
+		}
+		return d.rateEntries[i].Key.Level < d.rateEntries[j].Key.Level
+	})
+
 	d.t78IDsByName = t78IDs
 
 	return d
+}
+
+// ScanItemShowDescsFromPaths 按候选路径顺序（内容去重、首值保留）流式扫描
+// Itemshow_description_<id> 原文描述，供测试注入自定义路径时复用同一 parseLuaKVLine 解析器。
+func ScanItemShowDescsFromPaths(paths []string) map[int32]string {
+	out := make(map[int32]string)
+	if len(paths) == 0 {
+		return out
+	}
+	dedupPaths, _, _ := dedupI18nShards(paths)
+	for _, p := range dedupPaths {
+		f, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			if !strings.Contains(line, "Itemshow_description_") {
+				continue
+			}
+			key, rawVal, ok := parseLuaKVLine(line)
+			if !ok || !strings.HasPrefix(key, "Itemshow_description_") {
+				continue
+			}
+			id64, err := strconv.ParseInt(strings.TrimPrefix(key, "Itemshow_description_"), 10, 32)
+			if err != nil || id64 <= 0 {
+				continue
+			}
+			val := unescapeLuaString(rawVal)
+			if val == "" {
+				continue
+			}
+			id := int32(id64)
+			if _, dup := out[id]; !dup {
+				out[id] = val
+			}
+		}
+		f.Close()
+	}
+	return out
 }
 
 // --- Consolidated from skill_desc_t16.go, skillname_t16.go, fusion_crit_t16.go ---

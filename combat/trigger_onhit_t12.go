@@ -19,13 +19,13 @@ package combat
 // **不存在**「概率没通过 → 误判成没实现」的观测风险。
 
 // t12CounterRollFn 族 D 的反击掷骰注入点（生产恒为 t52Roll）。
-var t12CounterRollFn = func(pct int32) bool { return t52Roll(pct) }
+var t12CounterRollFn = t52Roll
 
 // SetT12CounterRollForTest 供测试注入确定性骰子（返回恢复函数）。
 func SetT12CounterRollForTest(fn func(int32) bool) func() {
 	old := t12CounterRollFn
 	if fn == nil {
-		t12CounterRollFn = func(pct int32) bool { return t52Roll(pct) }
+		t12CounterRollFn = t52Roll
 	} else {
 		t12CounterRollFn = fn
 	}
@@ -130,26 +130,22 @@ func (e *CombatEngine) t12OnHitCounterWithPolicyLocked(victim, attacker *CombatF
 		if !ok || pct > 100 {
 			return
 		}
-		if !t12CounterRollFn(pct) {
+		if !e.rollT12CounterPercentLocked(victim, pct, "t12:onhit:counter", uint16(victim.Position)) {
 			return
 		}
 	}
 
 	// ① 反击本体：与 t60 反击同源（普攻单次伤害 + stageparam=3 COUNTER）。
-	counterDmg, _ := e.singleHitDamageLocked(victim, attacker, victim.EffectiveAtk(), 1.0)
-	if counterDmg < 1 {
-		counterDmg = 1
-	}
-	sumID, branchID, ovID := t60BasicSkillIDs(victim)
-	e.t60Actions = append(e.t60Actions, t60Action{
-		Stageparam: 3, ActorSide: victim.Side, ActorPos: victim.Position,
-		TargetSide: attacker.Side, TargetPos: attacker.Position,
-		DamageValue: counterDmg, FinalHp: attacker.HP, FinalShield: attacker.Shield,
-		SkillSumID: sumID, SkillBranchID: branchID, SkillOvID: ovID,
+	// 同时触发 t114 G20：友方受到单体反击时持有者推条（15010911/12）。
+	e.queueSingleHitActionLocked(singleHitActionSpec{
+		Stageparam:       3,
+		Actor:            victim,
+		Target:           attacker,
+		Skill:            t60UsableBasicSkill(victim),
+		Rate:             1.0,
+		Kind:             oathAttackCounter,
+		NotifySpecialHit: true,
 	})
-
-	// t114 G20：友方受到单体反击时持有者推条（15010911/12）。
-	e.t114OnSpecialHitLocked(attacker, 3)
 
 	// ② 分支：以牙还牙可用 → 追击；否则自身全部技能 CD -1。
 	if sk.CurrentCD <= 0 {
@@ -157,23 +153,20 @@ func (e *CombatEngine) t12OnHitCounterWithPolicyLocked(victim, attacker *CombatF
 		if rate <= 0 {
 			rate = 1.0
 		}
-		chaseDmg, _ := e.singleHitDamageLocked(victim, attacker, victim.EffectiveAtk(), rate)
-		if chaseDmg < 1 {
-			chaseDmg = 1
-		}
 		// stageparam=4（ADDITION）是本仓唯一「追加一次攻击」的段类型（t60 协战同型）。
-		e.t60Actions = append(e.t60Actions, t60Action{
-			Stageparam: 4, ActorSide: victim.Side, ActorPos: victim.Position,
-			TargetSide: attacker.Side, TargetPos: attacker.Position,
-			DamageValue: chaseDmg, FinalHp: attacker.HP, FinalShield: attacker.Shield,
-			SkillSumID: sk.SumID, SkillBranchID: sk.BranchID, SkillOvID: sk.OverviewID,
+		e.queueSingleHitActionLocked(singleHitActionSpec{
+			Stageparam:       4,
+			Actor:            victim,
+			Target:           attacker,
+			Skill:            sk,
+			Rate:             rate,
+			Kind:             oathAttackFollowup,
+			NotifySpecialHit: true,
 		})
 		// 「使用该技能」= 该技能进入冷却：与真实施放同口径（成功施放 CurrentCD=Cooldown），
 		// 由持有者自己回合开始 tick 递减。
 		// 若不计冷却，则该被动会在每次受击都追击一次，与原文「若不在冷却中」自相矛盾。
 		sk.CurrentCD = sk.Cooldown
-		// t114 G20：友方受到单体追加攻击时持有者推条（15010911/12）。
-		e.t114OnSpecialHitLocked(attacker, 4)
 		return
 	}
 	t12ReduceAllCooldownsLocked(victim, 1)

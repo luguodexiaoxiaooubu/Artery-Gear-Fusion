@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"time"
 
@@ -476,40 +478,25 @@ func (h *HandbookHandler) BuildSupportUnlockDelta(newSupports []*pb.SupportGirl)
 // title/number/desc/relateEntry）⇒ 解锁不扣任何资产，也无需 Delta Sync；
 // 若将来接入带消耗的解锁表，在这里补扣费并走 GrantRewards/CurrencySnapshot。
 func (h *HandbookHandler) HandleUnlockHandbook(uid int32, req *pb.UnlockHandbookReq) (*pb.UnlockHandbookRsp, []*pb.HandbookGroup, error) {
+	if h == nil || h.store == nil {
+		return &pb.UnlockHandbookRsp{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_FAIL)}, nil, nil
+	}
 	ids := req.GetHandbookId()
 	if len(ids) == 0 {
 		return &pb.UnlockHandbookRsp{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_FAIL)}, nil, nil
 	}
-	// 合法性校验：id 必须属于「图鉴知识库」的两套编号之一，否则整包拒绝（不做部分解锁）：
-	//   ① HandbookentryData_Xls 的条目 id（1..995，客户端图鉴百科条目）；
-	//   ② UnlockData_Xls 的解锁组 id（handbookUnlockGroupIDs，195 组，也就是登录包
-	//      与 10017 下发的 HANDBOOKGROUP.id 体系）。
-	// 这两套编号在客户端是不同表：HANDBOOKGROUP.id 走解锁组，图鉴条目走 handbookId。
-	// 私服两套都放行，避免因体系差异把正常请求判死。
-	baseline := make(map[int32]bool, len(handbookUnlockGroupIDs))
-	for _, id := range handbookUnlockGroupIDs {
-		baseline[id] = true
-	}
+	// 按组类型执行精确资格门控（所有请求均为 UnlockData_Xls 组 ID体系），任一不合格即整包拒绝、不写存档。
+	agList := h.store.GetPlayerArmorGirls(uid)
+	supList := h.store.GetPlayerSupportGirls(uid)
+	var passed map[int32]int64
 	valid := make([]int32, 0, len(ids))
 	for _, id := range ids {
 		if id <= 0 {
 			continue
 		}
-		okKnown := baseline[id] || id == config.HandbookUniversalGroupID || config.IsFavorVoiceHandbookGroupID(id)
-		if !okKnown && h.cfg != nil {
-			// t9：图鉴事件解锁组（contentType 含 11、id == 关卡 sectionId）也是合法编号，
-			// 例如 16100101（1-1 的剧情图鉴组）。缺这一支会把真实事件组判成非法。
-			if _, found := h.cfg.GetHandbookUnlockGroup(id); found {
-				okKnown = true
-			}
-		}
-		if !okKnown && h.cfg != nil {
-			if _, found := h.cfg.GetHandbookEntry(id); found {
-				okKnown = true
-			}
-		}
-		if !okKnown {
-			log.Printf("[HANDBOOK] 10121 uid=%d 非法图鉴 id=%d（既非解锁组也非 HandbookentryData 条目），整包拒绝", uid, id)
+		ok, reason := h.isHandbookGroupEligibleForUnlock(uid, id, agList, supList, &passed)
+		if !ok {
+			log.Printf("[HANDBOOK] 10121 uid=%d 拒绝解锁图鉴 id=%d（%s），整包拒绝", uid, id, reason)
 			return &pb.UnlockHandbookRsp{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_FAIL)}, nil, nil
 		}
 		valid = append(valid, id)
@@ -521,6 +508,121 @@ func (h *HandbookHandler) HandleUnlockHandbook(uid int32, req *pb.UnlockHandbook
 	log.Printf("[HANDBOOK] 10121 uid=%d 请求解锁 %v，当前存档已解锁 %d 组", uid, valid, len(unlocked))
 	groups := buildHandbookGroupsFor(uid, h.store, h.cfg)
 	return &pb.UnlockHandbookRsp{ErrorCode: int32(pb.Err_Success)}, groups, nil
+}
+
+// isHandbookGroupEligibleForUnlock 按 UnlockData_Xls 所属组类型核验玩家是否具备点亮资格。
+// 各组集合与配表真源互斥：通用(99999999) / 战姬(type1) / 支援(type5) / 誓约(type14) /
+// 好感语音(type3) / 事件CG词条(HandbookUnlockGroup_Xls：道具/母舰事件/关卡/无前置活动)。
+func (h *HandbookHandler) isHandbookGroupEligibleForUnlock(
+	uid, id int32,
+	agList []*model.ArmorGirl,
+	supList []*model.SupportGirl,
+	passedCache *map[int32]int64,
+) (bool, string) {
+	if id == config.HandbookUniversalGroupID {
+		return true, ""
+	}
+	if config.IsAGHandbookGroupID(id) {
+		for _, ag := range agList {
+			if ag == nil {
+				continue
+			}
+			if gid, ok := config.HandbookAGGroupIDForTableID(ag.TableID); ok && gid == id {
+				return true, ""
+			}
+		}
+		return false, "ag not owned"
+	}
+	if config.IsSupportHandbookGroupID(id) || (h.cfg != nil && h.cfg.IsSupportHandbookGroupID(id)) {
+		for _, sg := range supList {
+			if sg == nil {
+				continue
+			}
+			if gid, ok := config.HandbookSupportGroupIDForID(sg.ID); ok && gid == id {
+				return true, ""
+			}
+			if h.cfg != nil {
+				if gid, ok := h.cfg.SupportHandbookGroupFor(sg.ID); ok && gid == id {
+					return true, ""
+				}
+			}
+		}
+		return false, "support ag not owned"
+	}
+	if config.IsOathPlotHandbookGroupID(id) {
+		for _, ag := range agList {
+			if ag == nil || ag.FavorTime <= 0 {
+				continue
+			}
+			if ogid, ok := config.HandbookOathPlotGroupIDForAG(ag.TableID); ok && ogid == id {
+				return true, ""
+			}
+		}
+		return false, "oath not completed"
+	}
+	if config.IsFavorVoiceHandbookGroupID(id) {
+		fm := config.GetFavorManager()
+		if fm != nil {
+			for _, ag := range agList {
+				if ag == nil || ag.Favorability <= 0 {
+					continue
+				}
+				lv, _ := fm.CalcFavorLevel(ag.TableID, ag.Favorability)
+				if slices.Contains(config.HandbookFavorVoiceGroupsFor(ag.TableID, lv), id) {
+					return true, ""
+				}
+			}
+			for _, sg := range supList {
+				if sg == nil || sg.Favorability <= 0 {
+					continue
+				}
+				configAGID := sg.ShowID
+				if configAGID <= 0 {
+					configAGID = sg.ID
+				}
+				lv, _ := fm.CalcFavorLevel(configAGID, sg.Favorability)
+				if slices.Contains(config.HandbookFavorVoiceGroupsFor(sg.ID, lv), id) {
+					return true, ""
+				}
+			}
+		}
+		return false, "favor voice level not reached or entity not owned"
+	}
+	if h.cfg != nil {
+		if g, found := h.cfg.GetHandbookUnlockGroup(id); found && g != nil && g.HasContent() {
+			if itemID, ok := config.HandbookGroupGateItem(g.ID); ok {
+				if itemID > 0 && h.store.PlayerItemCount(uid, itemID) > 0 {
+					return true, ""
+				}
+				return false, fmt.Sprintf("gate item %d not owned", itemID)
+			}
+			if knownHome, homeOK := h.store.IsHomeEventHandbookEligible(uid, g.ID, h.cfg); knownHome {
+				if homeOK {
+					return true, ""
+				}
+				return false, "home event prerequisites not met"
+			}
+			gateSectionID := g.ID
+			if secID, ok := config.HandbookGroupGateSection(g.ID); ok {
+				gateSectionID = secID
+			}
+			if _, hasSec := h.cfg.GetSection(gateSectionID); hasSec {
+				if *passedCache == nil {
+					*passedCache = h.store.PassedSections(uid)
+				}
+				if _, ok := (*passedCache)[gateSectionID]; ok {
+					return true, ""
+				}
+				if _, ok := activityPlotFallbackPassTime(h.cfg, gateSectionID, *passedCache); ok {
+					return true, ""
+				}
+				return false, fmt.Sprintf("gate section %d not passed", gateSectionID)
+			}
+			// 无关卡/道具/母舰前置的活动剧情组（如莱莎炼金默认剧情 70000010..70000039），合法放行。
+			return true, ""
+		}
+	}
+	return false, "unknown handbook group"
 }
 
 // DiffHandbookGroups 计算 before -> after 新增解锁的图鉴组增量列表（按 id 升序）。

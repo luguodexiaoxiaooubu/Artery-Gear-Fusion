@@ -180,6 +180,7 @@ func (s *GMEventStream) Audit(path string, event GMEvent, outcome string, detail
 	if err != nil {
 		return err
 	}
+	LogAudit("action=%s uid=%d outcome=%s msg=%s", event.Action, event.UID, outcome, event.Message)
 	s.Publish(event)
 	return nil
 }

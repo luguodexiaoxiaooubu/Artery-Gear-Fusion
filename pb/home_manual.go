@@ -287,8 +287,7 @@ func rawArmorGirlsToProto(list []*ArmorGirlInfoWire) []*ArmorGirlInfo {
 
 // MarshalReward 编码 REWARD（required defId/count 恒写，其余非零才写）。
 func MarshalReward(w *RewardWire) []byte {
-	b, _ := proto.Marshal(rewardWireToREWARD(w))
-	return b
+	return marshalProtoOrLog("MarshalReward", rewardWireToREWARD(w))
 }
 
 // appendBoolField 写 bool 字段（0/1）。
@@ -303,11 +302,10 @@ func appendBoolField(b []byte, num protowire.Number, v bool) []byte {
 
 // MarshalUpgradeCatFactoryRsp 编码 14001 回包。
 func MarshalUpgradeCatFactoryRsp(code int32, cat *CatFactoryInfoWire) []byte {
-	b, _ := proto.Marshal(&UpgradeCatFactory_S2C{
+	return marshalProtoOrLog("MarshalUpgradeCatFactoryRsp", &UpgradeCatFactory_S2C{
 		ErrorCode:  proto.Int32(code),
 		CatFactory: catFactoryToProto(cat),
 	})
-	return b
 }
 
 // ---- 14002 ----
@@ -345,24 +343,22 @@ func ParseUpgradeCatFactoryFinishReq(data []byte) (*UpgradeCatFactoryFinishReq, 
 
 // MarshalUpgradeCatFactoryFinishRsp 编码 14003 回包。
 func MarshalUpgradeCatFactoryFinishRsp(code int32, cat *CatFactoryInfoWire, rewards []*RewardWire, catFactoryExp uint32) []byte {
-	b, _ := proto.Marshal(&UpgradeCatFactoryFinish_S2C{
+	return marshalProtoOrLog("MarshalUpgradeCatFactoryFinishRsp", &UpgradeCatFactoryFinish_S2C{
 		ErrorCode:     proto.Int32(code),
 		CatFactory:    catFactoryToProto(cat),
 		Rewards:       rewardWiresToREWARDs(rewards),
 		CatFactoryExp: proto.Uint32(catFactoryExp),
 	})
-	return b
 }
 
 // ---- 14005 / 14006 ----
 
 // MarshalUpgradeResourceShipRsp 编码 14005 回包。
 func MarshalUpgradeResourceShipRsp(code int32, ship *ResourceShipInfoWire) []byte {
-	b, _ := proto.Marshal(&UpgradeResourceShip_S2C{
+	return marshalProtoOrLog("MarshalUpgradeResourceShipRsp", &UpgradeResourceShip_S2C{
 		ErrorCode:        proto.Int32(code),
 		ResourceShipInfo: resourceShipToProto(ship),
 	})
-	return b
 }
 
 // UpgradeResourceShipFinishReq == UpgradeResourceShipFinish{ ?type:1 }。
@@ -381,25 +377,23 @@ func ParseUpgradeResourceShipFinishReq(data []byte) (*UpgradeResourceShipFinishR
 
 // MarshalUpgradeResourceShipFinishRsp 编码 14006 回包。
 func MarshalUpgradeResourceShipFinishRsp(code int32, ship *ResourceShipInfoWire, rewards []*RewardWire, gold, diamond uint32) []byte {
-	b, _ := proto.Marshal(&UpgradeResourceShipFinish_S2C{
+	return marshalProtoOrLog("MarshalUpgradeResourceShipFinishRsp", &UpgradeResourceShipFinish_S2C{
 		ErrorCode:           proto.Int32(code),
 		ResourceShipInfo:    resourceShipToProto(ship),
 		Rewards:             rewardWiresToREWARDs(rewards),
 		ResourceShipGold:    proto.Uint32(gold),
 		ResourceShipDiamond: proto.Uint32(diamond),
 	})
-	return b
 }
 
 // ---- 14007 ----
 
 // MarshalGetHomeInfoRsp 编码 14007 回包。
 func MarshalGetHomeInfoRsp(code int32, info *HomeInfoWire) []byte {
-	b, _ := proto.Marshal(&GetHomeInfo_S2C{
+	return marshalProtoOrLog("MarshalGetHomeInfoRsp", &GetHomeInfo_S2C{
 		ErrorCode: proto.Int32(code),
 		HomeInfo:  homeInfoToProto(info),
 	})
-	return b
 }
 
 // ---- 14008 / 14009 / 14010 / 14011 ----
@@ -425,8 +419,7 @@ func MarshalSetRoomArmorGirlRsp(code int32, rooms []*RoomInfoWire) []byte {
 	for _, rm := range rooms {
 		msg.Room = append(msg.Room, roomInfoToProto(rm))
 	}
-	b, _ := proto.Marshal(msg)
-	return b
+	return marshalProtoOrLog("MarshalSetRoomArmorGirlRsp", msg)
 }
 
 // SetRoomFurnishReq == SetRoomFurnish{ *furniture:1 [roomId:2] }。
@@ -475,11 +468,10 @@ func ParseUnlockRoomPointReq(data []byte) (*UnlockRoomPointReq, error) {
 
 // MarshalRoomAckRsp 编码 14009/14010/14011 共用回包 { [errorCode:1] ?room:2 }。
 func MarshalRoomAckRsp(code int32, room *RoomInfoWire) []byte {
-	b, _ := proto.Marshal(&SetRoomFurnish_S2C{
+	return marshalProtoOrLog("MarshalRoomAckRsp", &SetRoomFurnish_S2C{
 		ErrorCode: proto.Int32(code),
 		Room:      roomInfoToProto(room),
 	})
-	return b
 }
 
 // ---- 14012 ----
@@ -515,8 +507,7 @@ func MarshalReceiveHomeResourceRsp(code int32, shipRewards, catRewards []*Reward
 	if firstTime {
 		msg.FirstTime = proto.Bool(true)
 	}
-	b, _ := proto.Marshal(msg)
-	return b
+	return marshalProtoOrLog("MarshalReceiveHomeResourceRsp", msg)
 }
 
 // ---- 14013 ----
@@ -537,11 +528,10 @@ func ParseUpgradeHomeReq(data []byte) (*UpgradeHomeReq, error) {
 
 // MarshalUpgradeHomeRsp 编码 14013 回包 { ?errorCode:1 ?masterShip:2 }。
 func MarshalUpgradeHomeRsp(code int32, ship *MasterShipWire) []byte {
-	b, _ := proto.Marshal(&UpgradeHome_S2C{
+	return marshalProtoOrLog("MarshalUpgradeHomeRsp", &UpgradeHome_S2C{
 		ErrorCode:  proto.Int32(code),
 		MasterShip: masterShipToProto(ship),
 	})
-	return b
 }
 
 // ---- 14015 ----
@@ -563,11 +553,10 @@ func ParseSetRoomFurnishSuitReq(data []byte) (*SetRoomFurnishSuitReq, error) {
 
 // MarshalSetRoomFurnishSuitRsp 编码 14015 回包 { ?errorCode:1 ?roomInfo:2 }。
 func MarshalSetRoomFurnishSuitRsp(code int32, room *RoomInfoWire) []byte {
-	b, _ := proto.Marshal(&SetRoomFurnishSuit_S2C{
+	return marshalProtoOrLog("MarshalSetRoomFurnishSuitRsp", &SetRoomFurnishSuit_S2C{
 		ErrorCode: proto.Int32(code),
 		RoomInfo:  roomInfoToProto(room),
 	})
-	return b
 }
 
 // ---- 14018 ----
@@ -598,11 +587,10 @@ func ParseStartExpeditionMissionReq(data []byte) (*StartExpeditionMissionReq, er
 
 // MarshalStartExpeditionMissionRsp 编码 14018 回包 { ?errorCode:1 ?mission:2 }。
 func MarshalStartExpeditionMissionRsp(code int32, m *ExpeditionMissionWire) []byte {
-	b, _ := proto.Marshal(&StartExpeditionMission_S2C{
+	return marshalProtoOrLog("MarshalStartExpeditionMissionRsp", &StartExpeditionMission_S2C{
 		ErrorCode: proto.Int32(code),
 		Mission:   expeditionMissionToProto(m),
 	})
-	return b
 }
 
 // ---- 14019 / 14020 ----
@@ -624,7 +612,7 @@ func ParseExpeditionMissionIDReq(data []byte) (*ExpeditionMissionIDReq, error) {
 // MarshalFinishExpeditionMissionRsp 编码 14019 回包。
 func MarshalFinishExpeditionMissionRsp(code int32, reward, bonus []*RewardWire,
 	missionID, exp int32, armorGirls []*ArmorGirlInfoWire, levelUp bool) []byte {
-	b, _ := protoMarshalPartial.Marshal(&FinishExpeditionMission_S2C{
+	return marshalProtoPartialOrLog("MarshalFinishExpeditionMissionRsp", &FinishExpeditionMission_S2C{
 		ErrorCode:   proto.Int32(code),
 		Reward:      rewardWiresToREWARDs(reward),
 		BonusReward: rewardWiresToREWARDs(bonus),
@@ -633,17 +621,15 @@ func MarshalFinishExpeditionMissionRsp(code int32, reward, bonus []*RewardWire,
 		ArmorGirls:  rawArmorGirlsToProto(armorGirls),
 		LevelUp:     proto.Bool(levelUp),
 	})
-	return b
 }
 
 // MarshalInterruptExpeditionMissionRsp 编码 14020 回包。
 func MarshalInterruptExpeditionMissionRsp(code int32, missionID int32, armorGirls []*ArmorGirlInfoWire) []byte {
-	b, _ := protoMarshalPartial.Marshal(&InterruptExpeditionMission_S2C{
+	return marshalProtoPartialOrLog("MarshalInterruptExpeditionMissionRsp", &InterruptExpeditionMission_S2C{
 		ErrorCode:  proto.Int32(code),
 		MissionId:  proto.Int32(missionID),
 		ArmorGirls: rawArmorGirlsToProto(armorGirls),
 	})
-	return b
 }
 
 // ---- 14021 ----
@@ -689,6 +675,5 @@ func MarshalRestartExpeditionMissionRsp(code int32, finishInfos []*ExpeditionRes
 	for _, m := range missions {
 		msg.Mission = append(msg.Mission, expeditionMissionToProto(m))
 	}
-	b, _ := protoMarshalPartial.Marshal(msg)
-	return b
+	return marshalProtoPartialOrLog("MarshalRestartExpeditionMissionRsp", msg)
 }

@@ -81,8 +81,7 @@ const (
 )
 
 func mustMarshalPartial(msg proto.Message) []byte {
-	b, _ := protoMarshalPartial.Marshal(msg)
-	return b
+	return marshalProtoPartialOrLog("mustMarshalPartial", msg)
 }
 
 func unmarshalPartialOptSub[T any, PT interface {

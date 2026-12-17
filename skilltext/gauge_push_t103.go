@@ -107,6 +107,28 @@ func t103SelfPushParse(ovID, level int32) (float64, bool) {
 	if nl := strings.IndexByte(activePara, '\n'); nl >= 0 {
 		activePara = activePara[:nl]
 	}
+	// B-P1-03：过滤掉附带在主动正文换行后的反击子技能定义段（「…」：，如 15012003「接替战斗」反击子技能）与被动段，
+	// 防止子技能推条泄漏到主主动技能；同时保留 15005302「金辉普照」等本体即为「…」：的追击技能。
+	hasCounterSubSkill := strings.Contains(activePara, "进行反击")
+	var activeOnlyLines []string
+	for lineIdx, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "被动能力") || strings.HasPrefix(trimmed, "获得被动") ||
+			strings.HasPrefix(trimmed, "被动：") || strings.HasPrefix(trimmed, "被动:") {
+			break
+		}
+		if lineIdx > 0 && hasCounterSubSkill {
+			compact := strings.ReplaceAll(trimmed, " ", "")
+			if strings.HasPrefix(compact, "「") && (strings.Contains(compact, "」：") || strings.Contains(compact, "」:")) {
+				continue
+			}
+		}
+		activeOnlyLines = append(activeOnlyLines, trimmed)
+	}
+	filteredText := strings.Join(activeOnlyLines, "\n")
 	activeSents := statSplitSentences(activePara)
 	activeHasSelfEffect := false
 	for _, s := range activeSents {
@@ -118,7 +140,7 @@ func t103SelfPushParse(ovID, level int32) (float64, bool) {
 	found := 0
 	pct := 0.0
 sentLoop:
-	for idx, sent := range statSplitSentences(text) {
+	for idx, sent := range statSplitSentences(filteredText) {
 		// t16(H4)：15010003「…为全体己方目标恢复 35% 自身最大生命值的血量，推进自身行动条 50%，
 		// 推进其他友军行动条 15%」——同一句的自我效果是**治疗**而不是伤害，旧门「必须同句含造成+伤害」
 		// 把整句跳过（实测 SelfGaugePushFor ok=false）。放宽为「同句含自我效果」：造成+伤害 或 恢复+生命值。

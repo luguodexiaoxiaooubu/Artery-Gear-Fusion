@@ -73,9 +73,32 @@ const (
 )
 
 const (
-	goodsPrefixDivisor    int32 = 1000
-	regressionGoodsPrefix int32 = 91600
+	goodsPrefixDivisor        int32 = 1000
+	regressionGoodsPrefix     int32 = 91600
+	furnitureCanonicalStoreID int32 = 63000013
 )
+
+// isHomeFurnitureStore 报告 storeID 是否为母舰补给（StoreData.type==2, BigType==8）家具三店之一。
+//
+// 原版客户端 HomeDataManager.SetStoreId()（HomeDataManager.lua:1390-1421）通过
+// pairs(StoreData_Xls.xls) 取首个 type==2 商店并直接对 StoreDataManager.getGoodList(m_storeid)
+// 取 #；真机 APK libtolua.so（LuaJIT 2.1.0-beta3，确定性 lj_str_indep_hash）下
+// 63000014（槽 6）与 63000015（槽 16）均先于 63000013（槽 60）被遍历到，
+// 且 UIStoreCtrl.lua:1269 严格只展示 type==1 商店，三家 type==2 商店仅由 UIHomeStore 消费。
+func isHomeFurnitureStore(storeID int32) bool {
+	return storeID == 63000013 || storeID == 63000014 || storeID == 63000015
+}
+
+// purchaseLedgerStoreID 返回购买限购计数归账使用的规范商店 ID。
+// 母舰家具三店（63000013/63000014/63000015）共享同一套 91116 家具套装货架，
+// 统一归账至 63000013，防止跨别名重复购买并兼容既有 63000013 存档记录；
+// 3002 回包仍原样回显客户端请求的 storeId，满足 BuyFurntureSucessCallBack 的 storeid == m_storeid 校验。
+func purchaseLedgerStoreID(storeID int32) int32 {
+	if isHomeFurnitureStore(storeID) {
+		return furnitureCanonicalStoreID
+	}
+	return storeID
+}
 
 // storeGoodsPrefix 把每家按配表开店的商店唯一绑定到 GoodsData_Xls 的 5 位号段（id/1000）。
 //
@@ -85,8 +108,9 @@ const (
 // 91252xxx（原版日常/周常/等级礼包）与 91254xxx（2026-11-30 新增的日常/周常资源循环包）。
 // 64003003（月卡礼包商店-常驻礼包，UEType=4，costId={1002,1073}）由 ItemshowData(1073).jumpParam=[64003003]
 // 显式指向，绑定 91253xxx（91253001..91253004 战装采购补充箱）。
-// 其余 63000011（隐藏店）、63000014/15（寝具/地板，GoodsData 无单品）、
-// 63002002、63003001 在原表均无独立商品集合，保持 shelfSourceNone。
+// 其余 63000011（隐藏店）、63002002、63003001 在原表均无独立商品集合，保持 shelfSourceNone。
+// 家具三店（63000013/63000014/63000015，均为 type=2 / BigType=8 / costId={1001,1002}）共享 91116
+// 家具套装货架，满足原版客户端 HomeDataManager.SetStoreId() 对 pairs(StoreData_Xls.xls) 首个 type=2 的依赖。
 var storeGoodsPrefix = map[int32][]int32{
 	63000001: {91108},        // 常规商店（{1001,1002}）
 	63001002: {91107},        // 固定商城-金币购买（{1002} 买 1001）
@@ -100,6 +124,8 @@ var storeGoodsPrefix = map[int32][]int32{
 	63000025: {91123},        // 竞技场-RTA 兑换（{1807}）
 	63000010: {91119},        // 服装商店（{1002,1073}）
 	63000013: {91116},        // 家具商店-套装（{1001,1002}，对应 FurnituresuitsData_Xls）
+	63000014: {91116},        // 家具商店-寝具（与 63000013 共享 91116 家具套装货架；LuaJIT 2.1-beta3 pairs 首命中）
+	63000015: {91116},        // 家具商店-地板/墙壁（与 63000013 共享 91116 家具套装货架）
 	63000018: {91700},        // SP 商店（{1505,1506,1507}）
 	63000020: {91702},        // 深研补给（{1601}）
 	63000021: {91801},        // 舰队计划/通行证商店 1（{1703}）
@@ -173,8 +199,7 @@ func shelfSourceOf(storeCfg *config.StoreConfig) shelfSourceKind {
 	case 64003002:
 		return shelfSourceGiftCatalogue
 	case 63002002, 63003001, // 人民币 / 体力直购
-		63000011,           // 隐藏服装店（isShow=0；91121xxx 头像为 1001 币且不交 {1002,1073}）
-		63000014, 63000015: // 家具寝具 / 地板墙壁：GoodsData_Xls 无任何对应单品
+		63000011: // 隐藏服装店（isShow=0；91121xxx 头像为 1001 币且不交 {1002,1073}）
 		return shelfSourceNone
 	}
 	if storeCfg.ID == 63000021 || storeCfg.ID == 63000022 {
@@ -458,8 +483,8 @@ func (h *StoreHandler) shelfItemBelongs(storeCfg *config.StoreConfig, kind shelf
 		} else if !intersectsCurrency(storeCfg.CostID, g.CostID) {
 			return false
 		}
-		if storeCfg.ID == 63000013 {
-			// 家具套装店（63000013）：itemId 必须真实命中 FurnituresuitsData_Xls。
+		if isHomeFurnitureStore(storeCfg.ID) {
+			// 家具商店（63000013/63000014/63000015）：itemId 必须真实命中 FurnituresuitsData_Xls。
 			suit, sok := h.cfg.GetFurnitureSuit(g.ItemID)
 			return sok && suit != nil
 		}

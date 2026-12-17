@@ -65,7 +65,7 @@ func buildCdlistEntry(f *CombatFighter, sk *CombatSkill, players, enemies map[in
 		Skillovid: proto.Int32(sk.OverviewID),
 		Cd:        proto.Int32(sk.CurrentCD),
 		Skilllv:   proto.Int32(lv),
-		Sumid:     proto.Int32(sk.SumID),
+		Sumid:     proto.Int32(effectiveSkillListSumID(f, sk)),
 		Marklist:  TargetMarkList(sk, f.Side, f.Position, players, enemies),
 	}
 }

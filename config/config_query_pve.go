@@ -1,7 +1,12 @@
 package config
 
 import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"sort"
+	"sync"
 )
 
 // GetSystemConfig 按 id 取系统参数行。
@@ -396,4 +401,244 @@ func (m *ConfigManager) MainlineRegularPoolIDs(sectionID int32) []int32 {
 		}
 	}
 	return out
+}
+
+// ---------------------------------------------------------------------------
+// MapeventData_Xls type=2 (mapevent_exit) eventParam2 权威解锁图
+// ---------------------------------------------------------------------------
+
+type rawMapEventExitRow struct {
+	ID          int32           `json:"id"`
+	Type        int32           `json:"type"`
+	EventParam2 json.RawMessage `json:"eventParam2"`
+}
+
+var (
+	mapEventExitUnlockMu    sync.RWMutex
+	mapEventExitUnlockCache = make(map[string]map[int32][]int32)
+)
+
+func parseMapEventExitParam2(raw json.RawMessage) []int32 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &elems); err != nil {
+		return nil
+	}
+	seen := make(map[int32]bool, len(elems))
+	var out []int32
+	for _, elem := range elems {
+		et := bytes.TrimSpace(elem)
+		if len(et) == 0 {
+			continue
+		}
+		var id int32
+		if et[0] == '{' {
+			var obj struct {
+				ID int32 `json:"id"`
+			}
+			if err := json.Unmarshal(et, &obj); err == nil {
+				id = obj.ID
+			}
+		} else {
+			var n int32
+			if err := json.Unmarshal(et, &n); err == nil {
+				id = n
+			}
+		}
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func loadMapEventExitUnlockTable(configDir string) map[int32][]int32 {
+	resolved := configDir
+	if resolved == "" {
+		for _, cand := range configDirCandidates("data/config") {
+			if fi, err := os.Stat(filepath.Join(cand, "MapeventData_Xls.json")); err == nil && !fi.IsDir() {
+				resolved = cand
+				break
+			}
+		}
+	}
+	if resolved == "" {
+		return nil
+	}
+	key := filepath.Clean(resolved)
+	mapEventExitUnlockMu.RLock()
+	cached, ok := mapEventExitUnlockCache[key]
+	mapEventExitUnlockMu.RUnlock()
+	if ok {
+		return cached
+	}
+
+	rawBytes, err := os.ReadFile(filepath.Join(key, "MapeventData_Xls.json"))
+	if err != nil {
+		return nil
+	}
+	var rows map[string]rawMapEventExitRow
+	if err := json.Unmarshal(rawBytes, &rows); err != nil {
+		return nil
+	}
+	parsed := make(map[int32][]int32, 512)
+	for _, row := range rows {
+		if row.Type != 2 || row.ID <= 0 {
+			continue
+		}
+		if ids := parseMapEventExitParam2(row.EventParam2); len(ids) > 0 {
+			parsed[row.ID] = ids
+		}
+	}
+
+	mapEventExitUnlockMu.Lock()
+	mapEventExitUnlockCache[key] = parsed
+	mapEventExitUnlockMu.Unlock()
+	return parsed
+}
+
+// ChapterDataSectionIndex returns the first index of sectionID in the
+// authoritative un-truncated ChapterDataTable[chapterID].Sections slice, or -1.
+func ChapterDataSectionIndex(chapterID, sectionID int32) int {
+	entry := ChapterDataTable[chapterID]
+	if entry == nil {
+		return -1
+	}
+	for i, id := range entry.Sections {
+		if id == sectionID {
+			return i
+		}
+	}
+	return -1
+}
+
+// MapEventExitUnlockIDs collects all section IDs unlocked by any reachable
+// MapeventData_Xls type=2 (mapevent_exit) event in sectionID's MapData_Xls.
+// hasExit is true when sectionID has a MapData row with at least one exit event
+// (even if its eventParam2 list is intentionally empty, as in 9-10 = 16100810).
+func (m *ConfigManager) MapEventExitUnlockIDs(sectionID int32) (targets []int32, hasExit bool) {
+	if m == nil || sectionID <= 0 {
+		return nil, false
+	}
+	m.mu.RLock()
+	md := m.mapData[sectionID]
+	if md == nil {
+		m.mu.RUnlock()
+		return nil, false
+	}
+	var exitEventIDs []int32
+	visited := make(map[int32]bool, len(md.EvtGroup)*2)
+	for _, pt := range md.EvtGroup {
+		eid := pt.Event
+		for eid > 0 && !visited[eid] {
+			visited[eid] = true
+			ev := m.mapEvents[eid]
+			if ev == nil {
+				break
+			}
+			if ev.Type == 2 {
+				exitEventIDs = append(exitEventIDs, ev.ID)
+			}
+			eid = ev.JumpID
+		}
+	}
+	configDir := m.loadStats.ConfigDir
+	m.mu.RUnlock()
+
+	if len(exitEventIDs) == 0 {
+		return nil, false
+	}
+	table := loadMapEventExitUnlockTable(configDir)
+	if table == nil {
+		return nil, false
+	}
+	seen := make(map[int32]bool)
+	for _, eid := range exitEventIDs {
+		for _, targetID := range table[eid] {
+			if targetID > 0 && !seen[targetID] {
+				seen[targetID] = true
+				targets = append(targets, targetID)
+			}
+		}
+	}
+	return targets, true
+}
+
+// NormalMainlineExitUnlocks returns the authoritative normal-mainline (30010001..30010017)
+// same-chapter and cross-chapter section IDs unlocked on clearing battle/trial sectionID
+// according to MapeventData_Xls type=2 eventParam2. Nonexistent/deleted IDs (such as
+// 16900106/16910207) and unrendered chapter-1 branches (16100121..16100123) are filtered out.
+func (m *ConfigManager) NormalMainlineExitUnlocks(sectionID int32) (sameChapter []int32, crossChapter []int32, hasExit bool) {
+	if m == nil || sectionID <= 0 {
+		return nil, nil, false
+	}
+	srcCfg, ok := m.GetSection(sectionID)
+	if !ok || srcCfg == nil {
+		return nil, nil, false
+	}
+	srcMain, srcHard := isMainlineChapterID(srcCfg.Chapter)
+	if !srcMain || srcHard {
+		return nil, nil, false
+	}
+	rawTargets, okExit := m.MapEventExitUnlockIDs(sectionID)
+	if !okExit {
+		return nil, nil, false
+	}
+	for _, targetID := range rawTargets {
+		targetCfg, tok := m.GetSection(targetID)
+		if !tok || targetCfg == nil {
+			continue
+		}
+		tMain, tHard := isMainlineChapterID(targetCfg.Chapter)
+		if !tMain || tHard {
+			continue
+		}
+		if targetCfg.BranchType != 0 && targetCfg.SectionType != 2 && !MainlineChapterHasRenderedSection(targetCfg.Chapter, targetID) {
+			continue
+		}
+		if targetCfg.Chapter == srcCfg.Chapter {
+			sameChapter = append(sameChapter, targetID)
+		} else {
+			crossChapter = append(crossChapter, targetID)
+		}
+	}
+	return sameChapter, crossChapter, true
+}
+
+// NormalMainlineSameChapterUnlockerBattles returns the same-chapter normal-mainline
+// battle/trial section IDs whose MapeventData_Xls type=2 exit unlocks targetSectionID.
+func (m *ConfigManager) NormalMainlineSameChapterUnlockerBattles(targetSectionID int32) []int32 {
+	if m == nil || targetSectionID <= 0 {
+		return nil
+	}
+	targetCfg, ok := m.GetSection(targetSectionID)
+	if !ok || targetCfg == nil {
+		return nil
+	}
+	isMain, isHard := isMainlineChapterID(targetCfg.Chapter)
+	if !isMain || isHard {
+		return nil
+	}
+	var unlockers []int32
+	for _, candID := range m.GetChapterSectionIDs(targetCfg.Chapter) {
+		candCfg, cok := m.GetSection(candID)
+		if !cok || candCfg == nil || candCfg.SectionType == 2 {
+			continue
+		}
+		sameTargets, _, hasExit := m.NormalMainlineExitUnlocks(candID)
+		if !hasExit {
+			continue
+		}
+		for _, tid := range sameTargets {
+			if tid == targetSectionID {
+				unlockers = append(unlockers, candID)
+				break
+			}
+		}
+	}
+	return unlockers
 }

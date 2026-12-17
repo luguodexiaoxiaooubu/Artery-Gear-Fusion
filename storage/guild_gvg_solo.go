@@ -36,7 +36,25 @@ func gvgCloneRaws(src [][]byte) [][]byte {
 	return out
 }
 
-// GvgPendingAttackSlots 读取本公会 230020 留下的进攻意图并解析出战编队。
+// gvgLookupPendingAttack 按进攻者 UID 查找本公会中对应的进攻意图；
+// 兼容尚未触发 ensureGvg 迁移的旧版单字段 PendingAttack（仅在 PendingAttacks 为空且归属明确时回退）。
+func gvgLookupPendingAttack(g *model.GuildRecord, uid int32) *model.GuildGvgPendingAttack {
+	if g == nil || g.Gvg == nil || uid <= 0 {
+		return nil
+	}
+	if pa := g.Gvg.PendingAttacks[uid]; pa != nil {
+		return pa
+	}
+	if len(g.Gvg.PendingAttacks) == 0 && g.Gvg.PendingAttack != nil {
+		pa := g.Gvg.PendingAttack
+		if pa.AttackerUID == uid || (pa.AttackerUID == 0 && (len(g.Members) == 1 || g.PresidentUID == uid)) {
+			return pa
+		}
+	}
+	return nil
+}
+
+// GvgPendingAttackSlots 读取本成员 230020 留下的进攻意图并解析出战编队。
 //
 // 过期/不存在/非本公会 -> ok=false，调用方必须 fail-closed（6001 回 5017），
 // 绝不回退默认编队。
@@ -53,10 +71,10 @@ func (s *Store) GvgPendingAttackSlots(uid int32) ([]model.SquadSlotRef, int32, b
 	)
 	s.GuildRead(func(w *GuildWorld) {
 		g := w.GuildOf(uid)
-		if g == nil || g.Gvg == nil || g.Gvg.PendingAttack == nil {
+		pa := gvgLookupPendingAttack(g, uid)
+		if pa == nil {
 			return
 		}
-		pa := g.Gvg.PendingAttack
 		if pa.ExpireAt > 0 && pa.ExpireAt < time.Now().Unix() {
 			log.Printf("[GUILDGVG] 进攻意图已过期 uid=%d target=%d fleet=%d expire=%d", uid, pa.TargetUID, pa.FleetPos, pa.ExpireAt)
 			return
@@ -96,30 +114,30 @@ func (s *Store) GvgPendingAttackSlots(uid int32) ([]model.SquadSlotRef, int32, b
 	return slots, fleetPos, true
 }
 
-// BuildGvgShadowBattleSpecs 按 230020 的目标守卫构造 6013 敌方 NPC 战姬规格。
+// BuildGvgShadowBattleSpecsForWave 按 230020 的目标守卫构造指定波次（wave=1 一队 / wave=2 二队）
+// 的 6013 敌方 NPC 战姬规格（原版 3v3 契约：每队最多 3 人，战斗引擎内站位归一到 1..4）。
 //
-// 真值链：PendingAttack.TargetUID -> ShadowSquads[target].ShadowRobotIDs
+// 真值链：PendingAttacks[uid].TargetUID -> ShadowSquads[target].Set1/Set2 + ShadowRobotIDs
 // -> ArenamaderobotData（等级/星级/觉醒/军衔/技能等级）-> game.BuildArmorGirlInfo
 // （与客户端养成面板同源）。若老存档没有 ShadowRobotIDs，则退化为从已保存的
 // GVGARMORGIRLINFO 还原基础字段（无军衔/技能等级），仍保证是可渲染的真实 AG。
-func (s *Store) BuildGvgShadowBattleSpecs(uid int32) []*CatBallBattleUnitSpec {
-	if s == nil || uid <= 0 {
+func (s *Store) BuildGvgShadowBattleSpecsForWave(uid int32, wave int32) []*CatBallBattleUnitSpec {
+	if s == nil || uid <= 0 || (wave != 1 && wave != 2) {
 		return nil
 	}
 	var (
 		target   int32
 		fleetPos int32
 		rowIDs   map[int32]int32
-		set1     [][]byte
-		set2     [][]byte
+		rawUnits [][]byte
 		ok       bool
 	)
 	s.GuildRead(func(w *GuildWorld) {
 		g := w.GuildOf(uid)
-		if g == nil || g.Gvg == nil || g.Gvg.PendingAttack == nil {
+		pa := gvgLookupPendingAttack(g, uid)
+		if pa == nil {
 			return
 		}
-		pa := g.Gvg.PendingAttack
 		if pa.ExpireAt > 0 && pa.ExpireAt < time.Now().Unix() {
 			return
 		}
@@ -129,8 +147,11 @@ func (s *Store) BuildGvgShadowBattleSpecs(uid int32) []*CatBallBattleUnitSpec {
 		}
 		target = pa.TargetUID
 		fleetPos = pa.FleetPos
-		set1 = gvgCloneRaws(sq.Set1)
-		set2 = gvgCloneRaws(sq.Set2)
+		if wave == 1 {
+			rawUnits = gvgCloneRaws(sq.Set1)
+		} else {
+			rawUnits = gvgCloneRaws(sq.Set2)
+		}
 		if len(sq.ShadowRobotIDs) > 0 {
 			rowIDs = make(map[int32]int32, len(sq.ShadowRobotIDs))
 			for pos, id := range sq.ShadowRobotIDs {
@@ -140,7 +161,7 @@ func (s *Store) BuildGvgShadowBattleSpecs(uid int32) []*CatBallBattleUnitSpec {
 		ok = true
 	})
 	if !ok {
-		log.Printf("[GUILDGVG] 6013 无模拟守军可构造 uid=%d（缺 PendingAttack/ShadowSquads）", uid)
+		log.Printf("[GUILDGVG] 6013 无模拟守军可构造 uid=%d wave=%d（缺 PendingAttack/ShadowSquads）", uid, wave)
 		return nil
 	}
 
@@ -149,48 +170,72 @@ func (s *Store) BuildGvgShadowBattleSpecs(uid int32) []*CatBallBattleUnitSpec {
 		return nil
 	}
 
-	type rawUnit struct {
-		pos int32
-		raw []byte
+	type parsedUnit struct {
+		origPos   int32
+		combatPos int32
+		gi        *pb.GvgArmorGirlInfo
 	}
-	rawUnits := make([]rawUnit, 0, len(set1)+len(set2))
-	for _, raw := range set1 {
-		rawUnits = append(rawUnits, rawUnit{pos: 0, raw: raw})
+	parsed := make([]parsedUnit, 0, len(rawUnits))
+	seenCombatPos := make(map[int32]bool, 4)
+	for _, raw := range rawUnits {
+		gi := &pb.GvgArmorGirlInfo{}
+		if err := (proto.UnmarshalOptions{AllowPartial: true}).Unmarshal(raw, gi); err != nil {
+			continue
+		}
+		origPos := gi.GetPos()
+		tableID := gi.GetTableId()
+		if tableID <= 0 || origPos <= 0 || origPos > 8 {
+			continue
+		}
+		combatPos := origPos
+		if wave == 1 {
+			if origPos > 4 {
+				continue
+			}
+		} else {
+			if origPos >= 5 && origPos <= 8 {
+				combatPos = origPos - 4
+			} else if origPos < 1 || origPos > 4 {
+				continue
+			}
+		}
+		if seenCombatPos[combatPos] {
+			continue
+		}
+		seenCombatPos[combatPos] = true
+		parsed = append(parsed, parsedUnit{
+			origPos:   origPos,
+			combatPos: combatPos,
+			gi:        gi,
+		})
 	}
-	for _, raw := range set2 {
-		rawUnits = append(rawUnits, rawUnit{pos: 0, raw: raw})
+	sort.SliceStable(parsed, func(i, j int) bool { return parsed[i].combatPos < parsed[j].combatPos })
+	// 严格遵守原版 GVG 3v3 上限（即便遇到未迁移的老 4+4 存档也只取前 3 人）。
+	if len(parsed) > 3 {
+		parsed = parsed[:3]
 	}
 
-	specs := make([]*CatBallBattleUnitSpec, 0, 8)
-	seenPos := make(map[int32]bool, 8)
-	for _, unit := range rawUnits {
-		var gi pb.GvgArmorGirlInfo
-		if err := (proto.UnmarshalOptions{AllowPartial: true}).Unmarshal(unit.raw, &gi); err != nil {
-			continue
-		}
-		pos := gi.GetPos()
-		tableID := gi.GetTableId()
-		if pos <= 0 || pos > 8 || tableID <= 0 || seenPos[pos] {
-			continue
-		}
-		// 客户端战斗场景常规只创建 4 名我方 actor / 最多 6 名敌方 actor；
-		// GVG 战斗取守军一队（pos1..4）。二队仍完整保存在 ShadowSquads 中供
-		// 230012 查看，230030 的 win2 走保守口径（见 work order 的退化分支）。
-		if pos > 4 {
-			continue
-		}
+	specs := make([]*CatBallBattleUnitSpec, 0, len(parsed))
+	for _, u := range parsed {
+		tableID := u.gi.GetTableId()
 		agCfg, hasCfg := cfg.GetArmorGirl(tableID)
 		if !hasCfg || agCfg == nil || agCfg.ShowAG == 0 {
-			log.Printf("[GUILDGVG] 模拟守军跳过不可渲染战姬 target=%d pos=%d table=%d", target, pos, tableID)
+			log.Printf("[GUILDGVG] 模拟守军跳过不可渲染战姬 target=%d wave=%d pos=%d table=%d", target, wave, u.origPos, tableID)
 			continue
 		}
 
-		level := gi.GetLevel()
-		star := gi.GetStar()
-		awake := gi.GetAwake()
+		level := u.gi.GetLevel()
+		star := u.gi.GetStar()
+		awake := u.gi.GetAwake()
 		rank := int32(0)
 		var skills []*model.ArmorGirlSkill
-		if made, hasMade := arenaMadeRobotForPos(rowIDs, pos, cfg); hasMade {
+		if made, hasMade := arenaMadeRobotForPos(rowIDs, u.origPos, cfg); hasMade {
+			level = made.AgLevel
+			star = made.AgStar
+			awake = made.AgAwake
+			rank = made.AgRank
+			skills = gvgShadowSkills(agCfg, made)
+		} else if made, hasMade := arenaMadeRobotForPos(rowIDs, u.combatPos, cfg); hasMade && wave == 2 {
 			level = made.AgLevel
 			star = made.AgStar
 			awake = made.AgAwake
@@ -205,7 +250,7 @@ func (s *Store) BuildGvgShadowBattleSpecs(uid int32) []*CatBallBattleUnitSpec {
 		}
 
 		ag := &model.ArmorGirl{
-			GUID:       config.GuildGvgShadowUnitGUIDBase + int32(pos)*100000 + tableID,
+			GUID:       config.GuildGvgShadowUnitGUIDBase + u.origPos*100000 + tableID,
 			TableID:    tableID,
 			Level:      level,
 			Star:       star,
@@ -217,18 +262,17 @@ func (s *Store) BuildGvgShadowBattleSpecs(uid int32) []*CatBallBattleUnitSpec {
 		if info == nil || info.GetTableId() <= 0 || info.GetLastAttrs() == nil {
 			continue
 		}
-		seenPos[pos] = true
 		specs = append(specs, &CatBallBattleUnitSpec{
-			Position: pos,
+			Position: u.combatPos,
 			AgInfo:   info,
 		})
 	}
 	if len(specs) == 0 {
-		log.Printf("[GUILDGVG] 6013 模拟守军规格为空 uid=%d target=%d fleet=%d", uid, target, fleetPos)
+		log.Printf("[GUILDGVG] 6013 模拟守军规格为空 uid=%d target=%d fleet=%d wave=%d", uid, target, fleetPos, wave)
 		return nil
 	}
 	sort.Slice(specs, func(i, j int) bool { return specs[i].Position < specs[j].Position })
-	log.Printf("[GUILDGVG] 6013 模拟守军 uid=%d target=%d fleet=%d units=%d", uid, target, fleetPos, len(specs))
+	log.Printf("[GUILDGVG] 6013 模拟守军 uid=%d target=%d fleet=%d wave=%d units=%d", uid, target, fleetPos, wave, len(specs))
 	return specs
 }
 

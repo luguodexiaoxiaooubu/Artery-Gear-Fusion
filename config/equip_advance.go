@@ -9,6 +9,10 @@ import (
 const (
 	// sysCfgEquipMaxIntensifyLevel：装备最大强化等级（99900053.data1 = 15）。
 	sysCfgEquipMaxIntensifyLevel int32 = 99900053
+	// sysCfgEquipComposeRepeatAttrForbid：装备合成重复词条禁止合成开关（99900196.data1 == 1 为禁止；0 为允许并重掷）。
+	sysCfgEquipComposeRepeatAttrForbid int32 = 99900196
+	// sysCfgEquipComposeSameSuitOnly：装备合成限同歼灭套装类型开关（99900197.data1 == 1 为仅限同 EquipSuit.Type；0 为允许不同套装）。
+	sysCfgEquipComposeSameSuitOnly int32 = 99900197
 	// sysCfgEquipResearchSwitch：科研舰装备研究功能开关（99900279.data1 == 1 为开启）。
 	sysCfgEquipResearchSwitch int32 = 99900279
 )
@@ -70,19 +74,37 @@ func initEquipFusion() {
 	equipFusionMap = byKey
 }
 
-// GetEquipFusion 按（主装备星级, 主装备部位类型）取装备合成消耗及材料门槛配置。
-func (m *ConfigManager) GetEquipFusion(star, equipType int32) (*EquipFusionConfig, bool) {
-	equipFusionOnce.Do(initEquipFusion)
-	if equipFusionErr != nil || len(equipFusionMap) == 0 {
-		return nil, false
-	}
-	cfg, ok := equipFusionMap[equipFusionKey{star: star, equipType: equipType}]
-	if !ok || cfg == nil {
+func cloneEquipFusionConfig(cfg *EquipFusionConfig) (*EquipFusionConfig, bool) {
+	if cfg == nil {
 		return nil, false
 	}
 	copyCfg := *cfg
 	copyCfg.ChangeStar = append([]int32(nil), cfg.ChangeStar...)
 	return &copyCfg, true
+}
+
+// GetEquipFusion 按（主装备星级, 主装备部位类型）取装备合成消耗及材料门槛配置。
+// 优先读所属 ConfigManager 实例随 LoadAllConfigs 载入的 equipFusionMap，仅当 m == nil
+// 或未通过 ConfigManager 加载时回落包级 Once 兜底，避免热重载仍读进程首调快照。
+func (m *ConfigManager) GetEquipFusion(star, equipType int32) (*EquipFusionConfig, bool) {
+	key := equipFusionKey{star: star, equipType: equipType}
+	if m != nil {
+		m.mu.RLock()
+		table := m.equipFusionMap
+		loaded := m.isLoaded
+		m.mu.RUnlock()
+		if table != nil {
+			return cloneEquipFusionConfig(table[key])
+		}
+		if loaded {
+			return nil, false
+		}
+	}
+	equipFusionOnce.Do(initEquipFusion)
+	if equipFusionErr != nil || len(equipFusionMap) == 0 {
+		return nil, false
+	}
+	return cloneEquipFusionConfig(equipFusionMap[key])
 }
 
 // EquipMaxIntensifyLevel 返回装备最大强化等级（99900053.data1，配表缺失时回退 15）。
@@ -104,6 +126,38 @@ func (m *ConfigManager) IsEquipResearchEnabled() bool {
 	cfg, ok := m.systemConfigs[sysCfgEquipResearchSwitch]
 	if !ok || cfg == nil {
 		return true
+	}
+	return cfg.Data1Int() == 1
+}
+
+// IsEquipComposeRepeatAttrForbidden 返回装备合成是否禁止副装备含与主装备主属性重复词条
+// （SystemconfigData_Xls[99900196].data1 == 1 为禁止，0 为允许并按副装备星级池重掷；
+// 对齐客户端 mt.lua:3645 EQUIPSYNTHESIS_REPEATATTR.CLOSE=1 与 EquipDataManager.lua:919）。
+func (m *ConfigManager) IsEquipComposeRepeatAttrForbidden() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	cfg, ok := m.systemConfigs[sysCfgEquipComposeRepeatAttrForbid]
+	if !ok || cfg == nil {
+		return false
+	}
+	return cfg.Data1Int() == 1
+}
+
+// IsEquipComposeSameSuitOnly 返回装备合成是否限定同歼灭套装类型（EquipSuit.Type 相同）
+// （SystemconfigData_Xls[99900197].data1 == 1 为仅限同类型，0 为允许跨套装合成；
+// 对齐客户端 mt.lua:3655 EQUIPSYNTHESIS_DIFSUIT.CLOSE=1 与 UIEquipBagCtrl.lua:403-419）。
+func (m *ConfigManager) IsEquipComposeSameSuitOnly() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	cfg, ok := m.systemConfigs[sysCfgEquipComposeSameSuitOnly]
+	if !ok || cfg == nil {
+		return false
 	}
 	return cfg.Data1Int() == 1
 }

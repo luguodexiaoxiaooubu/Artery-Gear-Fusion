@@ -647,19 +647,19 @@ func l04DuelExtraPct(f *CombatFighter) (float64, bool) {
 // l04DuelStrikeLocked 执行一次「决斗狂热」：完整原文行按本体倍率/解除/无增益 +N% 结算；
 // 周回 06 只有明确解增益数，伤害沿用原有无倍率基线且不附加未证的条件增伤。
 // 再按来源叠加专武的「伤害额外提升」（912/913 +10%、914 +20%；其余来源不纳）。
-func (e *CombatEngine) l04DuelStrikeLocked(attacker, target *CombatFighter, src l04DuelSource) (int32, bool) {
+func (e *CombatEngine) l04DuelStrikeLocked(attacker, target *CombatFighter, src l04DuelSource) (singleHitOutcome, bool) {
 	if e == nil || attacker == nil || target == nil || attacker.IsDead || target.IsDead {
-		return 0, false
+		return singleHitOutcome{}, false
 	}
 	sk := l04DuelCarrierSlot(attacker)
 	if sk == nil {
-		return 0, false
+		return singleHitOutcome{}, false
 	}
 	sp, ok := l04DuelSpecForSkill(sk)
 	if !ok {
 		sp, ok = l04DuelWeekSpecForSkill(sk)
 		if !ok {
-			return 0, false
+			return singleHitOutcome{}, false
 		}
 	}
 	hadGain := t16HasGainBuffLocked(target)
@@ -673,17 +673,26 @@ func (e *CombatEngine) l04DuelStrikeLocked(attacker, target *CombatFighter, src 
 	if !hadGain && sp.BonusPct > 0 {
 		mult *= 1 + sp.BonusPct/100
 	}
+	kind := e.oathAttackKindLocked(false)
+	switch src {
+	case l04DuelSrcChase:
+		kind = oathAttackFollowup
+	case l04DuelSrcAssist:
+		kind = oathAttackAssist
+	case l04DuelSrcCounter:
+		kind = oathAttackCounter
+	}
 	switch src {
 	case l04DuelSrcChase, l04DuelSrcAssist, l04DuelSrcCounter:
 		if pct, okPct := l04DuelExtraPct(attacker); okPct && pct > 0 {
 			mult *= 1 + pct/100
 		}
 	}
-	dmg, _ := e.singleHitDamageLocked(attacker, target, attacker.EffectiveAtk(), mult)
-	if dmg < 1 {
-		dmg = 1
+	out := e.singleHitDamageWithKindLocked(attacker, target, attacker.EffectiveAtk(), mult, sk, kind)
+	if out.Dmg < 1 {
+		out.Dmg = 1
 	}
-	return dmg, true
+	return out, true
 }
 
 func l04AllyTurnEndN(sk *CombatSkill) (int32, bool) {

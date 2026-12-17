@@ -23,7 +23,13 @@ func (g *HTTPGateway) servePlayerRefresh(call *httpCall) {
 		ErrorCode:   proto.Int32(int32(pb.Err_Success)),
 		RefreshTime: proto.Int32(int32(nowMidnight)),
 	}
-	call.mainMsgBody, _ = proto.Marshal(refreshResp)
+	var err error
+	call.mainMsgBody, err = proto.Marshal(refreshResp)
+	if err != nil {
+		log.Printf("[HTTP] Failed to marshal PlayerRefresh_S2C: %v", err)
+		g.sendError(call.w, 9998)
+		return
+	}
 
 	g.finish(call)
 }

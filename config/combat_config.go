@@ -21,7 +21,32 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"time"
 )
+
+// ArenaSeasonScoreRewardEntry 是 ArenaseasonData_Xls.seasonScoreReward 的单条积分里程碑奖励。
+type ArenaSeasonScoreRewardEntry struct {
+	Score int32 `json:"score"`
+	Item  int32 `json:"item"`
+	Num   int32 `json:"num"`
+}
+
+// ArenaSeasonScoreRewardList 兼容数组 [{"score":5000,"item":8003,"num":1}]、空对象 {} 与 null。
+type ArenaSeasonScoreRewardList []ArenaSeasonScoreRewardEntry
+
+// UnmarshalJSON 实现 json.Unmarshaler。
+func (l *ArenaSeasonScoreRewardList) UnmarshalJSON(b []byte) error {
+	*l = nil
+	if len(b) == 0 || string(b) == "null" || string(b) == "{}" {
+		return nil
+	}
+	var arr []ArenaSeasonScoreRewardEntry
+	if err := json.Unmarshal(b, &arr); err == nil {
+		*l = arr
+		return nil
+	}
+	return nil
+}
 
 // ArenaSeasonConfig 是 ArenaseasonData_Xls 单行（竞技场赛季）。
 type ArenaSeasonConfig struct {
@@ -41,7 +66,19 @@ type ArenaSeasonConfig struct {
 	RefreshCost   int32  `json:"refreshCost"`
 	// refreshTimes 真源是 "{...}" 形态字符串（与 p0_tables 同类残缺形态一致），
 	// 用 LooseIntList 兼容：单行坏数据不再拖垮整表加载（暂无消费方，竞技场域可再收敛）。
-	RefreshTimes LooseIntList `json:"refreshTimes"`
+	RefreshTimes      LooseIntList               `json:"refreshTimes"`
+	RefreshNum        LooseIntList               `json:"refreshNum"`
+	CountVictory      int32                      `json:"countVictory"`
+	CountReward       int32                      `json:"countReward"`
+	WinningStreak     LooseIntList               `json:"winningStreak"`
+	StreakReward1     LooseIntList               `json:"streakReward1"`
+	StreakReward2     LooseIntList               `json:"streakReward2"`
+	SeasonRankReward  int32                      `json:"seasonRankReward"`
+	AllowWeekReward2  int32                      `json:"allowWeekReward2"`
+	CurrencyExchange  int32                      `json:"currencyExchange"`
+	SeasonScoreReward ArenaSeasonScoreRewardList `json:"seasonScoreReward"`
+	StoreID           LooseIntList               `json:"storeId"`
+	GoodsID           LooseIntList               `json:"goodsId"`
 }
 
 // ArenaRewardEntry 是 ArenaData_Xls 中 upRewardKey / weekReward*Key 的单条。
@@ -78,22 +115,40 @@ func (l *ArenaRewardList) UnmarshalJSON(b []byte) error {
 
 // ArenaRankConfig 是 ArenaData_Xls 单行（竞技场段位）。
 type ArenaRankConfig struct {
-	ID             int32           `json:"id"`
-	JjcID          int32           `json:"jjcId"`
-	WeekID         int32           `json:"weekId"`
-	Rank           int32           `json:"rank"`
-	Name           string          `json:"name"`
-	Note1          string          `json:"note1"`
-	Icon           string          `json:"icon"`
-	SmallIcon      string          `json:"smallIcon"`
-	SmallRank      string          `json:"smallRank"`
-	SmallName      string          `json:"smallName"`
-	Note2          string          `json:"note2"`
-	UpIntegral     int32           `json:"upIntegral"`
-	UpReward       int32           `json:"upReward"`
-	UpRewardKey    ArenaRewardList `json:"upRewardKey"`
-	WeekReward1Key ArenaRewardList `json:"weekReward1Key"`
-	WeekReward2Key ArenaRewardList `json:"weekReward2Key"`
+	ID                   int32           `json:"id"`
+	JjcID                int32           `json:"jjcId"`
+	WeekID               int32           `json:"weekId"`
+	Rank                 int32           `json:"rank"`
+	Name                 string          `json:"name"`
+	Note1                string          `json:"note1"`
+	Icon                 string          `json:"icon"`
+	SmallIcon            string          `json:"smallIcon"`
+	SmallRank            string          `json:"smallRank"`
+	SmallName            string          `json:"smallName"`
+	Note2                string          `json:"note2"`
+	UpIntegral           int32           `json:"upIntegral"`
+	UpReward             int32           `json:"upReward"`
+	UpRewardKey          ArenaRewardList `json:"upRewardKey"`
+	WeekReward1          int32           `json:"weekReward1"`
+	WeekReward1Key       ArenaRewardList `json:"weekReward1Key"`
+	WeekReward2          int32           `json:"weekReward2"`
+	WeekReward2Key       ArenaRewardList `json:"weekReward2Key"`
+	SeasonReward1        int32           `json:"seasonReward1"`
+	SeasonReward2        int32           `json:"seasonReward2"`
+	AttWinReward1        int32           `json:"attWinReward1"`
+	AttWinReward2        int32           `json:"attWinReward2"`
+	AttLoseReward1       int32           `json:"attLoseReward1"`
+	AttLoseReward2       int32           `json:"attLoseReward2"`
+	DefWinReward1        int32           `json:"defWinReward1"`
+	DefWinReward2        int32           `json:"defWinReward2"`
+	DefLoseReward1       int32           `json:"defLoseReward1"`
+	DefLoseReward2       int32           `json:"defLoseReward2"`
+	RevengeWinReward1    int32           `json:"revengeWinReward1"`
+	RevengeWinReward2    int32           `json:"revengeWinReward2"`
+	RevengeLoseReward1   int32           `json:"revengeLoseReward1"`
+	RevengeLoseReward2   int32           `json:"revengeLoseReward2"`
+	UnRefreshWinReward1  int32           `json:"unRefreshWinReward1"`
+	UnRefreshLoseReward1 int32           `json:"unRefreshLoseReward1"`
 }
 
 // ArenaRobotConfig 是 ArenarobotData_Xls 单行（竞技场 NPC 对手）。
@@ -312,24 +367,23 @@ func (m *ConfigManager) loadCombatConfigsLockedWithOptions(actualDir string, ski
 		return fmt.Errorf("failed to load WorldbosslevelData: %w", err)
 	}
 	chapters := map[int32]*RogueChapterConfig{}
-	if err := loadJSONMap(filepath.Join(actualDir, "RoguechapterData_Xls.json"), &chapters); err != nil {
+	if err := loadOptionalJSONMap(filepath.Join(actualDir, "RoguechapterData_Xls.json"), &chapters); err != nil {
 		return fmt.Errorf("failed to load RoguechapterData: %w", err)
 	}
 	sections := map[int32]*RogueSectionConfig{}
-	if err := loadJSONMap(filepath.Join(actualDir, "RoguesectionData_Xls.json"), &sections); err != nil {
+	if err := loadOptionalJSONMap(filepath.Join(actualDir, "RoguesectionData_Xls.json"), &sections); err != nil {
 		return fmt.Errorf("failed to load RoguesectionData: %w", err)
 	}
 	nodes := map[int32]*RogueNodeConfig{}
-	if err := loadJSONMap(filepath.Join(actualDir, "RoguenodeData_Xls.json"), &nodes); err != nil {
+	if err := loadOptionalJSONMap(filepath.Join(actualDir, "RoguenodeData_Xls.json"), &nodes); err != nil {
 		return fmt.Errorf("failed to load RoguenodeData: %w", err)
 	}
 	points := map[int32]*RoguePointConfig{}
-	if err := loadJSONMap(filepath.Join(actualDir, "RoguepointData_Xls.json"), &points); err != nil {
+	if err := loadOptionalJSONMap(filepath.Join(actualDir, "RoguepointData_Xls.json"), &points); err != nil {
 		return fmt.Errorf("failed to load RoguepointData: %w", err)
 	}
-	if len(seasons) == 0 || len(robots) == 0 || len(chapters) == 0 || len(sections) == 0 || len(nodes) == 0 {
-		return fmt.Errorf("combat tables are empty (seasons=%d robots=%d chapters=%d sections=%d nodes=%d)",
-			len(seasons), len(robots), len(chapters), len(sections), len(nodes))
+	if len(seasons) == 0 || len(robots) == 0 {
+		return fmt.Errorf("combat tables are empty (seasons=%d robots=%d)", len(seasons), len(robots))
 	}
 	// 竞技场敌方战姬快照表（ArenamaderobotData_Xls，独立 loader）：缺失即 fail-fast，
 	// 否则竞技场 ENEMYAGFORMATION 只能编造（见 combat_arena_robot_config.go 的真值链说明）。
@@ -375,7 +429,14 @@ func (m *ConfigManager) loadCombatConfigsLockedWithOptions(actualDir string, ski
 		m.arenaSeasonIDs = append(m.arenaSeasonIDs, id)
 	}
 	sort.Slice(m.arenaSeasonIDs, func(i, j int) bool {
-		return seasons[m.arenaSeasonIDs[i]].SeasonNum < seasons[m.arenaSeasonIDs[j]].SeasonNum
+		a, b := seasons[m.arenaSeasonIDs[i]], seasons[m.arenaSeasonIDs[j]]
+		if a.SeasonNum != b.SeasonNum {
+			return a.SeasonNum < b.SeasonNum
+		}
+		if (a.ArenaType == 1) != (b.ArenaType == 1) {
+			return a.ArenaType == 1
+		}
+		return a.ID < b.ID
 	})
 
 	m.arenaRobotIDs = make([]int32, 0, len(robots))
@@ -485,6 +546,50 @@ func (m *ConfigManager) ArenaSeasonByID(id int32) (*ArenaSeasonConfig, bool) {
 	return c, ok
 }
 
+// ArenaSeasonByNum 按赛季编号 seasonNum 取配置（同号时优先 arenatype=1 且 ID 最小的有效行）。
+func (m *ConfigManager) ArenaSeasonByNum(seasonNum int32) (*ArenaSeasonConfig, bool) {
+	if m == nil || seasonNum <= 0 {
+		return nil, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, id := range m.arenaSeasonIDs {
+		if c := m.arenaSeasons[id]; c != nil && c.SeasonNum == seasonNum {
+			return c, true
+		}
+	}
+	return nil, false
+}
+
+// NextWeeklyArenaSettlement 返回严格大于 now 的下一个周日 22:00:00 CST（UTC+8）Unix 秒时间戳。
+// ArenaseasonData_Xls 正式赛季（id=1..72）均按周日 22:00 CST 结榜；当全部配表赛季过期时，
+// 用滚动周结时间保证客户端 PvPMain_S2C.lastTime 与 13010 PvPGroup.endTime 始终为合法未来窗口。
+func NextWeeklyArenaSettlement(now int64) int64 {
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	loc := CSTLocation()
+	t := time.Unix(now, 0).In(loc)
+	daysUntilSun := (int(time.Sunday) - int(t.Weekday()) + 7) % 7
+	target := time.Date(t.Year(), t.Month(), t.Day()+daysUntilSun, 22, 0, 0, 0, loc)
+	if !target.After(t) {
+		target = target.AddDate(0, 0, 7)
+	}
+	return target.Unix()
+}
+
+// ArenaSeasonEndUnix 返回赛季在 now 时刻的有效结算截止时间戳（Unix 秒）：
+// 若赛季原始 arenaend 仍在未来，原样返回；若配表已过期，回落到 NextWeeklyArenaSettlement(now)。
+func ArenaSeasonEndUnix(season *ArenaSeasonConfig, now int64) int64 {
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	if season != nil && int64(season.ArenaEnd) > now {
+		return int64(season.ArenaEnd)
+	}
+	return NextWeeklyArenaSettlement(now)
+}
+
 // ArenaRankForScore 按积分返回所处段位行（取 upIntegral <= score 的最高档）。
 func (m *ConfigManager) ArenaRankForScore(score int32) (*ArenaRankConfig, bool) {
 	m.mu.RLock()
@@ -565,9 +670,28 @@ func (m *ConfigManager) ArenaRobotsNear(score int32, count int, exclude map[int3
 			continue
 		}
 		if c := m.arenaRobots[pick]; c != nil {
+			// 训练模式专用 NPC（type==2）不混入实战对手池。
+			if c.Type == 2 {
+				continue
+			}
 			out = append(out, c)
 		}
 	}
+	return out
+}
+
+// ArenaRobotsByType 按 ArenarobotData_Xls.type 返回升序排序的机器人列表
+// （type=1 实战机器人 11..960，type=2 训练模式 NPC 1..10）。
+func (m *ConfigManager) ArenaRobotsByType(typ int32) []*ArenaRobotConfig {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]*ArenaRobotConfig, 0)
+	for _, r := range m.arenaRobots {
+		if r != nil && r.Type == typ {
+			out = append(out, r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
@@ -580,25 +704,6 @@ func (m *ConfigManager) ArenaRobotByID(id int32) (*ArenaRobotConfig, bool) {
 }
 
 // ---- 世界 Boss 查询 ----
-
-// WorldBossSeasonFor 返回 now 时刻生效的世界 Boss 赛季行（语义同 ArenaSeasonFor）。
-func (m *ConfigManager) WorldBossSeasonFor(now int64) (*WorldBossSeasonConfig, bool, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for _, id := range m.wbBossSeasonIDs {
-		s := m.wbBossSeasons[id]
-		if s == nil || s.StartTime == 0 || s.EndTime == 0 {
-			continue
-		}
-		if now >= int64(s.StartTime) && now < int64(s.EndTime) {
-			return s, false, true
-		}
-	}
-	if len(m.wbBossSeasonIDs) == 0 {
-		return nil, false, false
-	}
-	return m.wbBossSeasons[m.wbBossSeasonIDs[len(m.wbBossSeasonIDs)-1]], true, true
-}
 
 // WorldBossSeasonByID 按 id 取赛季行。
 func (m *ConfigManager) WorldBossSeasonByID(id int32) (*WorldBossSeasonConfig, bool) {
@@ -639,29 +744,6 @@ func (m *ConfigManager) WorldBossBossForSeason(season *WorldBossSeasonConfig) (*
 		}
 	}
 	return best, best != nil
-}
-
-// WorldBossLevelForExp 按累计经验返回世界 Boss 等级行（取 exp <= 总经验 的最高档）。
-func (m *ConfigManager) WorldBossLevelForExp(exp int32) (*WorldBossLevelConfig, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	var best *WorldBossLevelConfig
-	for _, id := range m.wbLevelIDs {
-		c := m.wbBossLevels[id]
-		if c == nil {
-			continue
-		}
-		if c.Exp <= exp {
-			best = c
-		}
-	}
-	if best == nil && len(m.wbLevelIDs) > 0 {
-		best = m.wbBossLevels[m.wbLevelIDs[0]]
-	}
-	if best == nil {
-		return nil, false
-	}
-	return best, true
 }
 
 // ---- 肉鸽查询 ----
@@ -753,18 +835,4 @@ func (m *ConfigManager) RoguePointByID(id int32) (*RoguePointConfig, bool) {
 	defer m.mu.RUnlock()
 	c, ok := m.roguePoints[id]
 	return c, ok
-}
-
-// WorldBossTeamOpenCount 返回世界 Boss 出战队伍数上限（WorldbossteamopenData.teamCount）。
-//
-// 客户端 GetTeamNum 用它渲染队伍页签（WorldBossDataManager），缺表时退回 3。
-func (m *ConfigManager) WorldBossTeamOpenCount() int32 {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for _, c := range m.wbTeamOpen {
-		if c != nil && c.TeamCount > 0 {
-			return c.TeamCount
-		}
-	}
-	return 3
 }

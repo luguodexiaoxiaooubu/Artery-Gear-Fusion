@@ -22,13 +22,17 @@ import (
 
 // expeditionMissionFromConfig 依配表把一次出发落成状态。
 func expeditionMissionFromConfig(mc *config.ExpeditionMissionConfig, req *pb.StartExpeditionMissionReq, now int32) *storage.ExpeditionMissionState {
+	leaderID := req.LeaderID
+	if leaderID <= 0 && len(req.ArmorGirlID) > 0 {
+		leaderID = req.ArmorGirlID[0]
+	}
 	return &storage.ExpeditionMissionState{
 		MissionID:    mc.ID,
 		CompleteTime: now + mc.TimeCost,
 		Team: &storage.ExpeditionTeamState{
 			Slot:        req.SlotID,
 			ArmorGirlID: append([]int32(nil), req.ArmorGirlID...),
-			LeaderID:    req.LeaderID,
+			LeaderID:    leaderID,
 		},
 		SlotID: req.SlotID,
 		AreaID: req.AreaID,
@@ -204,7 +208,7 @@ func (h *HomeHandler) HandleStartExpeditionMission(uid int32, body []byte) []byt
 	}
 	var out []byte
 	_, err := h.store.WithHomeState(uid, func(st *storage.HomeState, p *model.Player) error {
-		h.ensureHomeSeeded(st)
+		h.ensureHomeSeededForPlayer(uid, st, p)
 		areaCfg, aok := h.cfg.GetExpeditionArea(req.AreaID)
 		if !aok || areaCfg == nil {
 			out = pb.MarshalStartExpeditionMissionRsp(int32(pb.Err_ParamError), nil)
@@ -237,17 +241,19 @@ func (h *HomeHandler) HandleStartExpeditionMission(uid int32, body []byte) []byt
 			out = pb.MarshalStartExpeditionMissionRsp(int32(pb.Err_Locked), nil)
 			return errAbort
 		}
-		// 并发槽位与槽位开放条件校验（ExpeditionslotData_Xls）。
-		if req.SlotID > 0 {
-			slotCfg, sok := h.cfg.GetExpeditionSlot(req.SlotID)
-			if !sok || slotCfg == nil {
-				out = pb.MarshalStartExpeditionMissionRsp(int32(pb.Err_ParamError), nil)
-				return errAbort
-			}
-			if !h.evaluateExpeditionConditionsLocked(uid, slotCfg.OpenCondition, st, p, nil) {
-				out = pb.MarshalStartExpeditionMissionRsp(int32(pb.Err_Locked), nil)
-				return errAbort
-			}
+		// 并发槽位与槽位开放条件校验（ExpeditionslotData_Xls，slotId 为 proto required 且须 >=1）。
+		if req.SlotID <= 0 {
+			out = pb.MarshalStartExpeditionMissionRsp(int32(pb.Err_ParamError), nil)
+			return errAbort
+		}
+		slotCfg, sok := h.cfg.GetExpeditionSlot(req.SlotID)
+		if !sok || slotCfg == nil {
+			out = pb.MarshalStartExpeditionMissionRsp(int32(pb.Err_ParamError), nil)
+			return errAbort
+		}
+		if !h.evaluateExpeditionConditionsLocked(uid, slotCfg.OpenCondition, st, p, nil) {
+			out = pb.MarshalStartExpeditionMissionRsp(int32(pb.Err_Locked), nil)
+			return errAbort
 		}
 		var activeCount int32
 		busyAG := make(map[int32]bool)
@@ -294,6 +300,11 @@ func (h *HomeHandler) HandleStartExpeditionMission(uid int32, body []byte) []byt
 				out = pb.MarshalStartExpeditionMissionRsp(int32(pb.Err_Locked), nil)
 				return errAbort
 			}
+			// FL-2：母舰驻留中的战姬不可派遣出征（HelpData 101002 探索舰 desc9）。
+			if st.ArmorGirlRoomID(gid) > 0 {
+				out = pb.MarshalStartExpeditionMissionRsp(int32(pb.ErrorEnum_ErrorEnum_InRoom), nil)
+				return errAbort
+			}
 		}
 		if req.LeaderID > 0 && !containsInt32(req.ArmorGirlID, req.LeaderID) {
 			out = pb.MarshalStartExpeditionMissionRsp(int32(pb.Err_ParamError), nil)
@@ -309,6 +320,8 @@ func (h *HomeHandler) HandleStartExpeditionMission(uid int32, body []byte) []byt
 			ms.Bonus = true
 		}
 		area.Mission = append(area.Mission, ms)
+		log.Printf("[HOME][FLEET] 14018 uid=%d start expedition area=%d mission=%d slot=%d team=%v bonus=%v completeAt=%d",
+			uid, req.AreaID, mc.ID, req.SlotID, req.ArmorGirlID, ms.Bonus, ms.CompleteTime)
 		out = pb.MarshalStartExpeditionMissionRsp(int32(pb.Err_Success), missionWire(ms))
 		return nil
 	})
@@ -475,10 +488,14 @@ func (h *HomeHandler) HandleFinishExpeditionMission(uid int32, body []byte) []by
 		agExpPer      int32
 	)
 	_, err := h.store.WithHomeState(uid, func(st *storage.HomeState, p *model.Player) error {
-		h.ensureHomeSeeded(st)
+		h.ensureHomeSeededForPlayer(uid, st, p)
 		area, m := st.FindMission(req.MissionID)
 		if area == nil || m == nil {
 			out = pb.MarshalFinishExpeditionMissionRsp(int32(pb.Err_ParamError), nil, nil, req.MissionID, 0, nil, false)
+			return errAbort
+		}
+		if m.Settled {
+			out = pb.MarshalFinishExpeditionMissionRsp(int32(pb.Err_Locked), nil, nil, req.MissionID, 0, nil, false)
 			return errAbort
 		}
 		if m.CompleteTime > 0 && nowSeconds() < m.CompleteTime {
@@ -541,6 +558,8 @@ func (h *HomeHandler) HandleFinishExpeditionMission(uid int32, body []byte) []by
 			}
 			h.store.RecordTaskEventsLocked(uid, events)
 		}
+		log.Printf("[HOME][ECONOMY] 14019 uid=%d finish expedition mission=%d exp=%d agExp=%d bonus=%v rewards=%d bonusRewards=%d level=%d levelUp=%v",
+			uid, m.MissionID, exp, agExpPer, bonusMet, len(reward), len(bonus), st.ExpeditionShip.Level, levelUp)
 		return nil
 	})
 	if err != nil && out == nil {
@@ -568,7 +587,7 @@ func (h *HomeHandler) HandleInterruptExpeditionMission(uid int32, body []byte) [
 	var out []byte
 	var teamIDs []int32
 	_, err := h.store.WithHomeState(uid, func(st *storage.HomeState, p *model.Player) error {
-		h.ensureHomeSeeded(st)
+		h.ensureHomeSeededForPlayer(uid, st, p)
 		area, m := st.FindMission(req.MissionID)
 		if area == nil || m == nil {
 			out = pb.MarshalInterruptExpeditionMissionRsp(int32(pb.Err_ParamError), req.MissionID, nil)
@@ -586,6 +605,7 @@ func (h *HomeHandler) HandleInterruptExpeditionMission(uid int32, body []byte) [
 			kept = append(kept, x)
 		}
 		area.Mission = kept
+		log.Printf("[HOME][FLEET] 14020 uid=%d interrupt expedition mission=%d team=%v", uid, req.MissionID, teamIDs)
 		return nil
 	})
 	if err != nil && out == nil {
@@ -626,7 +646,7 @@ func (h *HomeHandler) HandleRestartExpeditionMission(uid int32) []byte {
 		levelUp            bool
 	)
 	_, err := h.store.WithHomeState(uid, func(st *storage.HomeState, p *model.Player) error {
-		h.ensureHomeSeeded(st)
+		h.ensureHomeSeededForPlayer(uid, st, p)
 		now := nowSeconds()
 		beforeLevel = st.ExpeditionShip.Level
 		grantedMission := make(map[int32]bool)
@@ -672,6 +692,9 @@ func (h *HomeHandler) HandleRestartExpeditionMission(uid int32) []byte {
 					if m.Team != nil {
 						rec.leaderID = m.Team.LeaderID
 						rec.teamIDs = append(rec.teamIDs, m.Team.ArmorGirlID...)
+					}
+					if rec.leaderID <= 0 && len(rec.teamIDs) > 0 {
+						rec.leaderID = rec.teamIDs[0]
 					}
 					if !grantedMission[m.MissionID] {
 						grantedMission[m.MissionID] = true
@@ -844,7 +867,7 @@ func (h *HomeHandler) HandleRestartExpeditionMission(uid int32) []byte {
 			}
 			conflict := false
 			for _, gid := range rc.teamIDs {
-				if busyAG[gid] {
+				if busyAG[gid] || st.ArmorGirlRoomID(gid) > 0 {
 					conflict = true
 					break
 				}
@@ -883,6 +906,8 @@ func (h *HomeHandler) HandleRestartExpeditionMission(uid int32) []byte {
 		}
 		level = st.ExpeditionShip.Level
 		levelUp = level > beforeLevel
+		log.Printf("[HOME][ECONOMY] 14021 uid=%d restart expedition settled=%d restarted=%d level=%d->%d grants=%d",
+			uid, len(recs), len(missions), beforeLevel, level, len(allGrant))
 		return nil
 	})
 	if err != nil && out == nil {

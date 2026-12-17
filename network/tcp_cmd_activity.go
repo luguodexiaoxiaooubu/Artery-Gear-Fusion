@@ -5,6 +5,7 @@ import (
 	"log"
 	"net"
 
+	"server/config"
 	"server/handler"
 	"server/pb"
 )
@@ -15,12 +16,14 @@ func (s *TCPServer) handleSign(conn net.Conn, pkt *TCPPacket, state *tcpConnStat
 	req, err := pb.UnmarshalSignReq(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal Sign: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	rsp, sync := s.signHandler.HandleSign(state.uid, req)
 	rspBytes, err := pb.MarshalSignRsp(rsp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal Sign_s2c: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, rspBytes)
@@ -33,27 +36,39 @@ func (s *TCPServer) handleGetActivity(conn net.Conn, pkt *TCPPacket, state *tcpC
 	req, err := pb.UnmarshalGetActivityReq(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal GetActivity: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	rsp := s.activityHandler.HandleGetActivity(state.uid, req)
 	rspBytes, err := pb.MarshalGetActivityRsp(rsp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal GetActivity_s2c: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, rspBytes)
+	if rsp != nil && rsp.ErrorCode == int32(pb.Err_Success) && s.m12 != nil {
+		if ev, ok := config.GetConfigManager().GetActivityEvent(req.ID); ok && ev != nil && ev.MiniGameType == 4 {
+			if alchBytes := s.m12.BuildAlchemyPush(state.uid, 1); len(alchBytes) > 0 {
+				writeTCPPacket(conn, state, int32(pb.CmdEnum_CmdEnum_AlchemyPush), alchBytes)
+				state.alchemyPushSentUID = state.uid
+			}
+		}
+	}
 }
 
 func (s *TCPServer) handleGetActivityList(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
 	req, err := pb.UnmarshalGetActivityListReq(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal GetActivityList: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	rsp := s.activityHandler.HandleGetActivityList(state.uid, req)
 	rspBytes, err := pb.MarshalGetActivityListRsp(rsp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal GetActivityList_s2c: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, rspBytes)
@@ -63,12 +78,14 @@ func (s *TCPServer) handleGetActivityTaskReward(conn net.Conn, pkt *TCPPacket, s
 	req, err := pb.UnmarshalGetActivityTaskRewardReq(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal GetActivityTaskReward: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	rsp, sync := s.activityHandler.HandleGetActivityTaskReward(state.uid, req)
 	rspBytes, err := pb.MarshalGetActivityTaskRewardRsp(rsp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal GetActivityTaskReward_s2c: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, rspBytes)
@@ -86,6 +103,7 @@ func (s *TCPServer) handleGetTaskReward(conn net.Conn, pkt *TCPPacket, state *tc
 	trReq, err := pb.UnmarshalTaskRewardRequest(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal GetTaskReward: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	before := s.playerItems(state.uid)
@@ -105,12 +123,14 @@ func (s *TCPServer) handleActivityStoreList(conn net.Conn, pkt *TCPPacket, state
 	asReq, err := pb.UnmarshalActivityStoreList(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal ActivityStoreList: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	asRsp := s.activityHandler.HandleActivityStoreList(state.uid, asReq)
 	rspBytes, err := pb.MarshalActivityStoreListS2C(asRsp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal ActivityStoreList_S2C: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, rspBytes)
@@ -120,6 +140,7 @@ func (s *TCPServer) handleBuyActGoods(conn net.Conn, pkt *TCPPacket, state *tcpC
 	bagReq, err := pb.UnmarshalBuyActGoods(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal BuyActGoods: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	before := s.playerItems(state.uid)
@@ -127,6 +148,7 @@ func (s *TCPServer) handleBuyActGoods(conn net.Conn, pkt *TCPPacket, state *tcpC
 	rspBytes, err := pb.MarshalBuyActGoodsS2C(bagRsp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal BuyActGoods_S2C: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, rspBytes)
@@ -141,6 +163,7 @@ func (s *TCPServer) handleBuyTicketBossTimes(conn net.Conn, pkt *TCPPacket, stat
 	btbReq, err := pb.UnmarshalBuyTicketBossTimes(pkt.BodyBytes)
 	if err != nil {
 		log.Printf("[TCP] Failed to unmarshal BuyTicketBossTimes: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	before := s.playerItems(state.uid)
@@ -148,6 +171,7 @@ func (s *TCPServer) handleBuyTicketBossTimes(conn net.Conn, pkt *TCPPacket, stat
 	rspBytes, err := pb.MarshalBuyTicketBossTimesS2C(btbRsp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal BuyTicketBossTimes_S2C: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, pkt.MsgID, rspBytes)
@@ -267,6 +291,10 @@ func (s *TCPServer) handleFinishJigsaw(conn net.Conn, pkt *TCPPacket, state *tcp
 	s.handleRawSyncCall(conn, pkt, state, false, s.actExt.HandleFinishJigsaw)
 }
 
+func (s *TCPServer) handleFinishBigJigsaw(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
+	s.handleRawSyncCall(conn, pkt, state, false, s.actExt.HandleFinishBigJigsaw)
+}
+
 func (s *TCPServer) handleJigsawRedPoint(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
 	s.handleRawSyncCall(conn, pkt, state, false, s.actExt.HandleJigsawRedPoint)
 }
@@ -332,37 +360,37 @@ func (s *TCPServer) handleGetTreeNodeReward(conn net.Conn, pkt *TCPPacket, state
 }
 
 func (s *TCPServer) handleGetRandomStore(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
-	s.handleRawSyncCall(conn, pkt, state, true, s.m12.HandleGetRandomStore)
+	s.handleRawSyncCall(conn, pkt, state, false, s.m12.HandleGetRandomStore)
 }
 
 func (s *TCPServer) handleBuyRandomGoods(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
-	s.handleRawSyncCall(conn, pkt, state, true, s.m12.HandleBuyRandomGoods)
+	s.handleRawSyncCall(conn, pkt, state, false, s.m12.HandleBuyRandomGoods)
 }
 
 func (s *TCPServer) handleRefreshRandomStore(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
-	s.handleRawSyncCall(conn, pkt, state, true, s.m12.HandleRefreshRandomStore)
+	s.handleRawSyncCall(conn, pkt, state, false, s.m12.HandleRefreshRandomStore)
 }
 
 func (s *TCPServer) handleEventStoreList(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
-	s.handleRawSyncCall(conn, pkt, state, true, s.m12.HandleEventStoreList)
+	s.handleRawSyncCall(conn, pkt, state, false, s.m12.HandleEventStoreList)
 }
 
 func (s *TCPServer) handleAlchemyExplore(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
-	s.handleRawSyncCall(conn, pkt, state, true, s.m12.HandleAlchemyExplore)
+	s.handleRawSyncCall(conn, pkt, state, false, s.m12.HandleAlchemyExplore)
 }
 
 func (s *TCPServer) handleAlchemyExploreCancel(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
-	s.handleRawSyncCall(conn, pkt, state, true, s.m12.HandleAlchemyExploreCancel)
+	s.handleRawSyncCall(conn, pkt, state, false, s.m12.HandleAlchemyExploreCancel)
 }
 
 func (s *TCPServer) handleAlchemyExploreFinish(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
-	s.handleRawSyncCall(conn, pkt, state, true, s.m12.HandleAlchemyExploreFinish)
+	s.handleRawSyncCall(conn, pkt, state, false, s.m12.HandleAlchemyExploreFinish)
 }
 
 func (s *TCPServer) handleAlchemyTaskFinish(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
-	s.handleRawSyncCall(conn, pkt, state, true, s.m12.HandleAlchemyTaskFinish)
+	s.handleRawSyncCall(conn, pkt, state, false, s.m12.HandleAlchemyTaskFinish)
 }
 
 func (s *TCPServer) handleGetPointRankReward(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
-	s.handleRawSyncCall(conn, pkt, state, true, s.m12.HandleGetPointRankReward)
+	s.handleRawSyncCall(conn, pkt, state, false, s.m12.HandleGetPointRankReward)
 }

@@ -92,7 +92,7 @@ func NewTrialCombatEngine(sessionID string, battleID int32, uid int32, customIDs
 			CritMul:    critMul,
 			BaseCP:     100,
 			CP:         100,
-			Proceeding: float32(pos) * 0.1,
+			Proceeding: 0,
 			IsDead:     false,
 			Skills:     skillsMap,
 		}
@@ -100,6 +100,7 @@ func NewTrialCombatEngine(sessionID string, battleID int32, uid int32, customIDs
 	e.InitWave(battleID)
 	// t5：先装配本场规则再按单次有序入口派发战斗开始被动（含 SkillAll battle-start）。
 	e.mu.Lock()
+	e.initTeamProceedingLocked(e.playerSide)
 	e.SkillFWInstallLiveBattleLocked()
 	e.OnBattleStartPassivesLocked()
 	e.mu.Unlock()
@@ -210,7 +211,7 @@ func NewPrologueCombatEngine(sessionID string, battleID int32, uid int32) *Comba
 			// 充能真值无从查表 —— 钉死 100 保持 t52 之前逐字节历史行为。
 			BaseCP:      100,
 			CP:          100,
-			Proceeding:  float32(pos) * 0.1, // Initial staggering
+			Proceeding:  0, // 随机化 [0, 0.05) 在下方 initTeamProceedingLocked 完成
 			IsDead:      false,
 			Skills:      skillsMap,
 			SkillListPb: skillListPb,
@@ -230,13 +231,15 @@ func NewPrologueCombatEngine(sessionID string, battleID int32, uid int32) *Comba
 	e.passivesDisabled = true
 	e.InitWave(battleID)
 
+	// #2：序章开局我方初始行动条随机 [0, 0.05) 并安装本场 RNG 运行时。
+	e.mu.Lock()
+	e.initTeamProceedingLocked(e.playerSide)
+	e.SkillFWInstallLiveBattleLocked()
+	e.mu.Unlock()
+
 	// 2b. 双方技能列表按配表生成（含 skilllv / sumid / marklist），双方都建好后才有正确目标位
 	e.RefreshSkillListPb()
 	e.logSkillLoadout()
-	// t5：真实创建边界安装本场Registry/Loadout/Economy（生产来源，非全局bridge）。
-	e.mu.Lock()
-	e.SkillFWInstallLiveBattleLocked()
-	e.mu.Unlock()
 
 	// 3. 半血剧情触发配置（MapEvent id，客户端 MapeventData_Xls 中定义对应剧情）
 	if ev, ok := prologueHalfHPStoryEvent[battleID]; ok {
@@ -405,12 +408,10 @@ func (e *CombatEngine) InitWave(battleID int32) {
 		// 敌人技能来自 EnemyData.admissionSkill -> Skilloverview -> Skillsum -> Skillbranch
 		skills := BuildEnemySkills(eID)
 
-		// t21 排异：敌方没有义肢（EnemyData 无 remould 列），按 WearyInitial(0, enabled)
-		// 取 -1（不排异）或 50（玩法排异时也走同一公式）。
-		// 序章（wearyFrozen）恒 0：序章敌方也不参与排异，值必须与历史一致。
-		enemyWeary := int32(0)
-		if !e.wearyFrozen {
-			enemyWeary = WearyInitial(0, e.rejectionEnabled)
+		// #6：敌方单位（傀儡/敌方机兵）不产生义肢排异反应；序章 wearyFrozen 保持 0，其余恒 -1。
+		enemyWeary := int32(-1)
+		if e.wearyFrozen {
+			enemyWeary = 0
 		}
 
 		e.Enemies[pos] = &CombatFighter{
@@ -437,22 +438,21 @@ func (e *CombatEngine) InitWave(battleID int32) {
 			// t15 + Phase1A：EnemyData.counter 为千分比（与玩家面板 AG_ATTR 10 同刻度），
 			// CombatFighter.Counter 内部统一万分比，在建战边界统一 ×10。
 			Counter:    eCfg.Counter * 10,
-			Proceeding: float32(pos) * 0.05,
+			Proceeding: 0,
 			IsDead:     false,
 			IsBoss:     isBoss,
 			Skills:     skills,
-			// t21 排异：敌方没有义肢（EnemyData 无 remould 列），按
-			// WearyInitial(0, enabled) 取 -1（不排异）或 50（玩法排异时也走同一公式）。
-			// 客户端对敌方 weary 不显示（CombatMainController 只画我方角色头顶），
-			// 这里给一致的值只为日志/抓包可核对，不影响表现。
+			// #6：敌方单位不产生义肢排异反应（除序章 wearyFrozen=0 外恒 -1）。
 			Weary: enemyWeary,
 		}
 	}
+	e.initTeamProceedingLocked(SideEnemy)
 	if bossMarkKnown && bossMark > 0 && !bossSpawned {
 		log.Printf("[COMBAT] WARN: battleId=%d wave=%d bossMark=%d 对应位置没有生成敌人（配表缺行或被跳过），本波无 Boss",
 			battleID, e.Wave, bossMark)
 	}
 	e.wbFieldRuleOnInitWaveLocked(battleID)
+	e.arenaFieldRuleOnInitLocked(battleID)
 	e.wbEnrageOnResetLocked()
 }
 
@@ -506,6 +506,7 @@ func (e *CombatEngine) LoadBattle(battleID int32) {
 	e.CurrentActor = nil
 	e.LastSkillRes = nil
 	e.actedThisRound = make(map[string]bool)
+	e.currentActorGaugeConsumed = false
 	e.extraTurnQueue = nil
 	e.currentTurnIsExtra = false
 	e.chaseKillCounts = nil
@@ -526,6 +527,7 @@ func (e *CombatEngine) LoadBattle(battleID int32) {
 	// t55：换场保留排异减益（t40 §6 边界统一），其余 buff 全清。
 	e.clearBuffsKeepingRejectionLocked()
 	e.wbFieldRuleOnLoadBattleLocked()
+	e.arenaFieldRuleOnInitLocked(battleID)
 	e.wbEnrageOnResetLocked()
 	// t14：换战局（LoadBattle）彻底清理支援在场状态，防止上一战局的浮空支援悬停模型残留及光环跨波泄漏
 	e.ResetSupportStateLocked()

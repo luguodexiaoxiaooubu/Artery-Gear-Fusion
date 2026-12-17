@@ -14,8 +14,6 @@ package combat
 
 import (
 	"log"
-	"os"
-	"strings"
 
 	"server/skilltext"
 )
@@ -23,11 +21,7 @@ import (
 const t113SwitchEnv = "AGF_GAUGE_COOLDOWN_T113"
 
 func t113Disabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(t113SwitchEnv))) {
-	case "0", "false", "no", "off", "n", "disable", "disabled":
-		return true
-	}
-	return false
+	return !envSwitchGaugeCooldown113.enabled()
 }
 
 func t113LivingAllies(actor *CombatFighter, e *CombatEngine) []*CombatFighter {
@@ -126,11 +120,21 @@ func t113FamilyOwnsKnock(sk *CombatSkill) bool {
 // postAction 是 actor 自身的累加槽(引擎归零后注入);其余友方/敌方直接注入.
 // targets 是本次施放的伤害目标集合(单体=该目标,全体=全体敌方时忽略改用全活敌).
 func t113ApplyCastGaugeCooldown(e *CombatEngine, actor *CombatFighter, sk *CombatSkill, targets []*CombatFighter, res *SkillExecutionResult, postAction *float32) {
+	t113ApplyCastGaugeCooldownFiltered(e, actor, sk, targets, nil, nil, res, postAction)
+}
+
+func t113ApplyCastGaugeCooldownFiltered(e *CombatEngine, actor *CombatFighter, sk *CombatSkill, targets []*CombatFighter, deflectedTargets, dodgedTargets map[*CombatFighter]bool, res *SkillExecutionResult, postAction *float32) {
 	if e == nil || actor == nil || sk == nil || res == nil || postAction == nil {
 		return
 	}
 	if t113Disabled() {
 		return
+	}
+	targetEvaded := func(t *CombatFighter) bool {
+		if t == nil {
+			return true
+		}
+		return deflectedTargets[t] || dodgedTargets[t]
 	}
 	if p, scope, ok := skilltext.AllyPushFor(sk.OverviewID, sk.SkillLevel); ok && p > 0 && p <= 1.0 {
 		// t16(H4)：15010003 的「推进自身 50%」走 t103，「推进其他友军 15%」走本支且**不含施法者**。
@@ -157,10 +161,14 @@ func t113ApplyCastGaugeCooldown(e *CombatEngine, actor *CombatFighter, sk *Comba
 	if k, scope, ok := skilltext.EnemyKnockFor(sk.OverviewID, sk.SkillLevel); ok && k > 0 && k <= 1.0 && !t113FamilyOwnsKnock(sk) && sk.OverviewID != 15003601 {
 		var list []*CombatFighter
 		if scope == "all_enemies" {
-			list = t113LivingEnemies(actor, e)
+			for _, t := range t113LivingEnemies(actor, e) {
+				if !targetEvaded(t) {
+					list = append(list, t)
+				}
+			}
 		} else {
 			for _, t := range targets {
-				if t != nil && !t.IsDead {
+				if t != nil && !t.IsDead && !targetEvaded(t) {
 					list = append(list, t)
 				}
 			}
@@ -183,17 +191,21 @@ func t113ApplyCastGaugeCooldown(e *CombatEngine, actor *CombatFighter, sk *Comba
 	// 本支也绝不 fallthrough 到 cast_targets/all_enemies，池只取 lowest_spd 单目标。
 	if lk, sel, ok := skilltext.LowestSpdKnockFor(sk.OverviewID, sk.SkillLevel); ok && sel == "lowest_spd" && lk > 0 && lk <= 1.0 {
 		lowest := t113LowestSpdFoe(actor, e)
-		if lowest != nil && !t113LowestSpdOwnedElsewhere(e, actor, sk, lk) {
+		if lowest != nil && !targetEvaded(lowest) && !t113LowestSpdOwnedElsewhere(e, actor, sk, lk) {
 			e.addProceedingLocked(lowest, -float32(lk))
 		}
 	}
 	if n, scope, ok := skilltext.EnemyCDExtendFor(sk.OverviewID, sk.SkillLevel); ok && n >= 1 && n <= 10 {
 		var list []*CombatFighter
 		if scope == "all_enemies" {
-			list = t113LivingEnemies(actor, e)
+			for _, t := range t113LivingEnemies(actor, e) {
+				if !targetEvaded(t) {
+					list = append(list, t)
+				}
+			}
 		} else {
 			for _, t := range targets {
-				if t != nil && !t.IsDead {
+				if t != nil && !t.IsDead && !targetEvaded(t) {
 					list = append(list, t)
 				}
 			}

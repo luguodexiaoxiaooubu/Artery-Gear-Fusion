@@ -171,7 +171,7 @@ func h2NioGainAmpLocked(actor *CombatFighter, sk *CombatSkill) (float64, bool) {
 // h2NioEdenResetLocked resets Eden (15000403/15000404) cooldown when the holder of
 // 15000409/15000410 finishes a normal active attack cast with CP >= threshold.
 func (e *CombatEngine) h2NioEdenResetLocked(actor *CombatFighter, sk *CombatSkill, res *SkillExecutionResult) {
-	if e == nil || actor == nil || actor.IsDead || sk == nil || res == nil || e.passivesDisabled {
+	if e == nil || actor == nil || actor.IsDead || sk == nil || res == nil || e.passivesDisabled || e.fighterHasPassiveLockLocked(actor) {
 		return
 	}
 	if sk.IsPassive || sk.BoxType != 1 || sk.Heals {
@@ -270,7 +270,7 @@ func h2HasStealth(e *CombatEngine, f *CombatFighter) bool {
 			continue
 		}
 		st, ok := mgr.GetBuffState(b.StateID)
-		if !ok || st == nil || st.Influence != BuffInfluenceStealth {
+		if !ok || !isStealthBuffStateConfig(st) {
 			continue
 		}
 		return true
@@ -363,7 +363,7 @@ func h2StealthSpecFor(f *CombatFighter) (ActiveBuffSpec, bool) {
 	pick := func(ov, lv int32) (ActiveBuffSpec, bool) {
 		for _, sp := range ActiveBuffSpecsForSkill(ov, lv) {
 			st, ok := mgr.GetBuffState(sp.StateID)
-			if !ok || st == nil || st.Influence != BuffInfluenceStealth {
+			if !ok || !isStealthBuffStateConfig(st) {
 				continue
 			}
 			return sp, true
@@ -621,19 +621,13 @@ func (e *CombatEngine) h2JiajiaS2StripLocked(actor *CombatFighter, sk *CombatSki
 		if t == nil || t.IsDead || len(t.Buffs) == 0 {
 			continue
 		}
-		kept := t.Buffs[:0]
-		for _, b := range t.Buffs {
-			if b == nil {
-				continue
+		e.removeFighterBuffsLocked(t, "h2_jiajia_strip_stealth", func(b *CombatBuff) bool {
+			if b.Duration <= 0 {
+				return false
 			}
-			if b.Duration > 0 {
-				if st, ok := mgr.GetBuffState(b.StateID); ok && st != nil && st.Influence == BuffInfluenceStealth {
-					continue
-				}
-			}
-			kept = append(kept, b)
-		}
-		t.Buffs = kept
+			st, ok := mgr.GetBuffState(b.StateID)
+			return ok && isStealthBuffStateConfig(st)
+		})
 	}
 }
 
@@ -664,7 +658,7 @@ func (e *CombatEngine) h2JiajiaS204DispelLocked(actor *CombatFighter, sk *Combat
 		if t == nil || t.IsDead {
 			continue
 		}
-		if !t52Roll(int32(prob)) {
+		if !e.rollT52PercentLocked(t, int32(prob), "h2:jiajia:s204:dispel", uint16(t.Position)) {
 			continue
 		}
 		e.ExecuteDispelLocked(t, 1, n)
@@ -736,10 +730,14 @@ func h2CharlotteS2CleanseCount(ovID, level int32) (int, bool) {
 // 选择机制原文未写：分支 SkillsSeg 为空，无权重/选择标记；50/50 是沿用 t3 的工程占位，未证实原文随机或权重，不得当确证。
 // 敌方回合结束 push（15/17/19/19/21/23/25）走既有 t35 boundary（PerCnt 已登记）。
 func h2CharlotteS3NarrowSpecs(sk *CombatSkill, specs []ActiveBuffSpec) []ActiveBuffSpec {
+	return (*CombatEngine)(nil).h2CharlotteS3NarrowSpecsLocked(nil, sk, specs)
+}
+
+func (e *CombatEngine) h2CharlotteS3NarrowSpecsLocked(actor *CombatFighter, sk *CombatSkill, specs []ActiveBuffSpec) []ActiveBuffSpec {
 	if sk == nil || sk.OverviewID != 15007103 || len(specs) < 2 {
 		return specs
 	}
-	if probabilityRoller(50) {
+	if e.rollActiveBuffProbabilityLocked(actor, 50, "h2:charlotte:15007103:pick", 0) {
 		return specs[:1]
 	}
 	return specs[1:2]

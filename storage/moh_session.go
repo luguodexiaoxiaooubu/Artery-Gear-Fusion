@@ -89,6 +89,223 @@ func isMOHEligibleBattleType(bType int32) bool {
 	}
 }
 
+// IsMOHSectionUnlocked 检查指定关卡是否满足代理作战（MOH）的星级/通关解锁门槛：
+//   - 真源：I18nData_Xls_1.lua:12350 NoviceGuideDialog_desc_28007 + UITeamInfoCtrl.lua:1734-1812
+//   - 主线剧情（battleType==1，或 battleType==0 且属于主线普通/困难章）：需通关且达成满星（常规 3 星）；
+//   - 其它支持挂机的玩法（材料/讨伐/资源本/活动关/迷宫/塔/周BOSS/暗区）：需曾通关该关卡。
+func (s *Store) IsMOHSectionUnlocked(uid, sectionID, battleType int32) bool {
+	if s == nil || uid <= 0 || sectionID <= 0 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.isMOHSectionUnlockedLocked(s.playerPveStates[uid], sectionID, battleType)
+}
+
+func (s *Store) isMOHSectionUnlockedLocked(pve *model.PlayerPveState, sectionID, battleType int32) bool {
+	if pve == nil || sectionID <= 0 || !isMOHEligibleBattleType(battleType) {
+		return false
+	}
+	cfg := config.GetConfigManager()
+
+	findMainSection := func() *model.PlayerSection {
+		if cfg != nil {
+			if secCfg, ok := cfg.GetSection(sectionID); ok && secCfg != nil && secCfg.Chapter > 0 {
+				if ch := pve.Chapters[secCfg.Chapter]; ch != nil {
+					if sec := ch.Sections[sectionID]; sec != nil {
+						return sec
+					}
+				}
+			}
+		}
+		for _, ch := range pve.Chapters {
+			if ch == nil {
+				continue
+			}
+			if sec := ch.Sections[sectionID]; sec != nil {
+				return sec
+			}
+		}
+		return nil
+	}
+
+	isMainThreeStar := func(sec *model.PlayerSection) bool {
+		if sec == nil {
+			return false
+		}
+		if sec.State != model.SectionStatePass && sec.PassCount <= 0 {
+			return false
+		}
+		wantStars := 3
+		if cfg != nil {
+			if secCfg, ok := cfg.GetSection(sectionID); ok && secCfg != nil {
+				if len(secCfg.SectionStar) == 0 {
+					return true
+				}
+				wantStars = len(secCfg.SectionStar)
+			}
+		}
+		achieved := 0
+		for _, st := range sec.Stars {
+			if st != nil && st.Achieved {
+				achieved++
+			}
+		}
+		if achieved >= wantStars {
+			return true
+		}
+		bitMask := int32((1 << uint(wantStars)) - 1)
+		return bitMask > 0 && (sec.StarBits&bitMask) == bitMask
+	}
+
+	isMaterialCleared := func() bool {
+		if pve.Materials == nil {
+			return false
+		}
+		mat := pve.Materials[sectionID]
+		return mat != nil && (mat.Cleared || mat.PassCount > 0)
+	}
+
+	isCounterfeitCleared := func() bool {
+		if pve.Counterfeits == nil {
+			return false
+		}
+		cf := pve.Counterfeits[sectionID]
+		return cf != nil && (cf.ClearedToday || cf.DailyPassCount > 0)
+	}
+
+	isEventQuestCleared := func() bool {
+		if pve.EventQuests == nil {
+			return false
+		}
+		if cfg != nil {
+			if eq, ok := cfg.GetEventQuest(sectionID); ok && eq != nil && eq.EventQuestGroup > 0 {
+				if grp := pve.EventQuests[eq.EventQuestGroup]; grp != nil {
+					for _, id := range grp.ClearedSections {
+						if id == sectionID {
+							return true
+						}
+					}
+				}
+				return false
+			}
+		}
+		for _, grp := range pve.EventQuests {
+			if grp == nil {
+				continue
+			}
+			for _, id := range grp.ClearedSections {
+				if id == sectionID {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	isActivityCleared := func() bool {
+		if pve.ActivitySections != nil {
+			if sec := pve.ActivitySections[sectionID]; sec != nil && (sec.State == model.SectionStatePass || sec.PassCount > 0) {
+				return true
+			}
+		}
+		if sec := findMainSection(); sec != nil && (sec.State == model.SectionStatePass || sec.PassCount > 0) {
+			return true
+		}
+		return false
+	}
+
+	isMazeCleared := func() bool {
+		if pve.Mazes == nil {
+			return false
+		}
+		mz := pve.Mazes[sectionID]
+		return mz != nil && mz.Completion >= 100
+	}
+
+	isSpireCleared := func() bool {
+		if pve.Spire != nil {
+			for _, id := range pve.Spire.ClearFloors {
+				if id == sectionID {
+					return true
+				}
+			}
+		}
+		for _, tw := range pve.ThreeColorTowers {
+			if tw == nil {
+				continue
+			}
+			for _, id := range tw.ClearFloors {
+				if id == sectionID {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	isWeeklyBossCleared := func() bool {
+		if pve.WeeklyBoss == nil {
+			return false
+		}
+		for _, id := range pve.WeeklyBoss.ClearLevels {
+			if id == sectionID {
+				return true
+			}
+		}
+		return false
+	}
+
+	isDarkAreaCleared := func() bool {
+		for _, da := range pve.DarkAreas {
+			if da == nil {
+				continue
+			}
+			for _, id := range da.ClearFloors {
+				if id == sectionID {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	switch battleType {
+	case BattleTypeMain:
+		return isMainThreeStar(findMainSection())
+	case BattleTypeMaze:
+		return isMazeCleared()
+	case BattleTypeMaterial:
+		return isMaterialCleared()
+	case BattleTypeCounterfeit:
+		return isCounterfeitCleared()
+	case BattleTypeSpire:
+		return isSpireCleared()
+	case BattleTypeEventQuest:
+		return isEventQuestCleared()
+	case BattleTypeTimeMain:
+		return isActivityCleared()
+	case WeeklyBossBattleType:
+		return isWeeklyBossCleared()
+	case BattleTypeDarkArea:
+		return isDarkAreaCleared()
+	case 0:
+		// 历史省略 type 兜底：若属于主线章节须满 3 星，否则命中任一已通关记录即放行。
+		if cfg != nil {
+			if secCfg, ok := cfg.GetSection(sectionID); ok && secCfg != nil {
+				if chCfg, cok := cfg.GetChapter(secCfg.Chapter); cok && chCfg != nil && (chCfg.Type == 1 || chCfg.Type == 2) {
+					return isMainThreeStar(findMainSection())
+				}
+			}
+		}
+		return isCounterfeitCleared() || isMaterialCleared() || isEventQuestCleared() ||
+			isActivityCleared() || isMazeCleared() || isSpireCleared() ||
+			isWeeklyBossCleared() || isDarkAreaCleared() || isMainThreeStar(findMainSection())
+	default:
+		return false
+	}
+}
+
 func (s *Store) mohSetOnHookingOptionLocked(uid int32, val string) {
 	p := s.players[uid]
 	if p == nil {
@@ -275,10 +492,12 @@ func (s *Store) ReconcileMOHOnChoiceSection(
 	sectionID, squadID, battleType, type1, type2, type3 int32,
 	playSessionID string,
 	isTrial bool,
+	usePowerItemOpt ...bool,
 ) {
 	if s == nil || uid <= 0 {
 		return
 	}
+	usePowerItem := len(usePowerItemOpt) > 0 && usePowerItemOpt[0]
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -299,6 +518,7 @@ func (s *Store) ReconcileMOHOnChoiceSection(
 		moh.BattleType = battleType
 		moh.Type1, moh.Type2, moh.Type3 = resolveMOHReportTypesLocked(pve, sectionID, battleType, type1, type2, type3)
 		moh.PlaySessionID = playSessionID
+		moh.UsePowerItem = usePowerItem
 		moh.AgStart = s.mohSnapshotAgStartLocked(uid, moh.SquadID)
 		if len(moh.SupStart) == 0 {
 			moh.SupStart = s.mohSupportHeartStartLocked(uid)
@@ -309,7 +529,7 @@ func (s *Store) ReconcileMOHOnChoiceSection(
 		pve.MOHFinalReport = nil
 	}
 
-	eligible := !isTrial && isMOHEligibleBattleType(battleType)
+	eligible := !isTrial && isMOHEligibleBattleType(battleType) && s.isMOHSectionUnlockedLocked(pve, sectionID, battleType)
 
 	// 1. 显式开启代理作战（2002 isOfflineBattle=true）且玩法支持 MOH：
 	//    若已有空白未开打会话则绑定；否则一律强制重建全新会话（即使旧会话恰好也是同关）。
@@ -322,7 +542,9 @@ func (s *Store) ReconcileMOHOnChoiceSection(
 					uid, pve.MOHSession.SectionID, len(pve.MOHSession.Rounds), pve.MOHSession.SealedAt, sectionID, squadID)
 			}
 			repType1, repType2, repType3 := resolveMOHReportTypesLocked(pve, sectionID, battleType, type1, type2, type3)
-			pve.MOHSession = s.newMOHSessionLocked(uid, pve, sectionID, squadID, battleType, repType1, repType2, repType3, playSessionID)
+			moh := s.newMOHSessionLocked(uid, pve, sectionID, squadID, battleType, repType1, repType2, repType3, playSessionID)
+			moh.UsePowerItem = usePowerItem
+			pve.MOHSession = moh
 		}
 		s.mohSetOnHookingOptionLocked(uid, "1")
 		s.savePlayerLocked(uid)
@@ -819,6 +1041,28 @@ func (s *Store) MOHSessionHistoryPbForSection(uid, sectionID int32) []*pb.Offlin
 	return out
 }
 
+// MOHUsePowerItemForSection 返回指定关卡下当前活跃代理作战会话是否启用定向减能凭证（1060）。
+func (s *Store) MOHUsePowerItemForSection(uid, sectionID int32) bool {
+	if s == nil || uid <= 0 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	pve := s.playerPveStates[uid]
+	if pve == nil || pve.MOHSession == nil {
+		return false
+	}
+	moh := pve.MOHSession
+	if moh.SealedAt != 0 || moh.LegacyPendingStop {
+		return false
+	}
+	if sectionID != 0 && moh.SectionID != 0 && moh.SectionID != sectionID {
+		return false
+	}
+	return moh.UsePowerItem
+}
+
 // PatchMOHSection 用连接态补全会话的 section/battleType（T6）。
 //
 // 现场形态：3008="1" 在进图之前发出，那时 pve.ActiveSession 还是 nil，
@@ -1050,22 +1294,45 @@ func BuildMOHSettleCost(powerCost int32) []*pb.Reward {
 	return BuildMOHSettleCosts(powerCost, nil)
 }
 
-// BuildMOHSettleRewardList 把 2003 的展示奖励与真实入包货币合成一份列表。
+// BuildMOHSettleRewardList 把 2003 的展示奖励与真实入包货币增量合成一份无重复列表。
 //
-// 面板「合计报酬」只统计 history[].reward 里的金币（SetReport /
-// GetGoldTotalCount），而 SettleBattle 的金币在 granted.Currency 里、
-// 不在展示用的 rewards 里，因此必须显式并进去。
+// 面板「合计报酬」通过遍历 history[].reward 累加 defId==1001 统计金币
+// （MultipleOnHookDataManager.lua:247-252 / 414-420）。当前结算掉落的金币等
+// 货币已同时写入 rewards 与 granted.Currency（delta）；这里按 defId 核对已计入
+// rewards 的总额，仅补齐 currency 中尚未出现在 rewards 里的差额，避免重复双算金币，
+// 同时兼容旧调用方仅通过 currency 传入单轮货币增量的场景。
 func BuildMOHSettleRewardList(rewards []*pb.Reward, currency []*pb.PlayerChangeReward) []*pb.Reward {
 	out := make([]*pb.Reward, 0, len(rewards)+len(currency))
-	out = append(out, rewards...)
+	existingByDef := make(map[int32]int64, len(rewards))
+	for _, rw := range rewards {
+		if rw == nil {
+			continue
+		}
+		out = append(out, rw)
+		if rw.GetDefId() > 0 && rw.GetCount() > 0 {
+			existingByDef[rw.GetDefId()] += int64(rw.GetCount())
+		}
+	}
+	currOrder := make([]int32, 0, len(currency))
+	currSum := make(map[int32]int64, len(currency))
 	for _, c := range currency {
 		if c == nil || c.DefID <= 0 || c.Count <= 0 {
 			continue
 		}
+		if _, seen := currSum[c.DefID]; !seen {
+			currOrder = append(currOrder, c.DefID)
+		}
+		currSum[c.DefID] += int64(c.Count)
+	}
+	for _, defID := range currOrder {
+		delta := currSum[defID] - existingByDef[defID]
+		if delta <= 0 {
+			continue
+		}
 		out = append(out, &pb.Reward{
-			DefId: proto.Int32(c.DefID),
-			Count: proto.Int32(c.Count),
-			Type:  proto.Int32(rewardTypeOf(c.DefID)),
+			DefId: proto.Int32(defID),
+			Count: proto.Int32(int32(delta)),
+			Type:  proto.Int32(rewardTypeOf(defID)),
 		})
 	}
 	return out
@@ -1237,13 +1504,14 @@ func (s *Store) captureMOHFinalReportLocked(uid int32, moh *model.MOHSession, st
 		SealedAt:      moh.SealedAt,
 		Stopped:       stopped,
 		OfflineNum:    int32(len(moh.Rounds) + 1),
+		UsePowerItem:  moh.UsePowerItem,
 		RspBytes:      append([]byte(nil), raw...),
 	}, nil
 }
 
 func mohAutomaticStopReason(stopped string) bool {
 	switch stopped {
-	case "defeat", "max_lv", "count", "duration":
+	case "defeat", "max_lv", "count", "duration", "power":
 		return true
 	default:
 		return false

@@ -373,14 +373,128 @@ func BuildChapterInfoPB(ch *model.PlayerChapter) *pb.ChapterInfo {
 		isNewVal = 1
 	}
 
+	lastSecID, lastSecID1 := resolveChapterPBAnchorIDs(config.GetConfigManager(), ch, order)
+
 	return &pb.ChapterInfo{
 		ChapterId:      proto.Int32(ch.ChapterID),
 		Sections:       pbSecs,
 		Chests:         pbChests,
-		LastSectionId:  proto.Int32(ch.LastSectionID),
+		LastSectionId:  proto.Int32(lastSecID),
 		IsNew:          proto.Int32(isNewVal),
 		Display:        proto.Int32(1),
-		LastSectionId1: proto.Int32(0),
+		LastSectionId1: proto.Int32(lastSecID1),
 		LastSectionId2: proto.Int32(0),
 	}
+}
+
+// resolveChapterPBAnchorIDs computes sanitized (LastSectionId, LastSectionId1) for
+// ChapterInfo wire payloads across both Normal (30010001..30010017) and Hard
+// (30020001..30020017) mainline chapters:
+//   - LastSectionId1 drives live client UISectionCtrl.LaySectionCell:947,987-1005 map
+//     scroll focus and UIChapterCtrl.ChapterCellClick:624, so it MUST point to an
+//     actually rendered (non-Lock, non-vanished-hide=1-Pass) section in this chapter
+//     (for Hard: sectionType==1 && branchType==0 only, never type=5 interludes).
+//   - LastSectionId ignores orphan/foreign IDs (e.g. 10304 in 100004.db), vanished
+//     hide=1 trials/stories, and Hard type=5 interludes.
+func resolveChapterPBAnchorIDs(cfg *config.ConfigManager, ch *model.PlayerChapter, order []int32) (lastSecID, lastSecID1 int32) {
+	if ch == nil {
+		return 0, 0
+	}
+	if cfg == nil {
+		return ch.LastSectionID, 0
+	}
+	chapterCfg, ok := cfg.GetChapter(ch.ChapterID)
+	if !ok || chapterCfg == nil || (chapterCfg.Type != 1 && chapterCfg.Type != 2) {
+		return ch.LastSectionID, 0
+	}
+
+	hasPlayable := false
+	for _, secID := range order {
+		if sec := ch.Sections[secID]; sec != nil && sec.State != model.SectionStateLock {
+			hasPlayable = true
+			break
+		}
+	}
+	if !hasPlayable {
+		return ch.LastSectionID, 0
+	}
+
+	if chapterCfg.Type == 1 && chapterCfg.Normal == 0 {
+		// Normal Mainline (30010001..30010017)
+		if isValidNormalLastSectionID(cfg, ch, ch.LastSectionID) {
+			lastSecID = ch.LastSectionID
+		} else {
+			lastSecID = sanitizeNormalChapterLastSectionID(cfg, ch, order)
+		}
+		var latestRenderedUnlock int32
+		var latestRenderedPass int32
+		for _, secID := range order {
+			sec := ch.Sections[secID]
+			if sec == nil || sec.State == model.SectionStateLock {
+				continue
+			}
+			secCfg, sok := cfg.GetSection(secID)
+			if !sok || secCfg == nil || secCfg.Chapter != ch.ChapterID || secCfg.BranchType != 0 {
+				continue
+			}
+			// LaySectionCell:692 skips hide==1 && Pass nodes, so never point scroll focus there.
+			if secCfg.Hide != 0 && sec.State == model.SectionStatePass {
+				continue
+			}
+			if sec.State == model.SectionStateUnlock {
+				latestRenderedUnlock = secID
+			} else if sec.State == model.SectionStatePass {
+				latestRenderedPass = secID
+			}
+		}
+		if latestRenderedUnlock != 0 {
+			lastSecID1 = latestRenderedUnlock
+		} else if latestRenderedPass != 0 {
+			lastSecID1 = latestRenderedPass
+		} else {
+			lastSecID1 = lastSecID
+		}
+		return lastSecID, lastSecID1
+	}
+
+	if chapterCfg.Type == 2 {
+		// Hard Mainline (30020001..30020017): sectionType==1 && branchType==0 frontier only
+		// (never type=5 interludes 17000101..04 where LaySectionCell Select is nil).
+		isHardMainBattle := func(id int32) bool {
+			if id <= 0 {
+				return false
+			}
+			sec := ch.Sections[id]
+			if sec == nil || sec.State == model.SectionStateLock {
+				return false
+			}
+			secCfg, sok := cfg.GetSection(id)
+			return sok && secCfg != nil && secCfg.Chapter == ch.ChapterID && secCfg.SectionType == 1 && secCfg.BranchType == 0
+		}
+		var latestUnlockMain int32
+		var latestPassMain int32
+		for _, secID := range order {
+			if !isHardMainBattle(secID) {
+				continue
+			}
+			if ch.Sections[secID].State == model.SectionStateUnlock {
+				latestUnlockMain = secID
+			} else if ch.Sections[secID].State == model.SectionStatePass {
+				latestPassMain = secID
+			}
+		}
+		frontier := latestUnlockMain
+		if frontier == 0 {
+			frontier = latestPassMain
+		}
+		lastSecID1 = frontier
+		if isHardMainBattle(ch.LastSectionID) {
+			lastSecID = ch.LastSectionID
+		} else {
+			lastSecID = frontier
+		}
+		return lastSecID, lastSecID1
+	}
+
+	return ch.LastSectionID, 0
 }

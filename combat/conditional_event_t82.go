@@ -49,7 +49,7 @@ const (
 	t82CDResetMinusOne                       // 候选读法 B：全部技能 CD -1
 )
 
-var t82PassiveDeflectCDResetMode = t82CDResetUnknown
+var t82PassiveDeflectCDResetMode = t82CDResetToZero
 
 // U3/U4：15021703 族的两个未裁定读法，做成**显式开关**（t81 §2.2 要求「不得隐式选择」）。
 var (
@@ -152,16 +152,18 @@ func (e *CombatEngine) t82OnDeflectedVictimLocked(victim, attacker *CombatFighte
 	if e == nil || victim == nil || victim.IsDead || e.passivesDisabled {
 		return
 	}
-	for _, sk := range victim.Skills {
+	for _, slot := range skillFWLiveFighterSlots(victim) {
+		sk := victim.Skills[slot]
 		if !t82VictimDeflectExtraTurn(sk) {
 			continue
 		}
 		switch t82PassiveDeflectCDResetMode {
 		case t82CDResetToZero, t82CDResetMinusOne:
-			// 未取证读法：留出实现位，当前不可达（t82PassiveDeflectCDResetMode 恒 unknown）。
 			n := int32(0)
-			for _, s2 := range victim.Skills {
-				if s2 == nil || s2.CurrentCD <= 0 {
+			changed := false
+			for _, slot2 := range skillFWLiveFighterSlots(victim) {
+				s2 := victim.Skills[slot2]
+				if s2 == nil || s2.IsPassive || s2.CurrentCD <= 0 {
 					continue
 				}
 				if t82PassiveDeflectCDResetMode == t82CDResetMinusOne {
@@ -169,6 +171,13 @@ func (e *CombatEngine) t82OnDeflectedVictimLocked(victim, attacker *CombatFighte
 				} else {
 					s2.CurrentCD = n
 				}
+				changed = true
+				if entry := buildCdlistEntry(victim, s2, e.Players, e.Enemies); entry != nil {
+					e.pendingExtraCooldowns = append(e.pendingExtraCooldowns, entry)
+				}
+			}
+			if changed {
+				victim.SkillListPb = BuildSkillListPb(victim, e.Players, e.Enemies)
 			}
 		default:
 			t275LogOnce("t82:passive:"+itoa32(sk.OverviewID),
@@ -256,7 +265,8 @@ func (e *CombatEngine) t82CheckAdditionHoldersLocked(side UnitSide) {
 		if holder == nil || holder.IsDead {
 			continue
 		}
-		for _, sk := range holder.Skills {
+		for _, slot := range skillFWLiveFighterSlots(holder) {
+			sk := holder.Skills[slot]
 			threshold, rankNeed, ok := t82AdditionRuleFor(sk)
 			if !ok {
 				continue

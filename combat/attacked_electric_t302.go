@@ -164,12 +164,12 @@ func (e *CombatEngine) t302ApplyElectricLocked(holder, attacker *CombatFighter, 
 	if e == nil || holder == nil || attacker == nil || attacker.IsDead || dur <= 0 {
 		return false
 	}
-	sp := ActiveBuffSpec{StateID: buffStateElectric, Duration: dur, IsDebuff: true}
-	if e.t68FixedResistBlocks(holder, attacker) {
+	gate := resistGateSpec{StateID: buffStateElectric, Duration: dur, LegacyHostile: true}
+	switch e.stateResistBlockLocked(holder, attacker, gate, label+":resist", uint16(attacker.Position)) {
+	case resistBlockedFixed:
 		e.t302QueueResistLocked(attacker)
 		return false
-	}
-	if debuffResisted(holder, attacker, sp) {
+	case resistBlockedEffectHit:
 		e.t302QueueResistLocked(attacker)
 		log.Printf("[Combat] t302 电击被抵抗 holder=%s target=%s pos=%d dur=%d",
 			holder.Name, attacker.Name, attacker.Position, dur)
@@ -227,7 +227,7 @@ func (e *CombatEngine) t302OnAttackedLocked(victim, attacker *CombatFighter, hit
 	if sk := t302SkillOf(victim, t302SkillProb); sk != nil {
 		if spec, ok := t302ProbSpecFor(sk.OverviewID, sk.SkillLevel); ok {
 			e.t302ApplyElectricLocked(victim, attacker, spec.Duration, "attacked:t302:15003182")
-			if spec.ProbPct > 0 && probabilityRoller(spec.ProbPct) {
+			if spec.ProbPct > 0 && e.rollActiveBuffProbabilityLocked(attacker, spec.ProbPct, "t302:15003182:extra", uint16(attacker.Position)) {
 				for i := int32(0); i < spec.ExtraCount; i++ {
 					e.t302ApplyElectricLocked(victim, attacker, spec.ExtraDur, "attacked:t302:15003182:extra")
 				}

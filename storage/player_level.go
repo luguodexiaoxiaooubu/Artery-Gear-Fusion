@@ -74,17 +74,12 @@ func resolvePlayerLevelExpForRead(p *model.Player) (level, curExp, maxExp int32)
 	return level, curExp, row.Exp
 }
 
-// normalizePlayerLevelExpLocked 按 PlayerlevelData_Xls 幂等校准单个玩家的 Level/CurExp/MaxExp。
-// 绝不静默降级表内合法等级（如老存档 82 级保持 82 级并校准 MaxExp=74368）；
-// 仅钳制 <=0 或 > 表末上限（100）的异常值。表未加载时返回 false。
+// normalizePlayerLevelExpWithConfigLocked 按指定 cfg 的 PlayerlevelData_Xls 幂等校准单个玩家的
+// Level/CurExp/MaxExp（绝不触发配表懒加载）。表未加载时返回 false。
 //
 // Caller must hold s.mu (write).
-func normalizePlayerLevelExpLocked(p *model.Player) bool {
-	if p == nil {
-		return false
-	}
-	cfg := config.GetConfigManager()
-	if cfg == nil || !cfg.HasPlayerLevelTable() {
+func normalizePlayerLevelExpWithConfigLocked(p *model.Player, cfg *config.ConfigManager) bool {
+	if p == nil || cfg == nil || !cfg.HasPlayerLevelTable() {
 		return false
 	}
 	changed := false
@@ -122,6 +117,18 @@ func normalizePlayerLevelExpLocked(p *model.Player) bool {
 	return changed
 }
 
+// normalizePlayerLevelExpLocked 按 PlayerlevelData_Xls 幂等校准单个玩家的 Level/CurExp/MaxExp。
+// 绝不静默降级表内合法等级（如老存档 82 级保持 82 级并校准 MaxExp=74368）；
+// 仅钳制 <=0 或 > 表末上限（100）的异常值。表未加载时返回 false。
+//
+// Caller must hold s.mu (write).
+func normalizePlayerLevelExpLocked(p *model.Player) bool {
+	if p == nil {
+		return false
+	}
+	return normalizePlayerLevelExpWithConfigLocked(p, config.GetConfigManager())
+}
+
 // EnsurePlayerLevelExpNormalized 在启动期配表就绪后，幂等校准所有存量存档的指挥官 MaxExp。
 // 返回实际修改并落盘的账号数；正常存档重复调用返回 0（零写入）。
 func (s *Store) EnsurePlayerLevelExpNormalized() int {
@@ -134,12 +141,13 @@ func (s *Store) EnsurePlayerLevelExpNormalized() int {
 	defer s.mu.Unlock()
 	fixed := 0
 	for uid, p := range s.players {
-		if normalizePlayerLevelExpLocked(p) {
+		if normalizePlayerLevelExpWithConfigLocked(p, cfg) {
 			fixed++
-			s.savePlayerLocked(uid)
+			s.markPlayerDirtyLocked(uid)
 		}
 	}
 	if fixed > 0 {
+		s.saveDirtyLocked()
 		log.Printf("[STORE] 存量指挥官等级经验归一化完成：%d 个账号已对齐 PlayerlevelData_Xls", fixed)
 	}
 	return fixed

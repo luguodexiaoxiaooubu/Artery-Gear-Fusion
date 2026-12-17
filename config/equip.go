@@ -1,12 +1,14 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -445,6 +447,196 @@ func (m *ConfigManager) SubAttrPropEnum(propID int32) (int32, bool) {
 	return enum, true
 }
 
+// StrictLegalMaxEquipStar 与原版真 6★ 副词条 ID 区间常量（EquipextrapropData 第 6 块：50000408..50000418）。
+// 注：50000474..50000539 为 7★ 块，50000540..50000803 为 8★ 块。
+const (
+	StrictLegalMaxEquipStar int32 = 6
+	CanonicalSubAttrMinID   int32 = 50000408
+	CanonicalSubAttrMaxID   int32 = 50000418
+)
+
+// StrictLegalEquipEnabled 报告是否启用严格合法装备限制（AGF_STRICT_LEGAL_EQUIP=1/true/yes/on）。
+// 按请求动态读取环境变量，保证单测可通过 t.Setenv 切换且默认（未设置）保持关闭。
+func StrictLegalEquipEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("AGF_STRICT_LEGAL_EQUIP"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *ConfigManager) canonicalSubAttrMaxMapLocked() map[int32]int32 {
+	maxMap := make(map[int32]int32, 11)
+	if m == nil {
+		return maxMap
+	}
+	for id := CanonicalSubAttrMinID; id <= CanonicalSubAttrMaxID; id++ {
+		row := m.equipExtraProps[id]
+		if row == nil {
+			continue
+		}
+		enum, known := PropStringEnum[row.Prop]
+		if !known {
+			continue
+		}
+		if _, maxV, ok := m.subAttrRangeLocked(row, 5); ok && maxV > maxMap[enum] {
+			maxMap[enum] = maxV
+		}
+	}
+	return maxMap
+}
+
+func (m *ConfigManager) isStrictLegalSubAttrRowLocked(row *EquipExtraPropConfig, canonMax map[int32]int32) bool {
+	if row == nil {
+		return false
+	}
+	// 彻底剔除 50000001..50000077 序章/NPC/开发行（含其中数值未超 6★ 的行）。
+	if row.ID >= 50000001 && row.ID <= 50000077 {
+		return false
+	}
+	enum, known := PropStringEnum[row.Prop]
+	if !known {
+		return false
+	}
+	// 排除仅含 [5] 档的退化 NPC/开发行（如 50000045/46/56/67/68）。
+	if len(row.RegionColour) < 4 {
+		return false
+	}
+	limit := canonMax[enum]
+	for _, c := range row.RegionColour {
+		if _, maxV, ok := m.subAttrRangeLocked(row, c); ok && limit > 0 && maxV > limit {
+			return false
+		}
+	}
+	return true
+}
+
+// CanonicalSubAttrPropID 返回 propEnum 对应的原版真 6★ 副词条配表行 ID（50000408..50000418）。
+func (m *ConfigManager) CanonicalSubAttrPropID(propEnum int32) int32 {
+	if m == nil || propEnum <= 0 {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for id := CanonicalSubAttrMinID; id <= CanonicalSubAttrMaxID; id++ {
+		if row := m.equipExtraProps[id]; row != nil && PropStringEnum[row.Prop] == propEnum {
+			return id
+		}
+	}
+	canonMax := m.canonicalSubAttrMaxMapLocked()
+	var best int32
+	for id, row := range m.equipExtraProps {
+		if row != nil && PropStringEnum[row.Prop] == propEnum && m.isStrictLegalSubAttrRowLocked(row, canonMax) {
+			if id > best {
+				best = id
+			}
+		}
+	}
+	return best
+}
+
+// CanonicalSubAttrMax 返回 propEnum 在正规 6★ 副词条第 5 档下的最大合法存值。
+func (m *ConfigManager) CanonicalSubAttrMax(propEnum int32) (int32, bool) {
+	if m == nil || propEnum <= 0 {
+		return 0, false
+	}
+	propID := m.CanonicalSubAttrPropID(propEnum)
+	if propID <= 0 {
+		return 0, false
+	}
+	_, maxV, ok := m.GetSubAttrRange(propID, 5)
+	if !ok || maxV <= 0 {
+		return 0, false
+	}
+	return maxV, true
+}
+
+// IsStrictLegalSubAttrPropID 报告 propID 是否属于严格合法装备允许的可玩副词条池。
+func (m *ConfigManager) IsStrictLegalSubAttrPropID(propID int32) bool {
+	if m == nil || propID <= 0 {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	row := m.equipExtraProps[propID]
+	return m.isStrictLegalSubAttrRowLocked(row, m.canonicalSubAttrMaxMapLocked())
+}
+
+// CanonicalSubAttrStarRange 返回指定星级（1..6；>6 钳制到 6★）在 EquipextrapropData_Xls 中
+// 对应的标准 11 属性副词条行闭区间 [minID, maxID]。
+//
+// 配表核实结论（2092 行；50000078..50000473 每星级 6 槽位 × 11 属性 = 66 行，同星级 6 组完全一致；
+// 3★~6★ 区间已与 ItemshowEquipAttr_Xls 固定装备预览副词条逐档交叉核验）：
+//   - 1★：50000078..50000088（全为 [0,1,1,1,1] 零值退化行，1★ 装备无副词条）
+//   - 2★：50000144..50000154
+//   - 3★：50000210..50000220
+//   - 4★：50000276..50000286
+//   - 5★：50000342..50000352
+//   - 6★：50000408..50000418（同 CanonicalSubAttrMinID..CanonicalSubAttrMaxID）
+//
+// 严禁映射到 7★（50000474..50000539）、8★（50000540..50000803）或序章/NPC 行（50000001..50000077）。
+func CanonicalSubAttrStarRange(star int32) (minID, maxID int32, ok bool) {
+	if star < 1 {
+		return 0, 0, false
+	}
+	if star > StrictLegalMaxEquipStar {
+		star = StrictLegalMaxEquipStar
+	}
+	base := int32(50000078) + (star-1)*66
+	return base, base + 10, true
+}
+
+// SubAttrCandidatesForStar 返回指定星级（1..6；>6 钳制到 6★）在 targetIntensify 档位下
+// 可产出正值（min<=max 且 max>0）的标准副词条 propID 列表（升序）。
+//
+// 按星级隔离候选池，严禁混入 7★/8★（50000474..50000803）或序章/NPC 行（50000001..50000077）。
+// 1★ 标准行均为 [0,1,1,1,1] 零值退化行，返回空切片。
+// 仅当精简测试配置完全缺失对应星级标准行段时，才安全回退到严格合法可玩行（仍排除 NPC 与 7★/8★）。
+func (m *ConfigManager) SubAttrCandidatesForStar(star, targetIntensify int32) []int32 {
+	if m == nil || star <= 0 {
+		return nil
+	}
+	minID, maxID, ok := CanonicalSubAttrStarRange(star)
+	if !ok {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	rangePresent := false
+	ids := make([]int32, 0, 11)
+	for id := minID; id <= maxID; id++ {
+		row, exists := m.equipExtraProps[id]
+		if !exists || row == nil {
+			continue
+		}
+		rangePresent = true
+		if _, maxV, valid := m.subAttrRangeLocked(row, targetIntensify); valid && maxV > 0 {
+			ids = append(ids, id)
+		}
+	}
+	if rangePresent {
+		return ids
+	}
+
+	canonMax := m.canonicalSubAttrMaxMapLocked()
+	fallback := make([]int32, 0, len(m.equipExtraProps))
+	for id, row := range m.equipExtraProps {
+		if id >= 50000474 && id <= 50000803 {
+			continue
+		}
+		if !m.isStrictLegalSubAttrRowLocked(row, canonMax) {
+			continue
+		}
+		if _, maxV, valid := m.subAttrRangeLocked(row, targetIntensify); valid && maxV > 0 {
+			fallback = append(fallback, id)
+		}
+	}
+	sort.Slice(fallback, func(i, j int) bool { return fallback[i] < fallback[j] })
+	return fallback
+}
+
 // SubAttrCandidates 返回在 targetIntensify 档位【可产出合法值】的全部 propID（升序）。
 //
 // 入池条件（两条同时满足，任一不满足即剔除）：
@@ -455,20 +647,36 @@ func (m *ConfigManager) SubAttrPropEnum(propID int32) (int32, bool) {
 //
 // 条件 2 剔除的是配表中 134 行"零宽档位"（regionValue=[0,1,1,1,1] 的 3/4/5
 // 档）：空区间没有任何合法取值，宁可少抽一个退化词条，也绝不产出越界值。
+// 开启严格合法装备模式（AGF_STRICT_LEGAL_EQUIP=1）时，额外过滤超越正规 6★ 上限的
+// 非可玩 NPC/测试词条行。
 func (m *ConfigManager) SubAttrCandidates(targetIntensify int32) []int32 {
+	strict := StrictLegalEquipEnabled()
 	m.mu.RLock()
 	if m.sortedStaticCachesReady && targetIntensify >= 1 && targetIntensify <= 5 {
-		out := cloneSlice(m.subAttrCandidatesByIntensify[targetIntensify])
+		var out []int32
+		if strict {
+			out = cloneSlice(m.strictSubAttrCandidatesByIntensify[targetIntensify])
+		} else {
+			out = cloneSlice(m.subAttrCandidatesByIntensify[targetIntensify])
+		}
 		m.mu.RUnlock()
 		return out
+	}
+	var canonMax map[int32]int32
+	if strict {
+		canonMax = m.canonicalSubAttrMaxMapLocked()
 	}
 	ids := make([]int32, 0, len(m.equipExtraProps))
 	for id, cfg := range m.equipExtraProps {
 		// subAttrRangeLocked 已内含条件 1（intensify ∉ regionColour 时 ok=false）
 		// 与条件 2（空区间时 ok=false），故两者共用同一份区间公式。
-		if _, _, ok := m.subAttrRangeLocked(cfg, targetIntensify); ok {
-			ids = append(ids, id)
+		if _, _, ok := m.subAttrRangeLocked(cfg, targetIntensify); !ok {
+			continue
 		}
+		if strict && !m.isStrictLegalSubAttrRowLocked(cfg, canonMax) {
+			continue
+		}
+		ids = append(ids, id)
 	}
 	m.mu.RUnlock()
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
@@ -558,12 +766,25 @@ func initExtraPropUpCosts() {
 	candidates := configDirCandidates("")
 	for _, c := range candidates {
 		p := filepath.Join(c, "ExtrapropupcostData_Xls.json")
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			var m map[int32]*ExtraPropUpCostConfig
-			if err := loadJSONMap(p, &m); err == nil && len(m) > 0 {
-				extraPropUpCosts = m
+		fi, err := os.Stat(p)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("[CONFIG] ExtrapropupcostData_Xls 访问失败: path=%s err=%v", p, err)
 				return
 			}
+			continue
+		}
+		if fi.IsDir() {
+			continue
+		}
+		var m map[int32]*ExtraPropUpCostConfig
+		if err := loadJSONMap(p, &m); err != nil {
+			log.Printf("[CONFIG] ExtrapropupcostData_Xls 加载失败: path=%s err=%v", p, err)
+			return
+		}
+		if len(m) > 0 {
+			extraPropUpCosts = m
+			return
 		}
 	}
 }
@@ -615,9 +836,14 @@ var (
 func initEquipResearchLvs() {
 	candidates := configDirCandidates("")
 	for _, dir := range candidates {
+		p := filepath.Join(dir, "EquipresearchlvData_Xls.json")
 		byID := make(map[int32]*EquipResearchLvConfig)
-		if err := loadJSONMap(filepath.Join(dir, "EquipresearchlvData_Xls.json"), &byID); err != nil {
-			continue
+		if err := loadJSONMap(p, &byID); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			log.Printf("[CONFIG] EquipresearchlvData_Xls 加载失败: path=%s err=%v", p, err)
+			return
 		}
 		if len(byID) == 0 {
 			continue
@@ -667,26 +893,48 @@ func (m *ConfigManager) GetEquipResearchLv(equipType, suitType, propType, resear
 // 消耗」降级为空，不阻断启动。消费点（装备研究协议）服务端尚未实现。
 // ============================================================================
 var (
-	equipResearchOnce sync.Once
-	equipResearch     map[int32]*EquipResearchConfig
-	equipResearchErr  error
+	equipResearchMu     sync.RWMutex
+	equipResearchDir    string
+	equipResearchEpoch  uint64
+	equipResearchLoaded bool
+	equipResearch       map[int32]*EquipResearchConfig
+	equipResearchErr    error
 )
 
-// EquipResearchTable 返回装备研究开关消耗表（首次访问时加载）。
+// EquipResearchTable 返回装备研究开关消耗表（按 resolveAGConfigDir() 与全局重载代次缓存，
+// 支持目录切换与热重载自动刷新）。
 func EquipResearchTable() (map[int32]*EquipResearchConfig, error) {
-	equipResearchOnce.Do(func() {
-		dir, err := resolveAGConfigDir()
-		if err != nil {
-			equipResearchErr = err
-			return
-		}
-		equipResearch = make(map[int32]*EquipResearchConfig)
-		if loadErr := loadJSONMap(filepath.Join(dir, "EquipresearchData_Xls.json"), &equipResearch); loadErr != nil {
-			equipResearchErr = loadErr
-			log.Printf("[CONFIG] EquipresearchData 未加载（%v）：研究开关消耗降级为空", loadErr)
-		}
-	})
-	return equipResearch, equipResearchErr
+	dir, err := resolveAGConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	dirKey := normalizeConfigDirKey(dir)
+	epoch := currentGlobalConfigReloadEpoch()
+
+	equipResearchMu.RLock()
+	if equipResearchLoaded && equipResearchDir == dirKey && equipResearchEpoch == epoch {
+		tbl, loadErr := equipResearch, equipResearchErr
+		equipResearchMu.RUnlock()
+		return tbl, loadErr
+	}
+	equipResearchMu.RUnlock()
+
+	equipResearchMu.Lock()
+	defer equipResearchMu.Unlock()
+	if equipResearchLoaded && equipResearchDir == dirKey && equipResearchEpoch == epoch {
+		return equipResearch, equipResearchErr
+	}
+	tbl := make(map[int32]*EquipResearchConfig)
+	loadErr := loadJSONMap(filepath.Join(dir, "EquipresearchData_Xls.json"), &tbl)
+	if loadErr != nil {
+		log.Printf("[CONFIG] EquipresearchData 未加载（%v）：研究开关消耗降级为空", loadErr)
+	}
+	equipResearchDir = dirKey
+	equipResearchEpoch = epoch
+	equipResearch = tbl
+	equipResearchErr = loadErr
+	equipResearchLoaded = true
+	return tbl, loadErr
 }
 
 // GetEquipResearch 返回装备研究开关消耗行。

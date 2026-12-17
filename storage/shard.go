@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 
-	"server/config"
 	"server/model"
 )
 
@@ -229,36 +228,8 @@ func fillPerUIDFieldsWithoutNameTok(dst, snap *storeSnapshot, keep map[int32]str
 	dst.PlayerAutoBattleConfigs = filterIntMap(snap.PlayerAutoBattleConfigs, keep)
 }
 
-// fillPerUIDFields 把 snap 中 keep 集合 uid 的 per-uid 行拷贝进 dst。
-// 名字/令牌索引只收 keep 内 uid 的条目；ChatHistory 为世界共享域，不进分片。
-func fillPerUIDFields(dst, snap *storeSnapshot, keep map[int32]struct{}) {
-	if len(keep) > 0 {
-		if snap.PlayerByName != nil {
-			for name, uid := range snap.PlayerByName {
-				if _, ok := keep[uid]; ok {
-					if dst.PlayerByName == nil {
-						dst.PlayerByName = make(map[string]int32)
-					}
-					dst.PlayerByName[name] = uid
-				}
-			}
-		}
-		if snap.TokenToUID != nil {
-			for tok, uid := range snap.TokenToUID {
-				if _, ok := keep[uid]; ok {
-					if dst.TokenToUID == nil {
-						dst.TokenToUID = make(map[string]int32)
-					}
-					dst.TokenToUID[tok] = uid
-				}
-			}
-		}
-	}
-	fillPerUIDFieldsWithoutNameTok(dst, snap, keep)
-}
-
-// collectSnapshotUIDs 返回全量快照中所有 per-uid 行（含名字/令牌索引指向
-// 的 uid）的 uid 并集，用于判定孤儿行。
+// collectSnapshotUIDs 返回全量快照中所有具有真实玩家实体或业务域行的 uid 并集。
+// 不再仅因悬空 PlayerByName / TokenToUID 索引残留就生成孤儿玩家分片。
 func collectSnapshotUIDs(snap *storeSnapshot) map[int32]struct{} {
 	out := map[int32]struct{}{}
 	if snap == nil {
@@ -373,12 +344,6 @@ func collectSnapshotUIDs(snap *storeSnapshot) map[int32]struct{} {
 	for uid := range snap.ActivityExtClaims {
 		out[uid] = struct{}{}
 	}
-	for _, uid := range snap.PlayerByName {
-		out[uid] = struct{}{}
-	}
-	for _, uid := range snap.TokenToUID {
-		out[uid] = struct{}{}
-	}
 	return out
 }
 
@@ -402,8 +367,10 @@ func buildGlobalSnapshot(snap *storeSnapshot) *storeSnapshot {
 		LastItemUpdateTime:         snap.LastItemUpdateTime,
 		NextSuperCatBallID:         snap.NextSuperCatBallID,
 		LastSuperCatBallUpdateTime: snap.LastSuperCatBallUpdateTime,
+		LastArmorGirlUpdateTime:    snap.LastArmorGirlUpdateTime,
 		RankSeedReset:              snap.RankSeedReset,
 		StarterLockNormalized:      snap.StarterLockNormalized,
+		SchemaVersion:              snap.SchemaVersion,
 		// 公会域是跨账号共享域（一个公会的成员分属多个账号分片），
 		// 因此只能落在全局库；账号分片不写 guilds/player_guild（见 buildAccountSnapshot）。
 		Guilds:      snap.Guilds,
@@ -416,49 +383,6 @@ func buildGlobalSnapshot(snap *storeSnapshot) *storeSnapshot {
 		WorldBossHistory:      snap.WorldBossHistory,
 		WorldBossLinkView:     snap.WorldBossLinkView,
 	}
-}
-
-// buildPlayerSnapshot 从全量快照切出某个 uid 的分片（一人一库）。
-// 无行时对应 map 置 nil（落库时跳过，Load 合并时不覆盖他人）。
-// 归属账号的档案/映射/token 一并带进分片：全局库丢失时单档仍可追溯归属。
-func buildPlayerSnapshot(snap *storeSnapshot, uid int32) *storeSnapshot {
-	if snap == nil {
-		return &storeSnapshot{}
-	}
-	keep := map[int32]struct{}{uid: {}}
-	// 进程级计数器/水位（NextUID、NextAGUID、NextTempUID、Last*UpdateTime、
-	// NextSuperCatBallID、RankSeedReset…）只属于全局库（buildGlobalSnapshot），
-	// 绝不写进玩家分片：
-	//  1. 它们是全局状态，抄进每个分片等于 3 份冗余，任一分片都可能变成陈旧副本；
-	//  2. 只要任何一个玩家改道具/装备，全局水位就变，会把**所有**玩家的分片
-	//     判成「脏」而整片重写（跳写缓存失效，写放大 N 倍）；
-	//  3. 冷加载时 Load 在全部 shard 合并后统一扫描实体最大 ID 并取 max，
-	//     分片本身缺这些 meta 不影响正确性。
-	shard := &storeSnapshot{}
-	for acct, ownedUID := range snap.PlayerByAccount {
-		if ownedUID != uid {
-			continue
-		}
-		if shard.PlayerByAccount == nil {
-			shard.PlayerByAccount = make(map[string]int32)
-		}
-		shard.PlayerByAccount[acct] = uid
-		if acc, ok := snap.Accounts[acct]; ok && acc != nil {
-			if shard.Accounts == nil {
-				shard.Accounts = make(map[string]*model.Account)
-			}
-			shard.Accounts[acct] = acc
-		}
-		if tok, ok := snap.AccountTokens[acct]; ok {
-			if shard.AccountTokens == nil {
-				shard.AccountTokens = make(map[string]string)
-			}
-			shard.AccountTokens[acct] = tok
-		}
-	}
-	fillPerUIDFields(shard, snap, keep)
-	// ChatHistory 为世界共享域，不进分片。
-	return shard
 }
 
 // buildPlayerSnapshotWithIndex 使用预构建的反向索引切出单个 uid 的分片（O(1) 索引查表）。
@@ -500,50 +424,6 @@ func buildPlayerSnapshotWithIndex(snap *storeSnapshot, uid int32, accts, names, 
 	}
 	fillPerUIDFieldsWithoutNameTok(shard, snap, keep)
 	return shard
-}
-
-// saveShardedSnapshot 把全量快照写入全局库 + 每个玩家一个分片（一人一库）。
-// 调用方已持有快照（无需持 s.mu）；DB 层由 per-path 锁串行化。
-//
-// 先写全局库（索引/账号/计数器），再逐个 uid 写分片；分片内容与本进程上次
-// 写盘完全一致时跳过（脏分片才落盘）。任一写入失败即返回，已写分片是完整
-// 的新值（单事务提交，不会留半份）。
-func saveShardedSnapshot(snapshotPath string, snap *storeSnapshot) error {
-	dbPath := dbPathFor(snapshotPath)
-	globalEnc, err := encodeSnapshotToDBRows(buildGlobalSnapshot(snap), true)
-	if err != nil {
-		return err
-	}
-	if err := saveEncodedDB(dbPath, globalEnc); err != nil {
-		return err
-	}
-	shardDir := shardDirForSnapshot(snapshotPath)
-	if err := os.MkdirAll(shardDir, 0755); err != nil {
-		return err
-	}
-	// 要落盘的 uid 全集：所有 per-uid 行（含名字/令牌索引指向的 uid）。
-	// 只建过账号、没建过角色的账号不产生任何分片（账号档案在全局库）。
-	uids := collectSnapshotUIDs(snap)
-	acctByUID, nameByUID, tokByUID := buildSnapshotReverseIndex(snap)
-	written := make(map[int32]struct{}, len(uids))
-	for uid := range uids {
-		shardSnap := buildPlayerSnapshotWithIndex(snap, uid, acctByUID[uid], nameByUID[uid], tokByUID[uid])
-		path := shardPathForUID(snapshotPath, uid)
-		shardEnc, err := encodeSnapshotToDBRows(shardSnap, false)
-		if err != nil {
-			return err
-		}
-		written[uid] = struct{}{}
-		if shardDigestUnchanged(path, uid, shardEnc.sum) {
-			recordShardCacheSkipMetrics(len(shardEnc.docs))
-			continue
-		}
-		if err := saveEncodedDB(path, shardEnc); err != nil {
-			return err
-		}
-		rememberShardDigest(path, uid, shardEnc.sum)
-	}
-	return retireShardDir(shardDir, written)
 }
 
 func saveAllEncodedSharded(snapshotPath string, globalEnc *encodedDBSnapshot, shardEncs map[int32]*encodedDBSnapshot, uids []int32) error {
@@ -800,6 +680,28 @@ func (s *Store) ensureShardMergeMaps() {
 	}
 }
 
+// authoritativeAccountTokenForUIDLocked returns the current active account token
+// for uid if one is known in s.accountTokens (via Player.AccountID or playerByAccount).
+// Caller must hold s.mu.
+func (s *Store) authoritativeAccountTokenForUIDLocked(uid int32) string {
+	if uid <= 0 {
+		return ""
+	}
+	if p := s.players[uid]; p != nil && p.AccountID != "" {
+		if tok := s.accountTokens[p.AccountID]; tok != "" {
+			return tok
+		}
+	}
+	for acct, boundUID := range s.playerByAccount {
+		if boundUID == uid {
+			if tok := s.accountTokens[acct]; tok != "" {
+				return tok
+			}
+		}
+	}
+	return ""
+}
+
 // mergeShardLocked 把单个分片的 per-uid 数据合并进内存（分片胜出）。
 // 全局索引类（accounts/映射/token）仅补缺，不覆盖全局新值。
 // Caller must hold s.mu.
@@ -824,11 +726,6 @@ func (s *Store) mergeShardLocked(shard *storeSnapshot) {
 			s.playerByName[name] = uid
 		}
 	}
-	for tok, uid := range shard.TokenToUID {
-		if _, ok := s.tokenToUID[tok]; !ok {
-			s.tokenToUID[tok] = uid
-		}
-	}
 	for acct, tok := range shard.AccountTokens {
 		if _, ok := s.accountTokens[acct]; !ok {
 			s.accountTokens[acct] = tok
@@ -837,15 +734,36 @@ func (s *Store) mergeShardLocked(shard *storeSnapshot) {
 	for uid, v := range shard.Players {
 		s.players[uid] = v
 	}
+	// ST-08：仅合入属于活跃玩家、且未被当前全局 accountTokens 取代的 token，
+	// 防止陈旧分片在重启后把历史旧 token 复活回 s.tokenToUID。
+	for tok, uid := range shard.TokenToUID {
+		if s.players[uid] == nil {
+			continue
+		}
+		if activeTok := s.authoritativeAccountTokenForUIDLocked(uid); activeTok != "" && tok != activeTok {
+			continue
+		}
+		if _, ok := s.tokenToUID[tok]; !ok {
+			s.tokenToUID[tok] = uid
+		}
+	}
 	for uid, v := range shard.PlayerArmorGirls {
 		s.playerArmorGirls[uid] = v
 		playerNormalized := s.starterLockNormalized || (s.players[uid] != nil && s.players[uid].StarterLockNormalized)
+		uidChanged := false
 		for _, ag := range v {
-			NormalizeArmorGirlStar(ag)
-			if !playerNormalized {
-				NormalizeArmorGirlLock(ag)
+			if NormalizeArmorGirlStar(ag) {
+				uidChanged = true
 			}
-			NormalizeArmorGirlRank(ag)
+			if !playerNormalized && NormalizeArmorGirlLock(ag) {
+				uidChanged = true
+			}
+			if NormalizeArmorGirlRank(ag) {
+				uidChanged = true
+			}
+		}
+		if uidChanged {
+			s.markPlayerDirtyLocked(uid)
 		}
 	}
 	for uid, v := range shard.PlayerSupportGirls {
@@ -880,15 +798,31 @@ func (s *Store) mergeShardLocked(shard *storeSnapshot) {
 	}
 	// t25：脏存档兼容 —— suitId 不在 EquipsuitData_Xls 会让客户端
 	// Utility.FilterEquip 直接 nil 索引崩溃（仓库/装备背包等 5 个界面）。
-	equipCfg := config.GetConfigManager()
+	// ST-03：Load 期仅探测已就绪配表，未加载时延后到 RunDeferredPostLoadConfigRepairs。
+	loadedCfg := peekLoadedConfigForLoad()
+	cfgReady := loadedCfg != nil && loadedCfg.IsLoaded()
 	for uid, v := range shard.PlayerEquips {
 		s.playerEquips[uid] = v
-		for _, e := range v {
-			NormalizeEquipSuitID(e, equipCfg)
-			// t5：同上，主属性空壳的存量分片坏档在合并期补配表值。
-			NormalizeEquipMainAttrs(e, equipCfg)
-			// t8：同上，分片中 ExtraQuality<=0 坏档在合并期补齐配表星级。
-			NormalizeEquipExtraQuality(e, equipCfg)
+		if cfgReady {
+			uidChanged := false
+			for _, e := range v {
+				if NormalizeEquipSuitID(e, loadedCfg) {
+					uidChanged = true
+				}
+				// t5：同上，主属性空壳的存量分片坏档在合并期补配表值。
+				if NormalizeEquipMainAttrs(e, loadedCfg) {
+					uidChanged = true
+				}
+				// t8：同上，分片中 ExtraQuality<=0 坏档在合并期补齐配表星级。
+				if NormalizeEquipExtraQuality(e, loadedCfg) {
+					uidChanged = true
+				}
+			}
+			if uidChanged {
+				s.markPlayerDirtyLocked(uid)
+			}
+		} else {
+			s.recordDeferredConfigRepairLocked(uid)
 		}
 	}
 	for uid, v := range shard.PlayerStones {
@@ -910,10 +844,15 @@ func (s *Store) mergeShardLocked(shard *storeSnapshot) {
 		if stones == nil || !ok {
 			continue
 		}
+		uidChanged := false
 		for id := range bucket {
 			if _, dup := stones[id]; dup {
 				delete(stones, id)
+				uidChanged = true
 			}
+		}
+		if uidChanged {
+			s.markPlayerDirtyLocked(uid)
 		}
 	}
 	for uid, v := range shard.PlayerTasks {
@@ -969,7 +908,11 @@ func (s *Store) mergeShardLocked(shard *storeSnapshot) {
 	}
 	for uid, v := range shard.PlayerPrestiges {
 		s.playerPrestiges[uid] = v
-		s.syncPlayerPowerBonusLocked(uid)
+		if cfgReady {
+			s.syncPlayerPowerBonusLocked(uid)
+		} else {
+			s.recordDeferredConfigRepairLocked(uid)
+		}
 	}
 	for uid, v := range shard.PlayerEquipPreinstalls {
 		s.playerEquipPreinstalls[uid] = v
@@ -1013,11 +956,11 @@ func (s *Store) mergeShardLocked(shard *storeSnapshot) {
 		}
 		s.activityExtClaims[uid] = v
 	}
-	// 装备/道具 updateTime 水位取分片最大值（防回退导致 updateTime 倒流）。
+	// 4 个增量 updateTime 水位统一取分片最大值（CAS 只升不降，防回退导致 updateTime 倒流）。
 	s.raiseEquipUpdateTimeWatermark(shard.LastEquipUpdateTime)
-	if shard.LastItemUpdateTime > s.lastItemUpdateTime {
-		s.lastItemUpdateTime = shard.LastItemUpdateTime
-	}
+	s.raiseItemUpdateTimeWatermark(shard.LastItemUpdateTime)
+	s.raiseSuperCatBallUpdateTimeWatermark(shard.LastSuperCatBallUpdateTime)
+	s.raiseArmorGirlUpdateTimeWatermark(shard.LastArmorGirlUpdateTime)
 }
 
 // loadShardSnapshotsForPath 在锁外逐个读盘，供 Load 合并用。

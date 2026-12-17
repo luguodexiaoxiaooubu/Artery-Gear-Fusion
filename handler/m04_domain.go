@@ -31,9 +31,8 @@ type M04Domain struct {
 
 // NewM04Domain 构造 M04 域分发器。
 func NewM04Domain(store *storage.Store, cfg *config.ConfigManager) *M04Domain {
-	_ = cfg
 	return &M04Domain{
-		Social:      NewAgSocialHandler(store),
+		Social:      NewAgSocialHandlerWithConfig(store, cfg),
 		EquipChange: NewEquipChangeHandler(store),
 		ArmorGirl:   NewArmorGirlHandler(store),
 		store:       store,
@@ -63,14 +62,26 @@ func (d *M04Domain) Handle(uid int32, cmd pb.CmdEnum, body []byte) (reply Domain
 	return DomainReply{}, false
 }
 
-// BuildM04LoginPushes 返回登录时需要补发的 M04 推送（目前只有 4037）。
+// BuildM04LoginPushes 返回登录时需要补发的 M04 推送（4037 图鉴展示 + 4048 未决重塑恢复）。
 //
-// 4037 HandBookShowPush 是纯 S2C（客户端零发送点，见 DataManager.lua:285 的回调
-// 注册），数据源是持久化的图鉴展示位状态；没有任何展示位记录时不下发空包。
+//   - 4037 HandBookShowPush 是纯 S2C（客户端零发送点，见 DataManager.lua:286 的回调注册），
+//     合并下发原版已实装的 open==0 战姬基线与单账号持久化的图鉴展示覆写；载荷为空时不发空包。
+//   - 4048 EquipRemouldPush 是纯 S2C（DataManager.lua:6648-6655），仅当存在未决重塑结果
+//     （PendingRemouldEquip）时下发，供客户端恢复科研舰重塑页签红点与保留/应用弹窗。
 func (d *M04Domain) BuildM04LoginPushes(uid int32) []DomainPush {
-	out := make([]DomainPush, 0, 1)
-	if body := d.Social.BuildHandBookShowPush(uid); len(body) > 0 {
-		out = append(out, DomainPush{CmdID: int32(pb.CmdEnum_CmdEnum_HandBookShowPush), Body: body})
+	if d == nil {
+		return nil
+	}
+	out := make([]DomainPush, 0, 2)
+	if d.Social != nil {
+		if body := d.Social.BuildHandBookShowPush(uid); len(body) > 0 {
+			out = append(out, DomainPush{CmdID: int32(pb.CmdEnum_CmdEnum_HandBookShowPush), Body: body})
+		}
+	}
+	if d.EquipChange != nil {
+		if body := d.EquipChange.BuildEquipRemouldPush(uid, 0); len(body) > 0 {
+			out = append(out, DomainPush{CmdID: int32(pb.CmdEnum_CmdEnum_EquipRemouldPush), Body: body})
+		}
 	}
 	return out
 }
@@ -106,10 +117,13 @@ func (d *M04Domain) BuildFashionChangePush(uid int32, agGUIDs []int32) (DomainPu
 	return DomainPush{CmdID: int32(pb.CmdEnum_CmdEnum_ArmorGirlFashionChangePush), Body: body}, true
 }
 
-// BuildEquipRemouldPush 构造 4048 EquipRemould_S2C_Push。
+// BuildEquipRemouldPush 构造 4048 EquipRemould_S2C_Push（未决重塑登录恢复推送）。
 //
-// 供 4047 EquipRemould 的既有 handler 在洗练成功、客户端确认应用后调用。
+// 传 equipID==0 读取玩家当前未决重塑装备；传 equipID>0 仅当未决重塑恰好为该装备时返回。
 func (d *M04Domain) BuildEquipRemouldPush(uid, equipID int32) (DomainPush, bool) {
+	if d == nil || d.EquipChange == nil {
+		return DomainPush{}, false
+	}
 	body := d.EquipChange.BuildEquipRemouldPush(uid, equipID)
 	if len(body) == 0 {
 		return DomainPush{}, false

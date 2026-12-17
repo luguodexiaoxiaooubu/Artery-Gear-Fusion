@@ -68,7 +68,45 @@ type CardpoolConfig struct {
 	DetailText        IntList `json:"detailText"`
 	FirstSpecialWords string  `json:"firstSpecialWords"`
 	PoolType          int32   `json:"poolType"`
-	InheritType       int32   `json:"inheritType"`
+	InheritType       int32   `json:"InheritType"`
+	// HOLD-CFG-09 (CFG-P2-08): 卡池联动/转化/关联商店元数据 7 列。
+	AgUp             IntList `json:"agUp"`
+	Ticket0Transform IntList `json:"ticket0Transform"`
+	MailID           int32   `json:"mailId"`
+	CorrelateEvent   int32   `json:"correlateEvent"`
+	EventSpecialItem int32   `json:"eventSpecialItem"`
+	StoreID          int32   `json:"storeId"`
+	SpecialStoreID   int32   `json:"specialStoreId"`
+}
+
+// Ticket0TransformSpec 解析卡池结束时未消耗十连券（ticket0）的自动转化产物与数量（如 [1020, 10]）。
+func (c *CardpoolConfig) Ticket0TransformSpec() (itemID, count int32, ok bool) {
+	if c == nil || len(c.Ticket0Transform) < 2 {
+		return 0, 0, false
+	}
+	if c.Ticket0Transform[0] <= 0 || c.Ticket0Transform[1] <= 0 {
+		return 0, 0, false
+	}
+	return c.Ticket0Transform[0], c.Ticket0Transform[1], true
+}
+
+// HasCorrelateEvent 报告该卡池是否绑定了关联活动（correlateEvent > 0）。
+func (c *CardpoolConfig) HasCorrelateEvent() bool {
+	return c != nil && c.CorrelateEvent > 0
+}
+
+// EffectiveStoreIDs 返回卡池关联的常规兑换店 ID 与特殊商店 ID（<=0 表示未配置）。
+func (c *CardpoolConfig) EffectiveStoreIDs() (storeID, specialStoreID int32) {
+	if c == nil {
+		return 0, 0
+	}
+	if c.StoreID > 0 {
+		storeID = c.StoreID
+	}
+	if c.SpecialStoreID > 0 {
+		specialStoreID = c.SpecialStoreID
+	}
+	return storeID, specialStoreID
 }
 
 // LoadCardpoolTable 加载 CardpoolData_Xls（在 LoadAllConfigs 第 12 段调用）。

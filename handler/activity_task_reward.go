@@ -25,6 +25,7 @@ package handler
 
 import (
 	"log"
+	"time"
 
 	"server/config"
 	"server/model"
@@ -50,26 +51,63 @@ func (h *ActivityHandler) HandleGetActivityTaskReward(uid int32, req *pb.GetActi
 	if !ok || event == nil || event.TaskGroup == 0 {
 		return &pb.GetActivityTaskRewardRsp{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_NotUpToCondition)}, nil
 	}
-
-	// 先按计数器重算一遍再领：客户端点亮「领取」用的 state 是 12003 下发的快照，
-	// 而计数器可能在两次下发之间前进（例如刚打完一场战斗又切回活动页）。
-	// 这里不重算就会把「本该可领」判成不可领 —— 正是 8002 那次事故的同型错误。
-	h.store.RecomputeActivityTasks(uid, event.TaskGroup)
+	isOpen := h.cfg.ActivityOpenAt(req.TimeEventID, time.Now().Unix())
+	if isOpen {
+		// 先按计数器重算一遍再领：客户端点亮「领取」用的 state 是 12003 下发的快照，
+		// 而计数器可能在两次下发之间前进（例如刚打完一场战斗又切回活动页）。
+		// 这里不重算就会把「本该可领」判成不可领 —— 正是 8002 那次事故的同型错误。
+		h.store.RecomputeActivityTasks(uid, event.TaskGroup)
+	} else {
+		// 活动已关闭（PVE-9 + GM 闭活契约）：禁止重算/推进未完成任务，
+		// 仅放行关闭前已处于可领态（State==TaskStateCanGet）的任务；其余一律拒回 NotOpenTime(4026)。
+		group, gok := h.cfg.GetEventTaskGroup(event.TaskGroup)
+		if !gok || group == nil {
+			return &pb.GetActivityTaskRewardRsp{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_NotOpenTime)}, nil
+		}
+		inGroup := make(map[int32]bool, len(group.ContainTask))
+		for _, id := range group.ContainTask {
+			inGroup[id] = true
+		}
+		hasPreCompleted := false
+		for _, tid := range req.TaskID {
+			if !inGroup[tid] {
+				continue
+			}
+			if p, has := h.store.ActivityTaskProgress(uid, tid); has && p != nil && p.State == model.TaskStateCanGet {
+				hasPreCompleted = true
+				break
+			}
+		}
+		if !hasPreCompleted {
+			return &pb.GetActivityTaskRewardRsp{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_NotOpenTime)}, nil
+		}
+	}
 
 	// 增量快照必须在**领奖之前**采集：之后的一切改动都会被 diff 捕获。
 	before := takeSyncSnapshot(h.store, uid)
 	res, found := h.store.ClaimActivityTasks(uid, event.TaskGroup, req.TaskID)
 	if !found || res == nil {
+		if !isOpen {
+			return &pb.GetActivityTaskRewardRsp{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_NotOpenTime)}, nil
+		}
 		return &pb.GetActivityTaskRewardRsp{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_NotUpToCondition)}, nil
 	}
 
+	var newTasks []*pb.ActivityTaskInfo
+	if isOpen {
+		newTasks = h.newTaskInfos(uid, event.TaskGroup, res.Claimed)
+	}
 	rsp := &pb.GetActivityTaskRewardRsp{
 		Task:    activityTaskInfos(h.cfg, res.Tasks),
-		NewTask: h.newTaskInfos(uid, event.TaskGroup, res.Claimed),
+		NewTask: newTasks,
 		Rewards: res.Rewards,
 	}
 	if len(res.Claimed) == 0 {
-		rsp.ErrorCode = int32(pb.ErrorEnum_ErrorEnum_NotUpToCondition)
+		if !isOpen {
+			rsp.ErrorCode = int32(pb.ErrorEnum_ErrorEnum_NotOpenTime)
+		} else {
+			rsp.ErrorCode = int32(pb.ErrorEnum_ErrorEnum_NotUpToCondition)
+		}
 	} else {
 		rsp.ErrorCode = int32(pb.Err_Success)
 	}

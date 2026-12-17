@@ -183,18 +183,6 @@ func (m *ConfigManager) BattlePassNewIDsForGroup(groupID int32) []int32 {
 	return out
 }
 
-// GetBattlePassNewLevel 获取单行等级奖励。
-func (m *ConfigManager) GetBattlePassNewLevel(id int32) (*BattlePassNewLevelConfig, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	lv, ok := m.battlePassNewLevels[id]
-	if !ok || lv == nil {
-		return nil, false
-	}
-	cp := *lv
-	return &cp, true
-}
-
 // BattlePassNewLevelsForPass 返回某通行证的所有等级行（按 LevelNum 升序）。
 func (m *ConfigManager) BattlePassNewLevelsForPass(passID int32) []*BattlePassNewLevelConfig {
 	m.mu.RLock()

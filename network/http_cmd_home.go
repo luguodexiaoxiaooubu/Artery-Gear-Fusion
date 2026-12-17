@@ -10,10 +10,27 @@ import (
 	"server/pb"
 )
 
+// appendHomeModuleRefreshPush 在家园读取/收取/升级成功路径附带 10112 ModuleRefreshPush，
+// 实时同步主界面家园红点（金币/猫球满仓时间）与远征红点（在途完成时间）。
+func (g *HTTPGateway) appendHomeModuleRefreshPush(call *httpCall, uid int32, includeExpeditions bool) {
+	if g == nil || g.homeHandler == nil || call == nil || call.trailingPushes == nil {
+		return
+	}
+	if raw := g.homeHandler.BuildHomeModuleRefreshPush(uid, includeExpeditions); len(raw) > 0 {
+		call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+			Header:    proto.Int32(int32(pb.Cmd_ModuleRefreshPush)),
+			BodyBytes: raw,
+		})
+	}
+}
+
 // serveGetHomeInfo 处理 CmdID 14007。
 func (g *HTTPGateway) serveGetHomeInfo(call *httpCall) {
 	if _uid, ok := g.resolveUID(call.req); ok {
 		call.mainMsgBody = g.homeHandler.HandleGetHomeInfo(_uid)
+		if homeOK(call.mainMsgBody) {
+			g.appendHomeModuleRefreshPush(call, _uid, true)
+		}
 	} else {
 		g.sendError(call.w, int32(pb.Err_TokenError))
 		return
@@ -45,6 +62,7 @@ func (g *HTTPGateway) serveUpgradeCatFactoryFinish(call *httpCall) {
 		call.mainMsgBody = g.homeHandler.HandleUpgradeCatFactoryFinish(_uid, call.req.BodyBytes)
 		if homeOK(call.mainMsgBody) {
 			g.appendPlayerDelta(call.trailingPushes, _uid, beforeHome)
+			g.appendHomeModuleRefreshPush(call, _uid, false)
 		}
 	} else {
 		g.sendError(call.w, int32(pb.Err_TokenError))
@@ -89,6 +107,7 @@ func (g *HTTPGateway) serveUpgradeResourceShipFinish(call *httpCall) {
 		call.mainMsgBody = g.homeHandler.HandleUpgradeResourceShipFinish(_uid, call.req.BodyBytes)
 		if homeOK(call.mainMsgBody) {
 			g.appendPlayerDelta(call.trailingPushes, _uid, beforeHome)
+			g.appendHomeModuleRefreshPush(call, _uid, false)
 		}
 	} else {
 		g.sendError(call.w, int32(pb.Err_TokenError))
@@ -183,6 +202,7 @@ func (g *HTTPGateway) serveReceiveHomeResource(call *httpCall) {
 		call.mainMsgBody = g.homeHandler.HandleReceiveHomeResource(_uid, call.req.BodyBytes)
 		if homeOK(call.mainMsgBody) {
 			g.appendPlayerDelta(call.trailingPushes, _uid, beforeHome)
+			g.appendHomeModuleRefreshPush(call, _uid, false)
 		}
 	} else {
 		g.sendError(call.w, int32(pb.Err_TokenError))

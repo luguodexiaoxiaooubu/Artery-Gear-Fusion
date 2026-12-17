@@ -38,18 +38,22 @@ func finishP34SkillFullRule15018504() SkillFullModifierRule {
 				res,
 			)
 
-			if len(allies) < 2 {
+			// HERO-P1-08: 「并为其后生命比例最低的己方目标恢复受治疗目标增益数目乘 3% 其最大生命值的血量」
+			// 第一段治疗后重新取最低血比例友方（单人存活时同样生效），并读取第二段受治疗者自身增益数。
+			afterFirst := finishP34Skill15018504OrderedLivingAllies(e, actor)
+			if len(afterFirst) == 0 {
 				return
 			}
-			gainCount := int64(skillAllCountBuffs(first, "buff"))
+			second := afterFirst[0]
+			gainCount := int64(skillAllCountBuffs(second, "buff"))
 			if gainCount == 0 {
 				return
 			}
 			skillFullHealFighterLocked(
 				e,
 				actor,
-				allies[1],
-				finishP34Skill15018504MaxHPPermille(allies[1], gainCount*30),
+				second,
+				finishP34Skill15018504MaxHPPermille(second, gainCount*30),
 				res,
 			)
 		},

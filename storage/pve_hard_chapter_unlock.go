@@ -32,6 +32,16 @@ func hardChapterSectionPassedInChapter(pve *model.PlayerPveState, chapterID, sec
 	return section != nil && section.State == model.SectionStatePass
 }
 
+func hardChapterNormalPrerequisiteMetLocked(pve *model.PlayerPveState, rule config.HardChapterUnlockRequirement) bool {
+	if hardChapterSectionPassedInChapter(pve, rule.NormalChapterID, rule.NormalPrerequisiteID) {
+		return true
+	}
+	if rule.AltNormalPrerequisiteID != 0 && hardChapterSectionPassedInChapter(pve, rule.NormalChapterID, rule.AltNormalPrerequisiteID) {
+		return true
+	}
+	return false
+}
+
 func hardChapterRequirementsMetLocked(pve *model.PlayerPveState, rule config.HardChapterUnlockRequirement) bool {
 	if pve == nil {
 		return false
@@ -44,7 +54,7 @@ func hardChapterRequirementsMetLocked(pve *model.PlayerPveState, rule config.Har
 	if !ok || globalCfg == nil || !hardChapterSectionPassedInChapter(pve, globalCfg.Chapter, config.HardModeFunctionOpenSectionID) {
 		return false
 	}
-	if !hardChapterSectionPassedInChapter(pve, rule.NormalChapterID, rule.NormalPrerequisiteID) {
+	if !hardChapterNormalPrerequisiteMetLocked(pve, rule) {
 		return false
 	}
 	if rule.PreviousHardChapterID == 0 {
@@ -178,14 +188,59 @@ func (s *Store) ensureHardChapterUnlocksLocked(pve *model.PlayerPveState, now in
 	return changed
 }
 
+// hardChapterFrontierLastSectionIDLocked computes the authoritative main-combat
+// frontier (sectionType == 1 && branchType == 0) in ChapterData order:
+//   - furthest Unlock main battle section if any exists;
+//   - else furthest Pass main battle section;
+//   - else rule.EntranceSectionID.
+//
+// Returns 0 when the chapter has no playable section so all-Lock chapters are
+// never mutated.
+func hardChapterFrontierLastSectionIDLocked(cfg *config.ConfigManager, chapter *model.PlayerChapter, rule config.HardChapterUnlockRequirement) int32 {
+	if cfg == nil || chapter == nil || !hardChapterHasPlayableSection(chapter) {
+		return 0
+	}
+	order, ok := config.HardChapterSectionOrder(chapter.ChapterID)
+	if !ok {
+		return rule.EntranceSectionID
+	}
+	var lastUnlock, lastPass int32
+	for _, sectionID := range order {
+		section := chapter.Sections[sectionID]
+		if section == nil || section.State == model.SectionStateLock {
+			continue
+		}
+		sectionCfg, ok := cfg.GetSection(sectionID)
+		if !ok || sectionCfg == nil || sectionCfg.Chapter != chapter.ChapterID || sectionCfg.SectionType != 1 || sectionCfg.BranchType != 0 {
+			continue
+		}
+		switch section.State {
+		case model.SectionStateUnlock:
+			lastUnlock = sectionID
+		case model.SectionStatePass:
+			lastPass = sectionID
+		}
+	}
+	if lastUnlock != 0 {
+		return lastUnlock
+	}
+	if lastPass != 0 {
+		return lastPass
+	}
+	return rule.EntranceSectionID
+}
+
 // repairHardChapterSectionRoadsLocked unlocks every hard node whose complete
-// SectionData_Xls.sectionRoad predecessor set is already Pass. Empty-road roots
-// stay untouched unless they are the verified chapter entrance.
+// authoritative predecessor set is already Pass and idempotently reconciles
+// LastSectionID to the main-combat frontier. Existing Unlock/Pass nodes are
+// never downgraded to Lock, and empty-road roots stay untouched unless they
+// are the verified chapter entrance or an explicit interlude/branch rule.
 func repairHardChapterSectionRoadsLocked(chapter *model.PlayerChapter, now int64) bool {
 	if chapter == nil {
 		return false
 	}
-	if _, ok := config.HardChapterUnlockRule(chapter.ChapterID); !ok {
+	chapterRule, ok := config.HardChapterUnlockRule(chapter.ChapterID)
+	if !ok {
 		return false
 	}
 	cfg := config.GetConfigManager()
@@ -193,9 +248,6 @@ func repairHardChapterSectionRoadsLocked(chapter *model.PlayerChapter, now int64
 		return false
 	}
 	rules := config.HardChapterSectionRoads(chapter.ChapterID)
-	if len(rules) == 0 {
-		return false
-	}
 
 	changed := false
 	for {
@@ -218,9 +270,6 @@ func repairHardChapterSectionRoadsLocked(chapter *model.PlayerChapter, now int64
 			}
 			target.State = model.SectionStateUnlock
 			target.UpdatedAt = now
-			if sectionCfg, ok := cfg.GetSection(rule.SectionID); ok && sectionCfg != nil && sectionCfg.BranchType == 0 {
-				chapter.LastSectionID = rule.SectionID
-			}
 			stepChanged = true
 			log.Printf("[PVE] 困难章节 %d sectionRoad 解锁 %d，前置=%v", chapter.ChapterID, rule.SectionID, rule.Roads)
 		}
@@ -265,21 +314,19 @@ func repairHardChapterSectionRoadsLocked(chapter *model.PlayerChapter, now int64
 		}
 		changed = true
 	}
+	if frontier := hardChapterFrontierLastSectionIDLocked(cfg, chapter, chapterRule); frontier != 0 && chapter.LastSectionID != frontier {
+		chapter.LastSectionID = frontier
+		changed = true
+	}
 	if changed {
 		chapter.UpdatedAt = now
 	}
 	return changed
 }
 
-func unlockHardChapterNextSections(chapter *model.PlayerChapter, settledSectionID int32, now int64) bool {
+func unlockHardChapterNextSections(chapter *model.PlayerChapter, _ int32, now int64) bool {
 	if chapter == nil {
 		return false
-	}
-	cfg := config.GetConfigManager()
-	if cfg != nil {
-		if sectionCfg, ok := cfg.GetSection(settledSectionID); ok && sectionCfg != nil && sectionCfg.BranchType == 0 {
-			chapter.LastSectionID = settledSectionID
-		}
 	}
 	return repairHardChapterSectionRoadsLocked(chapter, now)
 }
@@ -407,13 +454,9 @@ func HardChapterProgressOpenedBy(pve *model.PlayerPveState, settledSectionID int
 		if !ok || !hardChapterRequirementsMetLocked(pve, rule) {
 			continue
 		}
-		if settledSectionID == config.HardModeFunctionOpenSectionID && chapterID != 30020001 {
-			// The global switch can directly reveal only hard chapter1. Later
-			// chapters also need their own normal/previous-hard progression.
-			continue
-		}
 		if settledSectionID != config.HardModeFunctionOpenSectionID &&
 			settledSectionID != rule.NormalPrerequisiteID &&
+			(rule.AltNormalPrerequisiteID == 0 || settledSectionID != rule.AltNormalPrerequisiteID) &&
 			settledSectionID != rule.PreviousHardFinalSection {
 			continue
 		}

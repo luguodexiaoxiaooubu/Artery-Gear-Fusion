@@ -67,11 +67,7 @@ type skillFWLiveCastContext struct {
 	override                                          *CombatSkill
 	actor                                             *CombatFighter
 	prevActor                                         *CombatFighter
-	prevPreStates                                     []*pb.UnitBuffStateDataBag
-	prevPostEffects                                   []buffEffectWire
-	prevPostStates                                    []*pb.UnitBuffStateDataBag
-	prevStateAppliances                               map[BuffApplicationKey]struct{}
-	prevTargetPos                                     int32
+	frame                                             combatCastFrame
 	derived, started, nested, wasInStage, wasSuppress bool
 	awakenGain                                        int32
 	gain                                              []SkillFWCommitLine
@@ -216,28 +212,10 @@ func (e *CombatEngine) skillFWCastRequestCoreLocked(key string, input SkillFWLiv
 		defer func() {
 			if ctx.started {
 				rt.castDepth--
-				e.inStage = ctx.wasInStage
-				e.t125SuppressAssist = ctx.wasSuppress
+				e.popCastFrameLocked(ctx)
+				e.logTurnEndLocked(ctx.actor, ctx.sk, ctx.nested, ctx.res)
 				if isExtraAction || ctx.nested {
 					e.CurrentActor = ctx.prevActor
-				}
-				if ctx.nested {
-					if ctx.res != nil {
-						ctx.res.nestedPreStates = append([]*pb.UnitBuffStateDataBag(nil), e.stagePreStates...)
-						ctx.res.nestedPostEffects = append([]buffEffectWire(nil), e.stagePostEffects...)
-						ctx.res.nestedPostStates = append([]*pb.UnitBuffStateDataBag(nil), e.stagePostStates...)
-						if e.stageStateAppliances != nil {
-							ctx.res.nestedStateAppliances = make(map[BuffApplicationKey]struct{}, len(e.stageStateAppliances))
-							for k := range e.stageStateAppliances {
-								ctx.res.nestedStateAppliances[k] = struct{}{}
-							}
-						}
-					}
-					e.stagePreStates = ctx.prevPreStates
-					e.stagePostEffects = ctx.prevPostEffects
-					e.stagePostStates = ctx.prevPostStates
-					e.stageStateAppliances = ctx.prevStateAppliances
-					e.curTargetPos = ctx.prevTargetPos
 				}
 			}
 		}()
@@ -481,10 +459,19 @@ func (e *CombatEngine) prepareCastSelectSkillAndTauntLocked(ctx *skillFWLiveCast
 }
 
 func (e *CombatEngine) prepareCastCheckGatesAndUpfrontCostLocked(ctx *skillFWLiveCastContext, actor *CombatFighter, sk *CombatSkill, isExtraAction, paidExtra bool, plan *SkillFWLivePlan) []SkillFWIssue {
-	// t68/t35：5103 技能干扰执行门控。
-	if sk != nil && !sk.IsPassive && sk.SkillPos > 1 && fighterHasSkillLock(actor) {
+	// t68/t35：5103 技能干扰及 Rogue 106001 仅普攻限制执行门控。
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-06b: 被动反击反应（isExtraAction 且
+	// e.executingCounter 或 stageParam==3，如克拉丽斯 S3 15012003「接替战斗」）
+	// 不受主动技〈技能干扰〉(5103) 沉默拦截。
+	stHA := e.heroAuditState.Load()
+	isCounterReaction := isExtraAction && (e.executingCounter || (stHA != nil && stHA.extraActionStageParam == 3))
+	if actor != nil && e.rogue104001IsStandbyLocked(actor) {
 		ctx.refuse = &SkillExecutionResult{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_SysError), TargetHits: []TargetHit{}, DeadUnits: []DeadUnit{}}
-		return skillFWLiveIssue(SkillFWCodeUnknownDomain, "cast refused: 5103 skill lock")
+		return skillFWLiveIssue(SkillFWCodeUnknownDomain, "cast refused: rogue 104001 standby")
+	}
+	if sk != nil && !sk.IsPassive && ((sk.SkillPos > 1 && !isCounterReaction && fighterHasSkillLock(actor)) || (actor != nil && actor.RogueBasicOnly && isNonBasicSkill(sk))) {
+		ctx.refuse = &SkillExecutionResult{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_SysError), TargetHits: []TargetHit{}, DeadUnits: []DeadUnit{}}
+		return skillFWLiveIssue(SkillFWCodeUnknownDomain, "cast refused: skill lock or basic-only")
 	}
 	// t40：主动技能冷却门控。
 	if sk != nil && !sk.IsPassive && !isExtraAction && sk.SkillPos > 1 && sk.CurrentCD > 0 {
@@ -492,6 +479,13 @@ func (e *CombatEngine) prepareCastCheckGatesAndUpfrontCostLocked(ctx *skillFWLiv
 			e.BattleID, actor.Side, actor.Position, sk.OverviewID, sk.CurrentCD)
 		ctx.refuse = &SkillExecutionResult{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_SysError), TargetHits: []TargetHit{}, DeadUnits: []DeadUnit{}}
 		return skillFWLiveIssue(SkillFWCodeUnknownDomain, "cast refused: cooldown not ready")
+	}
+	// BUG-SP-01：被动触发前置门控（如 SP 苏利尔 S2 15022002/04/11..14 需触发过被动救人方可使用 1 次）。
+	if sk != nil && !sk.IsPassive && !isExtraAction && !CanCastSpecialGate(actor, sk) {
+		log.Printf("[COMBAT] 技能前置触发条件未满足拒绝 battleId=%d side=%s pos=%d ov=%d",
+			e.BattleID, actor.Side, actor.Position, sk.OverviewID)
+		ctx.refuse = &SkillExecutionResult{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_SysError), TargetHits: []TargetHit{}, DeadUnits: []DeadUnit{}}
+		return skillFWLiveIssue(SkillFWCodeUnknownDomain, "cast refused: special passive-trigger precondition not met")
 	}
 	// t35：配表 cost 真实消耗门控。
 	if ctx.extraPaysEnergy && (sk.IsPassive || sk.Cost <= 0) {
@@ -657,6 +651,9 @@ func (e *CombatEngine) prepareCastResolveTargetsLocked(ctx *skillFWLiveCastConte
 	} else {
 		if !supportSkill && boxType == 1 && actor != nil {
 			pool = e.b03L04DesignationPool(pool, amount)
+			if !t261IsGroupAttack(sk, amount) {
+				pool = t261MaskHiddenPositions(pool)
+			}
 		}
 		selectAmount := amount
 		if l04VicS1IsTwoTargetCast(e, sk) && !supportSkill && !healSkill {
@@ -845,9 +842,214 @@ func (e *CombatEngine) skillFWCastStepLocked(ctx *skillFWLiveCastContext, op Ski
 		rt := e.SkillFWLiveLocked()
 		event := rt.skillAllCastEvent(rt.currentResult)
 		event.Name, event.Causal = "after-cast", "cast"
-		return append(issues, rt.SkillAllEmitLocked(event, ctx.res)...)
+		issues = append(issues, rt.SkillAllEmitLocked(event, ctx.res)...)
+		if stHA := e.heroAuditState.Load(); stHA != nil {
+			stHA.gospelChaseCastActive = false
+			stHA.meiyingNoCPGainActive = false
+		}
+		return issues
 	}
 	return skillFWLiveIssue(SkillFWCodeUnknownDomain, "unsupported live cast operation")
+}
+
+// pushCastFrameLocked 保存外层施法帧状态并初始化本帧隔离区，避免嵌套施法/受击追击污染外层。
+func (e *CombatEngine) pushCastFrameLocked(ctx *skillFWLiveCastContext) {
+	f := combatCastFrame{
+		betaGrants:           e.h05BetaGrants,
+		hit150124Consumed:    e.skillFull150124HitConsumed,
+		lastHitCrit:          e.t296LastHitCrit,
+		b3L03AllyPushPending: e.b3L03AllyPushPending,
+		t216PostPushActor:    e.t216PostPushActor,
+		t216PostPushAmount:   e.t216PostPushAmount,
+		inStage:              e.inStage,
+		t125SuppressAssist:   e.t125SuppressAssist,
+		executingCounter:     e.executingCounter,
+		executingAssist:      e.executingAssist,
+		damageOnlyCast:       e.damageOnlyCast,
+		curTargetPos:         e.curTargetPos,
+	}
+	if stHA := e.heroAuditState.Load(); stHA != nil {
+		f.gospelChaseCastActive = stHA.gospelChaseCastActive
+		f.meiyingNoCPGainActive = stHA.meiyingNoCPGainActive
+		stHA.gospelChaseCastActive = false
+		stHA.meiyingNoCPGainActive = false
+	}
+	e.heroAuditPushCastSeqLocked(ctx.targets)
+	if ctx.nested {
+		f.hasStageSnapshot = true
+		f.stagePreEffects = e.stagePreEffects
+		f.stagePreStates = e.stagePreStates
+		f.stagePostEffects = e.stagePostEffects
+		f.stagePostStates = e.stagePostStates
+		f.stageSpawned = e.stageSpawned
+		if e.stageStateAppliances != nil {
+			f.stageStateAppliances = make(map[BuffApplicationKey]struct{}, len(e.stageStateAppliances))
+			for k := range e.stageStateAppliances {
+				f.stageStateAppliances[k] = struct{}{}
+			}
+		}
+		e.stagePreEffects = nil
+		e.stageSpawned = nil
+	}
+	// 隔离 PART02/03/04 全部单次施法期快照表（含顶层施法与嵌套施法）：
+	// 嵌套施法保存并换回外层引用；顶层施法入栈清零、弹栈清空，避免异常/特殊技提前退出时残留污染下一次施法。
+	f.hasPartSnapBackup = true
+	if st := e.part02Runtime; st != nil {
+		if ctx.nested {
+			f.p2HadBuffBeforeCast = st.hadBuffBeforeCast
+			f.p2ShieldBeforeDamage = st.shieldBeforeDamage
+			f.p2Mod111PreSeq = st.mod111PreSeq
+		}
+		st.hadBuffBeforeCast = make(map[SkillFWActorRef]bool)
+		st.shieldBeforeDamage = make(map[SkillFWActorRef]int32)
+		st.mod111PreSeq = make(map[SkillFWActorRef]uint64)
+	}
+	if st := e.part03Runtime; st != nil {
+		if ctx.nested {
+			f.p3Mod158UsingEnhanced = st.mod158UsingEnhanced
+			f.p3Mod17203Consumed = st.mod17203Consumed
+			f.p3Mod18301CounterWas = st.mod18301CounterWas
+			f.p3Mod17401Snap = st.mod17401Snap
+			f.p3Mod178Snap = st.mod178Snap
+			f.p3Mod190HOTSnap = st.mod190HOTSnap
+		}
+		st.mod158UsingEnhanced = make(map[part03BattleActorKey]bool)
+		st.mod17203Consumed = make(map[part03BattleActorKey]bool)
+		st.mod18301CounterWas = make(map[part03BattleActorKey]bool)
+		st.mod17401Snap = make(map[part03BattleActorKey]part03Mod17401Snap)
+		st.mod178Snap = make(map[part03BattleActorKey]part03Mod178Snap)
+		st.mod190HOTSnap = make(map[part03BattleActorKey]part03Mod190HOTSnap)
+	}
+	if st := e.part04Runtime; st != nil {
+		if ctx.nested {
+			f.p4S3WasReadyOnPreCast = st.s3WasReadyOnPreCast
+			f.p4S04PreCastBuffSeq = st.s04PreCastBuffSeq
+		}
+		st.s3WasReadyOnPreCast = make(map[part04BattleActorKey]bool)
+		st.s04PreCastBuffSeq = make(map[part04BattleActorKey]uint64)
+	}
+	ctx.frame = f
+	ctx.wasInStage = f.inStage
+	ctx.wasSuppress = f.t125SuppressAssist
+	e.h05BetaGrants = nil
+	e.skillFull150124HitConsumed = nil
+	e.t296LastHitCrit = false
+	e.b3L03AllyPushPending = false
+	e.t216PostPushActor = nil
+	e.t216PostPushAmount = 0
+	e.t125SuppressAssist = false
+}
+
+// popCastFrameLocked 清理本帧未收尾的临时 β 盾并无条件恢复外层施法帧状态。
+func (e *CombatEngine) popCastFrameLocked(ctx *skillFWLiveCastContext) {
+	if ctx == nil {
+		return
+	}
+	if len(e.h05BetaGrants) > 0 {
+		e.h05BetaSettleLocked(false, nil)
+	}
+	f := ctx.frame
+	e.h05BetaGrants = f.betaGrants
+	e.skillFull150124HitConsumed = f.hit150124Consumed
+	e.t296LastHitCrit = f.lastHitCrit
+	e.b3L03AllyPushPending = f.b3L03AllyPushPending
+	e.t216PostPushActor = f.t216PostPushActor
+	e.t216PostPushAmount = f.t216PostPushAmount
+	e.inStage = f.inStage
+	e.t125SuppressAssist = f.t125SuppressAssist
+	e.executingCounter = f.executingCounter
+	e.executingAssist = f.executingAssist
+	e.damageOnlyCast = f.damageOnlyCast
+	if stHA := e.heroAuditState.Load(); stHA != nil {
+		stHA.gospelChaseCastActive = f.gospelChaseCastActive
+		stHA.meiyingNoCPGainActive = f.meiyingNoCPGainActive
+	}
+	e.heroAuditPopCastSeqLocked()
+	if f.hasPartSnapBackup {
+		if st := e.part02Runtime; st != nil {
+			if f.p2HadBuffBeforeCast != nil {
+				st.hadBuffBeforeCast = f.p2HadBuffBeforeCast
+			} else {
+				st.hadBuffBeforeCast = make(map[SkillFWActorRef]bool)
+			}
+			if f.p2ShieldBeforeDamage != nil {
+				st.shieldBeforeDamage = f.p2ShieldBeforeDamage
+			} else {
+				st.shieldBeforeDamage = make(map[SkillFWActorRef]int32)
+			}
+			if f.p2Mod111PreSeq != nil {
+				st.mod111PreSeq = f.p2Mod111PreSeq
+			} else {
+				st.mod111PreSeq = make(map[SkillFWActorRef]uint64)
+			}
+		}
+		if st := e.part03Runtime; st != nil {
+			if f.p3Mod158UsingEnhanced != nil {
+				st.mod158UsingEnhanced = f.p3Mod158UsingEnhanced
+			} else {
+				st.mod158UsingEnhanced = make(map[part03BattleActorKey]bool)
+			}
+			if f.p3Mod17203Consumed != nil {
+				st.mod17203Consumed = f.p3Mod17203Consumed
+			} else {
+				st.mod17203Consumed = make(map[part03BattleActorKey]bool)
+			}
+			if f.p3Mod18301CounterWas != nil {
+				st.mod18301CounterWas = f.p3Mod18301CounterWas
+			} else {
+				st.mod18301CounterWas = make(map[part03BattleActorKey]bool)
+			}
+			if f.p3Mod17401Snap != nil {
+				st.mod17401Snap = f.p3Mod17401Snap
+			} else {
+				st.mod17401Snap = make(map[part03BattleActorKey]part03Mod17401Snap)
+			}
+			if f.p3Mod178Snap != nil {
+				st.mod178Snap = f.p3Mod178Snap
+			} else {
+				st.mod178Snap = make(map[part03BattleActorKey]part03Mod178Snap)
+			}
+			if f.p3Mod190HOTSnap != nil {
+				st.mod190HOTSnap = f.p3Mod190HOTSnap
+			} else {
+				st.mod190HOTSnap = make(map[part03BattleActorKey]part03Mod190HOTSnap)
+			}
+		}
+		if st := e.part04Runtime; st != nil {
+			if f.p4S3WasReadyOnPreCast != nil {
+				st.s3WasReadyOnPreCast = f.p4S3WasReadyOnPreCast
+			} else {
+				st.s3WasReadyOnPreCast = make(map[part04BattleActorKey]bool)
+			}
+			if f.p4S04PreCastBuffSeq != nil {
+				st.s04PreCastBuffSeq = f.p4S04PreCastBuffSeq
+			} else {
+				st.s04PreCastBuffSeq = make(map[part04BattleActorKey]uint64)
+			}
+		}
+	}
+	if f.hasStageSnapshot {
+		if ctx.res != nil {
+			ctx.res.nestedPreEffects = append([]buffEffectWire(nil), e.stagePreEffects...)
+			ctx.res.nestedPreStates = append([]*pb.UnitBuffStateDataBag(nil), e.stagePreStates...)
+			ctx.res.nestedPostEffects = append([]buffEffectWire(nil), e.stagePostEffects...)
+			ctx.res.nestedPostStates = append([]*pb.UnitBuffStateDataBag(nil), e.stagePostStates...)
+			ctx.res.nestedSpawned = append([]string(nil), e.stageSpawned...)
+			if e.stageStateAppliances != nil {
+				ctx.res.nestedStateAppliances = make(map[BuffApplicationKey]struct{}, len(e.stageStateAppliances))
+				for k := range e.stageStateAppliances {
+					ctx.res.nestedStateAppliances[k] = struct{}{}
+				}
+			}
+		}
+		e.stagePreEffects = f.stagePreEffects
+		e.stagePreStates = f.stagePreStates
+		e.stagePostEffects = f.stagePostEffects
+		e.stagePostStates = f.stagePostStates
+		e.stageStateAppliances = f.stageStateAppliances
+		e.stageSpawned = f.stageSpawned
+		e.curTargetPos = f.curTargetPos
+	}
 }
 
 // skillFWCastOpenLocked 落地「拒绝后不得发生」的准备副作用：目标定格、t67 防卫开门、
@@ -858,20 +1060,8 @@ func (e *CombatEngine) skillFWCastOpenLocked(ctx *skillFWLiveCastContext) []Skil
 	ctx.started = true
 	ctx.nested = rt.castDepth > 0
 	rt.castDepth++
-	ctx.wasInStage = e.inStage
-	ctx.wasSuppress = e.t125SuppressAssist
-	if ctx.nested {
-		ctx.prevPreStates = e.stagePreStates
-		ctx.prevPostEffects = e.stagePostEffects
-		ctx.prevPostStates = e.stagePostStates
-		if e.stageStateAppliances != nil {
-			ctx.prevStateAppliances = make(map[BuffApplicationKey]struct{}, len(e.stageStateAppliances))
-			for k := range e.stageStateAppliances {
-				ctx.prevStateAppliances[k] = struct{}{}
-			}
-		}
-		ctx.prevTargetPos = e.curTargetPos
-	}
+	e.pushCastFrameLocked(ctx)
+	e.logTurnStartLocked(actor, sk, ctx.targetPos, ctx.isExtraAction, ctx.nested)
 	// 21/31 的 PREPARE 与本次 MAIN 同包，但客户端会先在 STANDBY 消费 PREPARE。
 	// 因此表现快照必须停在普通技能及本帧末尾浮空攻击之前；状态与扣费仍由各自
 	// 既有 commit 路径权威执行。
@@ -900,8 +1090,12 @@ func (e *CombatEngine) skillFWCastOpenLocked(ctx *skillFWLiveCastContext) []Skil
 	if !e.passivesDisabled && rt.currentResult != nil && rt.currentResult.Plan.Attack && rt.currentResult.Plan.DesignSingle {
 		e.recordKnutCounterStacksLocked(actor)
 	}
-	if sk != nil && (sk.OverviewID == 15001603 || sk.OverviewID == 15001606) {
+	if sk != nil && sk.OverviewID == 15001603 {
 		e.t67OpenDefenseLocked(actor)
+	}
+	// BUG-SP-01：SP 苏利尔 S2 提交成功后消耗 1 次被动解锁的使用次数（仅在 Commit 通过后的 Open 阶段执行）。
+	if !ctx.isExtraAction && sk != nil && !sk.IsPassive && IsSPSurielPassiveGatedS2(sk.OverviewID) && actor.SPSurielS2Charges > 0 {
+		actor.SPSurielS2Charges--
 	}
 	if ctx.t125SuppressActive {
 		e.t125SuppressAssist = true
@@ -926,6 +1120,10 @@ func (e *CombatEngine) skillFWCastPreDispelLocked(ctx *skillFWLiveCastContext) [
 	// 组06 可琳姆专武 15012911..14「为主目标…清除 1 个减益状态后，为全体己方目标恢复…」：
 	// 必须在 SkillFWLiveHitStep 治疗之前先清除禁疗等减益。
 	e.heroBatch06CorimPreCleanseLocked(actor, sk, targets)
+	// HERO-P0-16: 洛贝莉亚 EW S3（15004211..14）攻击前清除敌方 1 增益（50% / 100%）。
+	e.heroAuditLobeliaPreDispelLocked(actor, sk, targets)
+	// HERO-P1-18: 神乐 S2（15008102）治疗前清除全体己方 2 减益（先清禁疗再治疗）。
+	e.heroAuditKaguraPreCleanseLocked(actor, sk)
 	// Freeze only the reviewed cast-wide conditional clause. Hit reactions may
 	// grant or remove gain states while traversing an area attack.
 	if t67GainConditionalNoCounter(sk) {
@@ -941,6 +1139,7 @@ func (e *CombatEngine) skillFWCastPreDispelLocked(ctx *skillFWLiveCastContext) [
 		e.t245BodyCostLocked(actor, sk, ctx.res)
 	}
 	e.skillFullRunPreCastLocked(actor, sk, targets, ctx.res)
+	e.bossAuditHolderPreCastDispelLocked(actor, sk, targets)
 	e.rogueOnPreCastLocked(actor, ctx.isExtraAction)
 	return nil
 }
@@ -980,10 +1179,21 @@ func (e *CombatEngine) skillFWCastSpecialLocked(ctx *skillFWLiveCastContext) []S
 		// 写常规 CD、把 Proceeding 归零、把状态机推到 StateTurnEnd，
 		// 等于凭空让施法者完成一次常规回合并吃掉下一次出手权重。
 		if !isExtraAction {
-			e.appendCastCooldownLocked(res, actor, ctx.cooldownSkill())
+			cdSk := ctx.cooldownSkill()
+			if !ctx.cdOutOfSlot && !ownsSkillSlot(actor, cdSk) {
+				if morphedSk := actor.Skills[ctx.skillIdx]; morphedSk != nil {
+					cdSk = morphedSk
+				} else if sk != nil && sk.SkillPos > 0 {
+					if morphedSk := actor.Skills[sk.SkillPos]; morphedSk != nil {
+						cdSk = morphedSk
+					}
+				}
+			}
+			e.appendCastCooldownLocked(res, actor, cdSk)
 			// t225：施放标记/叠层/全局施放计数（常规外额外行动已在上游排除）。
 			e.t225OnCastLocked(actor, sk)
 		}
+		e.skillFullRunPostCastPreSnapshotLocked(actor, sk, specialTargets, 0, isExtraAction, res)
 		e.superCatAfterCastLocked(actor, sk, specialTargets, 0, isExtraAction, e.executingCounter, res)
 		e.TriggerSupportNextSkillPostLocked(actor, sk)
 		e.refreshStagePostStatesLocked()
@@ -1012,6 +1222,7 @@ func (e *CombatEngine) skillFWCastSpecialLocked(ctx *skillFWLiveCastContext) []S
 		if !isExtraAction {
 			if !e.isCurrentExtraTurnActorLocked(actor) {
 				actor.Proceeding = 0.0
+				e.currentActorGaugeConsumed = true
 			}
 			if frame := e.SkillFWLiveLocked().currentResult; frame != nil {
 				frame.SelfGaugeResetDone = true
@@ -1028,6 +1239,19 @@ func (e *CombatEngine) skillFWCastSpecialLocked(ctx *skillFWLiveCastContext) []S
 				e.CurrentActor = prevActor
 			}
 		}
+		// A-08：补齐特殊技分支缺失的施放后置钩子，与常规 AfterCast 分支口径对齐。
+		e.skillFullRunPostCastAfterResetLocked(actor, sk, specialTargets, 0, isExtraAction, res)
+		e.heroAuditMadokaOnAnyCastLocked(actor, sk)
+		e.heroAuditHomuraOnHolderCastLocked(actor, sk)
+		if !isExtraAction && !e.passivesDisabled {
+			e.h2YuiS2OnAnyCastLocked(actor, sk)
+			e.enemyPassiveGaugeAfterNonAttackLocked(actor, sk)
+			e.phase3bS02OnEnemyNonAttackCastLocked(actor, sk)
+			e.b02L06PostCastHiddenLocked(actor, sk)
+		}
+		e.rogueOnPostCastWithResLocked(actor, sk, specialTargets, 0, isExtraAction, false, res)
+		e.refreshStagePostStatesLocked()
+		res.AllEnemiesDead = e.checkVictoryLocked()
 		log.Printf("[COMBAT] 特殊技能 battleId=%d skillType=%d skillOv=%d side=%s pos=%d hits=%d extra=%v",
 			e.BattleID, sk.SkillType, sk.OverviewID, actor.Side, actor.Position, len(res.TargetHits), isExtraAction)
 		ctx.specialDone = true
@@ -1049,10 +1273,12 @@ func (e *CombatEngine) skillFWCastAfterCastLocked(ctx *skillFWLiveCastContext) [
 	// 同一判定域（!isExtraAction），额外行动（反击/援助/追击）绝不充能。
 	// 收益来自 definitions 的 GainLines（SkillFWLiveGainLines），与 CastCommit 分离。
 	if !isExtraAction && sk != nil && actor.BaseCP > 0 {
-		for _, gain := range ctx.gain {
-			actor.CP += gain.Amount
-			if actor.CP > actor.BaseCP {
-				actor.CP = actor.BaseCP
+		if stHA := e.heroAuditState.Load(); stHA == nil || !stHA.meiyingNoCPGainActive {
+			for _, gain := range ctx.gain {
+				actor.CP += gain.Amount
+				if actor.CP > actor.BaseCP {
+					actor.CP = actor.BaseCP
+				}
 			}
 		}
 	}
@@ -1070,6 +1296,8 @@ func (e *CombatEngine) skillFWCastAfterCastLocked(ctx *skillFWLiveCastContext) [
 			}
 		}
 		e.appendCastCooldownLocked(res, actor, cdSk)
+		// HERO-P2-10: 拉莉斯 EW S2（15016211..14）本施放内击杀触发的 S2 减 1 回合 CD 在此处回退。
+		e.heroAuditFlushLalisS2PendingCDLocked(actor, res)
 		// B02-G06（lane06/t12）：15004311-314「使用「宵暗罗刹」击杀目标时，减少必杀技冷却时间 1 回合」
 		//（+314「攻击后触发追加攻击」每回合 1 次）——必须排在上面的本次施放 CD 写入之后，
 		// 否则 Cooldown+1 会把减 CD 覆盖掉。
@@ -1089,6 +1317,7 @@ func (e *CombatEngine) skillFWCastAfterCastLocked(ctx *skillFWLiveCastContext) [
 
 	e.runT42PostAttackReviveLocked(actor, sk, targetPos, res)
 	e.skillFullRunPostCastPreSnapshotLocked(actor, sk, targets, directKills, isExtraAction, res)
+	e.bossAuditAfterAttackCompleteLocked(actor, sk)
 	e.wave2NpAPostAttackLocked(actor, sk, targets)
 	e.wave2NpBPostAttackSummonLocked(actor, sk)
 	e.superCatAfterCastLocked(actor, sk, targets, directKills, isExtraAction, e.executingCounter, res)
@@ -1105,6 +1334,7 @@ func (e *CombatEngine) skillFWCastAfterCastLocked(ctx *skillFWLiveCastContext) [
 	if !isExtraAction {
 		if !e.isCurrentExtraTurnActorLocked(actor) {
 			actor.Proceeding = 0.0
+			e.currentActorGaugeConsumed = true
 		}
 		if frame := e.SkillFWLiveLocked().currentResult; frame != nil {
 			frame.SelfGaugeResetDone = true
@@ -1128,10 +1358,17 @@ func (e *CombatEngine) skillFWCastAfterCastLocked(ctx *skillFWLiveCastContext) [
 		if !healSkill && !supportSkill {
 			e.h05AfterAttackLocked(actor, sk, targets, h05CounterHolders, res, isExtraAction)
 		}
-	} else if rt := e.SkillFWLiveLocked(); rt.currentResult != nil {
-		// t45：额外行动不清零，typed 自身推条已即时生效；这里只丢弃等待量，
-		// 绝不再补加，也不影响 t216/b3L03 的既有路径。
-		e.skillAllDropSelfGaugePending(rt.currentResult)
+	} else {
+		if rt := e.SkillFWLiveLocked(); rt.currentResult != nil {
+			// t45：额外行动不清零，typed 自身推条已即时生效；这里只丢弃等待量，
+			// 绝不再补加，也不影响 t216/b3L03 的既有路径。
+			e.skillAllDropSelfGaugePending(rt.currentResult)
+		}
+		// HERO-P2-04: 爱丽丝 S1（15006301 lv7）与克拉丽斯 S1（15012001）额外行动不屏蔽推进。
+		e.b3L03FlushAliceRandomAllyPush(actor, sk)
+		if !healSkill && !supportSkill && sk != nil && sk.OverviewID == h05ClariceS1 {
+			e.H05ClariceS1PushLocked(actor, sk.SkillLevel)
+		}
 	}
 	// t31：额外行动（反击/援助/追加）同样会在攻击前环节授出 β 盾（h05BeforeAttackLocked 无 isExtraAction 门），
 	// 原文句3「本次攻击后…清除」不区分是否额外行动 ⇒ 必须同样收尾一次，否则该次授出的 β 盾会留到下一次攻击。
@@ -1164,14 +1401,17 @@ func (e *CombatEngine) skillFWCastAfterCastLocked(ctx *skillFWLiveCastContext) [
 			e.b02L06HiddenAtkUpLocked(actor, sk)
 		}
 		e.h2CharlotteS2AfterCastLocked(actor, sk, targets)
-		e.h2NioEdenResetLocked(actor, sk, res)
 	}
-	e.rogueOnPostCastLocked(actor, sk, targets, int32(directKills), isExtraAction, ctx.castCritOccurred)
+	// HERO-P2-02: SP 妮欧伊甸重置不限定常规行动（反击/援助/追加暴击回能达标同样触发）。
+	e.h2NioEdenResetLocked(actor, sk, res)
+	// HERO-P1-19/20 (鹿目圆 S3 暴伤叠层) & HERO-P0-11 (晓美焰自身技能计数触发〈绝对秩序〉)。
+	e.heroAuditMadokaOnAnyCastLocked(actor, sk)
+	e.heroAuditHomuraOnHolderCastLocked(actor, sk)
+	e.rogueOnPostCastWithResLocked(actor, sk, targets, int32(directKills), isExtraAction, ctx.castCritOccurred, res)
 
-	// t272：15007602 攻击后目标处于电击 ⇒ 追加一次银月缭乱（原文追加条款）。
-	// isExtraAction 域外才触发，反击/援助/追加本身不递归。
+	// t272 / HERO-P0-05：15007602/11..14/82 仅检查本次实际攻击的目标是否处于电击 ⇒ 追加银月缭乱。
 	if !isExtraAction {
-		e.t272ExtraShockFollowUpLocked(actor, sk)
+		e.t272ExtraShockFollowUpLocked(actor, sk, targets)
 	}
 	e.refreshStagePostStatesLocked()
 	res.AllEnemiesDead = e.checkVictoryLocked()
@@ -1189,8 +1429,8 @@ func (ctx *skillFWLiveCastContext) cooldownSkill() *CombatSkill {
 // skillFWLiveOwnedSlot 判断该 CombatSkill 是否是行动者槽位表里的那一个对象。
 // 具名/合成技能（config.ResolveSkill 现造）没有槽位可提交，CD 只能写回对象本身。
 func skillFWLiveOwnedSlot(actor *CombatFighter, sk *CombatSkill) (int32, bool) {
-	for slot, owned := range actor.Skills {
-		if owned == sk {
+	for _, slot := range skillFWLiveFighterSlots(actor) {
+		if actor.Skills[slot] == sk {
 			return slot, true
 		}
 	}

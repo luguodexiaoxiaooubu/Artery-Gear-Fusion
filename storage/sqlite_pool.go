@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -470,15 +471,78 @@ func closeAndRemoveSQLiteBundle(dbPath string) error {
 	return nil
 }
 
-// CloseAllSQLitePools closes every pooled SQLite connection and clears all row-delta caches.
+func isPathUnderDir(key, dirKey string) bool {
+	if key == "" || dirKey == "" {
+		return false
+	}
+	if key == dirKey {
+		return true
+	}
+	sep := string(filepath.Separator)
+	if !strings.HasSuffix(dirKey, sep) {
+		dirKey += sep
+	}
+	return strings.HasPrefix(key, dirKey)
+}
+
+// CloseSQLitePoolsUnder drains in-flight debounced flushes, closes and removes every
+// pooled SQLite connection whose canonical path is equal to or under dir, and purges
+// matching row-delta cache entries. Returns the number of closed pool handles.
+func CloseSQLitePoolsUnder(dir string) int {
+	dirKey := cleanDBPath(dir)
+	if dirKey == "" {
+		return 0
+	}
+	waitInFlightDebounceFlushes()
+
+	sqlitePoolMu.Lock()
+	var keys []string
+	for k := range sqlitePools {
+		if isPathUnderDir(k, dirKey) {
+			keys = append(keys, k)
+		}
+	}
+	sqlitePoolMu.Unlock()
+	sort.Strings(keys)
+
+	closed := 0
+	for _, k := range keys {
+		unlock := lockDBPathKey(k)
+		sqlitePoolMu.Lock()
+		entry := sqlitePools[k]
+		delete(sqlitePools, k)
+		sqlitePoolMu.Unlock()
+		if entry != nil && entry.db != nil {
+			_ = entry.db.Close()
+			closed++
+		}
+		forgetRowCacheKey(k)
+		unlock()
+	}
+
+	dbRowCacheMu.Lock()
+	for k := range dbRowCaches {
+		if isPathUnderDir(k, dirKey) {
+			delete(dbRowCaches, k)
+		}
+	}
+	dbRowCacheMu.Unlock()
+	return closed
+}
+
+// CloseAllSQLitePools drains in-flight debounced flushes, closes every pooled SQLite
+// connection, and clears all row-delta caches.
 // Call before test path switching, TempDir cleanup, or graceful shutdown.
 func CloseAllSQLitePools() {
+	waitInFlightDebounceFlushes()
+
 	sqlitePoolMu.Lock()
 	keys := make([]string, 0, len(sqlitePools))
 	for k := range sqlitePools {
 		keys = append(keys, k)
 	}
 	sqlitePoolMu.Unlock()
+	sort.Strings(keys)
 
 	for _, k := range keys {
 		closeSQLitePoolKey(k)

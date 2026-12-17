@@ -41,7 +41,7 @@ func (rt *SkillFWLiveRuntime) skillAllResisted(owner, target *CombatFighter, e S
 		}
 	}
 	key.Axis = SkillFWRollAxisStatusHit
-	rec, issues := rt.RNG.SkillFWDrawBasisPoints(key, EffectHitPermille(owner, target), e.Source.Path+":EffectHitPermille")
+	rec, issues := rt.RNG.SkillFWDrawBasisPoints(key, EffectHitPermilleInEngine(rt.Engine, owner, target), e.Source.Path+":EffectHitPermille")
 	return !rec.Outcome, issues
 }
 
@@ -493,6 +493,7 @@ func (rt *SkillFWLiveRuntime) skillAllTransferStatus(owner, target *CombatFighte
 			}
 			old.SourceSide, old.SourcePos = b.SourceSide, b.SourcePos
 			old.SkipFirstTick = b.SkipFirstTick
+			shieldBefore := target.Shield
 			if shield {
 				// Same acquisition rule as ApplyStatus: the receiver really gains the
 				// shield this instance now carries (raised TickValue counted), and the
@@ -501,6 +502,10 @@ func (rt *SkillFWLiveRuntime) skillAllTransferStatus(owner, target *CombatFighte
 				rt.Engine.noteShieldGainLocked(target, &BuffSpec{StateID: old.StateID, EffectID: old.EffectID, TickValue: old.TickValue}, old)
 				rt.Engine.queueBuffEffectLocked(buffEffectWire{Side: string(target.Side), Pos: target.Position,
 					EffectID: old.EffectID, Param1: float32(target.Shield)})
+			}
+			rt.Engine.logBuffEventLocked("transfer_refresh", target, old, "")
+			if target.Shield != shieldBefore || (shield && old.TickValue > 0) {
+				rt.Engine.logShieldEventLocked("grant", target, shieldBefore, target.Shield, old.StateID, "transfer")
 			}
 			if meta, ok := rt.State.StatusMeta[b]; ok {
 				delete(rt.State.StatusMeta, b)
@@ -511,14 +516,20 @@ func (rt *SkillFWLiveRuntime) skillAllTransferStatus(owner, target *CombatFighte
 			// existing buff-list builder must treat it as newly attached. Nothing else
 			// about the instance is rewritten.
 			b.IsNew = true
+			shieldBefore := target.Shield
 			target.Buffs = append(target.Buffs, b)
-			if isShieldBuffState(b.StateID) {
+			shield := isShieldBuffState(b.StateID)
+			if shield {
 				// Same gain rule the normal application path uses: the receiver really
 				// gains the shield this instance carries, and the wire carries the real
 				// post-gain scalar so the client bar matches the server.
 				rt.Engine.noteShieldGainLocked(target, &BuffSpec{StateID: b.StateID, EffectID: b.EffectID, TickValue: b.TickValue}, b)
 				rt.Engine.queueBuffEffectLocked(buffEffectWire{Side: string(target.Side), Pos: target.Position,
 					EffectID: b.EffectID, Param1: float32(target.Shield)})
+			}
+			rt.Engine.logBuffEventLocked("transfer", target, b, "")
+			if target.Shield != shieldBefore || (shield && b.TickValue > 0) {
+				rt.Engine.logShieldEventLocked("grant", target, shieldBefore, target.Shield, b.StateID, "transfer")
 			}
 		}
 		moved++

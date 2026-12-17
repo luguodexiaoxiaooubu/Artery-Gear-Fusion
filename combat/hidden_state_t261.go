@@ -29,9 +29,43 @@ import "server/config"
 // 自身子句消费，不获得本文件的 AOE-50%、也不获得「不能被解除」语义（见 TestT261A9NotHidden）。
 
 const (
-	// t261HiddenInfluence 是「隐匿」的语义键（BuffstateData.bsInfluence）。
+	// t261HiddenInfluence 是「隐匿」的主语义键（BuffstateData.bsInfluence=5005）。
 	t261HiddenInfluence int32 = 5005
+	// buffInfluenceStealthAlt 是超猫球 58 隐匿（250605810..250605816）使用的次级影响码（须同时满足 buffItemShow=50999505）。
+	buffInfluenceStealthAlt int32 = 1013
+	// buffItemShowStealth 是「隐匿」的 ItemshowData 展示载体（50999505）。
+	buffItemShowStealth int32 = 50999505
 )
+
+// isStealthBuffStateConfig 判定单条 BuffstateData 配置是否属于「隐匿」族：
+//   - 标准隐匿族：bsInfluence == 5005（含不可解除 40900411）；
+//   - 超猫球 58 隐匿族（250605810..250605816，BuffstateData_Xls.lua:5758-5764）：bsInfluence == 1013 且 buffItemShow == 50999505。
+func isStealthBuffStateConfig(st *config.BuffStateConfig) bool {
+	if st == nil {
+		return false
+	}
+	if st.Influence == t261HiddenInfluence {
+		return true
+	}
+	return st.Influence == buffInfluenceStealthAlt && st.ItemShow == buffItemShowStealth
+}
+
+// isStealthBuffState 判定某个状态 id 是否属于隐匿族（含 5005 与 1013+50999505）。
+// 兼容夹具直接写入影响码 5005 的写法（与 isDowntimeBuffState 等既有口径一致）。
+func isStealthBuffState(stateID int32) bool {
+	if stateID == t261HiddenInfluence {
+		return true
+	}
+	mgr := config.GetConfigManager()
+	if mgr == nil {
+		return false
+	}
+	cfg, ok := mgr.GetBuffState(stateID)
+	if !ok || cfg == nil {
+		return false
+	}
+	return isStealthBuffStateConfig(cfg)
+}
 
 // t261StateInfluence 取某个 buff 状态的影响码；配置管理器不可用或查无此行时返回 0。
 func t261StateInfluence(stateID int32) int32 {
@@ -45,13 +79,9 @@ func t261StateInfluence(stateID int32) int32 {
 	return 0
 }
 
-// t261IsHiddenStateID 判定某个状态 id 是否属于隐匿族（influence 5005）。
-// 兼容夹具直接写入影响码 5005 的写法（与 isDowntimeBuffState 等既有口径一致）。
+// t261IsHiddenStateID 判定某个状态 id 是否属于隐匿族（统一走 isStealthBuffState）。
 func t261IsHiddenStateID(stateID int32) bool {
-	if stateID == t261HiddenInfluence {
-		return true
-	}
-	return t261StateInfluence(stateID) == t261HiddenInfluence
+	return isStealthBuffState(stateID)
 }
 
 // t261IsHidden 报告单位**当前**是否处于有效隐匿（身上有 influence 5005 的状态）。
@@ -103,4 +133,71 @@ func t261MaskHiddenPositions(pool map[int32]*CombatFighter) map[int32]*CombatFig
 		out[pos] = u
 	}
 	return out
+}
+
+// MaskHiddenTargetPool applies stealth (5005) targeting mask for hostile single-target
+// selection when non-hidden living targets exist. Friendly skills (BoxType != 1) and
+// multi-target/AoE skills (t261IsGroupAttack) are never masked.
+func MaskHiddenTargetPool(sk *CombatSkill, pool map[int32]*CombatFighter) map[int32]*CombatFighter {
+	if sk == nil || sk.BoxType != 1 || t261IsGroupAttack(sk, sk.TargetAmount) || len(pool) == 0 {
+		return pool
+	}
+	return t261MaskHiddenPositions(pool)
+}
+
+// t261MaskHiddenPositionsInto writes alive target positions into buf, masking
+// hidden (5005) units when at least one non-hidden living unit exists in alive.
+func t261MaskHiddenPositionsInto(pool map[int32]*CombatFighter, alive []int32, buf []int32) []int32 {
+	if len(alive) == 0 {
+		return nil
+	}
+	if len(alive) <= 1 || len(pool) == 0 {
+		return append(buf[:0], alive...)
+	}
+	hasHidden, hasVisible := false, false
+	for _, pos := range alive {
+		u := pool[pos]
+		if u == nil || u.IsDead {
+			continue
+		}
+		if t261IsHidden(u) {
+			hasHidden = true
+		} else {
+			hasVisible = true
+		}
+	}
+	if !hasHidden || !hasVisible {
+		return append(buf[:0], alive...)
+	}
+	out := buf[:0]
+	for _, pos := range alive {
+		if u := pool[pos]; u != nil && !u.IsDead && t261IsHidden(u) {
+			continue
+		}
+		out = append(out, pos)
+	}
+	return out
+}
+
+const t261HiddenAoEDamageMul = 0.5
+
+// t261IsGroupAttack 判断本次攻击是否为范围/群体攻击（HelpData 隐匿「受到范围攻击伤害降低 50%」）。
+// 与 t61PiercedDef(1218) / t320IsGroupAttack 对齐：targetAmount == -1 或 > 1（或 AoE 标记且未指定单体）。
+func t261IsGroupAttack(sk *CombatSkill, amount int32) bool {
+	eff := amount
+	if eff == 0 && sk != nil {
+		eff = sk.TargetAmount
+	}
+	if eff == -1 || eff > 1 {
+		return true
+	}
+	return eff == 0 && sk != nil && sk.IsAOE
+}
+
+// t261HiddenDamageMultiplier 返回隐匿状态对范围攻击的 50% 伤害减免乘子（单体攻击或非隐匿返回 1.0）。
+func t261HiddenDamageMultiplier(target *CombatFighter, sk *CombatSkill, amount int32) float64 {
+	if t261IsHidden(target) && t261IsGroupAttack(sk, amount) {
+		return t261HiddenAoEDamageMul
+	}
+	return 1.0
 }

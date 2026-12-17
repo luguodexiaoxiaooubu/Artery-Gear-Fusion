@@ -18,6 +18,7 @@ package game
 // ============================================================================
 
 import (
+	"log"
 	"math"
 
 	"google.golang.org/protobuf/proto"
@@ -49,21 +50,17 @@ const (
 	agAttrRemould int32 = 9999
 
 	// agAttrMaxSlot 覆盖 AG_ATTR 1..28（全部战斗/面板属性枚举）。
-	agAttrMaxSlot = 29
+	agAttrMaxSlot = config.AGAttrMaxSlot
 
 	// attrVary 对应 Utility.Const.AttrVary（Common/Utility.lua:323）。
-	attrVary = 0.001
+	attrVary = config.AGAttrVaryScale
 )
 
 // 客户端 CONST.AG_TYPE（work/device_lua_all/mt.lua:1355~1371）。
 const (
-	AGTypeNormal  int32 = 1 // 普通战姬
-	AGTypeUpStar  int32 = 2 // 升星战姬（阿尔弗斯）
-	AGTypeUpRank3 int32 = 3 // 三星升 rank 专用素材
-	AGTypeUpRank4 int32 = 4 // 四星升 rank 专用素材
-	AGTypeUpRank5 int32 = 5 // 五星升 rank 专用素材
-	AGTypeUpExp   int32 = 6 // 经验猫球
-	AGTypeEnemy   int32 = 7 // 敌人猫球
+	AGTypeNormal int32 = 1 // 普通战姬
+	AGTypeUpStar int32 = 2 // 升星战姬（阿尔弗斯）
+	AGTypeUpExp  int32 = 6 // 经验猫球
 )
 
 // IsAllowedUpLevelMaterialType 返回该战姬类型是否允许作为 4001（战姬升级）的消耗素材。
@@ -107,6 +104,9 @@ type AttrDeps struct {
 	// HomeRoomID 是该战姬当前驻留的母舰房间 ID（0 表示未在母舰房间中）。
 	// 客户端 AGDataManager.CheckStrongMaterialAvailable 与 UIAGSaleCtrl 据此展示「母舰中」并拦截退役/消耗。
 	HomeRoomID int32
+	// InPVP 表示该战姬是否在演习防守编队（PVP.DefendSet）中（1=防守中，0=未在防守编队）。
+	// 客户端 AGDataManager.CheckStrongMaterialAvailable 与 UIAGSaleCtrl 据此展示「防守中」并拦截退役/消耗。
+	InPVP int32
 }
 
 // 通道函数位。L2（techAttrChannel）、L3（rankAttrChannel）、L4（equipAttrChannel）
@@ -256,7 +256,7 @@ func BuildArmorGirlInfo(ag *model.ArmorGirl, deps AttrDeps) *pb.ArmorGirlInfo {
 		RankAttrs:    attrs.RankAttrs,
 		Mask:         proto.Int32(0),
 		FashionId:    proto.Int32(ag.FashionID),
-		InPVP:        proto.Int32(0),
+		InPVP:        proto.Int32(deps.InPVP),
 		HomeRoomId:   proto.Int32(deps.HomeRoomID),
 		UpdateTime:   proto.String(ag.UpdateTime),
 		FavorAttrs:   propValsOf(attrs.FavorProps),
@@ -284,7 +284,11 @@ func FavorRemouldWire(fp *model.FavorProp) []byte {
 	if fp == nil {
 		return nil
 	}
-	body, _ := proto.Marshal(favorPropMessage(fp))
+	body, err := proto.Marshal(favorPropMessage(fp))
+	if err != nil {
+		log.Printf("[Game] FavorRemouldWire marshal failed (index=%d): %v", fp.Index, err)
+		return nil
+	}
 	return body
 }
 
@@ -520,42 +524,22 @@ func buildArmorGirlAttrs(ag *model.ArmorGirl, deps AttrDeps) armorGirlAttrs {
 		baseHP += starCfg.HPGrow * lvMinus1
 	}
 
-	// basicAttrs = 含成长值但未乘百分比的基座值（CountLastAttr 的入参语义）。
-	var basicVals [11]int32
-	basicVals[agAttrAtk] = floorToInt32(baseAtk + float64(techArr[agAttrAtk]))
-	basicVals[agAttrDef] = floorToInt32(baseDef + float64(techArr[agAttrDef]))
-	basicVals[agAttrHP] = floorToInt32(baseHP + float64(techArr[agAttrHP]))
-	basicVals[agAttrSpd] = floorToInt32(baseSpd + float64(techArr[agAttrSpd]))
-	basicVals[agAttrCrit] = meta.BaseCrit
-	basicVals[agAttrCmul] = meta.BaseCritMul
-	basicVals[agAttrAcc] = meta.BaseAcc
-	basicVals[agAttrRes] = meta.BaseRes
-	basicVals[agAttrAppend] = meta.Append
-	basicVals[agAttrCounter] = meta.Counter
-
-	var lastVals [agAttrMaxSlot]int32
-	lastVals[agAttrAtk] = floorToInt32((baseAtk+float64(techArr[agAttrAtk]))*
-		(1+float64(techArr[agAttrAtkVary])*attrVary)*
-		(1+float64(bonusArr[agAttrAtkVary])*attrVary) +
-		float64(bonusArr[agAttrAtk]))
-	lastVals[agAttrDef] = floorToInt32((baseDef+float64(techArr[agAttrDef]))*
-		(1+float64(techArr[agAttrDefVary])*attrVary)*
-		(1+float64(bonusArr[agAttrDefVary])*attrVary) +
-		float64(bonusArr[agAttrDef]))
-	lastVals[agAttrHP] = floorToInt32((baseHP+float64(techArr[agAttrHP]))*
-		(1+float64(techArr[agAttrHPVary])*attrVary)*
-		(1+float64(bonusArr[agAttrHPVary])*attrVary) +
-		float64(bonusArr[agAttrHP]))
-	lastVals[agAttrSpd] = floorToInt32((baseSpd+float64(techArr[agAttrSpd]))*
-		(1+float64(techArr[agAttrSpdVary])*attrVary)*
-		(1+float64(bonusArr[agAttrSpdVary])*attrVary) +
-		float64(bonusArr[agAttrSpd]))
-
-	for k := agAttrCrit; k <= agAttrCounter; k++ {
-		// t240：crit/cMul/acc/res 的科技（觉醒）值也是固定值直加（无 vary 乘区），
-		// 与 hp/atk/def/spd 的 tech 固定值同口径；tech 为空时与旧行为逐字节一致。
-		lastVals[k] = basicVals[k] + techArr[k] + bonusArr[k]
-	}
+	panel := config.ComputeArmorGirlPanelFromInputs(config.AGPanelInputs{
+		BaseAtk:     baseAtk,
+		BaseDef:     baseDef,
+		BaseHP:      baseHP,
+		BaseSpd:     baseSpd,
+		BaseCrit:    meta.BaseCrit,
+		BaseCritMul: meta.BaseCritMul,
+		BaseAcc:     meta.BaseAcc,
+		BaseRes:     meta.BaseRes,
+		BaseAppend:  meta.Append,
+		BaseCounter: meta.Counter,
+		Tech:        techArr,
+		Bonus:       bonusArr,
+	})
+	basicVals := panel.Basic
+	lastVals := panel.Last
 
 	// 超级猫球主属性加成（HP/ATK）
 	if deps.SuperCatBall != nil {

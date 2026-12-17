@@ -91,7 +91,6 @@ const (
 	// 与 BuffAttrRes（状态抗性）语义不同，两者在中文描述里都带「抗性」二字，
 	// 词表必须靠「暴击抗性」这个长词优先命中（t252）。
 	BuffAttrCritRes int32 = 21
-	BuffAttrRemould int32 = 9999
 )
 
 // buffSeverPropEnums 把 BuffseverData.prop 的字符串形式映射到 AG_ATTR 枚举。
@@ -137,9 +136,6 @@ func BuffPropIsPerMille(enum int32) bool {
 	}
 	return false
 }
-
-// BuffPropEnumCount 返回 AG_ATTR 映射表覆盖的 prop 种类数（守护测试用）。
-func BuffPropEnumCount() int { return len(buffSeverPropEnums) }
 
 // GetBuffState 取一条 buff 状态定义（BuffstateData_Xls）。
 func (m *ConfigManager) GetBuffState(id int32) (*BuffStateConfig, bool) {

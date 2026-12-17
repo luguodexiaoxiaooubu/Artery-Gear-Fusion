@@ -114,9 +114,9 @@ const (
 
 // SupportUnit 一个已装入战斗的支援位。
 //
-// 属性没有配表源（SupportagData 只有 battleValue 评分，无 baseHP/atk/def），
-// 所以这里只保存身份与消耗；6014 单位包的血量等数值统一由
-// supportUnitBagLocked 一处构造，并打 TODO-DEVICE-CALIB 标记等实机校准。
+// 属性无配表源（SupportagData 只有 battleValue 评分，无 baseHP/atk/def），
+// 6014 单位包的血量与等级统一由 supportUnitBagLocked 使用
+// [CALIBRATED-USER-AUTH-20261208] 定标常量（supportCalibUnitMaxHP/supportCalibUnitLevel）构造。
 type SupportUnit struct {
 	Pos           int32
 	SupportID     int32
@@ -299,12 +299,15 @@ func (e *CombatEngine) BuildSupportPush(action int32) (*pb.CombatRoundDataBag, i
 	return rt.RunSupportLocked(key, action)
 }
 
-// supportUnitBagLocked 构造 6014 里 pos7-9 的支援位单位包。
-//
-// TODO-DEVICE-CALIB：支援位单位没有配表属性源（SupportagData 只有 battleValue/
-// supportCheck/cost 等，不含 baseHP/baseAtk/baseDef），官方数值由服务端下发。
-// 下面的数值是**占位假设**，只保证结构性正确（客户端 CombatSupportBase.Init
-// 需要 showid/id/skilllist 三件套才能建出支援位对象）；实机对照后按需校准。
+const (
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-ENG-02 (B2-9b):
+	// SupportagData carries no baseHP/baseAtk/baseDef columns; calibrate 6014 pos7-9
+	// support unit bags explicitly so CombatSupportBase.Init renders consistent HP/Level.
+	supportCalibUnitMaxHP int32 = 10000
+	supportCalibUnitLevel int32 = 60
+)
+
+// supportUnitBagLocked 构造 6014 里 pos7-9 的支援位单位包（[CALIBRATED-USER-AUTH-20261208]）。
 func supportUnitBagLocked(e *CombatEngine, u *SupportUnit) *pb.CombatUnitDataBag {
 	if u == nil {
 		return nil
@@ -314,8 +317,8 @@ func supportUnitBagLocked(e *CombatEngine, u *SupportUnit) *pb.CombatUnitDataBag
 		Id:         proto.Int32(u.SupportID),
 		Showid:     proto.Int32(u.ShowAG),
 		Pos:        proto.Int32(u.Pos),
-		Hp:         proto.Int32(10000),
-		Maxhp:      proto.Int32(10000),
+		Hp:         proto.Int32(supportCalibUnitMaxHP),
+		Maxhp:      proto.Int32(supportCalibUnitMaxHP),
 		Cp:         proto.Int32(0),
 		Shield:     proto.Int32(0),
 		Proceeding: proto.Float32(0),
@@ -327,7 +330,7 @@ func supportUnitBagLocked(e *CombatEngine, u *SupportUnit) *pb.CombatUnitDataBag
 			Skilllv:   proto.Int32(1),
 			Sumid:     proto.Int32(u.SkillSumID),
 		}},
-		Level:        proto.Int32(60),
+		Level:        proto.Int32(supportCalibUnitLevel),
 		Isag:         proto.Bool(true),
 		Iselite:      proto.Bool(false),
 		Mask:         proto.Int32(0),

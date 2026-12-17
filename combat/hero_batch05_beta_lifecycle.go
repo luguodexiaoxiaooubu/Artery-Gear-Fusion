@@ -39,20 +39,6 @@ type h05BetaGrant struct {
 	Tier   int            // 能量档位 0/1/2（返能 2/3/4）
 }
 
-// h05BetaShieldRecord 取目标身上的 β 护盾记录。
-// applyBuffLocked 对同 StateID 恒只保留一条记录（buff_apply.go:141-163），故最多一条。
-func h05BetaShieldRecord(victim *CombatFighter) *CombatBuff {
-	if victim == nil {
-		return nil
-	}
-	for _, b := range victim.Buffs {
-		if b != nil && b.StateID == h05PrishiaShieldState {
-			return b
-		}
-	}
-	return nil
-}
-
 // h05BetaBeginAttackLocked 开始一次攻击的 β 记账。
 // 若上一次记录没被收尾（异常路径），先只清不留、不返能——那次攻击并没有走到「本次攻击后」。
 func (e *CombatEngine) h05BetaBeginAttackLocked() {
@@ -71,16 +57,41 @@ func (e *CombatEngine) h05BetaGrantLocked(holder, victim *CombatFighter, tier in
 	if e == nil || victim == nil || amount <= 0 || tier < 0 || tier > 2 {
 		return false
 	}
-	pre := h05BetaShieldRecord(victim)
+	beforeLen := len(victim.Buffs)
+	shieldBefore := victim.Shield
+	postStart := len(e.stagePostEffects)
 	label := h05PrishiaBetaLabel + ":" + string(rune('0'+tier))
-	if !e.applyBuffLocked(victim.Side, victim.Position, ShieldBuffSpec(h05PrishiaShieldState, 0, amount, label)) {
+	spec := ShieldBuffSpec(h05PrishiaShieldState, 0, amount, label)
+	spec.IndependentInstance = true
+	if !e.applyBuffLocked(victim.Side, victim.Position, spec) {
 		return false
 	}
-	rec := h05BetaShieldRecord(victim)
-	grant := h05BetaGrant{Holder: holder, Victim: victim, Tier: tier}
-	if rec != nil && rec != pre {
-		grant.Buff = rec
+	// BUG-WIRE-02：β 盾属于「敌方攻击前」护盾授予。客户端按 Prebe -> Targetlist(OnHit) -> Postbe
+	// 顺序回放（CombatMainController.lua:1525-1586）；若 PseudoBuffEffectShield(-1) 留在 Postbe，
+	// 命中打碎护盾（FinalShield=0）后 Postbe 会重放受击前盾值造成客户端幽灵护盾。
+	// 将本次前置授盾产生的 -1 效果迁至 stagePreEffects（st.Prebe），与原版受击前授盾时序严格一致。
+	if e.inStage && !e.isProloguePresentationSuppressedLocked() && len(e.stagePostEffects) > postStart {
+		victimSide := string(victim.Side)
+		kept := e.stagePostEffects[:postStart]
+		for _, w := range e.stagePostEffects[postStart:] {
+			if w.Side == victimSide && w.Pos == victim.Position && w.EffectID == PseudoBuffEffectShield {
+				e.stagePreEffects = append(e.stagePreEffects, w)
+				continue
+			}
+			kept = append(kept, w)
+		}
+		e.stagePostEffects = kept
 	}
+	e.logShieldEventLocked("beta_grant", victim, shieldBefore, victim.Shield, h05PrishiaShieldState, label)
+	var rec *CombatBuff
+	for i := len(victim.Buffs) - 1; i >= beforeLen; i-- {
+		cand := victim.Buffs[i]
+		if cand != nil && cand.StateID == h05PrishiaShieldState && cand.IndependentInstance && cand.Label == label {
+			rec = cand
+			break
+		}
+	}
+	grant := h05BetaGrant{Holder: holder, Victim: victim, Buff: rec, Tier: tier}
 	e.h05BetaGrants = append(e.h05BetaGrants, grant)
 	return true
 }
@@ -110,11 +121,42 @@ func (e *CombatEngine) h05BetaSettleLocked(refund bool, res *SkillExecutionResul
 			}
 		}
 		if idx < 0 {
+			// BUG-WIRE-02：β 盾已在受击中被打碎移除（如 shield_broken:main_hit），不返能；
+			// 若目标仍存活且当前护盾已归零，回填 TargetHits.FinalShield 并在段尾补发 -1(0)
+			// 防止客户端多段取整或未中段残留前置 Prebe 盾值。
+			if res != nil {
+				for i := range res.TargetHits {
+					hit := &res.TargetHits[i]
+					if hit.Side == g.Victim.Side && hit.PosIndex == g.Victim.Position {
+						hit.FinalShield = g.Victim.Shield
+					}
+				}
+			}
+			if e.inStage && !g.Victim.IsDead && g.Victim.Shield == 0 {
+				vSide := string(g.Victim.Side)
+				hasPostZero := false
+				for _, w := range e.stagePostEffects {
+					if w.Side == vSide && w.Pos == g.Victim.Position && w.EffectID == PseudoBuffEffectShield && w.Param1 == 0 {
+						hasPostZero = true
+						break
+					}
+				}
+				if !hasPostZero {
+					e.queueBuffEffectLocked(buffEffectWire{
+						Side:     vSide,
+						Pos:      g.Victim.Position,
+						EffectID: PseudoBuffEffectShield,
+						Param1:   0,
+					})
+				}
+			}
 			continue // 已被其它路径移除，不重复返能
 		}
 		residual := g.Buff.TickValue > 0 && g.Victim.Shield > 0 && !g.Victim.IsDead
+		shieldBefore := g.Victim.Shield
 		g.Victim.Buffs = append(g.Victim.Buffs[:idx:idx], g.Victim.Buffs[idx+1:]...)
 		e.syncShieldAfterBuffLossLocked(g.Victim)
+		e.logShieldEventLocked("beta_clear", g.Victim, shieldBefore, g.Victim.Shield, g.Buff.StateID, g.Buff.Label)
 		cleared++
 		if refund && residual {
 			if amount, ok := skilltext.H05PrishiaS2Refund(g.Tier); ok && g.Holder != nil && !g.Holder.IsDead {
@@ -134,7 +176,7 @@ func (e *CombatEngine) h05BetaSettleLocked(refund bool, res *SkillExecutionResul
 		}
 	}
 	if cleared > 0 {
-		log.Printf("[COMBAT] t31 β 收尾 cleared=%d refund=%v", cleared, refund)
+		log.Printf("[COMBAT] %s t31 β 收尾 cleared=%d refund=%v", combatLogCtx(e), cleared, refund)
 	}
 	return cleared
 }

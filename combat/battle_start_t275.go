@@ -270,7 +270,7 @@ func (e *CombatEngine) t11302OnAnyActionEnd() {
 			}
 			chance, err1 := strconv.Atoi(m[1])
 			count, err2 := strconv.Atoi(m[2])
-			if err1 == nil && err2 == nil && chance > 0 && chance <= 100 && count > 0 && t52Roll(int32(chance)) {
+			if err1 == nil && err2 == nil && chance > 0 && chance <= 100 && count > 0 && e.rollT52PercentLocked(f, int32(chance), "t275:15011314:action-extra", uint16(f.Position)) {
 				f.T11302Stacks += int32(count)
 			}
 			break

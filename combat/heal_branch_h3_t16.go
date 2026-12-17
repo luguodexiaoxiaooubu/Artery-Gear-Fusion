@@ -157,23 +157,11 @@ func (e *CombatEngine) t16H3AllAlliesLocked(actor *CombatFighter, sk *CombatSkil
 		if t == nil || t.IsDead {
 			continue
 		}
-		if _, banned := e.buffStateInfluenceLocked(t, IsBanHealInfluence); banned {
-			continue
-		}
-		hpBefore := t.HP
-		t.HP += e.applyHealReceivedModifiersLocked(t, amount)
-		if t.MaxHP > 0 && t.HP > t.MaxHP {
-			t.HP = t.MaxHP
-		}
-		actual := t.HP - hpBefore
+		actual, _ := e.applyFighterHealLocked(actor, t, sk, amount, "heal")
 		if actual <= 0 {
 			continue
 		}
 		e.ensureDamageTelLocked().RecordHeal(actor, t, int64(actual))
-		damageTrace{
-			Engine: e, Source: "heal", Actor: actor, Target: t, Skill: sk, DmgType: 5,
-			Heal: true, HpBefore: hpBefore, HpAfter: t.HP,
-		}.emit()
 		res.TargetHits = append(res.TargetHits, e.healHit(t, actual))
 		applied++
 		total += actual

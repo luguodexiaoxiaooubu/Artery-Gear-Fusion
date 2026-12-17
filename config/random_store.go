@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -118,8 +119,13 @@ func (m *ConfigManager) GetRandomStoreOneCost(oneCostAmount int32, dir string) (
 	}
 	if costs == nil {
 		loaded := map[int32]*ItemCostConfig{}
-		if err := loadShardedJSONMap(dir, "ItemcostData", &loaded, true,
-			"ItemcostData_Xls", "ItemcostData_Xls_1", "ItemcostData_Xls_2"); err == nil && len(loaded) > 0 {
+		err := loadShardedJSONMap(dir, "ItemcostData", &loaded, true,
+			"ItemcostData_Xls", "ItemcostData_Xls_1", "ItemcostData_Xls_2")
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				log.Printf("[CONFIG] RandomStore ItemcostData 加载失败: dir=%s err=%v", dir, err)
+			}
+		} else if len(loaded) > 0 {
 			costs = loaded
 			if m != nil {
 				m.mu.Lock()

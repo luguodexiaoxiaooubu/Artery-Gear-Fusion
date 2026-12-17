@@ -141,7 +141,16 @@ func addSkill(out map[int32]*CombatSkill, sk *CombatSkill, fallbackPos int32) {
 // 的 80 行样本正是「开局按刚放过一次算」。若用户在实机验收时认为应是
 // 「第 initCD 回合起可用」（即 CurrentCD = initCD-1），只改这一处。
 func applyInitialCooldowns(skills map[int32]*CombatSkill) {
-	for _, sk := range skills {
+	if len(skills) == 0 {
+		return
+	}
+	slots := make([]int32, 0, len(skills))
+	for slot := range skills {
+		slots = append(slots, slot)
+	}
+	sortInt32s(slots)
+	for _, slot := range slots {
+		sk := skills[slot]
 		if sk == nil || sk.IsPassive || sk.InitCD <= 0 {
 			continue
 		}
@@ -434,7 +443,13 @@ func TargetMarkList(sk *CombatSkill, actorSide UnitSide, actorPos int32, players
 		return nil
 	}
 	pool := TargetPoolForBoxType(sk.BoxType, actorSide, players, enemies)
-	if actorPos <= 0 || sk.BoxType == 1 {
+	if sk.BoxType == 1 {
+		if !t261IsGroupAttack(sk, sk.TargetAmount) {
+			pool = t261MaskHiddenPositions(pool)
+		}
+		return SortedAlivePositions(pool)
+	}
+	if actorPos <= 0 {
 		return SortedAlivePositions(pool)
 	}
 	if IsSelfOnlySkill(sk) {
@@ -482,7 +497,16 @@ func targetMarkListInto(sk *CombatSkill, actorSide UnitSide, actorPos int32, ali
 			pool, alive = players, alivePlayers
 		}
 	}
-	if actorPos <= 0 || sk.BoxType == 1 {
+	if sk.BoxType == 1 {
+		if len(alive) == 0 {
+			return nil
+		}
+		if !t261IsGroupAttack(sk, sk.TargetAmount) {
+			return t261MaskHiddenPositionsInto(pool, alive, buf)
+		}
+		return append(buf[:0], alive...)
+	}
+	if actorPos <= 0 {
 		if len(alive) == 0 {
 			return nil
 		}
@@ -534,9 +558,15 @@ func int32SliceEqual(a, b []int32) bool {
 // effectiveSkillListSumID 计算 6014/6016 SkillInfoDataBag.Sumid 的当前态展示分支。
 // P2-D2：15008301 按 HeroBatch01LydiaBasicAOE 同步单体(11008310..15)/全体(11008320..25)；
 // 15008303/15008304 直选全体分支(11008330..35 / 11008340..45)，与 6018 实际攻击范围同源。
+// B11：15002701（艾莉卡 S1）复用 formSelectForCast，与 6018 单体/全体形态保持同源。
 func effectiveSkillListSumID(f *CombatFighter, sk *CombatSkill) int32 {
 	if sk == nil {
 		return 0
+	}
+	if sk.OverviewID == 15002701 {
+		if choice, ok := formSelectForCast(f, sk); ok && choice.SumID > 0 {
+			return choice.SumID
+		}
 	}
 	if len(sk.SumBranches) > 1 {
 		switch sk.OverviewID {
@@ -688,9 +718,21 @@ func (e *CombatEngine) refreshSkillListPbLocked() {
 	}
 }
 
+func hasOtherAliveAlly(actor *CombatFighter, allies map[int32]*CombatFighter) bool {
+	if actor == nil || len(allies) == 0 {
+		return false
+	}
+	for pos, u := range allies {
+		if u != nil && !u.IsDead && pos != actor.Position {
+			return true
+		}
+	}
+	return false
+}
+
 // ChooseSkillFor 选招：autoOrder 越小越优先；跳过被动；冷却中则顺延
 func ChooseSkillFor(f *CombatFighter) *CombatSkill {
-	return chooseSkillFor(f, 0)
+	return chooseSkillForWithAllies(f, nil, false, 0)
 }
 
 // ChooseSkillForExcluding 与 ChooseSkillFor 同源，但排除指定 SkillPos。
@@ -698,13 +740,49 @@ func ChooseSkillFor(f *CombatFighter) *CombatSkill {
 // 排除后若没有可用技能，退回非被动普攻（SkillPos==1），与客户端
 // CombatMainController.lua:2452-2454 的兜底一致；连普攻都没有才返回 nil。
 func ChooseSkillForExcluding(f *CombatFighter, excludeSkillPos int32) *CombatSkill {
-	if sk := chooseSkillFor(f, excludeSkillPos); sk != nil {
+	if sk := chooseSkillForWithAllies(f, nil, false, excludeSkillPos); sk != nil {
 		return sk
 	}
 	if excludeSkillPos == 0 {
 		return nil
 	}
 	return chooseBasicAttack(f)
+}
+
+// ChooseSkillForWithAllies 在 ChooseSkillFor/ChooseSkillForExcluding 基础上校验己方池，
+// 当 ExcludesSelfAllySkill(boxType==4) 且己方除自身外无其他存活队友时跳过该技能。
+func ChooseSkillForWithAllies(f *CombatFighter, allies map[int32]*CombatFighter, excludeSkillPos int32) *CombatSkill {
+	if sk := chooseSkillForWithAllies(f, allies, allies != nil, excludeSkillPos); sk != nil {
+		return sk
+	}
+	if excludeSkillPos == 0 {
+		return nil
+	}
+	return chooseBasicAttack(f)
+}
+
+// IsSPSurielPassiveGatedS2 reports whether overviewID is SP Suriel (10000220) S2
+// 「驱逐」 (15022002/04/11..14), which per I18nData_Xls_1.lua:2453-2562 may only be
+// cast once after its passive AllyLethalPrevent effect triggers.
+func IsSPSurielPassiveGatedS2(overviewID int32) bool {
+	switch overviewID {
+	case 15022002, 15022004, 15022011, 15022012, 15022013, 15022014:
+		return true
+	default:
+		return false
+	}
+}
+
+// CanCastSpecialGate reports whether actor currently satisfies non-CD/non-CP
+// skill-specific cast preconditions (pure read-only; safe under RLock or unlocked).
+func CanCastSpecialGate(actor *CombatFighter, sk *CombatSkill) bool {
+	if sk == nil {
+		return false
+	}
+	if IsSPSurielPassiveGatedS2(sk.OverviewID) {
+		return actor != nil && actor.SPSurielS2Charges > 0
+	}
+	return true
 }
 
 // skillAffordableForNormalCast reports whether actor f has enough CP to pay sk's
@@ -722,23 +800,32 @@ func skillAffordableForNormalCast(f *CombatFighter, sk *CombatSkill) bool {
 	return f.CP >= sk.Cost
 }
 
-func chooseSkillFor(f *CombatFighter, excludeSkillPos int32) *CombatSkill {
+func chooseSkillForWithAllies(f *CombatFighter, allies map[int32]*CombatFighter, checkAllies bool, excludeSkillPos int32) *CombatSkill {
 	if f == nil || len(f.Skills) == 0 {
 		return nil
 	}
-	// t68：5103 技能干扰下自动选招只保留普攻（SkillPos==1 的非被动技能）。
+	// t68：5103 技能干扰及 Rogue 106001 下自动选招只保留普攻（SkillPos==1 或 Index==1 的非被动技能）。
 	// 无普攻槽时返回 nil（全部调用方均已判空：ai.go / autoplan.go / engine.go）。
-	if fighterHasSkillLock(f) {
-		for _, s := range f.Skills {
-			if s != nil && !s.IsPassive && s.SkillPos == 1 && s.SkillPos != excludeSkillPos {
+	if fighterHasSkillLock(f) || f.RogueBasicOnly {
+		for _, slot := range skillFWLiveFighterSlots(f) {
+			s := f.Skills[slot]
+			if s != nil && !s.IsPassive && !isNonBasicSkill(s) && (excludeSkillPos <= 0 || s.SkillPos != excludeSkillPos) {
 				return s
 			}
 		}
 		return nil
 	}
+	hasOtherAlly := false
+	if checkAllies {
+		hasOtherAlly = hasOtherAliveAlly(f, allies)
+	}
 	cands := make([]*CombatSkill, 0, len(f.Skills))
-	for _, s := range f.Skills {
+	for _, slot := range skillFWLiveFighterSlots(f) {
+		s := f.Skills[slot]
 		if s == nil || s.IsPassive || isBattleStartOnlyPseudoActive(s) || (excludeSkillPos > 0 && s.SkillPos == excludeSkillPos) {
+			continue
+		}
+		if checkAllies && ExcludesSelfAllySkill(s) && !hasOtherAlly {
 			continue
 		}
 		cands = append(cands, s)
@@ -756,7 +843,7 @@ func chooseSkillFor(f *CombatFighter, excludeSkillPos int32) *CombatSkill {
 		cands[j] = cur
 	}
 	for _, s := range cands {
-		if s.CurrentCD <= 0 && skillAffordableForNormalCast(f, s) {
+		if s.CurrentCD <= 0 && skillAffordableForNormalCast(f, s) && CanCastSpecialGate(f, s) {
 			return s
 		}
 	}
@@ -779,7 +866,7 @@ func chooseSkillFor(f *CombatFighter, excludeSkillPos int32) *CombatSkill {
 	}
 	var best *CombatSkill
 	for _, s := range cands {
-		if !skillAffordableForNormalCast(f, s) {
+		if !skillAffordableForNormalCast(f, s) || !CanCastSpecialGate(f, s) {
 			continue
 		}
 		if best == nil || s.CurrentCD < best.CurrentCD {
@@ -802,7 +889,8 @@ func chooseBasicAttack(f *CombatFighter) *CombatSkill {
 	if f == nil {
 		return nil
 	}
-	for _, s := range f.Skills {
+	for _, slot := range skillFWLiveFighterSlots(f) {
+		s := f.Skills[slot]
 		if s != nil && !s.IsPassive && s.SkillPos == 1 {
 			return s
 		}

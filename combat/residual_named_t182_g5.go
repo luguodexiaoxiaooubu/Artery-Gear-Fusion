@@ -119,7 +119,7 @@ func (e *CombatEngine) t182G5ApplyState(actor *CombatFighter, cast *CombatSkill,
 		log.Printf("[T182G5] %d 状态载体解析失败 display=%d influence=%d ⇒ 不施加", cast.OverviewID, display, influence)
 		return 0
 	}
-	if prob < 100 && !t50Roll(prob) {
+	if prob < 100 && !e.rollT50PercentLocked(nil, prob, label+":"+itoa32(cast.OverviewID)+":"+itoa32(stateID)+":prob", 0) {
 		return 0 // 「有 N% 的概率」未命中：没有这次状态，不降级
 	}
 	applied := 0
@@ -127,24 +127,17 @@ func (e *CombatEngine) t182G5ApplyState(actor *CombatFighter, cast *CombatSkill,
 		if v == nil || v.IsDead || v.Side == actor.Side {
 			continue
 		}
-		// 概率抵抗：走全仓唯一抵抗入口 debuffResisted（与 boundary_f7f8_t35.go:996 同口径）。
-		// 两条原文都是对敌方施加的减益 ⇒ IsDebuff=true；被测抵抗则这一下不存在（不降级、不重掷）。
-		if debuffResisted(actor, v, ActiveBuffSpec{
-			ItemShowID: display, StateID: stateID, Probability: prob,
-			Duration: dur, IsDebuff: true,
+		// 固定抵抗 + 概率抵抗：走全仓统一抵抗门 stateResistBlockLocked / applyStateWithResistGateLocked。
+		if e.applyStateWithResistGateLocked(actor, v, stateID, prob, dur, stateApplyOptions{
+			ItemShowID:    display,
+			Cause:         label + ":" + itoa32(cast.OverviewID) + ":" + itoa32(stateID) + ":resist",
+			Ordinal:       uint16(v.Position),
+			Label:         label + ":" + itoa32(cast.OverviewID),
+			LegacyHostile: true,
 		}) {
-			log.Printf("[T182G5] %d 状态 %d 被目标抵抗 side=%v pos=%d ⇒ 本次不施加", cast.OverviewID, stateID, v.Side, v.Position)
-			continue
-		}
-		spec := BuffSpecFromConfig(stateID, dur)
-		if spec == nil {
-			log.Printf("[T182G5] %d 状态 %d spec 构造失败 ⇒ 跳过", cast.OverviewID, stateID)
-			continue
-		}
-		spec.Label = label + ":" + itoa32(cast.OverviewID)
-		spec.SourceSide, spec.SourcePos = actor.Side, actor.Position
-		if e.applyBuffLocked(v.Side, v.Position, spec) {
 			applied++
+		} else {
+			log.Printf("[T182G5] %d 状态 %d 未施加（被抵抗/免疫） side=%v pos=%d", cast.OverviewID, stateID, v.Side, v.Position)
 		}
 	}
 	return applied

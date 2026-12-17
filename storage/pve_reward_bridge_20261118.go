@@ -7,8 +7,13 @@ package storage
 // storage 内部的 grantSingleRewardLocked（item_reward_router.go），实现：
 //   - 全 14 域分发（1004 经验、货币、装备、战姬、超级猫球、支援、时装、
 //     头像/头像框/名片/背景、家具/套装、背包道具）
-//   - 货币增量与背包道具快照采集，供 10011 PlayerChangeInfo 增量推送
+//   - 货币本次发放增量（delta，供 MOH 战报记账）与背包道具终值快照采集
 //   - 统一落盘（saveLocked）
+//
+// 注意：PVEGrantBridgeResult.Currency / SettleGrantDetail.Currency 仅记录本次发放的
+// 货币增量（delta），绝对不能直接拷贝进 10011 PlayerChangeInfo.Currency（客户端
+// CoinDataManager.SetDataFromPushData 为绝对终值覆写 mCoinDict[defId].num = count）；
+// 任何 10011 组装路径必须从 Store 读取操作后的权威余额终值。
 //
 // 不修改 item_reward_router.go（只读引用 package-internal 函数）。
 // ============================================================================
@@ -21,8 +26,13 @@ import (
 	"server/pb"
 )
 
-// PVEGrantBridgeResult 封装一次 PVE 发奖事务产生的全部增量同步数据。
-// 供上层网关与结算路径拼装 10011 PlayerChangeInfo 增量推送。
+// PVEGrantBridgeResult 封装一次 PVE 发奖事务产生的全部发放明细与实例同步数据。
+//
+// 语义约定：
+//   - Currency 仅记录本次发奖新入账的货币增量（delta > 0，供 MOH 战报等按单场收益记账）；
+//     10011 PlayerChangeInfo.Currency 必须由网络层从 Store 读取操作后绝对余额终值，
+//     严禁直接透传或覆写为 Currency[i].Count。
+//   - Items 记录操作后背包道具的绝对余量终值（model.PlayerItem 快照）。
 type PVEGrantBridgeResult struct {
 	Rewards       []*pb.Reward
 	Equips        []*model.PlayerEquip

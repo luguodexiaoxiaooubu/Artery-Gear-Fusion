@@ -69,6 +69,7 @@ type PlayerDelta struct {
 	CommanderBGs    []int32
 	TrackGuild      bool
 	GuildPlayer     handler.GuildPlayerSnapshot
+	GuildBuffs      map[int32]int32
 }
 
 // appendPvePush 在 2005 PVE 子系统相关的状态变更后追加一帧 2006 PvePush。
@@ -152,6 +153,7 @@ func (g *HTTPGateway) snapshotPlayerDelta(uid int32) PlayerDelta {
 	if lv, cur, max, ok := g.store.PlayerLevelExpSnapshot(uid); ok {
 		out.Level, out.CurExp, out.MaxExp = lv, cur, max
 	}
+	out.GuildBuffs = g.store.GuildBuffMapSnapshot(uid)
 	return out
 }
 
@@ -412,11 +414,34 @@ func (g *HTTPGateway) appendPlayerDelta(pushes *pb.PushMsg2Client, uid int32, be
 		}
 	}
 
+	if len(after.GuildBuffs) > 0 || len(before.GuildBuffs) > 0 {
+		gbIDs := make([]int32, 0, len(after.GuildBuffs))
+		seenGB := make(map[int32]bool, len(after.GuildBuffs)+len(before.GuildBuffs))
+		for id := range after.GuildBuffs {
+			seenGB[id] = true
+			gbIDs = append(gbIDs, id)
+		}
+		for id := range before.GuildBuffs {
+			if !seenGB[id] {
+				gbIDs = append(gbIDs, id)
+			}
+		}
+		sort.Slice(gbIDs, func(i, j int) bool { return gbIDs[i] < gbIDs[j] })
+		for _, id := range gbIDs {
+			if after.GuildBuffs[id] != before.GuildBuffs[id] {
+				pc.GuildBuff = append(pc.GuildBuff, &pb.GuildBuff{
+					BuffId:  proto.Int32(id),
+					BuffNum: proto.Int32(after.GuildBuffs[id]),
+				})
+			}
+		}
+	}
+
 	hasPCFields := len(pc.Currency) > 0 || len(pc.Items) > 0 || len(pc.ArmorGirls) > 0 ||
 		len(pc.Equips) > 0 || len(pc.SuperCatBalls) > 0 || len(pc.ArmorGirlFashions) > 0 ||
 		len(pc.HeadIcons) > 0 || len(pc.HeadIconFrames) > 0 ||
 		len(pc.NameCards) > 0 || len(pc.CommanderBGs) > 0 ||
-		len(pc.Handbook) > 0 || pc.Power != nil || pc.LevelInfo != nil
+		len(pc.Handbook) > 0 || len(pc.GuildBuff) > 0 || pc.Power != nil || pc.LevelInfo != nil
 
 	if !hasPCFields && len(statBytes) == 0 && len(guildBytes) == 0 {
 		return

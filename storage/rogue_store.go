@@ -185,6 +185,52 @@ func (s *Store) RogueSetSquadAssistLocked(uid, squadID, supportID int32) {
 	}
 }
 
+// RogueReconcileSquadAssistLocked 在持 s.mu 写锁内幂等对齐肉鸽 71 号队支援位与 RogueState：
+//   - 进行中探索或已选支援战姬且 SupportID > 0 → Assist 对齐为 [SupportID]；
+//   - 否则（无进行中探索）→ 若 71 号队已存在且 Assist 非空则清空为 []（不为未开过肉鸽的新号额外造空队）。
+//
+// 返回是否发生实际修改。
+func (s *Store) RogueReconcileSquadAssistLocked(uid, squadID int32, r *model.RogueState) bool {
+	wantSupport := int32(0)
+	if r != nil && (r.IsSetSupportAG || r.CurChapterID > 0) && r.SupportID > 0 {
+		wantSupport = r.SupportID
+	}
+	f := s.findFormationLocked(uid, squadID)
+	if wantSupport > 0 {
+		if f != nil && len(f.Assist) == 1 && f.Assist[0] == wantSupport {
+			return false
+		}
+		s.RogueSetSquadAssistLocked(uid, squadID, wantSupport)
+		return true
+	}
+	if f == nil || len(f.Assist) == 0 {
+		return false
+	}
+	f.Assist = []int32{}
+	return true
+}
+
+// ReconcileRogueSquadAssist 在 10002 登录等写锁外入口幂等对齐肉鸽 71 号队支援位，
+// 仅当实际发生变化时刷新 UpdatedAt 并触发分片落盘。
+func (s *Store) ReconcileRogueSquadAssist(uid, squadID int32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.players[uid]
+	if p == nil {
+		return false
+	}
+	var r *model.RogueState
+	if p.Combat != nil {
+		r = p.Combat.Rogue
+	}
+	if !s.RogueReconcileSquadAssistLocked(uid, squadID, r) {
+		return false
+	}
+	p.UpdatedAt = time.Now().Unix()
+	s.savePlayerLocked(uid)
+	return true
+}
+
 // RogueRecordBattleOutcome 记录 6021 肉鸽战斗（battleType=20）的真实胜负、残血与伤害遥测。
 func (s *Store) RogueRecordBattleOutcome(uid int32, outcome *model.RogueBattleOutcome) error {
 	if outcome == nil {

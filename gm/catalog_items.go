@@ -638,7 +638,8 @@ func resolveI18nKeyText(id int32, key string, isDesc bool) string {
 			return clean
 		}
 	}
-	if value := format(lookupGMCatalogTranslation(key)); value != "" {
+	// Last-resort offline fallback when shared I18n Lua files are unavailable.
+	if value := format(gmCatalogTranslations[key]); value != "" {
 		return value
 	}
 	return ""

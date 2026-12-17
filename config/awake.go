@@ -50,22 +50,44 @@ type AwakeManager struct {
 }
 
 var (
-	awakeOnce sync.Once
-	awakeCfg  *AwakeManager
-	awakeErr  error
+	awakeMu     sync.RWMutex
+	awakeDir    string
+	awakeEpoch  uint64
+	awakeLoaded bool
+	awakeCfg    *AwakeManager
+	awakeErr    error
 )
 
-// GetAwakeManager 返回觉醒配表单例；缺表时返回 error（fail-fast，不做零值兜底）。
+// GetAwakeManager 返回觉醒配表只读快照；按 resolveAGConfigDir() 与全局重载代次缓存，
+// 支持目录切换/热重载自动刷新；缺表时返回 error（fail-fast，不做零值兜底）。
 func GetAwakeManager() (*AwakeManager, error) {
-	awakeOnce.Do(func() {
-		dir, err := resolveAGConfigDir()
-		if err != nil {
-			awakeErr = err
-			return
-		}
-		awakeCfg, awakeErr = loadAwakeManager(dir)
-	})
-	return awakeCfg, awakeErr
+	dir, err := resolveAGConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	dirKey := normalizeConfigDirKey(dir)
+	epoch := currentGlobalConfigReloadEpoch()
+
+	awakeMu.RLock()
+	if awakeLoaded && awakeDir == dirKey && awakeEpoch == epoch {
+		cfg, loadErr := awakeCfg, awakeErr
+		awakeMu.RUnlock()
+		return cfg, loadErr
+	}
+	awakeMu.RUnlock()
+
+	awakeMu.Lock()
+	defer awakeMu.Unlock()
+	if awakeLoaded && awakeDir == dirKey && awakeEpoch == epoch {
+		return awakeCfg, awakeErr
+	}
+	cfg, loadErr := loadAwakeManager(dir)
+	awakeDir = dirKey
+	awakeEpoch = epoch
+	awakeCfg = cfg
+	awakeErr = loadErr
+	awakeLoaded = true
+	return cfg, loadErr
 }
 
 func loadAwakeManager(dir string) (*AwakeManager, error) {

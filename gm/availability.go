@@ -175,11 +175,67 @@ func (s *Server) handleOperationState(w http.ResponseWriter, r *http.Request) {
 	}{true, request.Kind, request.ID, appliedMode, open, appliedSchedule.Enabled, unixTimeOrNil(appliedSchedule.StartTime), unixTimeOrNil(appliedSchedule.EndTime), appliedSchedule.BossID, delivery})
 }
 
-type closeAllPoolsRequest struct {
+type bulkOperationToggleRequest struct {
 	Reason string `json:"reason"`
 }
 
+func (s *Server) handleOpenAllPools(w http.ResponseWriter, r *http.Request) {
+	s.handleBulkOperationToggle(
+		w,
+		r,
+		"pool",
+		"operations.pools.open_all",
+		"GM 一键开启全部卡池",
+		"批量开启卡池保存失败，请检查配置路径和审计记录",
+		func() (int, int, error) { return s.cfg.OpenAllPoolSchedules() },
+	)
+}
+
 func (s *Server) handleCloseAllPools(w http.ResponseWriter, r *http.Request) {
+	s.handleBulkOperationToggle(
+		w,
+		r,
+		"pool",
+		"operations.pools.close_all",
+		"GM 一键关闭全部卡池",
+		"批量关闭卡池保存失败，请检查配置路径和审计记录",
+		func() (int, int, error) { return s.cfg.DisableAllPoolSchedules() },
+	)
+}
+
+func (s *Server) handleOpenAllActivities(w http.ResponseWriter, r *http.Request) {
+	s.handleBulkOperationToggle(
+		w,
+		r,
+		"activity",
+		"operations.activities.open_all",
+		"GM 一键开启全部活动",
+		"批量开启活动保存失败，请检查配置路径和审计记录",
+		func() (int, int, error) { return s.cfg.OpenAllActivitySchedules() },
+	)
+}
+
+func (s *Server) handleCloseAllActivities(w http.ResponseWriter, r *http.Request) {
+	s.handleBulkOperationToggle(
+		w,
+		r,
+		"activity",
+		"operations.activities.close_all",
+		"GM 一键关闭全部活动",
+		"批量关闭活动保存失败，请检查配置路径和审计记录",
+		func() (int, int, error) { return s.cfg.DisableAllActivitySchedules() },
+	)
+}
+
+func (s *Server) handleBulkOperationToggle(
+	w http.ResponseWriter,
+	r *http.Request,
+	kind string,
+	action string,
+	defaultReason string,
+	saveErrorMessage string,
+	apply func() (int, int, error),
+) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w, http.MethodPost)
 		return
@@ -188,7 +244,7 @@ func (s *Server) handleCloseAllPools(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "运营配置不可用")
 		return
 	}
-	var request closeAllPoolsRequest
+	var request bulkOperationToggleRequest
 	if r.ContentLength != 0 {
 		if err := readJSON(w, r, &request); err != nil {
 			writeReadJSONError(w, err)
@@ -201,26 +257,25 @@ func (s *Server) handleCloseAllPools(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if request.Reason == "" {
-		request.Reason = "GM 一键关闭全部卡池"
+		request.Reason = defaultReason
 	}
 
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
 
-	const action = "operations.pools.close_all"
 	details := map[string]any{
-		"kind":   "pool",
+		"kind":   kind,
 		"reason": request.Reason,
 	}
 	if err := s.auditAction(action, 0, "attempt", details); err != nil {
 		writeError(w, http.StatusInternalServerError, "审计写入失败")
 		return
 	}
-	changed, total, err := s.cfg.DisableAllPoolSchedules()
+	changed, total, err := apply()
 	if err != nil {
 		details["error"] = err.Error()
 		_ = s.auditAction(action, 0, "failure", details)
-		writeError(w, http.StatusInternalServerError, "批量关闭卡池保存失败，请检查配置路径和审计记录")
+		writeError(w, http.StatusInternalServerError, saveErrorMessage)
 		return
 	}
 	delivery := DeliveryResult{State: "unavailable", ClientApplied: "unknown"}

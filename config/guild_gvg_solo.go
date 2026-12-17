@@ -12,7 +12,9 @@ package config
 //   - 23999998 / 10000 / 3 / 1：client_dump/configs_lua/GuildconfigData_Xls.lua
 //     4001.data1 / 4002.data1 / 4003.data1 / 4022.data1；
 //   - 4007/4008/4009：同表 data3 = {{itemid=1080,rewardnum=5/3/0}}；
-//   - 1500/800/200：GuildgvgshiptypeData_Xls 1/2/3.shipHP；
+//   - 4010/4011/4012：同表 data1 = 120/60/0（胜/平/负据点扣血，官方 help_gvg_4_i18n 实证 800->680=-120）；
+//   - 4025/4026：同表 data1 = 60/120（平/胜单场基础得分，官方 help_gvg_3_i18n 实证 3 次出击 620 分）；
+//   - 1500/800/200 与 breakPoint 1000/500/100：GuildgvgshiptypeData_Xls 1/2/3；
 //   - 位置->舰型：GuildgvgfleetData_Xls 1=fleetType1，2..4=fleetType2，5..30=fleetType3。
 //
 // 奖励物品 1080 是真实奖章道具（ItemshowData.type=82），不是编造 id。
@@ -22,13 +24,20 @@ const (
 	// GuildGvgBattleSectionID 是 GuildconfigData 4001.data1，与
 	// GuildgvgseasonData.gvgSeasonBattle / 客户端 MapPreLoadControl 硬编码一致。
 	GuildGvgBattleSectionID int32 = 23999998
-	// GuildGvgWinScore 是 GuildconfigData 4002.data1（胜利积分）。
-	GuildGvgWinScore int32 = 10000
 	// GuildGvgAttackMaxNum 是 GuildconfigData 4003.data1（每人每轮进攻次数）。
 	GuildGvgAttackMaxNum int32 = 3
-	// GuildGvgSameFleetAttackMax 是 GuildconfigData 4022.data1。单人模式
-	// 230005 恒回 attackedNum=0 以绕开该限制（显式放宽，日志标注）。
-	GuildGvgSameFleetAttackMax int32 = 1
+
+	// GuildGvgShipDamageWin/Draw/Lose 是 GuildconfigData 4010/4011/4012.data1
+	// （2-0 胜 -120、1-1 平 -60、0-2 负 -0，匹配官方 help_gvg_4_i18n 800->680）。
+	GuildGvgShipDamageWin  int32 = 120
+	GuildGvgShipDamageDraw int32 = 60
+	GuildGvgShipDamageLose int32 = 0
+
+	// GuildGvgAttackWinScore/DrawScore/LoseScore 是 GuildconfigData 4026/4025.data1
+	// （单场基础积分：2-0 胜 120、1-1 平 60、0-2 负 0；击毁据点额外加 BreakPoint）。
+	GuildGvgAttackWinScore  int32 = 120
+	GuildGvgAttackDrawScore int32 = 60
+	GuildGvgAttackLoseScore int32 = 0
 
 	// GuildGvgShadowGuildIDOffset 是模拟公会 id 相对本公会的偏移。
 	GuildGvgShadowGuildIDOffset int32 = 100000
@@ -44,22 +53,23 @@ const (
 	GuildGvgRewardItemID int32 = 1080
 )
 
-// GvgFleetShip 是某个据点位置对应的舰型/血量。
+// GvgFleetShip 是某个据点位置对应的舰型/血量/击破分。
 type GvgFleetShip struct {
-	Position  int32
-	FleetType int32
-	ShipHP    int32
+	Position   int32
+	FleetType  int32
+	ShipHP     int32
+	BreakPoint int32
 }
 
 // GuildGvgFleetShip 返回据点位置的舰队属性（GuildgvgfleetData + GuildgvgshiptypeData）。
 func GuildGvgFleetShip(position int32) (GvgFleetShip, bool) {
 	switch {
 	case position == 1:
-		return GvgFleetShip{Position: position, FleetType: 1, ShipHP: 1500}, true
+		return GvgFleetShip{Position: position, FleetType: 1, ShipHP: 1500, BreakPoint: 1000}, true
 	case position >= 2 && position <= 4:
-		return GvgFleetShip{Position: position, FleetType: 2, ShipHP: 800}, true
+		return GvgFleetShip{Position: position, FleetType: 2, ShipHP: 800, BreakPoint: 500}, true
 	case position >= 5 && position <= 30:
-		return GvgFleetShip{Position: position, FleetType: 3, ShipHP: 200}, true
+		return GvgFleetShip{Position: position, FleetType: 3, ShipHP: 200, BreakPoint: 100}, true
 	}
 	return GvgFleetShip{}, false
 }
@@ -70,6 +80,43 @@ func GuildGvgFleetMaxHP(position int32) int32 {
 		return ship.ShipHP
 	}
 	return 0
+}
+
+// GuildGvgFleetBreakPoint 返回击毁据点时的额外击破积分；非法位置返回 0。
+func GuildGvgFleetBreakPoint(position int32) int32 {
+	if ship, ok := GuildGvgFleetShip(position); ok {
+		return ship.BreakPoint
+	}
+	return 0
+}
+
+// GuildGvgShipDamage 返回胜/平/负对应的战略 shipHP 扣减值（4010/4011/4012）。
+func GuildGvgShipDamage(win, draw bool) int32 {
+	switch {
+	case win:
+		return GuildGvgShipDamageWin
+	case draw:
+		return GuildGvgShipDamageDraw
+	default:
+		return GuildGvgShipDamageLose
+	}
+}
+
+// GuildGvgBattleScore 返回单场进攻基础积分（4026/4025）；shipDestroyed 为真时加 BreakPoint。
+func GuildGvgBattleScore(win, draw bool, position int32, shipDestroyed bool) int32 {
+	var score int32
+	switch {
+	case win:
+		score = GuildGvgAttackWinScore
+	case draw:
+		score = GuildGvgAttackDrawScore
+	default:
+		score = GuildGvgAttackLoseScore
+	}
+	if shipDestroyed {
+		score += GuildGvgFleetBreakPoint(position)
+	}
+	return score
 }
 
 // GuildGvgBattleRewardCount 返回胜/平/负的奖章数量（4007/4008/4009）。

@@ -9,14 +9,20 @@ import (
 	"log/slog"
 	"net"
 	"runtime/debug"
+	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"server/combat"
+	"server/config"
 	"server/handler"
 	"server/logging"
+	"server/model"
 	"server/pb"
 	"server/storage"
 )
@@ -70,6 +76,16 @@ type TCPServer struct {
 	chatMu    sync.Mutex
 	chatConns map[int32]*chatConnReg
 
+	// NP-18: bounded asynchronous chat broadcast queue and worker pool so a single
+	// stalled/slow connection never blocks the sender or other healthy chat clients.
+	broadcastMu          sync.Mutex
+	broadcastCh          chan chatBroadcastJob
+	broadcastClosed      bool
+	broadcastWG          sync.WaitGroup
+	broadcastPending     sync.WaitGroup
+	broadcastDropWarnSec atomic.Int64
+	broadcastDropped     atomic.Uint64
+
 	// rtaMu / rtaConns 记录每个在线 uid 当前的 RTA/RTA战斗 TCP 连接，用于跨连接异步推送。
 	rtaMu    sync.Mutex
 	rtaConns map[int32]*rtaConnReg
@@ -98,8 +114,48 @@ type TCPServer struct {
 	combatEngineMu sync.RWMutex
 	combatEngines  map[int32]*combat.CombatEngine
 
+	// onlineMetaMu protects connMeta (per-connection metadata for GM online
+	// player inspection and safe admin kick). Leaf lock: never acquire Store,
+	// CombatEngine, RTA, or conn.Close() while holding onlineMetaMu.
+	onlineMetaMu sync.RWMutex
+	connMeta     map[net.Conn]*tcpConnMeta
+	connSeq      atomic.Uint64
+
 	// metrics collects lightweight per-CmdID latency and connection counters.
 	metrics *RuntimeMetrics
+}
+
+// GMOnlinePlayer is a thread-safe point-in-time snapshot of an online player
+// exposed to the GM dashboard and player management console.
+type GMOnlinePlayer struct {
+	UID             int32  `json:"uid"`
+	RemoteAddr      string `json:"remoteAddr"`
+	ConnectedAtUnix int64  `json:"connectedAtUnix"`
+	LastActiveUnix  int64  `json:"lastActiveUnix"`
+	OnlineSeconds   int64  `json:"onlineSeconds"`
+	LastCmdID       int32  `json:"lastCmdId"`
+	InBattle        bool   `json:"inBattle"`
+	BattleKind      string `json:"battleKind"`
+	BattleID        int32  `json:"battleId"`
+	SessionID       string `json:"sessionId"`
+}
+
+type tcpConnMeta struct {
+	conn         net.Conn
+	state        *tcpConnState
+	sessionID    string
+	remoteAddr   string
+	uid          int32
+	token        string
+	serverType   int32
+	connectedAt  time.Time
+	lastActiveAt time.Time
+	lastCmdID    int32
+	inBattle     bool
+	battleType   int32
+	battleID     int32
+	playSession  string
+	kickReason   string
 }
 
 // SectionSourceObservation 是一次 EnterSection 的**内容来源观测**（只读）。
@@ -156,6 +212,7 @@ func NewTCPServer(addr string, store *storage.Store) *TCPServer {
 		gmLiveSessions:    make(map[int32]map[*gmLiveSession]struct{}),
 		sectionObs:        make(map[string]SectionSourceObservation),
 		combatEngines:     make(map[int32]*combat.CombatEngine),
+		connMeta:          make(map[net.Conn]*tcpConnMeta),
 		metrics:           DefaultRuntimeMetrics(),
 	}
 	s.combat.RTA.EnableLiveTwoPlayer(s.pushToRTAUID)
@@ -313,6 +370,7 @@ func (s *TCPServer) Stop() error {
 		}
 	})
 	s.wg.Wait()
+	s.stopChatBroadcasts()
 	return nil
 }
 
@@ -413,7 +471,8 @@ func (s *TCPServer) serveConn(conn net.Conn) {
 	}()
 	defer func() {
 		if panicValue := recover(); panicValue != nil {
-			log.Printf("[TCP] connection worker panicked (%T)\n%s", panicValue, debug.Stack())
+			log.Printf("[PANIC][TCP] connection worker panicked remote=%s err=%v\n%s",
+				remoteAddrString(conn), panicValue, debug.Stack())
 		}
 	}()
 	s.handleConn(conn, state)
@@ -528,6 +587,57 @@ func remoteAddrString(conn net.Conn) string {
 	return conn.RemoteAddr().String()
 }
 
+// detachConnSession unregisters all per-login session registrations owned by
+// (conn, state) without closing the underlying connection. Shared by
+// prepareSocketLogin (same-connection relogin) and cleanupConnSession (disconnect).
+func (s *TCPServer) detachConnSession(conn net.Conn, state *tcpConnState) {
+	if s == nil || state == nil {
+		return
+	}
+	s.unregisterGameConn(state.token, state.serverType)
+	s.unregisterChatConn(state.uid, conn)
+	s.unregisterGuildConn(state.uid, conn)
+	s.unregisterRTAConn(state.uid, conn)
+	s.unregisterCombatEngine(state.uid, state.combatEngine)
+	s.gmPresenceRemove(state)
+	s.clearSectionObservation(remoteAddrString(conn))
+	clearWorldBossRelayTeams(state)
+	clearNonTurnSupportState(state)
+}
+
+// cleanupConnSession is the single disconnect cleanup path for handleConn.
+// It cancels per-session timers, unregisters connection metadata and all
+// per-session registries, releases the HTTP->TCP handoff, and logs disconnect.
+func (s *TCPServer) cleanupConnSession(conn net.Conn, state *tcpConnState, sessionID, remoteAddr string, connectedAt time.Time, disconnectReason string) {
+	if state != nil {
+		state.cancelSession()
+	}
+	if s == nil {
+		return
+	}
+	metaCopy, _ := s.unregisterConnMeta(conn)
+	finalReason := disconnectReason
+	if metaCopy.kickReason != "" {
+		finalReason = "kick:" + metaCopy.kickReason
+	}
+	durMS := time.Since(connectedAt).Milliseconds()
+	uid := int32(0)
+	serverType := int32(0)
+	if state != nil {
+		uid = state.uid
+		serverType = state.serverType
+	}
+	if finalReason == "eof" || finalReason == "server_shutdown" || strings.HasPrefix(finalReason, "kick:") {
+		log.Printf("[TCP][SESSION] disconnect uid=%d server_type=%d session=%s remote=%s duration_ms=%d reason=%q",
+			uid, serverType, sessionID, remoteAddr, durMS, finalReason)
+	} else {
+		log.Printf("[WARN][TCP][SESSION] disconnect uid=%d server_type=%d session=%s remote=%s duration_ms=%d reason=%q",
+			uid, serverType, sessionID, remoteAddr, durMS, finalReason)
+	}
+	s.detachConnSession(conn, state)
+	s.releasePromotionIdentity(state)
+}
+
 // prepareSocketLogin detaches the previous identity before the login packet is
 // resolved. The fresh tcpConnState keeps only the gateway worker pointer, so a
 // rejected account switch cannot make the later connection-close defer
@@ -536,20 +646,9 @@ func (s *TCPServer) prepareSocketLogin(conn net.Conn, state *tcpConnState) {
 	if s == nil || state == nil {
 		return
 	}
-	oldUID := state.uid
-	oldToken := state.token
-	oldServerType := state.serverType
-	oldEngine := state.combatEngine
-
-	s.unregisterGameConn(oldToken, oldServerType)
-	s.unregisterChatConn(oldUID, conn)
-	s.unregisterGuildConn(oldUID, conn)
-	s.unregisterCombatEngine(oldUID, oldEngine)
-	s.gmPresenceRemove(state)
-	s.clearSectionObservation(remoteAddrString(conn))
-	clearWorldBossRelayTeams(state)
-	clearNonTurnSupportState(state)
-
+	state.rotateSessionDone()
+	s.detachConnSession(conn, state)
+	s.resetConnMetaIdentity(conn)
 	state.resetForRelogin()
 }
 
@@ -689,37 +788,144 @@ func (s *TCPServer) unregisterGuildConn(uid int32, conn net.Conn) {
 	s.guildConnMu.Unlock()
 }
 
+const (
+	chatBroadcastQueueCap   = 1024
+	chatBroadcastWorkerCnt  = 8
+	tcpPushFanoutMaxWorkers = 16
+)
+
+type chatBroadcastJob struct {
+	target chatBroadcastTarget
+	msgID  int32
+	body   []byte
+}
+
+func fanoutTCPTargets(targets []chatBroadcastTarget, fn func(t chatBroadcastTarget) int) int {
+	n := len(targets)
+	if n == 0 {
+		return 0
+	}
+	if n == 1 {
+		return fn(targets[0])
+	}
+	workers := n
+	if workers > tcpPushFanoutMaxWorkers {
+		workers = tcpPushFanoutMaxWorkers
+	}
+	var next atomic.Int64
+	var delivered atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= n {
+					return
+				}
+				if d := fn(targets[idx]); d > 0 {
+					delivered.Add(int64(d))
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return int(delivered.Load())
+}
+
+func (s *TCPServer) chatBroadcastWorker(ch <-chan chatBroadcastJob) {
+	defer s.broadcastWG.Done()
+	for job := range ch {
+		func() {
+			defer s.broadcastPending.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					log.Printf("[PANIC][TCP] chat broadcast worker recovered: %v\n%s", rec, debug.Stack())
+				}
+			}()
+			_, _ = writeTCPPacketWithTimeout(job.target.conn, job.target.state, job.msgID, job.body, tcpBroadcastWriteTimeout)
+		}()
+	}
+}
+
+func (s *TCPServer) enqueueChatBroadcast(job chatBroadcastJob) bool {
+	if s == nil || job.target.conn == nil || len(job.body) == 0 {
+		return false
+	}
+	s.broadcastMu.Lock()
+	if s.broadcastClosed {
+		s.broadcastMu.Unlock()
+		return false
+	}
+	if s.broadcastCh == nil {
+		s.broadcastCh = make(chan chatBroadcastJob, chatBroadcastQueueCap)
+		for i := 0; i < chatBroadcastWorkerCnt; i++ {
+			s.broadcastWG.Add(1)
+			go s.chatBroadcastWorker(s.broadcastCh)
+		}
+	}
+	ch := s.broadcastCh
+	s.broadcastPending.Add(1)
+	select {
+	case ch <- job:
+		s.broadcastMu.Unlock()
+		return true
+	default:
+		s.broadcastPending.Done()
+		s.broadcastMu.Unlock()
+		dropped := s.broadcastDropped.Add(1)
+		nowSec := time.Now().Unix()
+		lastSec := s.broadcastDropWarnSec.Load()
+		if nowSec-lastSec >= 5 && s.broadcastDropWarnSec.CompareAndSwap(lastSec, nowSec) {
+			log.Printf("[TCP] WARN chat broadcast queue full (cap=%d, dropped=%d); dropping chat push", cap(ch), dropped)
+		}
+		return false
+	}
+}
+
+func (s *TCPServer) stopChatBroadcasts() {
+	if s == nil {
+		return
+	}
+	s.broadcastMu.Lock()
+	if !s.broadcastClosed {
+		s.broadcastClosed = true
+		if s.broadcastCh != nil {
+			close(s.broadcastCh)
+		}
+	}
+	s.broadcastMu.Unlock()
+	s.broadcastWG.Wait()
+}
+
+// flushChatBroadcastsForTest blocks until all previously enqueued asynchronous
+// chat broadcast jobs have finished writing to their target connections.
+func (s *TCPServer) flushChatBroadcastsForTest() {
+	if s == nil {
+		return
+	}
+	s.broadcastPending.Wait()
+}
+
 func (s *TCPServer) pushGuildPlayerChangeToUID(uid int32, body []byte) int {
 	if s == nil || uid <= 0 || len(body) == 0 {
 		return 0
 	}
-	seen := make(map[net.Conn]*tcpConnState)
-	s.guildConnMu.Lock()
-	for conn, state := range s.guildConns[uid] {
-		if conn != nil && (state == nil || state.serverType != 5) {
-			seen[conn] = state
-		}
-	}
-	s.guildConnMu.Unlock()
-
-	s.chatMu.Lock()
-	if reg := s.chatConns[uid]; reg != nil && reg.conn != nil {
-		if reg.state == nil || reg.state.serverType != 5 {
-			seen[reg.conn] = reg.state
-		}
-	}
-	s.chatMu.Unlock()
-
+	seen := s.collectGuildPushConns(uid)
 	if len(seen) == 0 {
 		return 0
 	}
-	delivered := 0
+	targets := make([]chatBroadcastTarget, 0, len(seen))
 	for conn, state := range seen {
-		if _, err := writeTCPPacket(conn, state, pb.CmdPlayerChangeInfo, body); err == nil {
-			delivered++
-		}
+		targets = append(targets, chatBroadcastTarget{conn: conn, state: state})
 	}
-	return delivered
+	return fanoutTCPTargets(targets, func(t chatBroadcastTarget) int {
+		if _, err := writeTCPPacketWithTimeout(t.conn, t.state, pb.CmdPlayerChangeInfo, body, tcpBroadcastWriteTimeout); err == nil {
+			return 1
+		}
+		return 0
+	})
 }
 
 // updateChatChannel 5005-chat 切频道成功后同步登记的频道。
@@ -748,8 +954,16 @@ func (s *TCPServer) broadcastChatPush(worldChannel int32, body []byte) {
 		}
 	}
 	s.chatMu.Unlock()
+	if len(targets) == 0 {
+		return
+	}
+	payload := append([]byte(nil), body...)
 	for _, t := range targets {
-		writeTCPPacket(t.conn, t.state, int32(pb.CmdEnum_CmdEnum_ChatMessagePush), body)
+		s.enqueueChatBroadcast(chatBroadcastJob{
+			target: t,
+			msgID:  int32(pb.CmdEnum_CmdEnum_ChatMessagePush),
+			body:   payload,
+		})
 	}
 }
 
@@ -780,30 +994,30 @@ func (s *TCPServer) pushChatBootstrapWithState(conn net.Conn, state *tcpConnStat
 }
 
 func (s *TCPServer) encodeSenderChatInfo(senderUID int32) ([]byte, bool) {
-	p, ok := s.store.GetPlayer(senderUID)
-	if !ok || p == nil {
+	var data handler.ChatInfoData
+	if !s.store.WithPlayerRLocked(senderUID, func(p *model.Player) {
+		data = handler.ChatInfoData{
+			ID:            p.UID,
+			Icon:          p.Icon,
+			Level:         p.Level,
+			Name:          p.Name,
+			Content:       p.Content,
+			LastLoginTime: int32(p.UpdatedAt),
+			Combat:        p.Power,
+			Birthday:      p.Birthday,
+			CreateTime:    int32(p.CreatedAt),
+			Head:          p.HeadFrame,
+			NameCard:      p.NameCard,
+			CommanderBG:   p.CommanderBG,
+			PVPSeasonRank: p.PVPSeasonRank,
+		}
+	}) {
 		return nil, false
 	}
-	var guildName string
 	if s.mGuild != nil {
-		guildName = s.mGuild.GuildNameOf(senderUID)
+		data.GuildName = s.mGuild.GuildNameOf(senderUID)
 	}
-	return s.chatHandler.EncodeChatInfo(handler.ChatInfoData{
-		ID:            p.UID,
-		Icon:          p.Icon,
-		Level:         p.Level,
-		Name:          p.Name,
-		Content:       p.Content,
-		LastLoginTime: int32(p.UpdatedAt),
-		Combat:        p.Power,
-		Birthday:      p.Birthday,
-		CreateTime:    int32(p.CreatedAt),
-		Head:          p.HeadFrame,
-		GuildName:     guildName,
-		NameCard:      p.NameCard,
-		CommanderBG:   p.CommanderBG,
-		PVPSeasonRank: p.PVPSeasonRank,
-	}), true
+	return s.chatHandler.EncodeChatInfo(data), true
 }
 
 // buildPlayerChatPush 用发送者的 live Player 构造一条 5006 世界频道推送。
@@ -817,20 +1031,25 @@ func (s *TCPServer) buildPlayerChatPush(senderUID int32, message string, message
 }
 
 func (s *TCPServer) handleConn(conn net.Conn, state *tcpConnState) {
-	// 连接关闭时注销 game 身份，否则同 token 的后续连接永远判不回 game。
-	// 闭包延迟求值：defer 的参数在注册时求值，必须包一层才能拿到退出时的身份。
-	// t98：chat 身份一并注销（延迟求值同样适用——uid/serverType 在 5001 才定型）。
-	defer s.gmPresenceRemove(state)
+	if state == nil {
+		state = &tcpConnState{}
+	}
+	state.sessionDoneChan()
+	connMeta := s.registerConnMeta(conn, state)
+	sessionID := ""
+	remoteAddr := remoteAddrString(conn)
+	connectedAt := time.Now()
+	if connMeta != nil {
+		sessionID = connMeta.sessionID
+		remoteAddr = connMeta.remoteAddr
+		connectedAt = connMeta.connectedAt
+	}
+	log.Printf("[TCP][SESSION] connect session=%s remote=%s", sessionID, remoteAddr)
+	disconnectReason := "eof"
+
+	// 断线唯一收口 defer：取消本会话延时协程、注销全部会话注册表、释放登录衔接标记并打印断线日志。
 	defer func() {
-		s.unregisterGameConn(state.token, state.serverType)
-		s.unregisterChatConn(state.uid, conn)
-		s.unregisterGuildConn(state.uid, conn)
-		s.unregisterRTAConn(state.uid, conn)
-		s.unregisterCombatEngine(state.uid, state.combatEngine)
-		s.releasePromotionIdentity(state)
-		s.clearSectionObservation(remoteAddrString(conn))
-		clearWorldBossRelayTeams(state)
-		clearNonTurnSupportState(state)
+		s.cleanupConnSession(conn, state, sessionID, remoteAddr, connectedAt, disconnectReason)
 	}()
 	reader := acquireTCPReader(conn)
 	defer releaseTCPReader(reader)
@@ -838,6 +1057,7 @@ func (s *TCPServer) handleConn(conn net.Conn, state *tcpConnState) {
 	for {
 		select {
 		case <-s.quit:
+			disconnectReason = "server_shutdown"
 			return
 		default:
 		}
@@ -857,14 +1077,22 @@ func (s *TCPServer) handleConn(conn net.Conn, state *tcpConnState) {
 			if err != io.EOF {
 				select {
 				case <-s.quit:
+					disconnectReason = "server_shutdown"
 				default:
-					var netErr net.Error
-					if errors.As(err, &netErr) && netErr.Timeout() {
-						s.metricsOrDefault().RecordTCPIdleTimeout()
-						log.Printf("[TCP] Idle read timeout after %s (uid=%d auth=%v remote=%s)",
-							readTimeout, state.uid, authenticated, remoteAddrString(conn))
+					if kickReason := s.connKickReason(conn); kickReason != "" {
+						disconnectReason = "kick:" + kickReason
 					} else {
-						log.Printf("[TCP] Read error: %v", err)
+						var netErr net.Error
+						if errors.As(err, &netErr) && netErr.Timeout() {
+							disconnectReason = "idle_timeout"
+							s.metricsOrDefault().RecordTCPIdleTimeout()
+							log.Printf("[WARN][TCP] Idle read timeout after %s (uid=%d auth=%v session=%s remote=%s)",
+								readTimeout, state.uid, authenticated, sessionID, remoteAddr)
+						} else {
+							disconnectReason = err.Error()
+							log.Printf("[ERROR][TCP] Read error uid=%d session=%s remote=%s err=%v",
+								state.uid, sessionID, remoteAddr, err)
+						}
 					}
 				}
 			}
@@ -874,10 +1102,9 @@ func (s *TCPServer) handleConn(conn net.Conn, state *tcpConnState) {
 		func() {
 			defer func() {
 				if rec := recover(); rec != nil {
-					log.Printf("[TCP] PANIC recovered uid=%d msgId=%d err=%v\n%s",
-						state.uid, pkt.MsgID, rec, debug.Stack())
-					errBytes, _ := proto.Marshal(&pb.ErrorMsg_S2C{ErrorCode: proto.Int32(9998)})
-					writeTCPPacket(conn, state, int32(pb.Cmd_Error), errBytes)
+					log.Printf("[PANIC][TCP] recovered uid=%d msgId=%d session=%s remote=%s err=%v\n%s",
+						state.uid, pkt.MsgID, sessionID, remoteAddr, rec, debug.Stack())
+					s.sendTCPError(conn, state, 9998)
 				}
 			}()
 
@@ -900,7 +1127,7 @@ func (s *TCPServer) handleConn(conn net.Conn, state *tcpConnState) {
 			// 10011 货币增量（Slice 1）：处理前后对比货币快照，有变化才推。
 			// 只在「同一 uid + 10002 已下发」时做，避免登录握手阶段误推。
 			uidBefore := state.uid
-			canSync := state.serverType != 5 && uidBefore > 0 && s.store.LoginInfoServed(uidBefore)
+			canSync := state.serverType != 5 && s.isLoginInfoServedForState(state, uidBefore)
 			var before CurrencyState
 			var beforeFuncs []int32
 			var beforeHB map[int32]int32
@@ -916,12 +1143,14 @@ func (s *TCPServer) handleConn(conn net.Conn, state *tcpConnState) {
 				}
 			}
 
+			state.resetDispatchSyncState()
 			reqStart := time.Now()
 			reqErr := s.dispatchWithErr(conn, pkt, state)
 			dur := time.Since(reqStart)
 			if pkt.MsgID != int32(pb.Cmd_HeartBeat) {
 				logging.RecordRequestActivity()
 			}
+			s.updateConnMetaFromState(conn, state, pkt.MsgID, time.Now())
 			isSlow := logSlowTCPPacket(pkt.MsgID, state.uid, dur, reqErr)
 			s.metricsOrDefault().RecordTCP(pkt.MsgID, dur, reqErr != "", isSlow)
 			if shouldLogRequest(pkt.MsgID, reqErr) {
@@ -932,6 +1161,7 @@ func (s *TCPServer) handleConn(conn net.Conn, state *tcpConnState) {
 				slog.Log(context.Background(), level, "[TCP] request",
 					slog.Int("uid", int(state.uid)),
 					slog.Int("cmd_id", int(pkt.MsgID)),
+					slog.String("remote", clientIPFromRemoteAddr(remoteAddr)),
 					slog.Int64("duration_ms", dur.Milliseconds()),
 					slog.String("err", reqErr),
 				)
@@ -947,7 +1177,7 @@ func (s *TCPServer) handleConn(conn net.Conn, state *tcpConnState) {
 
 			if canSync && state.uid == uidBefore {
 				if after, ok := s.snapshotCurrency(uidBefore); ok {
-					if rewards := CurrencyDelta(before, after); len(rewards) > 0 {
+					if rewards := state.filterUnpushedCurrency(CurrencyDelta(before, after)); len(rewards) > 0 {
 						pushPlayerChangeCurrency(conn, state, uidBefore, rewards, s.powerTimeOf(uidBefore))
 					}
 				}
@@ -1005,70 +1235,142 @@ func (s *TCPServer) handleConn(conn net.Conn, state *tcpConnState) {
 				}
 			}
 
-			// 19002 下发时机（主路径）：处理完任意一条客户端消息之后补推。
-			//
-			// 「直接进主城」的客户端（PlayerLogin_S2C.section=0 -> S1EnterMain）不会发
-			// EnterSection，只靠 EnterSection 分支会一次都收不到 19002，主界面随即在
-			// m_SignMainDataList（nil）上抛 Lua 异常。
-			//
-			// 前置条件 getInfoServed：该 uid 的 HTTP 10002 响应必须已写出，保证 19002
-			// 晚于客户端 SignDataManager.Init()，否则客户端 m_leftDataList 仍为 nil。
-			// promotionPushSent 保证同一连接只推一次（EnterSection 兜底不会重复）。
-			if s.store.LoginInfoServed(state.uid) && pushPromotionInfoPush(conn, state) {
-				log.Printf("[TCP] Pushed 19002 PromotionInfoPush after msgId=%d (uid=%d getInfoServed)", pkt.MsgID, state.uid)
-			}
-
-			// 2012 DisplayPush：与 2008 同批，但必须**先发**。客户端建格前先查
-			// CheckIsDisplay（work/_apk_uisection.lua:694），可见性表未就位时
-			// 2008 触发的重建会把新解锁节点漏掉一次。
-			if s.pveHandler != nil && s.store.LoginInfoServed(state.uid) {
-				if body, err := handler.BuildDisplayPush(state.uid, s.store); err == nil {
-					pushDisplayPush(conn, state, body)
-				}
-			}
-
-			// 2008 ChapterListPush：与 19002 同批（同样以「10002 已写出」为前提），
-			// 每连接一次。章节树只在客户端进来后重建一次即可，进图/结算的增量由
-			// 2003 回包携带的同结构补齐。
-			if s.pveHandler != nil && s.store.LoginInfoServed(state.uid) {
-				pushChapterListPush(conn, state, s.pveHandler.BuildChapterListInfo(state.uid))
-			}
-
-			// 12014 ActivityConfigsPush：与 19002/2008 同批兜底。
-			//
-			// HTTP 侧 10002 尾随推送是主路径；TCP 侧兜底只覆盖
-			// 「10002 尾部那条因为任何原因没送到」的连接。幂等键在连接上，
-			// 且主路径送过之后客户端已经建好表，重复下发只会覆盖成同值。
-			if s.activityHandler != nil && s.store.LoginInfoServed(state.uid) {
-				pushActivityConfigsPush(conn, state, s.activityHandler)
-			}
-
-			// 15000 NowEventPass：旧版舰队指令主页数据（t17）。
-			//
-			// 必须晚于 12014：客户端 PassportDataManager.m_Config 来自 12014
-			// （ActivityManager.UpdateConfig），而 m_PassGroupId 只由本包写入；
-			// 两者齐备后 GetPassportAvailable 才会在窗口内返回 true（入口点亮）。
-			// 幂等键是 uid（换号重发），不是 bool。
-			if s.pass != nil && s.store.LoginInfoServed(state.uid) {
-				pushPassHomePush(conn, state, s.pass)
-			}
-
-			// 12002 SignPush / 12012 SignRewardPush：签到状态与今日可签提醒。
-			//
-			// 同样只覆盖「HTTP 10002 尾包没送到」的连接；幂等键在连接上。
-			// 必须晚于 12014：SetData 用 message[i].id 与既有 SignData 合并，
-			// 而 SignData 的初始化依赖 12014 建表在先（UISignMainCtrl 的卡片
-			// 生成顺序是 ActivityManager.UpdateConfig -> SignDataManager）。
-			if s.signHandler != nil && s.store.LoginInfoServed(state.uid) {
-				pushSignState(conn, state, s.signHandler)
-			}
-
-			// 4017 ArmorGirlHeartPush：登录全量战姬/支援好感度兜底同步，让图鉴红心数值与实际存档对齐。
-			if s.store != nil && s.store.LoginInfoServed(state.uid) {
-				pushArmorGirlHeartPush(conn, state, s.store)
-			}
+			s.runLoginTailPushes(conn, state, pkt.MsgID)
 		}()
 	}
+}
+
+// isLoginInfoServedForState checks whether HTTP 10002 has been served for uid,
+// caching positive observations on tcpConnState (cleared on 5001 relogin) so
+// hot-path packets avoid repeated store lookups.
+func (s *TCPServer) isLoginInfoServedForState(state *tcpConnState, uid int32) bool {
+	if uid <= 0 || s == nil || s.store == nil {
+		return false
+	}
+	if state != nil && state.loginInfoServedUID == uid {
+		return true
+	}
+	if !s.store.LoginInfoServed(uid) {
+		return false
+	}
+	if state != nil && state.uid == uid {
+		state.loginInfoServedUID = uid
+	}
+	return true
+}
+
+// runLoginTailPushes runs the one-shot post-10002 TCP login tail pushes
+// (19002/2012/2008/12014/310000/12002+12012+19003/4017/4037). Once verified for
+// the active uid on this session, subsequent packets short-circuit the entire
+// block except for the lock-free 05:00 service-day rollover check.
+func (s *TCPServer) runLoginTailPushes(conn net.Conn, state *tcpConnState, msgID int32) {
+	if s == nil || state == nil || state.uid <= 0 {
+		return
+	}
+	if !s.isLoginInfoServedForState(state, state.uid) {
+		return
+	}
+	if state.loginTailCheckedUID == state.uid {
+		recordLoginDayIfNeeded(state, s.pass)
+		return
+	}
+
+	// 19002 下发时机（主路径）：处理完任意一条客户端消息之后补推。
+	// 前置条件 getInfoServed：该 uid 的 HTTP 10002 响应必须已写出，保证 19002
+	// 晚于客户端 SignDataManager.Init()，否则客户端 m_leftDataList 仍为 nil。
+	// promotionPushSent 保证同一连接只推一次（EnterSection 兜底不会重复）。
+	if !state.promotionPushSent && pushPromotionInfoPush(conn, state) {
+		log.Printf("[TCP] Pushed 19002 PromotionInfoPush after msgId=%d (uid=%d getInfoServed)", msgID, state.uid)
+	}
+
+	// 2012 DisplayPush：与 2008 同批，但必须**先发**。客户端给关卡建格前先查
+	// ChapterSectionConfigDataManager.CheckIsDisplay（ChapterSectionConfigDataManager.lua:108-156），
+	// 可见性表未就位时 2008 触发的重建会把新解锁节点漏掉一次。
+	if s.pveHandler != nil && !state.displayPushSent {
+		if body, err := handler.BuildDisplayPush(state.uid, s.store); err == nil {
+			pushDisplayPush(conn, state, body)
+		}
+	}
+
+	// 2008 ChapterListPush：与 19002 同批（同样以「10002 已写出」为前提），
+	// 每连接一次。章节树只在客户端进来后重建一次即可，进图/结算的增量由
+	// 2003 回包携带的同结构补齐。
+	if s.pveHandler != nil && !state.chapterPushSent {
+		pushChapterListPush(conn, state, s.pveHandler.BuildChapterListInfo(state.uid))
+	}
+
+	// 12014 ActivityConfigsPush：与 19002/2008 同批兜底。
+	// HTTP 侧 10002 尾随推送是主路径；TCP 侧兜底只覆盖 10002 尾推未送达的连接。
+	if s.activityHandler != nil && !state.activityConfigPushSent {
+		pushActivityConfigsPush(conn, state, s.activityHandler)
+	}
+
+	// 310000 BattlePassPush：新版舰队计划主页数据（同时携带 NewPassEnterEntity
+	// 与 GetPassNewGroupConfigS2C，故意不发旧版 15000 NowEventPass 以隐藏旧入口）。
+	// 必须晚于 12014，且幂等键是 uid（换号重发），并在此先记录 05:00 服务日登录事实。
+	if s.pass != nil {
+		if state.passHomePushUID != state.uid {
+			pushPassHomePush(conn, state, s.pass)
+		} else {
+			recordLoginDayIfNeeded(state, s.pass)
+		}
+	}
+
+	// 12002 SignPush / 12012 SignRewardPush / 19003 SignPromotionPush：
+	// 签到状态与今日可签提醒，同样只覆盖 HTTP 10002 尾包未送达的连接；必须晚于 12014。
+	if s.signHandler != nil && !state.signPushSent {
+		pushSignState(conn, state, s.signHandler)
+	}
+
+	// 4017 ArmorGirlHeartPush：登录全量战姬/支援好感度兜底同步，让图鉴红心数值与实际存档对齐。
+	if s.store != nil && state.heartPushSentUID != state.uid {
+		pushArmorGirlHeartPush(conn, state, s.store)
+	}
+
+	// 4037 HandBookShowPush & 4048 EquipRemouldPush：登录 M04 域状态兜底同步（与 HTTP 10002 尾包同源，每 uid 同连接仅推一次）。
+	if s.m04 != nil && s.store != nil && state.handBookShowPushSentUID != state.uid {
+		pushHandBookShowPush(conn, state, s.m04, &state.handBookShowPushSentUID)
+	}
+
+	// 12020 AlchemyPush：活动 36（莱莎炼金）开放时登录兜底同步（与 HTTP 10002 尾包同源）。
+	if s.m12 != nil && s.store != nil && state.alchemyPushSentUID != state.uid {
+		state.alchemyPushSentUID = state.uid
+		if config.GetConfigManager().ActivityOpenAt(36, time.Now().Unix()) {
+			if alchBytes := s.m12.BuildAlchemyPush(state.uid, 1); len(alchBytes) > 0 {
+				writeTCPPacket(conn, state, int32(pb.CmdEnum_CmdEnum_AlchemyPush), alchBytes)
+				log.Printf("[TCP] Pushed 12020 AlchemyPush uid=%d bytes=%d", state.uid, len(alchBytes))
+			}
+		}
+	}
+
+	state.loginTailCheckedUID = state.uid
+}
+
+// pushHandBookShowPush 兜底推送 M04 登录尾包（4037 HandBookShowPush 与 4048 EquipRemouldPush，每 uid 在同连接最多一次）。
+// HTTP 10002 尾包是主路径；TCP 侧兜底覆盖 10002 尾包未送达或重连场景，与 4017/12014/12002 同批。
+func pushHandBookShowPush(conn net.Conn, state *tcpConnState, m04 *handler.M04Domain, sentUID *int32) bool {
+	if conn == nil || state == nil || m04 == nil || sentUID == nil || state.uid <= 0 || *sentUID == state.uid {
+		return false
+	}
+	pushes := m04.BuildM04LoginPushes(state.uid)
+	*sentUID = state.uid
+	sent := false
+	for _, ps := range pushes {
+		if len(ps.Body) == 0 {
+			continue
+		}
+		switch ps.CmdID {
+		case int32(pb.CmdEnum_CmdEnum_HandBookShowPush):
+			writeTCPPacket(conn, state, ps.CmdID, ps.Body)
+			log.Printf("[TCP] Pushed 4037 HandBookShowPush uid=%d bytes=%d", state.uid, len(ps.Body))
+			sent = true
+		case int32(pb.CmdEnum_CmdEnum_EquipRemouldPush):
+			writeTCPPacket(conn, state, ps.CmdID, ps.Body)
+			log.Printf("[TCP] Pushed 4048 EquipRemouldPush uid=%d bytes=%d", state.uid, len(ps.Body))
+			sent = true
+		}
+	}
+	return sent
 }
 
 func (s *TCPServer) isConnAuthenticated(state *tcpConnState) bool {
@@ -1100,41 +1402,48 @@ func (s *TCPServer) dispatchWithErr(conn net.Conn, pkt *TCPPacket, state *tcpCon
 		s.handleSocketLogin(conn, pkt, state)
 		if state.uid > 0 && state.serverType > 0 {
 			s.bindPromotionIdentity(state, state.uid)
+			log.Printf("[LOGIN][TCP] socket_login ok uid=%d server_type=%d remote=%s",
+				state.uid, state.serverType, remoteAddrString(conn))
 			return ""
 		}
 		s.releasePromotionIdentity(state)
+		log.Printf("[LOGIN][AUTH][WARN][TCP] socket_login rejected remote=%s", remoteAddrString(conn))
 		return "socket_login_rejected"
 	case pb.CmdEnum_CmdEnum_RTALogin: // 300001：真机 RTA 连接建链即直发 300001，不走 5001
 		if !s.isConnAuthenticated(state) {
 			loginUID, _, err := pb.RTALoginReq(pkt.BodyBytes)
 			if err != nil || loginUID <= 0 || s.store == nil {
 				writeTCPPacket(conn, state, pkt.MsgID, pb.BuildRTALoginS2C(int32(pb.Err_ParamError), false))
+				log.Printf("[LOGIN][AUTH][WARN][TCP] rta_login rejected uid=%d remote=%s err=%v",
+					loginUID, remoteAddrString(conn), err)
 				return "rta_login_rejected"
 			}
 			p, ok := s.store.GetPlayer(loginUID)
 			if !ok || p == nil {
 				writeTCPPacket(conn, state, pkt.MsgID, pb.BuildRTALoginS2C(int32(pb.Err_ParamError), false))
+				log.Printf("[LOGIN][AUTH][WARN][TCP] rta_login rejected unknown uid=%d remote=%s",
+					loginUID, remoteAddrString(conn))
 				return "rta_login_rejected"
 			}
 			state.uid = loginUID
 			state.serverType = 5
 		}
+		log.Printf("[LOGIN][TCP] rta_login ok uid=%d remote=%s", state.uid, remoteAddrString(conn))
 		s.registerRTAConn(state.uid, conn, state)
 		s.handleRTASession(conn, pkt, state)
 		return ""
 	}
 
 	if !s.isConnAuthenticated(state) {
-		log.Printf("[TCP] Unauthenticated packet rejected: msgId=%d", pkt.MsgID)
-		errBytes, _ := proto.Marshal(&pb.ErrorMsg_S2C{ErrorCode: proto.Int32(int32(pb.Err_TokenError))})
-		writeTCPPacket(conn, state, int32(pb.Cmd_Error), errBytes)
+		log.Printf("[AUTH][WARN][TCP] Unauthenticated packet rejected: msgId=%d remote=%s", pkt.MsgID, remoteAddrString(conn))
+		s.sendTCPError(conn, state, int32(pb.Err_TokenError))
 		return "unauthenticated"
 	}
 
 	if state.serverType == 5 && !isRTAScopedAllowedCmd(pkt.MsgID) {
-		log.Printf("[TCP] RTA-scoped connection rejected non-RTA cmd: uid=%d msgId=%d", state.uid, pkt.MsgID)
-		errBytes, _ := proto.Marshal(&pb.ErrorMsg_S2C{ErrorCode: proto.Int32(int32(pb.Err_TokenError))})
-		writeTCPPacket(conn, state, int32(pb.Cmd_Error), errBytes)
+		log.Printf("[AUTH][WARN][TCP] RTA-scoped connection rejected non-RTA cmd: uid=%d msgId=%d remote=%s",
+			state.uid, pkt.MsgID, remoteAddrString(conn))
+		s.sendTCPError(conn, state, int32(pb.Err_TokenError))
 		return "rta_scope_rejected"
 	}
 
@@ -1263,6 +1572,8 @@ func (s *TCPServer) dispatchWithErr(conn net.Conn, pkt *TCPPacket, state *tcpCon
 		s.handleGeTPassTaskReward(conn, pkt, state)
 	case pb.CmdEnum_CmdEnum_FinishJigsaw: // 210001 拼图完成（t14）
 		s.handleFinishJigsaw(conn, pkt, state)
+	case pb.CmdEnum_CmdEnum_FinishBigJigsaw: // 210004 大拼图完成（NP-01）
+		s.handleFinishBigJigsaw(conn, pkt, state)
 	case pb.CmdEnum_CmdEnum_JigsawRedPoint: // 210003 拼图红点（t14）
 		s.handleJigsawRedPoint(conn, pkt, state)
 	case pb.CmdEnum_CmdEnum_FinishLevelGameSection: // 210005 关卡游戏结算（t14）
@@ -1428,15 +1739,441 @@ func (s *TCPServer) dispatchWithErr(conn net.Conn, pkt *TCPPacket, state *tcpCon
 	case 9100: // Cmd_SyncLogPacket
 		s.handleSyncLogPacket(conn, pkt, state)
 	default:
-		log.Printf("[TCP] Unknown msgId: %d", pkt.MsgID)
+		log.Printf("[WARN][TCP] Unknown msgId=%d uid=%d remote=%s", pkt.MsgID, state.uid, remoteAddrString(conn))
 		// Mirror the HTTP path: push an explicit ErrorMsg so the client
 		// surfaces ErrorMessageHandler immediately instead of hanging on
 		// WaitForServer retries + loading UI.
-		errBytes, _ := proto.Marshal(&pb.ErrorMsg_S2C{ErrorCode: proto.Int32(9998)})
-		writeTCPPacket(conn, state, int32(pb.Cmd_Error), errBytes)
+		s.sendTCPError(conn, state, 9998)
 		return fmt.Sprintf("unknown_msg_id=%d", pkt.MsgID)
 	}
 	return ""
+}
+
+func marshalErrorMsgS2C(code int32) []byte {
+	errBytes, err := proto.Marshal(&pb.ErrorMsg_S2C{ErrorCode: proto.Int32(code)})
+	if err != nil {
+		log.Printf("[NET] marshal ErrorMsg_S2C(code=%d) failed: %v; using protowire fallback", code, err)
+		b := protowire.AppendTag(nil, 1, protowire.VarintType)
+		b = protowire.AppendVarint(b, uint64(code))
+		return b
+	}
+	return errBytes
+}
+
+func (s *TCPServer) sendTCPError(conn net.Conn, state *tcpConnState, code int32) {
+	if conn == nil {
+		return
+	}
+	writeTCPPacket(conn, state, int32(pb.Cmd_Error), marshalErrorMsgS2C(code))
+}
+
+func (s *TCPServer) registerConnMeta(conn net.Conn, state *tcpConnState) *tcpConnMeta {
+	if s == nil || conn == nil {
+		return nil
+	}
+	now := time.Now()
+	seq := s.connSeq.Add(1)
+	meta := &tcpConnMeta{
+		conn:         conn,
+		state:        state,
+		sessionID:    fmt.Sprintf("tcp-%d", seq),
+		remoteAddr:   remoteAddrString(conn),
+		connectedAt:  now,
+		lastActiveAt: now,
+	}
+	if state != nil {
+		meta.uid = state.uid
+		meta.token = state.token
+		meta.serverType = state.serverType
+	}
+	s.onlineMetaMu.Lock()
+	if s.connMeta == nil {
+		s.connMeta = make(map[net.Conn]*tcpConnMeta)
+	}
+	s.connMeta[conn] = meta
+	s.onlineMetaMu.Unlock()
+	return meta
+}
+
+func (s *TCPServer) updateConnMetaFromState(conn net.Conn, state *tcpConnState, cmdID int32, now time.Time) {
+	if s == nil || conn == nil {
+		return
+	}
+	var uid, serverType, battleType, battleID int32
+	var token, playSession string
+	var inBattle bool
+	if state != nil {
+		uid = state.uid
+		token = state.token
+		serverType = state.serverType
+		battleType = state.battleType
+		playSession = state.playSessionID
+		if state.fightingBattleID > 0 {
+			battleID = state.fightingBattleID
+		} else if state.lastStartedBattleID > 0 {
+			battleID = state.lastStartedBattleID
+		}
+		// Sample engine safely before acquiring leaf lock onlineMetaMu.
+		if state.combatEngine != nil && !state.battleEnded {
+			inBattle = state.combatEngine.GMIsActive()
+			if bt := state.combatEngine.GetBattleType(); bt != 0 {
+				battleType = bt
+			}
+		}
+	}
+
+	s.onlineMetaMu.Lock()
+	if meta := s.connMeta[conn]; meta != nil {
+		meta.uid = uid
+		meta.token = token
+		meta.serverType = serverType
+		meta.lastActiveAt = now
+		if cmdID != int32(pb.Cmd_HeartBeat) || meta.lastCmdID == 0 {
+			meta.lastCmdID = cmdID
+		}
+		meta.inBattle = inBattle
+		meta.battleType = battleType
+		meta.battleID = battleID
+		meta.playSession = playSession
+	}
+	s.onlineMetaMu.Unlock()
+}
+
+func (s *TCPServer) resetConnMetaIdentity(conn net.Conn) {
+	if s == nil || conn == nil {
+		return
+	}
+	s.onlineMetaMu.Lock()
+	if meta := s.connMeta[conn]; meta != nil {
+		meta.uid = 0
+		meta.token = ""
+		meta.serverType = 0
+		meta.inBattle = false
+		meta.battleType = 0
+		meta.battleID = 0
+		meta.playSession = ""
+	}
+	s.onlineMetaMu.Unlock()
+}
+
+func (s *TCPServer) unregisterConnMeta(conn net.Conn) (tcpConnMeta, bool) {
+	if s == nil || conn == nil {
+		return tcpConnMeta{}, false
+	}
+	s.onlineMetaMu.Lock()
+	meta, ok := s.connMeta[conn]
+	var out tcpConnMeta
+	if ok && meta != nil {
+		out = *meta
+		delete(s.connMeta, conn)
+	}
+	s.onlineMetaMu.Unlock()
+	return out, ok
+}
+
+func (s *TCPServer) connKickReason(conn net.Conn) string {
+	if s == nil || conn == nil {
+		return ""
+	}
+	s.onlineMetaMu.RLock()
+	var reason string
+	if meta := s.connMeta[conn]; meta != nil {
+		reason = meta.kickReason
+	}
+	s.onlineMetaMu.RUnlock()
+	return reason
+}
+
+func battleKindLabel(battleType int32) string {
+	switch battleType {
+	case 0:
+		return "PROLOGUE"
+	case 1:
+		return "PVE_MAIN"
+	case 2:
+		return "PVE_HARD"
+	case storage.BattleTypeMaterial: // 3
+		return "MATERIAL"
+	case storage.BattleTypeCounterfeit: // 4
+		return "COUNTERFEIT"
+	case 5:
+		return "SPIRE"
+	case 6:
+		return "PVP"
+	case 7:
+		return "TRIAL"
+	case storage.BattleTypeEventQuest: // 8
+		return "EVENT_QUEST"
+	case 9:
+		return "ACTIVITY"
+	case storage.WeeklyBossBattleType: // 10
+		return "WEEKLY_BOSS"
+	case storage.BattleTypeDarkArea: // 11
+		return "DARK_AREA"
+	case 14:
+		return "WORLD_BOSS"
+	case storage.BattleTypeGuildGvg: // 15
+		return "GUILD_GVG"
+	case 18:
+		return "RTA"
+	case 19:
+		return "CATBALL"
+	case 20:
+		return "ROGUE"
+	default:
+		if battleType > 0 {
+			return fmt.Sprintf("BATTLE_%d", battleType)
+		}
+		return "PVE"
+	}
+}
+
+// GMOnlinePlayers returns a thread-safe, UID-sorted snapshot of currently online
+// players with session timing, last protocol CmdID, remote address, and live
+// battle status. No server locks are held when returning to the caller.
+func (s *TCPServer) GMOnlinePlayers() []GMOnlinePlayer {
+	if s == nil {
+		return []GMOnlinePlayer{}
+	}
+
+	s.onlineMetaMu.RLock()
+	snaps := make([]tcpConnMeta, 0, len(s.connMeta))
+	for _, meta := range s.connMeta {
+		if meta != nil && meta.uid > 0 {
+			snaps = append(snaps, *meta)
+		}
+	}
+	s.onlineMetaMu.RUnlock()
+
+	type aggPlayer struct {
+		player         GMOnlinePlayer
+		connectedAt    time.Time
+		lastActiveAt   time.Time
+		lastCmdAt      time.Time
+		battleType     int32
+		hasBattleType  bool
+		hasBattleState bool
+	}
+
+	byUID := make(map[int32]*aggPlayer, len(snaps))
+	for _, snap := range snaps {
+		if s.store != nil && snap.serverType != 5 && snap.token != "" &&
+			!s.store.GMHasCurrentPlayerToken(snap.uid, snap.token) {
+			continue
+		}
+		agg, exists := byUID[snap.uid]
+		if !exists {
+			sessID := snap.sessionID
+			if snap.inBattle && snap.playSession != "" {
+				sessID = snap.playSession
+			}
+			agg = &aggPlayer{
+				player: GMOnlinePlayer{
+					UID:        snap.uid,
+					RemoteAddr: snap.remoteAddr,
+					LastCmdID:  snap.lastCmdID,
+					InBattle:   snap.inBattle,
+					BattleID:   snap.battleID,
+					SessionID:  sessID,
+				},
+				connectedAt:    snap.connectedAt,
+				lastActiveAt:   snap.lastActiveAt,
+				battleType:     snap.battleType,
+				hasBattleType:  snap.inBattle || snap.battleType != 0,
+				hasBattleState: snap.inBattle,
+			}
+			if snap.lastCmdID != 0 {
+				agg.lastCmdAt = snap.lastActiveAt
+			}
+			byUID[snap.uid] = agg
+			continue
+		}
+
+		if !snap.connectedAt.IsZero() && (agg.connectedAt.IsZero() || snap.connectedAt.Before(agg.connectedAt)) {
+			agg.connectedAt = snap.connectedAt
+		}
+		if snap.lastActiveAt.After(agg.lastActiveAt) {
+			agg.lastActiveAt = snap.lastActiveAt
+			if snap.remoteAddr != "" {
+				agg.player.RemoteAddr = snap.remoteAddr
+			}
+		} else if agg.player.RemoteAddr == "" && snap.remoteAddr != "" {
+			agg.player.RemoteAddr = snap.remoteAddr
+		}
+		if snap.lastCmdID != 0 && (agg.player.LastCmdID == 0 || !snap.lastActiveAt.Before(agg.lastCmdAt)) {
+			agg.player.LastCmdID = snap.lastCmdID
+			agg.lastCmdAt = snap.lastActiveAt
+		}
+		if snap.inBattle {
+			agg.player.InBattle = true
+			agg.hasBattleState = true
+			agg.battleType = snap.battleType
+			agg.hasBattleType = true
+			if snap.battleID > 0 {
+				agg.player.BattleID = snap.battleID
+			}
+			if snap.playSession != "" {
+				agg.player.SessionID = snap.playSession
+			}
+		} else if !agg.hasBattleState && snap.battleID > 0 && agg.player.BattleID == 0 {
+			agg.player.BattleID = snap.battleID
+		}
+		if agg.player.SessionID == "" && snap.sessionID != "" {
+			agg.player.SessionID = snap.sessionID
+		}
+	}
+
+	// Merge currently active HTTP-only presence leases so GMOnlinePlayers aligns
+	// with GMOnlineCount even before/after a TCP socket opens.
+	if s.store != nil {
+		if tracker := gmPresenceForStore(s.store); tracker != nil {
+			trackerNow := tracker.now()
+			tracker.mu.Lock()
+			httpLeases := make([]gmPresenceLease, 0, len(tracker.http))
+			for uid, lease := range tracker.http {
+				if !trackerNow.Before(lease.expiresAt) {
+					delete(tracker.http, uid)
+					continue
+				}
+				httpLeases = append(httpLeases, lease)
+			}
+			ttl := tracker.ttl
+			tracker.mu.Unlock()
+
+			for _, lease := range httpLeases {
+				if _, exists := byUID[lease.uid]; exists {
+					continue
+				}
+				if !s.store.GMHasCurrentPlayerToken(lease.uid, lease.token) {
+					continue
+				}
+				seenAt := lease.expiresAt.Add(-ttl)
+				byUID[lease.uid] = &aggPlayer{
+					player: GMOnlinePlayer{
+						UID:       lease.uid,
+						SessionID: "http",
+					},
+					connectedAt:  seenAt,
+					lastActiveAt: seenAt,
+				}
+			}
+		}
+	}
+
+	if len(byUID) == 0 {
+		return []GMOnlinePlayer{}
+	}
+
+	// Snapshot active combat engine pointers under combatEngineMu, then inspect
+	// each engine outside all server locks.
+	s.combatEngineMu.RLock()
+	engines := make(map[int32]*combat.CombatEngine, len(byUID))
+	for uid := range byUID {
+		if eng := s.combatEngines[uid]; eng != nil {
+			engines[uid] = eng
+		}
+	}
+	s.combatEngineMu.RUnlock()
+
+	now := time.Now()
+	out := make([]GMOnlinePlayer, 0, len(byUID))
+	for uid, agg := range byUID {
+		p := agg.player
+		if eng := engines[uid]; eng != nil && eng.GMIsActive() {
+			p.InBattle = true
+			agg.battleType = eng.GetBattleType()
+			agg.hasBattleType = true
+		}
+		if s.combat != nil && s.combat.RTA != nil && s.combat.RTA.IsInLiveBattle(uid) {
+			p.InBattle = true
+			p.BattleKind = "RTA"
+		}
+		if p.InBattle {
+			if p.BattleKind == "" {
+				if agg.hasBattleType {
+					p.BattleKind = battleKindLabel(agg.battleType)
+				} else {
+					p.BattleKind = "PVE"
+				}
+			}
+		} else {
+			p.BattleKind = ""
+			p.BattleID = 0
+		}
+
+		if !agg.connectedAt.IsZero() {
+			p.ConnectedAtUnix = agg.connectedAt.Unix()
+		}
+		if !agg.lastActiveAt.IsZero() {
+			p.LastActiveUnix = agg.lastActiveAt.Unix()
+		}
+		if p.ConnectedAtUnix > 0 {
+			onlineSec := now.Unix() - p.ConnectedAtUnix
+			if onlineSec < 0 {
+				onlineSec = 0
+			}
+			p.OnlineSeconds = onlineSec
+		}
+		out = append(out, p)
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].UID < out[j].UID
+	})
+	return out
+}
+
+// GMKickPlayer cleanly closes all active TCP connections belonging to uid and
+// records a [GM-AUDIT] entry. Returns true if at least one active session was
+// found and closed.
+func (s *TCPServer) GMKickPlayer(uid int32, reason string) bool {
+	if s == nil || uid <= 0 {
+		return false
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "kicked_by_gm"
+	}
+
+	var conns []net.Conn
+	var sessionIDs []string
+	s.onlineMetaMu.Lock()
+	for conn, meta := range s.connMeta {
+		if meta != nil && meta.uid == uid {
+			meta.kickReason = reason
+			conns = append(conns, conn)
+			sessionIDs = append(sessionIDs, meta.sessionID)
+		}
+	}
+	s.onlineMetaMu.Unlock()
+
+	if len(conns) == 0 {
+		return false
+	}
+
+	if s.store != nil {
+		if tracker := gmPresenceForStore(s.store); tracker != nil {
+			tracker.mu.Lock()
+			delete(tracker.http, uid)
+			for state, lease := range tracker.tcp {
+				if lease.uid == uid {
+					delete(tracker.tcp, state)
+				}
+			}
+			tracker.mu.Unlock()
+		}
+	}
+
+	for _, conn := range conns {
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}
+
+	sort.Strings(sessionIDs)
+	logging.LogAudit("action=kick_player uid=%d closed_conns=%d reason=%q sessions=%v",
+		uid, len(conns), reason, sessionIDs)
+	return true
 }
 
 // isRTAScopedAllowedCmd restricts RTALogin-only connections (serverType == 5, no session token)

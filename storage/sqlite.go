@@ -91,10 +91,16 @@ const (
 	metaLastItemUpdate         = "last_item_update_time"
 	metaNextSuperCatBallID     = "next_super_cat_ball_id"
 	metaLastSuperCatBallUpdate = "last_super_cat_ball_update_time"
+	metaLastArmorGirlUpdate    = "last_armor_girl_update_time"
 	metaRankSeedReset          = "rank_seed_reset_v1"
 	metaStarterLockNormalized  = "starter_lock_normalized_v1"
 	metaNextGuildID            = "next_guild_id"
+	metaSchemaVersion          = "schema_version"
 )
+
+// CurrentStorageSchemaVersion is the current monotonic schema version for one-time
+// startup storage migrations persisted in global kv_meta ("schema_version").
+const CurrentStorageSchemaVersion int32 = 1
 
 const sqliteSchema = `
 CREATE TABLE IF NOT EXISTS kv_meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -259,16 +265,6 @@ func openSQLite(dbPath string) (*sql.DB, error) {
 	return db, nil
 }
 
-// getStringMap 读出字符串父键的域（保留兼容入口）。
-func getStringMap[V any](db *sql.DB, domain string) (map[string]V, error) {
-	return loadDomainStr[V](db, domain)
-}
-
-// getIntMap 读出 uid 父键的域（保留兼容入口）。
-func getIntMap[V any](db *sql.DB, domain string) (map[int32]V, error) {
-	return loadDomainInt[V](db, domain)
-}
-
 type encodedKVDoc struct {
 	domain string
 	dkey   string
@@ -363,9 +359,11 @@ func encodeSnapshotToDBRows(snap *storeSnapshot, writeMeta bool) (*encodedDBSnap
 			{metaLastItemUpdate, snap.LastItemUpdateTime},
 			{metaNextSuperCatBallID, int64(snap.NextSuperCatBallID)},
 			{metaLastSuperCatBallUpdate, snap.LastSuperCatBallUpdateTime},
+			{metaLastArmorGirlUpdate, snap.LastArmorGirlUpdateTime},
 			{metaRankSeedReset, rankSeedResetMetaValue(snap.RankSeedReset)},
 			{metaStarterLockNormalized, starterLockNormalizedMetaValue(snap.StarterLockNormalized)},
 			{metaNextGuildID, int64(snap.NextGuildID)},
+			{metaSchemaVersion, int64(snap.SchemaVersion)},
 		}
 		enc.meta = make([]encodedKVMeta, 0, len(metas))
 		for _, kv := range metas {
@@ -1004,23 +1002,6 @@ func saveSnapshotToDBWithMeta(dbPath string, snap *storeSnapshot, writeMeta bool
 	return err
 }
 
-// metaInt 读计数器；缺键返回 0（空 DB 向后兼容）。
-func metaInt(db *sql.DB, k string) (int64, error) {
-	var s string
-	err := db.QueryRow("SELECT v FROM kv_meta WHERE k = ?", k).Scan(&s)
-	if err == sql.ErrNoRows {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("meta %s=%q: %w", k, s, err)
-	}
-	return n, nil
-}
-
 func metaIntFromMap(metaMap map[string]string, k string) (int64, error) {
 	s, ok := metaMap[k]
 	if !ok {
@@ -1132,6 +1113,9 @@ func loadSnapshotFromDB(dbPath string) (snap *storeSnapshot, hasData bool, err e
 	if snap.LastSuperCatBallUpdateTime, err = metaIntFromMap(metaMap, metaLastSuperCatBallUpdate); err != nil {
 		return nil, false, err
 	}
+	if snap.LastArmorGirlUpdateTime, err = metaIntFromMap(metaMap, metaLastArmorGirlUpdate); err != nil {
+		return nil, false, err
+	}
 	if n, err = metaIntFromMap(metaMap, metaRankSeedReset); err != nil {
 		return nil, false, err
 	}
@@ -1144,6 +1128,10 @@ func loadSnapshotFromDB(dbPath string) (snap *storeSnapshot, hasData bool, err e
 		return nil, false, err
 	}
 	snap.NextGuildID = int32(n)
+	if n, err = metaIntFromMap(metaMap, metaSchemaVersion); err != nil {
+		return nil, false, err
+	}
+	snap.SchemaVersion = int32(n)
 
 	if snap.Accounts, err = decodeDomainStr[*model.Account](domainAccounts, docsByDomain[domainAccounts]); err != nil {
 		return nil, false, err

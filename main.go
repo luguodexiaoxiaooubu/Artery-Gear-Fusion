@@ -6,13 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-
-	"server/config"
 )
-
-func init() {
-	config.InitServerTimezone()
-}
 
 func main() {
 	if err := run(); err != nil {

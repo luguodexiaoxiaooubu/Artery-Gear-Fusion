@@ -2,11 +2,14 @@ package network
 
 import (
 	"crypto/md5"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 	"server/pb"
@@ -228,7 +231,11 @@ func DecodeHTTPRequest(data []byte) (*HTTPRequestBody, error) {
 	}, nil
 }
 
-func calcSignDigest(timestamp int64, platform, account string, msgID int32, token string) [md5.Size]byte {
+func httpSignSecret() string {
+	return strings.TrimSpace(os.Getenv("AGF_HTTP_SIGN_SECRET"))
+}
+
+func calcSignDigestWithSecret(timestamp int64, platform, account string, msgID int32, token, secret string) [md5.Size]byte {
 	var stack [256]byte
 	raw := stack[:0]
 	raw = strconv.AppendInt(raw, timestamp, 10)
@@ -240,7 +247,15 @@ func calcSignDigest(timestamp int64, platform, account string, msgID int32, toke
 	raw = strconv.AppendInt(raw, int64(msgID), 10)
 	raw = append(raw, '_')
 	raw = append(raw, token...)
+	if secret != "" {
+		raw = append(raw, '_')
+		raw = append(raw, secret...)
+	}
 	return md5.Sum(raw)
+}
+
+func calcSignDigest(timestamp int64, platform, account string, msgID int32, token string) [md5.Size]byte {
+	return calcSignDigestWithSecret(timestamp, platform, account, msgID, token, httpSignSecret())
 }
 
 func verifyHTTPRequestSign(got string, timestamp int64, platform, account string, msgID int32, token string) bool {
@@ -250,20 +265,23 @@ func verifyHTTPRequestSign(got string, timestamp int64, platform, account string
 	h := calcSignDigest(timestamp, platform, account, msgID, token)
 	var hexBuf [32]byte
 	hex.Encode(hexBuf[:], h[:])
-	for i := 0; i < len(hexBuf); i++ {
-		if hexBuf[i] != got[i] {
-			return false
-		}
-	}
-	return true
+	var gotBuf [32]byte
+	copy(gotBuf[:], got)
+	return subtle.ConstantTimeCompare(hexBuf[:], gotBuf[:]) == 1
 }
 
-// CalcSign calculates the client MD5 signature
-func CalcSign(timestamp int64, platform, account string, msgID int32, token string) string {
-	h := calcSignDigest(timestamp, platform, account, msgID, token)
+// CalcSignWithSecret calculates the HTTP request MD5 signature using an optional extra secret.
+// When secret is empty, the format matches the stock client public "_ag_" salt identically.
+func CalcSignWithSecret(timestamp int64, platform, account string, msgID int32, token, secret string) string {
+	h := calcSignDigestWithSecret(timestamp, platform, account, msgID, token, secret)
 	var hexBuf [32]byte
 	hex.Encode(hexBuf[:], h[:])
 	return string(hexBuf[:])
+}
+
+// CalcSign calculates the client MD5 signature (honoring AGF_HTTP_SIGN_SECRET when set).
+func CalcSign(timestamp int64, platform, account string, msgID int32, token string) string {
+	return CalcSignWithSecret(timestamp, platform, account, msgID, token, httpSignSecret())
 }
 
 // EncodeHTTPResponse encodes a main RPC response packet and optional trailing push messages.

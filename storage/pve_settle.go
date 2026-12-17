@@ -5,6 +5,8 @@ import (
 	"log"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"server/config"
 	"server/model"
 	"server/pb"
@@ -128,6 +130,8 @@ type settleBattleOptions struct {
 	// 0 表示调用方未提供（旧调用点/单测），buildSettleDropsRawLocked 保留
 	// 原来的「先 target 后 data」兜底序。
 	battleType int32
+	// usePowerItem 表示本场是否在 2002/MOH 启用定向减能凭证（1060）。
+	usePowerItem bool
 }
 
 // SettleBattleWithType 是带玩法类型的 SettleBattle（t12 新增）。
@@ -251,6 +255,10 @@ func (s *Store) SettleBattleWithReceipt(uid int32, sectionID int32, isWin bool, 
 		log.Printf("[PVE] ordinary branch settlement rejected uid=%d section=%d: %v", uid, sectionID, err)
 		return nil, err
 	}
+	if err := normalMainStorySectionEntryErrorLocked(pve, sectionID); err != nil {
+		log.Printf("[PVE] ordinary locked section settlement rejected uid=%d section=%d: %v", uid, sectionID, err)
+		return nil, err
+	}
 	if isWin && isMultipleRewardGroup {
 		remain, isEventQuest, ok := s.eventQuestCanEnterLocked(uid, sectionID, settlementAt)
 		if !isEventQuest || !ok || remain < multipleReward {
@@ -273,9 +281,15 @@ func (s *Store) SettleBattleWithReceipt(uid int32, sectionID int32, isWin bool, 
 		squadID = pve.MOHSession.SquadID
 	}
 	isTrialStage := isTrialStageForSettle(pve, sectionID)
+	wantVoucher := false
+	if pve != nil && pve.ActiveSession != nil && pve.ActiveSession.SectionID == sectionID {
+		wantVoucher = pve.ActiveSession.UsePowerItem
+	}
 	powerCost := int32(0)
 	if isWin {
-		reqCost := s.requiredPowerCostForBattleLocked(uid, sectionID, activeSubID, battleType, isTrialStage, settlementAt)
+		baseReqCost := s.requiredPowerCostForBattleLocked(uid, sectionID, activeSubID, battleType, isTrialStage, settlementAt)
+		charge := s.resolveCounterfeitHalfEnergyLocked(uid, sectionID, battleType, baseReqCost, wantVoucher, multipleReward, settlementAt)
+		reqCost := charge.PowerCost
 		totalCost64 := int64(reqCost) * int64(multipleReward)
 		if pl := s.players[uid]; pl != nil {
 			settlePlayerPowerLocked(pl, settlementAt)
@@ -289,20 +303,21 @@ func (s *Store) SettleBattleWithReceipt(uid int32, sectionID int32, isWin bool, 
 				return nil, ErrNoPower
 			}
 		}
-		if reqCost > 0 {
-			if multipleReward > 1 {
-				powerCost = int32(totalCost64)
-			} else {
-				powerCost = s.settlePowerCostForPlayerLocked(uid, s.players[uid], sectionID, activeSubID, battleType, isWin, settlementAt)
-			}
-		}
 	}
 	chapter, rewards, achieved, agExpList, granted, err := s.settleBattleLocked(
 		uid, sectionID, isWin, tasks, agExp, battleType,
-		settleBattleOptions{multipleReward: multipleReward, settledAt: settlementAt, battleType: battleType},
+		settleBattleOptions{
+			multipleReward: multipleReward,
+			settledAt:      settlementAt,
+			battleType:     battleType,
+			usePowerItem:   wantVoucher,
+		},
 	)
 	if err != nil {
 		return nil, err
+	}
+	if isWin && granted != nil {
+		powerCost = granted.PowerCost
 	}
 	var eventQuestTimesConsumed int32
 	if isWin && isMultipleRewardGroup {
@@ -389,6 +404,7 @@ func (s *Store) settleBattleLocked(uid int32, sectionID int32, isWin bool, tasks
 	// （2003 直连路径），其次取函数参数（MOH 一场链收口只传 battleType、
 	// 不构造 options）。两者都为 0 时保持旧兜底序。
 	dropBattleType := battleType
+	usePowerItem := false
 	if len(options) > 0 {
 		if options[0].multipleReward > 1 {
 			multipleReward = options[0].multipleReward
@@ -399,6 +415,7 @@ func (s *Store) settleBattleLocked(uid int32, sectionID int32, isWin bool, tasks
 		if options[0].battleType != 0 {
 			dropBattleType = options[0].battleType
 		}
+		usePowerItem = options[0].usePowerItem
 	}
 
 	// 20261130：旧直连 2003（无会话、显式带主线 type=1）结算材料/讨伐关时，
@@ -532,6 +549,17 @@ func (s *Store) settleBattleLocked(uid int32, sectionID int32, isWin bool, tasks
 				}
 			}
 			if realChapter > 0 {
+				cfgMgr := config.GetConfigManager()
+				if cfgMgr != nil && isNormalMainStoryChapter(cfgMgr, realChapter) {
+					// Defense-in-depth: never dynamically materialize a locked normal
+					// mainline chapter or main section on spoofed 2003 settlement.
+					// Rendered branch nodes whose chapter & prerequisites already passed
+					// normalMainStoryBranchEntryErrorLocked may still materialize here.
+					secCfg, _ := cfgMgr.GetSection(sectionID)
+					if sectionID != 16100101 && (pve.Chapters[realChapter] == nil || secCfg == nil || secCfg.BranchType == 0) {
+						return nil, nil, nil, nil, nil, ErrNormalMainStorySectionLocked
+					}
+				}
 				// 配表权威章节：创建/复用真实 PlayerChapter。
 				targetChapter = pve.Chapters[realChapter]
 				if targetChapter == nil {
@@ -585,13 +613,18 @@ func (s *Store) settleBattleLocked(uid int32, sectionID int32, isWin bool, tasks
 	//
 	// 登记：进图（6001）不扣体力，体力只在胜利结算扣 ⇒ 失败完全免费。
 	// 若将来把体力扣减前移到进图，这一处必须同步改。
+	var settledPowerCost int32
+	var consumedVoucher *pb.Reward
 	if isWin {
 		isTrialStage := isTrialStageForSettle(pve, sectionID)
 		if player, exists := s.players[uid]; exists && !isTrialStage {
 			nowSec := settlementAt
 			settlePlayerPowerLocked(player, nowSec)
-			// t60：目标歼灭/资源本按 ItemcostData 解析真实体力；其余玩法保持旧 8。与 2002/2003 共用。
-			reqCost := s.requiredPowerCostForBattleLocked(uid, sectionID, activeSubID, battleType, isTrialStage, nowSec)
+			// t60：目标歼灭/资源本按 ItemcostData 解析真实体力；其余玩法保持旧 8。
+			// 目标歼灭启用定向减能凭证（1060）时按配表万分比折减，并与体力同锁原子扣券。
+			baseReqCost := s.requiredPowerCostForBattleLocked(uid, sectionID, activeSubID, battleType, isTrialStage, nowSec)
+			charge := s.resolveCounterfeitHalfEnergyLocked(uid, sectionID, battleType, baseReqCost, usePowerItem, multipleReward, nowSec)
+			reqCost := charge.PowerCost
 			totalCost := int64(reqCost) * int64(multipleReward)
 			if multipleReward > 1 && totalCost > int64(player.Power) {
 				return nil, nil, nil, nil, nil, ErrNoPower
@@ -599,11 +632,20 @@ func (s *Store) settleBattleLocked(uid int32, sectionID int32, isWin bool, tasks
 			if reqCost > 0 && player.Power <= 0 {
 				return nil, nil, nil, nil, nil, ErrNoPower
 			}
-			cost := s.settlePowerCostForPlayerLocked(uid, player, sectionID, activeSubID, battleType, isWin, nowSec)
+			cost := reqCost
 			if multipleReward > 1 {
 				cost = int32(totalCost)
 			}
-			deductPlayerPowerClampedLocked(player, cost, nowSec)
+			settledPowerCost = deductPlayerPowerClampedLocked(player, cost, nowSec)
+			if charge.UseVoucher && charge.VoucherID > 0 && charge.VoucherCount > 0 {
+				if s.deductCurrencyAtLocked(uid, charge.VoucherID, int64(charge.VoucherCount), nowSec) {
+					consumedVoucher = &pb.Reward{
+						DefId: proto.Int32(charge.VoucherID),
+						Count: proto.Int32(charge.VoucherCount),
+						Type:  proto.Int32(rewardTypeOf(charge.VoucherID)),
+					}
+				}
+			}
 			// t4-amend：指挥官经验按 SectionData_Xls.exp 发放（非 SectionData 正体力关按体力×战力梯度换算），升级曲线与回体统一走 PlayerlevelData_Xls。
 			s.addCommanderExpLocked(player, s.playerExpForBattleLocked(uid, sectionID, activeSubID, battleType))
 		}
@@ -714,8 +756,11 @@ func (s *Store) settleBattleLocked(uid int32, sectionID int32, isWin bool, tasks
 	// 60000030 根本不在多数关卡的掉落表里（如 1-1 首通表只有 {10000006,1001}），
 	// 金币也不在任何通关列里——这正是「弹窗有物品、背包不对/内容不对」的根因。
 	var rewards []*pb.Reward
-	granted := &SettleGrantDetail{}
+	granted := &SettleGrantDetail{PowerCost: settledPowerCost}
 	if isWin {
+		if consumedVoucher != nil {
+			granted.ConsumedCosts = append(granted.ConsumedCosts, consumedVoucher)
+		}
 		if isActivity {
 			s.deductActivityEntryNonStaminaCostsLocked(uid, sectionID, activeSubID, granted)
 		}

@@ -179,20 +179,21 @@ func (s *Store) AddArmorGirlHeart(uid, agGUID, itemID, itemNum int32) (*model.Ar
 	isLevelUp := newLv > oldLv
 
 	item.Count -= itemNum
-	updateTime := s.nextItemUpdateTimeLocked()
-	item.UpdateTime = updateTime
+	itemUpdateTime := s.nextItemUpdateTimeLocked()
+	item.UpdateTime = itemUpdateTime
 	remCount := item.Count
 	if item.Count <= 0 {
 		delete(bucket, itemID)
 	}
 
 	target.Favorability = newHeart
-	target.UpdateTime = updateTime
+	s.ensureOathRippleSlotsLocked(target, cfgManager)
+	target.UpdateTime = s.nextArmorGirlUpdateTimeLocked()
 	s.unlockFavorVoiceHandbookLocked(uid, target.TableID, target.TableID, newHeart, false)
 	s.savePlayerLocked(uid)
 
 	cp := *target
-	return &cp, isLevelUp, oldHeart, newHeart, remCount, updateTime, nil
+	return &cp, isLevelUp, oldHeart, newHeart, remCount, itemUpdateTime, nil
 }
 
 func oathHeartMax(fm *config.FavorManager, agID int32) int32 {
@@ -214,6 +215,123 @@ func favorOathHeartUnlocked(cfgManager *config.ConfigManager, fm *config.FavorMa
 	}
 	agCfg, ok := cfgManager.GetArmorGirl(ag.TableID)
 	return ok && agCfg != nil && agCfg.OathOpen == 1 && fm.HasOathLevels(ag.TableID)
+}
+
+// ensureOathRippleSlotsLocked 幂等校验并补齐已誓约战姬当前誓约等级应解锁的涟漪槽位（index=0）。
+//
+// 依据 OathlevelData.OathRippleNum（Lv1-2: 1，Lv3-4: 2，Lv5+: 3），在保留既有槽位及其锁定状态的
+// 前提下，从 OathDefaultSkillpool 追加补齐新解锁槽位。调用方必须已持有 s.mu 写锁。
+func (s *Store) ensureOathRippleSlotsLocked(ag *model.ArmorGirl, cfg *config.ConfigManager) bool {
+	if s == nil || ag == nil || ag.FavorTime <= 0 {
+		return false
+	}
+	if cfg == nil {
+		cfg = config.GetConfigManager()
+	}
+	if cfg == nil || !cfg.FavorOathEnabled() {
+		return false
+	}
+	fm := config.GetFavorManager()
+	if fm == nil || !fm.HasOathLevels(ag.TableID) {
+		return false
+	}
+	agCfg, ok := cfg.GetArmorGirl(ag.TableID)
+	if !ok || agCfg == nil || agCfg.OathOpen != 1 || agCfg.OathDefaultSkillpool <= 0 {
+		return false
+	}
+	oathLv, _ := fm.CalcOathLevel(ag.TableID, ag.Favorability)
+	if oathLv <= 0 {
+		return false
+	}
+	oathCfg := fm.GetOathLevel(ag.TableID, oathLv)
+	if oathCfg == nil || oathCfg.OathRippleNum <= 0 {
+		return false
+	}
+	targetSlots := int(oathCfg.OathRippleNum)
+
+	var activeProp *model.FavorProp
+	for _, p := range ag.FavorRemouldAttrs {
+		if p != nil && p.Index == 0 {
+			activeProp = p
+			break
+		}
+	}
+	if activeProp != nil && len(activeProp.TableID) >= targetSlots {
+		return false
+	}
+
+	var existingIDs []int32
+	var existingLocks []bool
+	if activeProp != nil {
+		existingIDs = append([]int32(nil), activeProp.TableID...)
+		existingLocks = append([]bool(nil), activeProp.IsLock...)
+	}
+	preserveLocks := make([]bool, len(existingIDs))
+	for i, tid := range existingIDs {
+		if tid > 0 {
+			preserveLocks[i] = true
+		}
+	}
+
+	rolledIDs, _, err := fm.RollRippleSlots(agCfg.OathDefaultSkillpool, int32(targetSlots), existingIDs, preserveLocks)
+	if err != nil || len(rolledIDs) < targetSlots {
+		return false
+	}
+
+	newLocks := make([]bool, len(rolledIDs))
+	for i := 0; i < len(existingIDs) && i < len(existingLocks) && i < len(newLocks); i++ {
+		newLocks[i] = existingLocks[i]
+	}
+
+	if activeProp == nil {
+		activeProp = &model.FavorProp{
+			Index:   0,
+			TableID: rolledIDs,
+			IsLock:  newLocks,
+		}
+		ag.FavorRemouldAttrs = append([]*model.FavorProp{activeProp}, ag.FavorRemouldAttrs...)
+	} else {
+		activeProp.TableID = rolledIDs
+		activeProp.IsLock = newLocks
+	}
+	return true
+}
+
+// NormalizeOathRippleSlots 幂等回填存量已誓约战姬缺失的涟漪槽位（Lv3+ 槽位2、Lv5+ 槽位3），返回修正的战姬数。
+func (s *Store) NormalizeOathRippleSlots(cfg *config.ConfigManager) int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.normalizeOathRippleSlotsLocked(cfg)
+}
+
+func (s *Store) normalizeOathRippleSlotsLocked(cfg *config.ConfigManager) int {
+	if s == nil {
+		return 0
+	}
+	if cfg == nil {
+		cfg = config.GetConfigManager()
+	}
+	if cfg == nil || !cfg.IsLoaded() {
+		return 0
+	}
+	fixed := 0
+	for uid, girls := range s.playerArmorGirls {
+		changed := false
+		for _, ag := range girls {
+			if s.ensureOathRippleSlotsLocked(ag, cfg) {
+				ag.UpdateTime = s.nextArmorGirlUpdateTimeLocked()
+				fixed++
+				changed = true
+			}
+		}
+		if changed {
+			s.savePlayerLocked(uid)
+		}
+	}
+	return fixed
 }
 
 func favorRemouldPoolForItem(agCfg *config.ArmorGirlConfig, itemID int32) (int32, bool) {
@@ -376,7 +494,8 @@ func (s *Store) UnlockFavor(uid, agGUID int32) (*model.ArmorGirl, *model.PlayerI
 			IsLock:  append([]bool(nil), initLocks...),
 		},
 	}
-	target.UpdateTime = s.nextItemUpdateTimeLocked()
+	s.ensureOathRippleSlotsLocked(target, cfgManager)
+	target.UpdateTime = s.nextArmorGirlUpdateTimeLocked()
 	s.unlockOathPlotHandbookLocked(uid, target.TableID, false)
 	s.savePlayerLocked(uid)
 
@@ -428,6 +547,16 @@ func (s *Store) FavorRemould(uid, agGUID, remouldType int32) (*model.ArmorGirl, 
 		return nil, nil, nil, ErrFavorOathUnavailable
 	}
 
+	oathLv, _ := fm.CalcOathLevel(target.TableID, target.Favorability)
+	oathCfg := fm.GetOathLevel(target.TableID, oathLv)
+	if oathCfg == nil || oathCfg.OathRippleNum <= 0 {
+		return nil, nil, nil, ErrFavorOathUnavailable
+	}
+	totalSlots := int(oathCfg.OathRippleNum)
+	if len(activeProp.TableID) > totalSlots {
+		totalSlots = len(activeProp.TableID)
+	}
+
 	// 统计锁定槽位数
 	lockCount := int32(0)
 	for _, l := range activeProp.IsLock {
@@ -435,7 +564,7 @@ func (s *Store) FavorRemould(uid, agGUID, remouldType int32) (*model.ArmorGirl, 
 			lockCount++
 		}
 	}
-	if len(activeProp.TableID) == 0 || int(lockCount) >= len(activeProp.TableID) {
+	if totalSlots == 0 || int(lockCount) >= totalSlots {
 		return nil, nil, nil, ErrAllSlotsLocked
 	}
 
@@ -472,16 +601,6 @@ func (s *Store) FavorRemould(uid, agGUID, remouldType int32) (*model.ArmorGirl, 
 		}
 	}
 
-	oathLv, _ := fm.CalcOathLevel(target.TableID, target.Favorability)
-	oathCfg := fm.GetOathLevel(target.TableID, oathLv)
-	if oathCfg == nil || oathCfg.OathRippleNum <= 0 {
-		return nil, nil, nil, ErrFavorOathUnavailable
-	}
-	totalSlots := int(oathCfg.OathRippleNum)
-	if len(activeProp.TableID) > totalSlots {
-		totalSlots = len(activeProp.TableID)
-	}
-
 	candidateTableID, candidateIsLock, err := fm.RollRippleSlots(poolID, int32(totalSlots), activeProp.TableID, activeProp.IsLock)
 	if err != nil {
 		return nil, nil, nil, err
@@ -502,6 +621,8 @@ func (s *Store) FavorRemould(uid, agGUID, remouldType int32) (*model.ArmorGirl, 
 		}
 	}
 
+	s.ensureOathRippleSlotsLocked(target, cfgManager)
+
 	candidate := &model.FavorProp{
 		Index:   1,
 		TableID: candidateTableID,
@@ -518,7 +639,7 @@ func (s *Store) FavorRemould(uid, agGUID, remouldType int32) (*model.ArmorGirl, 
 	newAttrs = append(newAttrs, candidate)
 	target.FavorRemouldAttrs = newAttrs
 	target.FavorType = remouldType
-	target.UpdateTime = s.nextItemUpdateTimeLocked()
+	target.UpdateTime = s.nextArmorGirlUpdateTimeLocked()
 	s.savePlayerLocked(uid)
 
 	cp := *target
@@ -586,7 +707,8 @@ func (s *Store) FavorRemouldSelect(uid, agGUID, selectIndex int32) (*model.Armor
 		target.FavorType = 0
 	}
 
-	target.UpdateTime = s.nextItemUpdateTimeLocked()
+	s.ensureOathRippleSlotsLocked(target, config.GetConfigManager())
+	target.UpdateTime = s.nextArmorGirlUpdateTimeLocked()
 	s.savePlayerLocked(uid)
 
 	cp := *target
@@ -646,8 +768,7 @@ func (s *Store) LockFavorRemould(uid, agGUID, tableID int32, isLock bool) (*mode
 		activeProp.IsLock = append(activeProp.IsLock, false)
 	}
 	if activeProp.IsLock[foundIdx] == isLock {
-		cp := *target
-		return &cp, isLock, nil
+		return cloneArmorGirlDeep(target), isLock, nil
 	}
 
 	// 检查是否全锁
@@ -664,21 +785,22 @@ func (s *Store) LockFavorRemould(uid, agGUID, tableID int32, isLock bool) (*mode
 	}
 
 	activeProp.IsLock[foundIdx] = isLock
-	target.UpdateTime = s.nextItemUpdateTimeLocked()
+	target.UpdateTime = s.nextArmorGirlUpdateTimeLocked()
 	s.savePlayerLocked(uid)
 
-	cp := *target
-	return &cp, isLock, nil
+	return cloneArmorGirlDeep(target), isLock, nil
 }
 
-// GetArmorGirl 获取单个战姬快照。
+// GetArmorGirl 获取单个战姬深拷贝快照。
 func (s *Store) GetArmorGirl(uid, agGUID int32) (*model.ArmorGirl, bool) {
+	if s == nil {
+		return nil, false
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, ag := range s.playerArmorGirls[uid] {
 		if ag != nil && (ag.GUID == agGUID || ag.TableID == agGUID) {
-			cp := *ag
-			return &cp, true
+			return cloneArmorGirlDeep(ag), true
 		}
 	}
 	return nil, false

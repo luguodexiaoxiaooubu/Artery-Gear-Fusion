@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"server/config"
 	"server/skilltext"
@@ -72,6 +73,10 @@ var t115PierceFullRe = regexp.MustCompile(`贯穿\s*(?:目标|敌人)?\s*全部\
 var t115AdditionalDmgPierceRe = regexp.MustCompile(`追加伤害\s*贯穿\s*(?:目标|敌人)?\s*(?:[0-9]+(?:\.[0-9]+)?\s*%|全部)\s*(?:的\s*)?防御力?`)
 
 func t115ParsePierceDesc(desc string) t115PierceSpec {
+	return t115ParsePierceDescEx(desc, false)
+}
+
+func t115ParsePierceDescEx(desc string, allowRuntimeGatedCond bool) t115PierceSpec {
 	if desc == "" {
 		return t115PierceSpec{}
 	}
@@ -106,6 +111,12 @@ func t115ParsePierceDesc(desc string) t115PierceSpec {
 	if len(bases) != 1 {
 		return t115PierceSpec{}
 	}
+	// Fail-closed when the sentence containing the pierce clause is gated by a
+	// conditional prefix ("若"/"如果"/"能量达到"/"处于…时"/"大于等于…时") or embedded
+	// sub-skill definition ("「…」：").
+	if t115PierceSentenceHasLeadingConditionEx(s, bases[0][0], allowRuntimeGatedCond) {
+		return t115PierceSpec{}
+	}
 	base, err := strconv.ParseFloat(bases[0][1], 64)
 	if err != nil || base <= 0 || base > 100 {
 		return t115PierceSpec{}
@@ -125,6 +136,45 @@ func t115ParsePierceDesc(desc string) t115PierceSpec {
 		}
 	}
 	return spec
+}
+
+// t115PierceSentenceHasLeadingCondition reports whether the sentence containing
+// pierceMatch has a conditional gate ("若"/"如果"/"能量达到"/"处于…时"/"大于等于…时")
+// or belongs to an embedded sub-skill definition ("「…」：") preceding the pierce
+// clause within that same sentence (B-P0-06: 15009701 / 15011303/11..14 / 15904103).
+func t115PierceSentenceHasLeadingCondition(text, pierceMatch string) bool {
+	return t115PierceSentenceHasLeadingConditionEx(text, pierceMatch, false)
+}
+
+func t115PierceSentenceHasLeadingConditionEx(text, pierceMatch string, allowRuntimeGatedCond bool) bool {
+	if text == "" || pierceMatch == "" {
+		return false
+	}
+	idx := strings.Index(text, pierceMatch)
+	if idx < 0 {
+		return false
+	}
+	start := 0
+	for i := idx; i > 0; {
+		r, sz := utf8.DecodeLastRuneInString(text[:i])
+		if r == '。' || r == '；' || r == '\n' {
+			start = i
+			break
+		}
+		i -= sz
+	}
+	prefix := text[start:idx]
+	if strings.Contains(prefix, "若") || strings.Contains(prefix, "如果") || strings.Contains(prefix, "能量达到") {
+		return true
+	}
+	compact := strings.ReplaceAll(prefix, " ", "")
+	if strings.Contains(compact, "」：") || strings.Contains(compact, "」:") {
+		return true
+	}
+	if !allowRuntimeGatedCond && strings.Contains(prefix, "时") && (strings.Contains(prefix, "处于") || strings.Contains(prefix, "大于等于")) {
+		return true
+	}
+	return false
 }
 
 // t115PiercePct 给出对某个具体防御值实际生效的贯穿百分比。
@@ -293,7 +343,12 @@ func t115RawSkillPierceSpec(sk *CombatSkill) t115PierceSpec {
 	if v, hit := t115PierceSpecCache.Load(key); hit {
 		return v.(t115PierceSpec)
 	}
-	spec := t115ParsePierceDesc(t115DescForSkill(key.ov, key.level, sk.OverviewID))
+	// t126PiercedDefForTargetLocked explicitly runtime-gates 15009701 (stealth via h2YuiS1PierceGated)
+	// and 15011303/15011311..14 (T11302Stacks >= 6 && !moduleConsumed); those families still read
+	// their raw pierce % here while every unguarded "处于…时"/"大于等于…时" skill fails closed.
+	runtimeGatedCond := sk.OverviewID == 15009701 || sk.OverviewID == 15011303 ||
+		(sk.OverviewID >= 15011311 && sk.OverviewID <= 15011314)
+	spec := t115ParsePierceDescEx(t115DescForSkill(key.ov, key.level, sk.OverviewID), runtimeGatedCond)
 	t115PierceSpecCache.Store(key, spec)
 	return spec
 }

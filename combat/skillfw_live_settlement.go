@@ -115,6 +115,7 @@ func (rt *SkillFWLiveRuntime) RunActorRoundEndLocked(key string, actor *CombatFi
 				turnEndSeqBefore = e.buffApplySeq
 				issues := rt.SkillAllEmitLocked(SkillAllEvent{Name: "turn-end", Causal: "turn-end", Actor: actor, Target: actor}, nil)
 				e.wbEnrageOnFieldTurnEndLocked(actor)
+				e.rogueOnEnemyTurnEndLocked(actor)
 				turnEndSeqAfter = e.buffApplySeq
 				return issues
 			case SkillFWLiveStatusStep:

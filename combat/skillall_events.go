@@ -126,6 +126,12 @@ func (rt *SkillFWLiveRuntime) SkillAllEmitLocked(event SkillAllEvent, native *Sk
 				if !matches {
 					continue
 				}
+				// HERO-P1-13: 玄鸟梅莺 100 CP 强化 S3 声明「本次攻击不会获得能量」，拦截同施放自身 S2 回能。
+				if e.Action == SkillFWOpResource && owner == event.Actor && rt.Engine != nil {
+					if stHA := rt.Engine.heroAuditState.Load(); stHA != nil && stHA.meiyingNoCPGainActive {
+						continue
+					}
+				}
 				if event.Name == "battle-start" || event.Name == "wave-start" {
 					scopeWave := int32(0)
 					if event.Name == "wave-start" {
@@ -146,6 +152,10 @@ func (rt *SkillFWLiveRuntime) SkillAllEmitLocked(event SkillAllEvent, native *Sk
 							rt.Engine.t216BSDone[rt.Engine.t216BattleStartKey(owner, spec.Key.Skill.ID, 'w')] {
 							continue
 						}
+					}
+					// HERO-P2-07a: 晓美焰开局〈绝对秩序〉(50412210) 若已由 t311/phase2b 挂载则去重不双挂。
+					if e.Action == SkillFWOpApplyStatus && e.StateID == 50412210 && owner.HasBuff(50412210) {
+						continue
 					}
 				}
 				targets := rt.skillAllTargets(*e, owner, nil, event)

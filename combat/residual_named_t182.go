@@ -113,19 +113,16 @@ func (e *CombatEngine) t182KailinSweepLocked(actor *CombatFighter, res *SkillExe
 	defer func() { e.t182SweepDepth-- }()
 	batchKey := fmt.Sprintf("t182:sweep:%s:%d:%d", actorKey(actor), e.Round, len(e.t60Actions))
 	for _, foe := range foes {
-		dmg, _ := e.singleHitDamageLocked(actor, foe, actor.EffectiveAtk(), rate)
-		if dmg < 1 {
-			dmg = 1
-		}
-		e.t60Actions = append(e.t60Actions, t60Action{
-			Stageparam: 4, ActorSide: actor.Side, ActorPos: actor.Position,
-			TargetSide: foe.Side, TargetPos: foe.Position,
-			DamageValue: dmg, FinalHp: foe.HP, FinalShield: foe.Shield,
-			// 段事实（dmgtype）由 t64 结算处按既有口径落线，本文件不写第二份。
-			SkillSumID: sk.SumID, SkillBranchID: sk.BranchID, SkillOvID: sk.OverviewID,
-			BatchKey: batchKey,
+		e.queueSingleHitActionLocked(singleHitActionSpec{
+			Stageparam:       4,
+			Actor:            actor,
+			Target:           foe,
+			Skill:            sk,
+			Rate:             rate,
+			Kind:             oathAttackFollowup,
+			BatchKey:         batchKey,
+			NotifySpecialHit: true,
 		})
-		e.t114OnSpecialHitLocked(foe, 4)
 	}
 	return true
 }
@@ -179,6 +176,9 @@ func (e *CombatEngine) t182SharePctWithEngineLocked(sharer, victim *CombatFighte
 		return pct, true
 	}
 	if pct, ok := phase3bS03AllySharePct(sharer); ok {
+		return pct, true
+	}
+	if pct, ok := bossAuditSharePct(sharer, victim); ok {
 		return pct, true
 	}
 	if sharer.Position != 1 || victim.Position != 4 {

@@ -235,6 +235,7 @@ func (m *ConfigManager) countLoadedTablesAndRowsLocked() (tables, rows int) {
 	add(len(m.extraPropUpCosts))
 	add(len(m.equipResearchLvs))
 	add(len(m.storeLimits))
+	add(len(m.specialGoods))
 	add(len(m.itemCosts))
 	return tables, rows
 }

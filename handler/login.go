@@ -59,10 +59,10 @@ func (h *LoginHandler) HandlePlayerLoginWithHost(req *pb.PlayerLogin, publicHost
 	channelID := req.GetChannelId()
 	sdkType := req.GetSdkType()
 
-	acc := h.store.GetOrCreateAccount(appUID, channelID, sdkType)
+	acc := h.store.GetOrCreateAccountSnapshot(appUID, channelID, sdkType)
 	now := time.Now().Unix()
 
-	// 1. Check ban
+	// 1. Check ban (read from lock-free value snapshot)
 	if acc.Status == 1 && acc.BanEndTime > now {
 		return &pb.PlayerLogin_S2C{
 			Result:     proto.Int32(int32(pb.Err_BlackList)), // 3
@@ -72,8 +72,8 @@ func (h *LoginHandler) HandlePlayerLoginWithHost(req *pb.PlayerLogin, publicHost
 		}, nil
 	}
 
-	// 2. Query player
-	player, ok := h.store.GetPlayerByAccount(appUID)
+	// 2. Query player (lock-free value snapshot)
+	playerSnap, ok := h.store.GetPlayerLoginSnapshotByAccount(appUID)
 	if !ok {
 		// New player
 		tempSess, tempToken := h.store.CreateTempSession(appUID)
@@ -97,14 +97,17 @@ func (h *LoginHandler) HandlePlayerLoginWithHost(req *pb.PlayerLogin, publicHost
 		}, nil
 	}
 
-	// Existing player
-	config.RecordClientPublicHost(player.UID, publicHost)
+	// Existing player: serialize per-uid login state updates (token issuance, profile
+	// normalization, task convergence) at the outermost lock hierarchy level.
+	defer h.store.LockUID(playerSnap.UID)()
+
+	config.RecordClientPublicHost(playerSnap.UID, publicHost)
 	token := storage.GenerateToken(appUID)
-	h.store.SetAccountToken(appUID, token, player.UID)
-	if player.CreatedAt <= 0 {
-		h.store.NormalizePlayerHomeProfile(player.UID)
-		if refreshed, ok2 := h.store.GetPlayer(player.UID); ok2 && refreshed != nil {
-			player = refreshed
+	h.store.SetAccountToken(appUID, token, playerSnap.UID)
+	if playerSnap.CreatedAt <= 0 {
+		h.store.NormalizePlayerHomeProfile(playerSnap.UID)
+		if refreshed, ok2 := h.store.GetPlayerLoginSnapshot(playerSnap.UID); ok2 {
+			playerSnap = refreshed
 		}
 	}
 
@@ -115,11 +118,11 @@ func (h *LoginHandler) HandlePlayerLoginWithHost(req *pb.PlayerLogin, publicHost
 	// 通关数）都在这里被抬进计数器，再一次性反映到任务进度上；跨天时
 	// 同一入口还会顺带刷新 funType=27 的每日时间窗（见 RecomputeAllTaskProgress）。
 	// 失败不影响登录（例如该账号还没有任何任务槽，属正常）。
-	h.store.RecomputeAllTaskProgress(player.UID)
+	h.store.RecomputeAllTaskProgress(playerSnap.UID)
 
 	return &pb.PlayerLogin_S2C{
 		Result: proto.Int32(int32(pb.Err_Success)), // 9
-		Uid:    proto.Int32(player.UID),
+		Uid:    proto.Int32(playerSnap.UID),
 		Token:  proto.String(token),
 		// 已绑定账号：显式下发 section = 0（主城），不要省略字段。
 		// 省略时客户端 MapDataManager.sectionId = msg.section 得到 nil 而不是 0，
@@ -129,9 +132,9 @@ func (h *LoginHandler) HandlePlayerLoginWithHost(req *pb.PlayerLogin, publicHost
 		Now:               proto.Int32(int32(now)),
 		TimeZone:          proto.Int32(serverTimeZoneHours),
 		ServerDataVersion: proto.String("1.0.0"),
-		RoleName:          proto.String(player.Name),
-		RoleLevel:         proto.Int32(player.Level),
-		RoleCreateTime:    proto.Int32(int32(player.CreatedAt)),
+		RoleName:          proto.String(playerSnap.Name),
+		RoleLevel:         proto.Int32(playerSnap.Level),
+		RoleCreateTime:    proto.Int32(int32(playerSnap.CreatedAt)),
 	}, nil
 }
 
@@ -202,7 +205,7 @@ func (h *LoginHandler) HandlePlayerRegist(accountID string, req *pb.PlayerRegist
 	// 其它错误码仅打点无 UI 反馈，会导致界面静默卡死；因此这里复用既有
 	// 角色的 uid + token 返回成功，且不新建任何 player 数据。
 	if accountID != "" {
-		if existing, ok := h.store.GetPlayerByAccount(accountID); ok {
+		if existing, ok := h.store.GetPlayerLoginSnapshotByAccount(accountID); ok {
 			token := h.store.GetAccountToken(accountID)
 			if token == "" {
 				token = storage.GenerateToken(accountID)
@@ -238,6 +241,21 @@ func (h *LoginHandler) HandlePlayerRegist(accountID string, req *pb.PlayerRegist
 	}
 	player, token, err := h.store.CreatePlayer(accountID, name, commanderID, req.GetChannelId())
 	if err != nil {
+		// Concurrent duplicate 10001 for the same account: converge idempotently.
+		if accountID != "" {
+			if existing, ok := h.store.GetPlayerLoginSnapshotByAccount(accountID); ok {
+				existingToken := h.store.GetAccountToken(accountID)
+				if existingToken == "" {
+					existingToken = storage.GenerateToken(accountID)
+					h.store.SetAccountToken(accountID, existingToken, existing.UID)
+				}
+				return &pb.PlayerRegist_S2C{
+					ErrorCode: proto.Int32(int32(pb.Err_Success)), // 9
+					Uid:       proto.Int32(existing.UID),
+					Token:     proto.String(existingToken),
+				}, nil
+			}
+		}
 		return &pb.PlayerRegist_S2C{
 			ErrorCode: proto.Int32(int32(pb.Err_PlayerExists)),
 		}, nil
@@ -332,7 +350,7 @@ func (h *LoginHandler) HandlePlayerLoginGetInfo(uid int32, req *pb.PlayerLoginGe
 	// 功能开放只计算一次：PlayerInfo.Func 与 10023 FunctionPush.Id 必须同源。
 	// 客户端 FunctionOpenDataManager.Init(m_PlayerInfo.func) 会先清空 m_openDic，
 	// 若 Func 为空、仅靠 10023 补回，任何推送时序变化都会让功能重新变锁。
-	openIDs := game.FunctionOpenIDs(player.Level, game.CompletedSectionIDs(h.store.GetPlayerPveState(uid)))
+	openIDs := game.FunctionOpenIDs(player.Level, game.CompletedSectionIDs(h.store.PeekPlayerPveState(uid)))
 	openIDs = game.ApplyFunctionOpenOverride(openIDs, config.FunctionOpenOverrideIDs())
 
 	// 1. Construct PlayerInfo (Nil-Safety guaranteed)
@@ -396,7 +414,7 @@ func (h *LoginHandler) HandlePlayerLoginGetInfo(uid int32, req *pb.PlayerLoginGe
 		DefaultFormation:   proto.Int32(player.DefaultFormation),
 		HeadIcon:           player.HeadIcons,
 		HeadIconFrame:      player.HeadIconFrames,
-		RedPoint:           []int32{},
+		RedPoint:           h.store.RedPointReadIDs(uid),
 		ShowDIYGroupId:     proto.Int32(player.ShowDIYGroupID),
 		NameCard:           proto.Int32(player.NameCard),
 		CommanderBG:        proto.Int32(player.CommanderBG),
@@ -459,6 +477,9 @@ func (h *LoginHandler) HandlePlayerLoginGetInfo(uid int32, req *pb.PlayerLoginGe
 	}
 
 	// 3. Construct Formations（t91 三写同源：与 1002/1004 共用 squadToPb，见 formation.go）。
+	// 序列化前先幂等对齐肉鸽 71 号队支援位：避免老存档在局结束后残留 assist 导致客户端
+	// UIRogueTeamInfoCtrl.lua:301 (#assist==0 or GetIsBattle()) 隐藏「出击」按钮卡死。
+	h.store.ReconcileRogueSquadAssist(uid, game.RogueDefaultSquadID)
 	formations := h.store.GetPlayerFormations(uid)
 	var pbFormations []*pb.SquadFormation
 	for _, f := range formations {
@@ -511,6 +532,11 @@ func (h *LoginHandler) HandlePlayerLoginGetInfo(uid int32, req *pb.PlayerLoginGe
 	}
 
 	// 6. Build full PlayerLoginGetInfo_S2C (Nil-Safety guaranteed)
+	homeRefreshInfo := NewHomeHandler(h.store).BuildHomeModuleRefreshInfo(player.UID, true)
+	if homeRefreshInfo == nil {
+		homeRefreshInfo = []*pb.ModuleRefreshInfo{}
+	}
+
 	ack := &pb.PlayerLoginGetInfo_S2C{
 		ErrorCode:  proto.Int32(int32(pb.Err_Success)), // 9
 		PlayerInfo: playerInfo,
@@ -538,14 +564,14 @@ func (h *LoginHandler) HandlePlayerLoginGetInfo(uid int32, req *pb.PlayerLoginGe
 			MaterialChapter:    []*pb.IntEntry{},
 			CounterfeitChapter: []*pb.IntEntry{},
 		},
-		RefreshInfo: []*pb.ModuleRefreshInfo{},
+		RefreshInfo: homeRefreshInfo,
 		DiyGroup:    pbDIYGroups,
 		// t9：AG 基线 195 组 + 按通关进度解锁的图鉴事件组（组 id == 关卡 sectionId）。
 		// 客户端 DataManager.lua:808 登录处理里直接 HandbookDataManager.UpdateData(data.handbookGroup)，
 		// 这是图鉴 x/y 的主通道；未通关的组一律不下发（不能凭空显示已完成）。
 		HandbookGroup: buildHandbookGroupsFor(player.UID, h.store, config.GetConfigManager()),
 		GuildPlayer:   NewGuildHandler(h.store).BuildProtoGuildPlayer(player.UID),
-		GuildBuff:     []*pb.GuildBuff{},
+		GuildBuff:     h.store.GuildBuffsSnapshot(player.UID),
 		CdnUrl: []string{
 			config.PublicHTTPBaseURLForUID(uid),
 		},
@@ -566,7 +592,7 @@ func (h *LoginHandler) HandlePlayerLoginGetInfo(uid int32, req *pb.PlayerLoginGe
 		MainACK:           ack,
 		RedPointPush:      &pb.RedPoint_S2C_Push{FunctionType: []int32{}},
 		FunctionPush:      &pb.Function_S2C_Push{Id: openIDs},
-		ModuleRefreshPush: &pb.ModuleRefreshPush{RefreshInfo: []*pb.ModuleRefreshInfo{}},
+		ModuleRefreshPush: &pb.ModuleRefreshPush{RefreshInfo: homeRefreshInfo},
 		RequestUrlPushRaw: pb.MarshalRequestUrlPush(nil, "", false, 1),
 	}, nil
 }

@@ -109,7 +109,223 @@ func (s *Store) CombatSnapshot(uid int32) (*model.CombatState, bool) {
 	return cloneCombatState(p.Combat), true
 }
 
-// cloneCombatState 深拷贝四域状态，避免 handler 编码时与写路径共享底层数组。
+func clonePVPFormationSlots(in []*model.PVPFormationSlot) []*model.PVPFormationSlot {
+	if in == nil {
+		return nil
+	}
+	out := make([]*model.PVPFormationSlot, len(in))
+	for i, s := range in {
+		if s != nil {
+			cp := *s
+			out[i] = &cp
+		}
+	}
+	return out
+}
+
+// isArmorGirlInPVPDefendLocked 判断战姬实例 GUID 当前是否在玩家演习防守编队（PVP.DefendSet）中。
+// 调用方必须已持有 s.mu（读锁或写锁）。
+func (s *Store) isArmorGirlInPVPDefendLocked(uid, agGUID int32) bool {
+	if agGUID <= 0 {
+		return false
+	}
+	p := s.players[uid]
+	if p == nil || p.Combat == nil || p.Combat.PVP == nil {
+		return false
+	}
+	for _, sl := range p.Combat.PVP.DefendSet {
+		if sl != nil && sl.ArmorGirlID == agGUID {
+			return true
+		}
+	}
+	return false
+}
+
+// IsArmorGirlInPVPDefend 返回指定战姬当前是否在演习防守编队中（供 4001/4015/4016/4028/4029/4036 与属性装配调用）。
+func (s *Store) IsArmorGirlInPVPDefend(uid, agGUID int32) bool {
+	if s == nil || uid <= 0 || agGUID <= 0 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.isArmorGirlInPVPDefendLocked(uid, agGUID)
+}
+
+// ArmorGirlInPVPMap 批量返回玩家演习防守编队中的所有战姬 GUID 集合（供 10002 登录批量装配，避免 N+1 锁）。
+func (s *Store) ArmorGirlInPVPMap(uid int32) map[int32]bool {
+	if s == nil || uid <= 0 {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p := s.players[uid]
+	if p == nil || p.Combat == nil || p.Combat.PVP == nil || len(p.Combat.PVP.DefendSet) == 0 {
+		return nil
+	}
+	out := make(map[int32]bool, len(p.Combat.PVP.DefendSet))
+	for _, sl := range p.Combat.PVP.DefendSet {
+		if sl != nil && sl.ArmorGirlID > 0 {
+			out[sl.ArmorGirlID] = true
+		}
+	}
+	return out
+}
+
+// clearPVPDefendRefsLocked 防御性移除演习防守编队中已不存在的战姬引用。调用方须持写锁。
+func (s *Store) clearPVPDefendRefsLocked(uid int32, removed map[int32]bool) {
+	if len(removed) == 0 {
+		return
+	}
+	p := s.players[uid]
+	if p == nil || p.Combat == nil || p.Combat.PVP == nil || len(p.Combat.PVP.DefendSet) == 0 {
+		return
+	}
+	kept := make([]*model.PVPFormationSlot, 0, len(p.Combat.PVP.DefendSet))
+	for _, sl := range p.Combat.PVP.DefendSet {
+		if sl == nil || removed[sl.ArmorGirlID] {
+			continue
+		}
+		kept = append(kept, sl)
+	}
+	p.Combat.PVP.DefendSet = kept
+}
+
+// SetPVPDefendFormation 单锁原子保存 13001 演习防守编队：
+//  1. 对入参 AutoSkillIndex <= 0 的槽位，按同 ArmorGirlID 继承旧 DefendSet 中合法的 AutoSkillIndex
+//     （与 1004 preserveSlotAutoSkillIndexes 同口径，防止调整站位清零 1007 已选防守技能方案）；
+//  2. 对 inPVP 状态实际翻转（0->1 或 1->0）的战姬严格递增 ag.UpdateTime
+//     （客户端 AGDataManager.UpdateData 严格大于旧值才覆盖），返回升序变更 GUID 供双通道 10011 推送；
+//  3. 统一落盘并返回深拷贝的已保存槽位。
+func (s *Store) SetPVPDefendFormation(uid int32, slots []*model.PVPFormationSlot) ([]*model.PVPFormationSlot, []int32, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	player := s.players[uid]
+	if player == nil {
+		return nil, nil, ErrCombatPlayerNotFound
+	}
+	pvp := EnsurePVPLocked(player)
+	oldSet := make(map[int32]bool, len(pvp.DefendSet))
+	prevAutoSkill := make(map[int32]int32, len(pvp.DefendSet))
+	for _, old := range pvp.DefendSet {
+		if old != nil && old.ArmorGirlID > 0 {
+			oldSet[old.ArmorGirlID] = true
+			if validAutoSkillPlanID(old.AutoSkillIndex) {
+				prevAutoSkill[old.ArmorGirlID] = old.AutoSkillIndex
+			}
+		}
+	}
+	nextSlots := make([]*model.PVPFormationSlot, 0, len(slots))
+	newSet := make(map[int32]bool, len(slots))
+	for _, sl := range slots {
+		if sl == nil || sl.ArmorGirlID <= 0 {
+			continue
+		}
+		cp := *sl
+		if cp.AutoSkillIndex <= 0 {
+			if idx, ok := prevAutoSkill[cp.ArmorGirlID]; ok {
+				cp.AutoSkillIndex = idx
+			}
+		}
+		nextSlots = append(nextSlots, &cp)
+		newSet[cp.ArmorGirlID] = true
+	}
+	pvp.DefendSet = nextSlots
+
+	flipped := make(map[int32]bool)
+	for gid := range oldSet {
+		if !newSet[gid] {
+			flipped[gid] = true
+		}
+	}
+	for gid := range newSet {
+		if !oldSet[gid] {
+			flipped[gid] = true
+		}
+	}
+	var changedGUIDs []int32
+	if len(flipped) > 0 {
+		for _, ag := range s.playerArmorGirls[uid] {
+			if ag != nil && flipped[ag.GUID] {
+				ag.UpdateTime = s.nextArmorGirlUpdateTimeLocked()
+				changedGUIDs = append(changedGUIDs, ag.GUID)
+			}
+		}
+		sort.Slice(changedGUIDs, func(i, j int) bool { return changedGUIDs[i] < changedGUIDs[j] })
+	}
+	player.UpdatedAt = time.Now().Unix()
+	s.savePlayerLocked(uid)
+	return clonePVPFormationSlots(pvp.DefendSet), changedGUIDs, nil
+}
+
+func clonePVPEnemies(in []*model.PVPEnemy) []*model.PVPEnemy {
+	if in == nil {
+		return nil
+	}
+	out := make([]*model.PVPEnemy, len(in))
+	for i, e := range in {
+		if e != nil {
+			cp := *e
+			out[i] = &cp
+		}
+	}
+	return out
+}
+
+func clonePVPHistoryFormation(in []*model.PVPHistoryFormationSlot) []*model.PVPHistoryFormationSlot {
+	if in == nil {
+		return nil
+	}
+	out := make([]*model.PVPHistoryFormationSlot, len(in))
+	for i, s := range in {
+		if s != nil {
+			cp := *s
+			out[i] = &cp
+		}
+	}
+	return out
+}
+
+func clonePVPHistory(in []*model.PVPHistory) []*model.PVPHistory {
+	if in == nil {
+		return nil
+	}
+	out := make([]*model.PVPHistory, len(in))
+	for i, h := range in {
+		if h != nil {
+			cp := *h
+			cp.OpponentFormation = clonePVPHistoryFormation(h.OpponentFormation)
+			out[i] = &cp
+		}
+	}
+	return out
+}
+
+func cloneRTAPicks(in []model.RTAPick) []model.RTAPick {
+	if in == nil {
+		return nil
+	}
+	out := make([]model.RTAPick, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneRTABattleLogs(in []model.RTABattleLogRecord) []model.RTABattleLogRecord {
+	if in == nil {
+		return nil
+	}
+	out := make([]model.RTABattleLogRecord, len(in))
+	for i, rec := range in {
+		cp := rec
+		cp.MyTeam = cloneRTAPicks(rec.MyTeam)
+		cp.EnemyTeam = cloneRTAPicks(rec.EnemyTeam)
+		cp.MyBan = cloneInt32Slice(rec.MyBan)
+		cp.EnemyBan = cloneInt32Slice(rec.EnemyBan)
+		out[i] = cp
+	}
+	return out
+}
+
+// cloneCombatState 深拷贝四域状态，避免 handler 编码或跨玩家快照读时与写路径共享底层数组或元素指针。
 func cloneCombatState(in *model.CombatState) *model.CombatState {
 	if in == nil {
 		return nil
@@ -117,10 +333,23 @@ func cloneCombatState(in *model.CombatState) *model.CombatState {
 	out := &model.CombatState{}
 	if in.PVP != nil {
 		v := *in.PVP
-		v.DefendSet = append([]*model.PVPFormationSlot(nil), in.PVP.DefendSet...)
-		v.Enemies = append([]*model.PVPEnemy(nil), in.PVP.Enemies...)
-		v.History = append([]*model.PVPHistory(nil), in.PVP.History...)
-		v.ClaimedRankIDs = append([]int32(nil), in.PVP.ClaimedRankIDs...)
+		v.DefendSet = clonePVPFormationSlots(in.PVP.DefendSet)
+		v.Enemies = clonePVPEnemies(in.PVP.Enemies)
+		v.History = clonePVPHistory(in.PVP.History)
+		v.ClaimedRankIDs = cloneInt32Slice(in.PVP.ClaimedRankIDs)
+		v.NpcList = clonePVPEnemies(in.PVP.NpcList)
+		if in.PVP.NpcCooldowns != nil {
+			v.NpcCooldowns = make([]model.PVPNpcCooldown, len(in.PVP.NpcCooldowns))
+			copy(v.NpcCooldowns, in.PVP.NpcCooldowns)
+		}
+		if in.PVP.OppDailyAttacks != nil {
+			v.OppDailyAttacks = make([]model.PVPOppRecord, len(in.PVP.OppDailyAttacks))
+			copy(v.OppDailyAttacks, in.PVP.OppDailyAttacks)
+		}
+		if in.PVP.OppRefreshLosses != nil {
+			v.OppRefreshLosses = make([]model.PVPOppRecord, len(in.PVP.OppRefreshLosses))
+			copy(v.OppRefreshLosses, in.PVP.OppRefreshLosses)
+		}
 		if in.PVP.Week != nil {
 			w := *in.PVP.Week
 			v.Week = &w
@@ -136,8 +365,16 @@ func cloneCombatState(in *model.CombatState) *model.CombatState {
 	}
 	if in.RTA != nil {
 		v := *in.RTA
-		v.BanList = append([]int32(nil), in.RTA.BanList...)
-		v.IntDatas = append([]int32(nil), in.RTA.IntDatas...)
+		v.BanList = cloneInt32Slice(in.RTA.BanList)
+		v.IntDatas = cloneInt32Slice(in.RTA.IntDatas)
+		v.SelfPicks = cloneRTAPicks(in.RTA.SelfPicks)
+		v.SelfBans = cloneInt32Slice(in.RTA.SelfBans)
+		v.BattleOrder = cloneInt32Slice(in.RTA.BattleOrder)
+		v.Opponent.Picks = cloneRTAPicks(in.RTA.Opponent.Picks)
+		v.Opponent.Bans = cloneInt32Slice(in.RTA.Opponent.Bans)
+		v.Opponent.Pool = cloneRTAPicks(in.RTA.Opponent.Pool)
+		v.RecentBan = cloneInt32Slice(in.RTA.RecentBan)
+		v.BattleLogs = cloneRTABattleLogs(in.RTA.BattleLogs)
 		out.RTA = &v
 	}
 	if in.Rogue != nil {
@@ -185,6 +422,7 @@ func cloneInt32Int32SliceMap(in map[int32][]int32) map[int32][]int32 {
 // 变成「假对手」。Score 取该玩家存档真值，不做任何推断。
 type PVPDefenderRow struct {
 	PlayerCardSnapshot
+	HeadFrame int32
 	Score     int32
 	Wins      int32
 	Defend    int32
@@ -222,6 +460,7 @@ func (s *Store) PVPDefenderRows(excludeUID int32) []PVPDefenderRow {
 		}
 		rows = append(rows, PVPDefenderRow{
 			PlayerCardSnapshot: cardOf(p),
+			HeadFrame:          p.HeadFrame,
 			Score:              pvp.Score,
 			Wins:               pvp.Wins,
 			Defend:             pvp.Defend,
@@ -319,13 +558,15 @@ func (s *Store) WorldBossTeamOf(uid int32) ([]*model.WorldBossAG, bool) {
 // 避免伪造 0 分名次。
 type PVPRankRow struct {
 	PlayerCardSnapshot
-	Score int32
-	Wins  int32
+	HeadFrame   int32
+	Score       int32
+	SeasonScore int32
+	Wins        int32
 	// Formation 是防守编队快照（可为空：未设置过防守编队的玩家依然可以上榜）。
 	Formation []*model.PVPFormationSlot
 }
 
-// PVPRankRows 返回全服竞技场排行（分数降序、UID 升序），最多 limit 条（<=0 不限）。
+// PVPRankRows 返回全服竞技场周段位排行（Score 降序、UID 升序），最多 limit 条（<=0 不限）。
 //
 // 只读聚合，与 SpireProgressRows 同构：RLock 内遍历 s.players 组行后排序，
 // 不写任何存档。
@@ -342,7 +583,9 @@ func (s *Store) PVPRankRows(limit int) []PVPRankRow {
 		}
 		rows = append(rows, PVPRankRow{
 			PlayerCardSnapshot: cardOf(p),
+			HeadFrame:          p.HeadFrame,
 			Score:              pvp.Score,
+			SeasonScore:        pvp.SeasonScore,
 			Wins:               pvp.Wins,
 			Formation:          append([]*model.PVPFormationSlot(nil), pvp.DefendSet...),
 		})
@@ -350,6 +593,44 @@ func (s *Store) PVPRankRows(limit int) []PVPRankRow {
 	s.mu.RUnlock()
 
 	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].Score != rows[j].Score {
+			return rows[i].Score > rows[j].Score
+		}
+		return rows[i].UID < rows[j].UID
+	})
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
+	}
+	return rows
+}
+
+// PVPSeasonRankRows 返回全服竞技场赛季积分排行（SeasonScore > 0，SeasonScore 降序、Score 降序、UID 升序）。
+func (s *Store) PVPSeasonRankRows(limit int) []PVPRankRow {
+	s.mu.RLock()
+	rows := make([]PVPRankRow, 0, len(s.players))
+	for _, p := range s.players {
+		if p == nil || p.Combat == nil || p.Combat.PVP == nil {
+			continue
+		}
+		pvp := p.Combat.PVP
+		if pvp.SeasonScore <= 0 {
+			continue
+		}
+		rows = append(rows, PVPRankRow{
+			PlayerCardSnapshot: cardOf(p),
+			HeadFrame:          p.HeadFrame,
+			Score:              pvp.Score,
+			SeasonScore:        pvp.SeasonScore,
+			Wins:               pvp.Wins,
+			Formation:          append([]*model.PVPFormationSlot(nil), pvp.DefendSet...),
+		})
+	}
+	s.mu.RUnlock()
+
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].SeasonScore != rows[j].SeasonScore {
+			return rows[i].SeasonScore > rows[j].SeasonScore
+		}
 		if rows[i].Score != rows[j].Score {
 			return rows[i].Score > rows[j].Score
 		}
@@ -410,7 +691,11 @@ func WorldBossDailyResetKey(now int64) string {
 	return time.Unix(now, 0).In(wbCSTZone).Add(-5 * time.Hour).Format("2006-01-02")
 }
 
-// ApplyWorldBossDailyResetLocked 在持写锁期间按 05:00 CST 幂等重置每日挑战次数为 dailyCap（默认 5）。
+// ApplyWorldBossDailyResetLocked 在持写锁期间按 05:00 CST 日切推进挑战次数（Help_content_100804 desc5）：
+//   - 首次/老存档（DailyResetDate == ""）：幂等初始化为 dailyCap（默认 5）并登记当日；
+//   - 同日（DailyResetDate == todayKey）：不重复补发；
+//   - 跨过 N 个 05:00 CST 日切：每跨一日 +1 次（可累加），上限为 dailyCap（5），并清零当日 SweepCount。
+//
 // 禁止以 BattleCount==0 判定迁移：仅比较 DailyResetDate 是否已切到当日。
 func ApplyWorldBossDailyResetLocked(wb *model.WorldBossState, dailyCap int32, now int64) bool {
 	if wb == nil {
@@ -423,10 +708,63 @@ func ApplyWorldBossDailyResetLocked(wb *model.WorldBossState, dailyCap int32, no
 	if wb.DailyResetDate == key {
 		return false
 	}
-	wb.DailyResetDate = key
-	wb.BattleCount = dailyCap
+	if wb.DailyResetDate == "" {
+		wb.DailyResetDate = key
+		wb.BattleCount = dailyCap
+		wb.SweepCount = 0
+		return true
+	}
+	prevDay, err1 := time.Parse("2006-01-02", wb.DailyResetDate)
+	curDay, err2 := time.Parse("2006-01-02", key)
+	if err1 != nil || err2 != nil {
+		wb.DailyResetDate = key
+		if wb.BattleCount < dailyCap {
+			wb.BattleCount++
+			if wb.BattleCount > dailyCap {
+				wb.BattleCount = dailyCap
+			}
+		}
+		wb.SweepCount = 0
+		return true
+	}
+	elapsedDays := int32(curDay.Sub(prevDay) / (24 * time.Hour))
+	if elapsedDays <= 0 {
+		// 时钟回拨：绝不白送次数。
+		return false
+	}
+	if wb.BattleCount < 0 {
+		wb.BattleCount = 0
+	}
+	nextCount := int64(wb.BattleCount) + int64(elapsedDays)
+	if nextCount > int64(dailyCap) {
+		nextCount = int64(dailyCap)
+	}
+	wb.BattleCount = int32(nextCount)
 	wb.SweepCount = 0
+	wb.DailyResetDate = key
 	return true
+}
+
+// ResetWorldBossWeeklyBattleCountLocked 在每周结算边界（周一 05:00 CST）清零上周未消耗次数，
+// 再按新周起始日（weekStart）至 now 跨过的每日 05:00 结算点累加每日 +1 次（上限 dailyCap）：
+//   - 周一 05:00（新周首日）：清零旧未用次数 + 当日 1 次 => BattleCount = 1；
+//   - 周三（新周第 3 日首次上线）：0 + 3 => BattleCount = 3；
+//   - 跨 5 天以上：上限 dailyCap（5）。
+func ResetWorldBossWeeklyBattleCountLocked(wb *model.WorldBossState, weekStart int32, dailyCap int32, now int64) {
+	if wb == nil {
+		return
+	}
+	if dailyCap <= 0 {
+		dailyCap = 5
+	}
+	wb.BattleCount = 0
+	wb.SweepCount = 0
+	base := now
+	if weekStart > 0 && int64(weekStart) <= now {
+		base = int64(weekStart)
+	}
+	wb.DailyResetDate = WorldBossDailyResetKey(base - 24*3600)
+	ApplyWorldBossDailyResetLocked(wb, dailyCap, now)
 }
 
 // CommitWorldBossSweep 在单一写锁内原子完成扫荡前置校验、05:00 日切迁移、
@@ -453,7 +791,17 @@ func (s *Store) CommitWorldBossSweep(
 		return nil, nil, pb.ErrorEnum_ErrorEnum_FAIL, ErrCombatPlayerNotFound
 	}
 	wb := EnsureWorldBossLocked(player)
-	ApplyWorldBossDailyResetLocked(wb, dailyCap, now)
+	if weekStart > 0 && wb.WeekStart != 0 && wb.WeekStart != weekStart {
+		wb.WeekStart = weekStart
+		wb.OwnWeekScore = 0
+		wb.OwnMaxScore = 0
+		wb.MaxHitHurt = 0
+		wb.MaxHitAddition = 0
+		wb.MaxHitTeam = nil
+		ResetWorldBossWeeklyBattleCountLocked(wb, weekStart, dailyCap, now)
+	} else {
+		ApplyWorldBossDailyResetLocked(wb, dailyCap, now)
+	}
 
 	if wb.OwnMaxScore <= 0 {
 		return cloneWorldBossState(wb), nil, pb.ErrorEnum_ErrorEnum_WorldBossSweepNoScore, nil
@@ -537,4 +885,230 @@ func (s *Store) CommitWorldBossSweep(
 	player.UpdatedAt = time.Now().Unix()
 	s.savePlayerLocked(uid)
 	return cloneWorldBossState(wb), grantRes, pb.Err_Success, nil
+}
+
+var pvpBusinessCSTLoc = time.FixedZone("CST", 8*3600)
+
+func pvpBusinessDayKeyAt(nowUnix int64) int32 {
+	t := time.Unix(nowUnix, 0).In(pvpBusinessCSTLoc).Add(-5 * time.Hour)
+	return int32(t.Year()*10000 + int(t.Month())*100 + t.Day())
+}
+
+// PVPBuyChallengeTimesResult 承载 13008 单锁原子购买挑战次数的结果。
+type PVPBuyChallengeTimesResult struct {
+	Code              int32
+	ChallengeTimes    int32
+	ChallengeBuyTimes int32
+	DiamondAfter      int32
+	DiamondSpent      int32
+}
+
+// BuyPVPChallengeTimes 在单把 s.mu 写锁内原子执行 13008 PvPChallengeTimesBuy：
+// 1) EnsurePVPLocked + 05:00 CST 跨日同步 + 赛季编号回填；
+// 2) buyMax 上限校验；
+// 3) 钻石余额校验 + 扣钻 + 资源消耗任务埋点与进度重算；
+// 4) 更新 ChallengeTimes / ChallengeBuyTimes 并防抖落盘。
+// 消除两次 WithCombat 间的 TOCTOU 并发超买与扣钻白亏。
+func (s *Store) BuyPVPChallengeTimes(uid, no, price, buyMax, times int32, nowTime int64) PVPBuyChallengeTimesResult {
+	if s == nil || uid <= 0 {
+		return PVPBuyChallengeTimesResult{Code: int32(pb.Err_ParamError)}
+	}
+	if times <= 0 {
+		times = 1
+	}
+	if nowTime <= 0 {
+		nowTime = time.Now().Unix()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	p := s.players[uid]
+	if p == nil {
+		return PVPBuyChallengeTimesResult{Code: int32(pb.Err_ParamError)}
+	}
+	pvp := EnsurePVPLocked(p)
+	dayKey := pvpBusinessDayKeyAt(nowTime)
+	dirty := false
+	if pvp.ChallengeResetDay != dayKey {
+		if pvp.ChallengeResetDay != 0 {
+			pvp.ChallengeTimes = 0
+			pvp.ChallengeBuyTimes = 0
+			pvp.OppDailyAttacks = nil
+		}
+		pvp.ChallengeResetDay = dayKey
+		dirty = true
+	}
+	if no > 0 && pvp.No == 0 {
+		// 仅允许写入真实 ArenaseasonData 行 id，绝不用客户端 arenatype(1/2) 覆盖赛季 id；
+		// 由调用方传入规范化后的赛季 id（0 表示不修改）。
+		pvp.No = no
+		dirty = true
+	}
+	if buyMax > 0 && pvp.ChallengeBuyTimes >= buyMax {
+		if dirty {
+			p.UpdatedAt = nowTime
+			s.savePlayerLocked(uid)
+		}
+		return PVPBuyChallengeTimesResult{
+			Code:              int32(pb.ErrorEnum_ErrorEnum_InsufficientTimes),
+			ChallengeTimes:    pvp.ChallengeTimes,
+			ChallengeBuyTimes: pvp.ChallengeBuyTimes,
+		}
+	}
+	var spent int32
+	if price > 0 {
+		if p.Diamond < price {
+			if dirty {
+				p.UpdatedAt = nowTime
+				s.savePlayerLocked(uid)
+			}
+			return PVPBuyChallengeTimesResult{
+				Code:              int32(pb.Err_CostNotEnough),
+				ChallengeTimes:    pvp.ChallengeTimes,
+				ChallengeBuyTimes: pvp.ChallengeBuyTimes,
+			}
+		}
+		p.Diamond -= price
+		spent = price
+		s.recordCurrencySpendTaskLocked(uid, pb.CoinDiamond, price)
+		s.recomputeTaskProgressLocked(uid)
+	}
+	// 允许 ChallengeTimes 变为负数：客户端 UIJJCMainCtrl.lua:186-188 / UITipsCtrl.lua:80-88
+	// 以 allCishu(10) - ChallengeTimes 展示并计算剩余次数，满次或未用尽时购买亦须精确增加 +times。
+	pvp.ChallengeTimes -= times
+	pvp.ChallengeBuyTimes++
+	p.UpdatedAt = nowTime
+	s.savePlayerLocked(uid)
+	return PVPBuyChallengeTimesResult{
+		Code:              int32(pb.Err_Success),
+		ChallengeTimes:    pvp.ChallengeTimes,
+		ChallengeBuyTimes: pvp.ChallengeBuyTimes,
+		DiamondAfter:      p.Diamond,
+		DiamondSpent:      spent,
+	}
+}
+
+// PVPRefreshResult 是 SpendAndRefreshPVP 的原子结果。
+type PVPRefreshResult struct {
+	Code         int32
+	Rolled       []*model.PVPEnemy
+	RefreshTime  int32
+	RefreshTimes int32
+	Wins         int32
+	CostDefID    int32
+	CostSpent    int32
+	CostAfter    int32
+}
+
+// SpendAndRefreshPVP 在单把 s.mu 写锁内原子校验刷新冷却/扣费（typ==1 付费刷新按
+// ArenaseasonData.refreshCost/refreshNum 扣钻或道具，typ!=1 免费刷新到期重置 RefreshTimes=0）
+// 并应用新的对手池，消除扣费与刷新之间的竞态。
+func (s *Store) SpendAndRefreshPVP(
+	uid int32,
+	typ int32,
+	costDefID, costNum int32,
+	cd int32,
+	nowTime int64,
+	rollFn func(pvp *model.PVPState) []*model.PVPEnemy,
+) PVPRefreshResult {
+	if s == nil || uid <= 0 {
+		return PVPRefreshResult{Code: int32(pb.Err_ParamError)}
+	}
+	if nowTime <= 0 {
+		nowTime = time.Now().Unix()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	p := s.players[uid]
+	if p == nil {
+		return PVPRefreshResult{Code: int32(pb.Err_ParamError)}
+	}
+	pvp := EnsurePVPLocked(p)
+	dayKey := pvpBusinessDayKeyAt(nowTime)
+	if pvp.ChallengeResetDay != dayKey {
+		if pvp.ChallengeResetDay != 0 {
+			pvp.ChallengeTimes = 0
+			pvp.ChallengeBuyTimes = 0
+			pvp.OppDailyAttacks = nil
+		}
+		pvp.ChallengeResetDay = dayKey
+	}
+
+	if typ != 1 && pvp.RefreshTimes > 0 && pvp.RefreshTime != 0 && nowTime < int64(pvp.RefreshTime) {
+		return PVPRefreshResult{Code: int32(pb.ErrorEnum_ErrorEnum_InsufficientTimes)}
+	}
+
+	var spent, after int32
+	if typ == 1 && costNum > 0 {
+		if costDefID <= 0 {
+			costDefID = pb.CoinDiamond
+		}
+		switch costDefID {
+		case pb.CoinDiamond:
+			if p.Diamond < costNum {
+				return PVPRefreshResult{Code: int32(pb.Err_CostNotEnough)}
+			}
+			p.Diamond -= costNum
+			spent = costNum
+			after = p.Diamond
+			s.recordCurrencySpendTaskLocked(uid, pb.CoinDiamond, costNum)
+			s.recomputeTaskProgressLocked(uid)
+		case pb.CoinGold:
+			if p.Gold < int64(costNum) {
+				return PVPRefreshResult{Code: int32(pb.Err_CostNotEnough)}
+			}
+			p.Gold -= int64(costNum)
+			spent = costNum
+			after = int32(p.Gold)
+			s.recordCurrencySpendTaskLocked(uid, pb.CoinGold, costNum)
+			s.recomputeTaskProgressLocked(uid)
+		default:
+			items := s.playerItems[uid]
+			it := items[costDefID]
+			if it == nil || it.Count < costNum {
+				return PVPRefreshResult{Code: int32(pb.Err_CostNotEnough)}
+			}
+			it.Count -= costNum
+			if it.Count <= 0 {
+				delete(items, costDefID)
+				after = 0
+			} else {
+				after = it.Count
+			}
+			spent = costNum
+		}
+	}
+
+	if rollFn != nil {
+		pvp.Enemies = rollFn(pvp)
+	}
+	pvp.RepeatTimes = 0
+	pvp.CurrentStreak = 0
+	pvp.OppRefreshLosses = nil
+	if typ == 1 {
+		if pvp.RefreshTimes <= 0 {
+			pvp.RefreshTimes = 1
+		}
+		pvp.RefreshTimes++
+	} else {
+		// 免费刷新触发新一轮 CD，置 RefreshTimes=1 使客户端在 CD 内切为「付费刷新」
+		// （UIJJCMainCtrl.lua:234；CD 到期后客户端与下次 13000/13003 自动归零回「免费刷新」）。
+		pvp.RefreshTimes = 1
+	}
+	pvp.RefreshTime = int32(nowTime) + cd
+	p.UpdatedAt = nowTime
+	s.savePlayerLocked(uid)
+	return PVPRefreshResult{
+		Code:         int32(pb.Err_Success),
+		Rolled:       clonePVPEnemies(pvp.Enemies),
+		RefreshTime:  pvp.RefreshTime,
+		RefreshTimes: pvp.RefreshTimes,
+		Wins:         pvp.CurrentStreak,
+		CostDefID:    costDefID,
+		CostSpent:    spent,
+		CostAfter:    after,
+	}
 }

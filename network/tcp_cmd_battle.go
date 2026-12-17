@@ -1,10 +1,13 @@
 package network
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net"
+	"sort"
 	"strconv"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -12,11 +15,187 @@ import (
 
 	"server/combat"
 	"server/config"
+	"server/game"
+	"server/handler"
 	"server/model"
 	"server/pb"
+	"server/storage"
 )
 
 // 本文件由 tcp_server.go 机械切分而来（零语义变更），承载战斗回合域：6007/6009/6013/6015/6017/6019/6022/6025/6026/6028/6032。
+
+func tcpBattleLogCtx(state *tcpConnState) (uid, battleID int32, sid string) {
+	if state == nil {
+		return 0, 0, ""
+	}
+	uid = state.uid
+	if eng := state.combatEngine; eng != nil {
+		battleID = eng.BattleID
+		sid = eng.SessionID
+	}
+	return uid, battleID, sid
+}
+
+// isMapCarryoverEligible 判断当前连接上下文是否属于「同图跨坐标多遇敌点续战」玩法：
+// 仅涵盖走图多遇敌点玩法（主线普通/困难=1、迷宫=2、限时/常驻活动走图=9）；
+// 显式排除序章(0)、Rogue(20，已有独立血量持久化链)、Arena(6)、GVG(15)、
+// Catball(19)、Spire(5)、Trial(7)、GuildBoss(12/13)、WorldBoss(14)、材料/讨伐/周本等。
+func isMapCarryoverEligible(cfg *config.ConfigManager, state *tcpConnState) bool {
+	if state == nil || cfg == nil || state.sectionID == 0 || state.sectionID == prologueSectionID {
+		return false
+	}
+	// 战姬试用/活动试用关（含 SectionType==4 绑定自定义试玩战姬的多场走图关）每场独立起始状态，不跨点续战。
+	if len(state.trialCustomIDs) > 0 || cfg.IsTrialSection(state.sectionID) {
+		return false
+	}
+	if sec, sok := cfg.GetSection(state.sectionID); sok && sec != nil && sec.SectionType == 4 && len(sec.ExConfigure) > 0 {
+		return false
+	}
+	switch state.battleType {
+	case battleTypeMain, battleTypeMaze, battleTypeTimeMain:
+		return isMapEncounterState(cfg, state)
+	default:
+		return false
+	}
+}
+
+func combatCarryoverToModel(snap *combat.SquadCarryoverSnapshot) *model.MapCarryoverState {
+	if snap == nil {
+		return nil
+	}
+	out := &model.MapCarryoverState{
+		SectionID:        snap.SectionID,
+		PlaySessionID:    snap.PlaySessionID,
+		BattleType:       snap.BattleType,
+		RejectionEnabled: snap.RejectionEnabled,
+		SupportEnabled:   snap.SupportEnabled,
+		SupportPt:        snap.SupportPt,
+		SupportMax:       snap.SupportMax,
+	}
+	if len(snap.Units) > 0 {
+		out.Units = make(map[int32]*model.MapUnitCarryover, len(snap.Units))
+		for pos, u := range snap.Units {
+			if u == nil {
+				continue
+			}
+			mu := &model.MapUnitCarryover{
+				Position:            u.Position,
+				TableID:             u.TableID,
+				GUID:                u.GUID,
+				HP:                  u.HP,
+				MaxHP:               u.MaxHP,
+				CP:                  u.CP,
+				IsDead:              u.IsDead,
+				Weary:               u.Weary,
+				HasRejectionBuff:    u.HasRejectionBuff,
+				HasStartedFirstTurn: u.HasStartedFirstTurn,
+				T103HPSynced:        u.T103HPSynced,
+			}
+			if len(u.SkillCDs) > 0 {
+				mu.SkillCDs = make([]model.MapSkillCDCarryover, len(u.SkillCDs))
+				for i, cd := range u.SkillCDs {
+					mu.SkillCDs[i] = model.MapSkillCDCarryover{
+						Slot:       cd.Slot,
+						OverviewID: cd.OverviewID,
+						CurrentCD:  cd.CurrentCD,
+					}
+				}
+			}
+			out.Units[pos] = mu
+		}
+	}
+	return out
+}
+
+func modelCarryoverToCombat(src *model.MapCarryoverState) *combat.SquadCarryoverSnapshot {
+	if src == nil {
+		return nil
+	}
+	out := &combat.SquadCarryoverSnapshot{
+		SectionID:        src.SectionID,
+		PlaySessionID:    src.PlaySessionID,
+		BattleType:       src.BattleType,
+		RejectionEnabled: src.RejectionEnabled,
+		SupportEnabled:   src.SupportEnabled,
+		SupportPt:        src.SupportPt,
+		SupportMax:       src.SupportMax,
+	}
+	if len(src.Units) > 0 {
+		out.Units = make(map[int32]*combat.UnitCarryover, len(src.Units))
+		for pos, u := range src.Units {
+			if u == nil {
+				continue
+			}
+			cu := &combat.UnitCarryover{
+				Position:            u.Position,
+				TableID:             u.TableID,
+				GUID:                u.GUID,
+				HP:                  u.HP,
+				MaxHP:               u.MaxHP,
+				CP:                  u.CP,
+				IsDead:              u.IsDead,
+				Weary:               u.Weary,
+				HasRejectionBuff:    u.HasRejectionBuff,
+				HasStartedFirstTurn: u.HasStartedFirstTurn,
+				T103HPSynced:        u.T103HPSynced,
+			}
+			if len(u.SkillCDs) > 0 {
+				cu.SkillCDs = make([]combat.SkillCDCarryover, len(u.SkillCDs))
+				for i, cd := range u.SkillCDs {
+					cu.SkillCDs[i] = combat.SkillCDCarryover{
+						Slot:       cd.Slot,
+						OverviewID: cd.OverviewID,
+						CurrentCD:  cd.CurrentCD,
+					}
+				}
+			}
+			out.Units[pos] = cu
+		}
+	}
+	return out
+}
+
+func (s *TCPServer) clearPersistentMapCarryover(state *tcpConnState) {
+	if state != nil {
+		state.clearMapCarryover()
+	}
+	if s != nil && s.store != nil && state != nil && state.uid > 0 {
+		s.store.ClearBattleSessionMapCarryover(state.uid, state.playSessionID)
+	}
+}
+
+// validMapCarryover 校验并返回当前连接可用的同图续战快照。
+// 严格绑定 SectionID + BattleType + PlaySessionID，任一不匹配或全员已阵亡则自动作废。
+func validMapCarryover(cfg *config.ConfigManager, state *tcpConnState) *combat.SquadCarryoverSnapshot {
+	if state == nil || state.mapCarryover == nil {
+		return nil
+	}
+	if state.replaySettlement || !isMapCarryoverEligible(cfg, state) {
+		state.clearMapCarryover()
+		return nil
+	}
+	snap := state.mapCarryover
+	if snap.SectionID != state.sectionID ||
+		snap.BattleType != state.battleType ||
+		snap.PlaySessionID != state.playSessionID ||
+		!snap.HasAliveUnit() {
+		state.clearMapCarryover()
+		return nil
+	}
+	return snap
+}
+
+// isFinalMapEncounterBattle 判断 battleID 是否为当前走图关卡的终战。
+// 终战收口后本轮走图结束，续战快照必须彻底清空，防止串轮或误带入下一局。
+func isFinalMapEncounterBattle(cfg *config.ConfigManager, state *tcpConnState, battleID int32) bool {
+	if cfg == nil || state == nil || state.sectionID == 0 {
+		return true
+	}
+	if final, fok := cfg.FinalBattleForSection(state.sectionID); fok && final > 0 {
+		return battleID == final
+	}
+	return true
+}
 
 func (s *TCPServer) handleBattleStart(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
 	bsReq := &pb.BattleStart{}
@@ -41,7 +220,7 @@ func (s *TCPServer) handleBattleStart(conn net.Conn, pkt *TCPPacket, state *tcpC
 			log.Printf("[TCP] Failed to unmarshal BattleStart: %v", err)
 		}
 	}
-	if s.combat != nil && s.combat.RTA != nil && s.combat.RTA.IsInLiveBattle(state.uid) {
+	if state.serverType == 5 && s.combat != nil && s.combat.RTA != nil && s.combat.RTA.IsInLiveBattle(state.uid) {
 		s.registerRTAConn(state.uid, conn, state)
 		if rsp, pushBytes, ok := s.combat.RTA.LiveHandleBattleStart(state.uid); ok {
 			writeTCPPacket(conn, state, pkt.MsgID, rsp)
@@ -129,6 +308,7 @@ func (s *TCPServer) handleBattleStart(conn net.Conn, pkt *TCPPacket, state *tcpC
 	// 来自玩家面板）；序章没有快照（state.squadSnap == nil），
 	// NewCombatEngineFromSquad 内部回退 NewPrologueCombatEngine，逐字节一致。
 	// t3 战姬试用（trail=7）：试用队战斗引擎（CustommadeagData 驱动，不冻结排异/不禁用被动）。
+	var activeCarryover *combat.SquadCarryoverSnapshot
 	if state.battleType == battleTypeTrail {
 		// t93：试用关保持2002真实试用路径（6001已透传customAG），不调用三参助手（ErrPlayInstanceTrailNeedsSquad），不覆盖编队。
 		// #21：试用关不绑定游玩实例，绝不复用上一关残留的 playSessionID 当种子身份
@@ -151,7 +331,26 @@ func (s *TCPServer) handleBattleStart(conn net.Conn, pkt *TCPPacket, state *tcpC
 		//   - 无实例路径（序章/sectionID=0）用 nextRunSeedSession 的 run 序号，
 		//     绝不复用上一关残留的旧 playSessionID（否则重开被锁死在旧随机序列）。
 		seedSession := ""
-		if state.sectionID != 0 && state.sectionID != prologueSectionID {
+		if state.battleType == battleTypeArena {
+			// P0-1：演习目标可能是负值（-robotID），EnsurePlayInstance 要求 sectionID>0，
+			// 因此优先绑定 2002 铸造的活跃 BattleSession；正值玩家镜像无会话时再走 EnsurePlayInstance。
+			if bSess, ok := s.store.GetActiveBattleSessionByUID(state.uid); ok && bSess != nil &&
+				bSess.SectionID == state.sectionID && bSess.State != model.BattleSessionSettled {
+				state.playSessionID = bSess.SessionID
+				if bSess.State != model.BattleSessionInBattle {
+					s.store.UpdateBattleSessionState(bSess.SessionID, model.BattleSessionInBattle)
+				}
+				seedSession = state.token + "|" + bSess.SessionID
+			} else if state.sectionID > 0 {
+				if inst, instErr := s.store.EnsurePlayInstance(state.uid, state.sectionID, state.battleType); instErr == nil && inst != nil {
+					state.playSessionID = inst.SessionID
+					if inst.State != model.BattleSessionInBattle {
+						s.store.UpdateBattleSessionState(inst.SessionID, model.BattleSessionInBattle)
+					}
+					seedSession = state.token + "|" + inst.SessionID
+				}
+			}
+		} else if state.sectionID != 0 && state.sectionID != prologueSectionID {
 			// t93：持久化游玩实例绑定——无2002直进图铸造，同关未结算继承（重建引擎/失败重试同实例），已结算铸新。助手失败（未知玩家/非法关卡）零副作用，此时不断言成功、不建引擎，门闩保留以便重试。
 			inst, instErr := s.store.EnsurePlayInstance(state.uid, state.sectionID, state.battleType)
 			if instErr != nil {
@@ -168,7 +367,9 @@ func (s *TCPServer) handleBattleStart(conn net.Conn, pkt *TCPPacket, state *tcpC
 			if inst.State != model.BattleSessionInBattle {
 				s.store.UpdateBattleSessionState(inst.SessionID, model.BattleSessionInBattle)
 			}
-			s.store.PatchMOHPlaySessionForSection(state.uid, state.sectionID, state.playSessionID)
+			if state.battleType != battleTypeGuildBossSimulate {
+				s.store.PatchMOHPlaySessionForSection(state.uid, state.sectionID, state.playSessionID)
+			}
 			log.Printf("[TCP] BattleStart bound play instance %s (uid=%d section=%d)", inst.SessionID, state.uid, state.sectionID)
 			seedSession = state.token + "|" + inst.SessionID
 		}
@@ -186,17 +387,54 @@ func (s *TCPServer) handleBattleStart(conn net.Conn, pkt *TCPPacket, state *tcpC
 				catballEnemySnap, _ = buildCatballSquadFromSpecs(state.uid, combat.SideEnemy, eSpecs, rejectionOn)
 			}
 		}
-		// Batch 6B Wave2：GVG 敌方 NPC 队伍来自 PendingAttack 目标守军
-		// （ShadowSquads -> ArenamaderobotData），复用猫球已跑通的动态队伍装配。
-		var gvgEnemySnap *combat.SquadInput
+		// Batch 6B Wave2 + 两队接力：GVG 敌方一队/二队 NPC 来自 PendingAttacks[uid] 目标守军
+		// （ShadowSquads.Set1/Set2 -> ArenamaderobotData），每队 3v3，复用猫球动态队伍装配。
+		var gvgEnemySnap, gvgEnemyWave2Snap *combat.SquadInput
 		if state.battleType == battleTypeGuildGvg {
-			specs := s.store.BuildGvgShadowBattleSpecs(state.uid)
-			if len(specs) > 0 {
-				gvgEnemySnap, _ = buildCatballSquadFromSpecs(state.uid, combat.SideEnemy, specs, rejectionOn)
+			specs1 := s.store.BuildGvgShadowBattleSpecsForWave(state.uid, 1)
+			if len(specs1) > 0 {
+				gvgEnemySnap, _ = buildCatballSquadFromSpecs(state.uid, combat.SideEnemy, specs1, rejectionOn)
+			}
+			specs2 := s.store.BuildGvgShadowBattleSpecsForWave(state.uid, 2)
+			if len(specs2) > 0 {
+				gvgEnemyWave2Snap, _ = buildCatballSquadFromSpecs(state.uid, combat.SideEnemy, specs2, rejectionOn)
 			}
 			if state.squadSnap == nil || len(state.squadSnap.Units) == 0 || gvgEnemySnap == nil || len(gvgEnemySnap.Units) == 0 {
-				log.Printf("[TCP] BattleStart: uid=%d section=%d GVG 敌方守军/我方编队为空（specs=%d），拒绝 5017",
-					state.uid, state.sectionID, len(specs))
+				log.Printf("[TCP] BattleStart: uid=%d section=%d GVG 敌方守军/我方编队为空（specs1=%d specs2=%d），拒绝 5017",
+					state.uid, state.sectionID, len(specs1), len(specs2))
+				resp := &pb.BattleStart_S2C{
+					ErrorCode: proto.Int32(int32(pb.ErrorEnum_ErrorEnum_NoReConnect)),
+				}
+				if b, e := proto.Marshal(resp); e == nil {
+					writeTCPPacket(conn, state, pkt.MsgID, b)
+				}
+				return
+			}
+			if sess := getGvgRelaySession(state); sess != nil {
+				sess.team2EnemySnap = gvgEnemyWave2Snap
+				sess.seedBase = seedSession
+				sess.battleID = battleIDInt
+				sess.rejectionOn = rejectionOn
+				sess.wave = 1
+				sess.wave1Done = false
+				sess.wave1Win = false
+				sess.wave1Damage = nil
+				sess.wave1EnemyKills = 0
+				sess.wave1BossKills = 0
+				sess.wave1Deaths = 0
+			}
+		}
+		if state.squadSnap == nil {
+			if trialIDs, isTrialSec := config.GetConfigManager().SectionTrialCustomIDs(state.sectionID); isTrialSec {
+				state.squadSnap = combat.BuildTrialSquadInput(state.uid, trialIDs, rejectionOn)
+			}
+		}
+		var arenaEnemySnap *combat.SquadInput
+		if state.battleType == battleTypeArena {
+			battleIDInt = resolveActiveArenaBattleID(config.GetConfigManager(), handler.PVPNowTime().Unix())
+			arenaEnemySnap = buildArenaEnemySquadInput(s.store, state.uid, state.sectionID, rejectionOn)
+			if state.squadSnap == nil || len(state.squadSnap.Units) == 0 || arenaEnemySnap == nil || len(arenaEnemySnap.Units) == 0 {
+				log.Printf("[TCP] BattleStart: uid=%d target=%d 演习敌方阵容或我方编队为空，拒绝 5017", state.uid, state.sectionID)
 				resp := &pb.BattleStart_S2C{
 					ErrorCode: proto.Int32(int32(pb.ErrorEnum_ErrorEnum_NoReConnect)),
 				}
@@ -206,17 +444,27 @@ func (s *TCPServer) handleBattleStart(conn net.Conn, pkt *TCPPacket, state *tcpC
 				return
 			}
 		}
-		if state.squadSnap == nil {
-			if trialIDs, isTrialSec := config.GetConfigManager().SectionTrialCustomIDs(state.sectionID); isTrialSec {
-				state.squadSnap = combat.BuildTrialSquadInput(state.uid, trialIDs, rejectionOn)
+		if state.battleType == battleTypeGuildGvg {
+			state.combatEngine = combat.NewRTACombatEngineWithType(seedSession+"|w1", battleIDInt, state.battleType, state.uid, state.squadSnap, gvgEnemySnap)
+		} else if state.battleType == battleTypeArena {
+			state.combatEngine = combat.NewRTACombatEngineWithType(seedSession, battleIDInt, state.battleType, state.uid, state.squadSnap, arenaEnemySnap)
+		} else if state.battleType == battleTypeCatball && state.squadSnap != nil && len(state.squadSnap.Units) > 0 && catballEnemySnap != nil && len(catballEnemySnap.Units) > 0 {
+			state.combatEngine = combat.NewRTACombatEngineWithType(seedSession, battleIDInt, state.battleType, state.uid, state.squadSnap, catballEnemySnap)
+		} else {
+			activeCarryover = validMapCarryover(config.GetConfigManager(), state)
+			if activeCarryover != nil {
+				state.combatEngine = combat.NewCombatEngineFromSquadWithCarryover(seedSession, battleIDInt, state.uid, state.squadSnap, activeCarryover)
+			} else {
+				state.combatEngine = combat.NewCombatEngineFromSquad(seedSession, battleIDInt, state.uid, state.squadSnap)
 			}
 		}
-		if state.battleType == battleTypeGuildGvg {
-			state.combatEngine = combat.NewRTACombatEngine(seedSession, battleIDInt, state.uid, state.squadSnap, gvgEnemySnap)
-		} else if state.battleType == battleTypeCatball && state.squadSnap != nil && len(state.squadSnap.Units) > 0 && catballEnemySnap != nil && len(catballEnemySnap.Units) > 0 {
-			state.combatEngine = combat.NewRTACombatEngine(seedSession, battleIDInt, state.uid, state.squadSnap, catballEnemySnap)
-		} else {
-			state.combatEngine = combat.NewCombatEngineFromSquad(seedSession, battleIDInt, state.uid, state.squadSnap)
+		if state.battleType == battleTypeSpire && state.combatEngine != nil && state.playSessionID != "" {
+			if power := s.store.GetBattleSessionSpirePower(state.uid, state.playSessionID); power > 0 {
+				state.combatEngine.ApplySpireStimulantBuff(power)
+			}
+		}
+		if state.battleType == battleTypeGuildBoss && state.combatEngine != nil && s.store != nil {
+			applyGuildBossPursuitHPOnBattleStart(s.store, state.uid, state.sectionID, state.combatEngine)
 		}
 		if state.battleType == battleTypeRogue && state.combatEngine != nil {
 			installRogueModifiersForBattleStart(s.store, state.uid, state.combatEngine)
@@ -282,19 +530,37 @@ func (s *TCPServer) handleBattleStart(conn net.Conn, pkt *TCPPacket, state *tcpC
 	} else {
 		state.combatEngine.ConfigureSupport(nil, 0, 0, 0, false)
 	}
+	// 必须在 SetRejectionEnabled 与 ConfigureSupport 之后恢复排异(Weary+50503000)与支援能量，
+	// 避免被前述两步的默认初值覆写。随后记录开战已阵亡站位供 6019 死亡遥测增量计账。
+	if activeCarryover != nil && state.combatEngine != nil {
+		state.combatEngine.ApplyPostConfigCarryover(activeCarryover)
+	}
+	state.recordBattleStartDeadPlayers()
 
 	// 1. Reply BattleStart_S2C (6013)
 	resp := &pb.BattleStart_S2C{
 		ErrorCode: proto.Int32(int32(pb.Err_Success)), // 9
 	}
-	respBytes, _ := proto.Marshal(resp)
+	respBytes, err := proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[TCP] Failed to marshal BattleStart_S2C: %v", err)
+		s.sendTCPError(conn, state, 9998)
+		return
+	}
 	writeTCPPacket(conn, state, pkt.MsgID, respBytes)
 
 	// 2. Push BattleStart_S2C_Push (6014)
 	state.combatEngine.RefreshSkillListPb()
 	push := state.combatEngine.BuildBattleStartPush()
 	adjustWorldBossInitialPush(state, push)
-	pushBytes, _ := proto.Marshal(push)
+	adjustGvgBattleStartPush(state, push, 1)
+	adjustArenaBattleStartPush(s.store, state, push)
+	pushBytes, err := proto.Marshal(push)
+	if err != nil {
+		log.Printf("[TCP] Failed to marshal BattleStart_S2C_Push: %v", err)
+		s.sendTCPError(conn, state, 9998)
+		return
+	}
 	writeTCPPacket(conn, state, int32(pb.Cmd_BattleStartPush), pushBytes)
 }
 
@@ -309,9 +575,10 @@ func (s *TCPServer) handleRoundStart(conn net.Conn, pkt *TCPPacket, state *tcpCo
 			return
 		}
 	}
-	log.Printf("[TCP] RoundStart round=%d", rsReq.GetRound())
+	bUID, bID, bSID := tcpBattleLogCtx(state)
+	log.Printf("[TCP] RoundStart uid=%d battleId=%d sid=%s round=%d", bUID, bID, bSID, rsReq.GetRound())
 
-	if s.combat != nil && s.combat.RTA != nil && s.combat.RTA.IsInLiveBattle(state.uid) {
+	if state.serverType == 5 && s.combat != nil && s.combat.RTA != nil && s.combat.RTA.IsInLiveBattle(state.uid) {
 		s.registerRTAConn(state.uid, conn, state)
 		ack := &pb.RoundStart_S2C{ErrorCode: proto.Int32(int32(pb.Err_Success))}
 		if ackBytes, err := proto.Marshal(ack); err == nil {
@@ -329,7 +596,12 @@ func (s *TCPServer) handleRoundStart(conn net.Conn, pkt *TCPPacket, state *tcpCo
 	resp := &pb.RoundStart_S2C{
 		ErrorCode: proto.Int32(int32(pb.Err_Success)), // 9
 	}
-	respBytes, _ := proto.Marshal(resp)
+	respBytes, err := proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[TCP] Failed to marshal RoundStart_S2C: %v", err)
+		s.sendTCPError(conn, state, 9998)
+		return
+	}
 	writeTCPPacket(conn, state, pkt.MsgID, respBytes)
 
 	// 2. Advance Timeline & Push RoundStart_S2C_Push (6016)
@@ -353,14 +625,19 @@ func (s *TCPServer) handleRoundStart(conn net.Conn, pkt *TCPPacket, state *tcpCo
 		}
 		state.combatEngine.RefreshSkillListPb()
 		push := state.combatEngine.BuildRoundStartPush()
-		pushBytes, _ := proto.Marshal(push)
+		pushBytes, err := proto.Marshal(push)
+		if err != nil {
+			log.Printf("[TCP] Failed to marshal RoundStart_S2C_Push: %v", err)
+			s.sendTCPError(conn, state, 9998)
+			return
+		}
 		writeTCPPacket(conn, state, int32(pb.Cmd_RoundStartPush), pushBytes)
 		tcpConsumeBuffWire(state)
 
 		if push.GetCombatActionDataBag().GetSkipround() == 0 && !push.GetCombatActionDataBag().GetHasresult() {
 			// 若当前行动者是敌人，立即执行敌人 AI 并下发 6018（客户端不会为敌人发 RoundSkill）
 			if actor != nil && actor.Side == combat.SideEnemy && !actor.IsDead {
-				tcpRunEnemyTurn(conn, state)
+				tcpRunEnemyTurnWithStore(s.store, conn, state)
 			}
 			// 自动战斗开时，我方行动者同样由服务端代打并下发 6018（t32）：
 			// 客户端自动模式下不会发 6017，只有服务端推进回合才能避免永久等待。
@@ -396,10 +673,11 @@ func (s *TCPServer) handleRoundSkill(conn net.Conn, pkt *TCPPacket, state *tcpCo
 			return
 		}
 	}
-	log.Printf("[TCP] RoundSkill agId=%d selectIdx=%d useIdx=%d round=%d",
-		skillReq.GetAgId(), skillReq.GetSelectIndex(), skillReq.GetUseIndex(), skillReq.GetRound())
+	bUID, bID, bSID := tcpBattleLogCtx(state)
+	log.Printf("[TCP] RoundSkill uid=%d battleId=%d sid=%s agId=%d selectIdx=%d useIdx=%d round=%d",
+		bUID, bID, bSID, skillReq.GetAgId(), skillReq.GetSelectIndex(), skillReq.GetUseIndex(), skillReq.GetRound())
 
-	if s.combat != nil && s.combat.RTA != nil && s.combat.RTA.IsInLiveBattle(state.uid) {
+	if state.serverType == 5 && s.combat != nil && s.combat.RTA != nil && s.combat.RTA.IsInLiveBattle(state.uid) {
 		s.registerRTAConn(state.uid, conn, state)
 		if rsp, selfPush, ok := s.combat.RTA.LiveHandleRoundSkill(state.uid, skillReq.GetAgId(), skillReq.GetSelectIndex(), skillReq.GetUseIndex(), skillReq.GetRound()); ok {
 			if len(rsp) > 0 {
@@ -489,9 +767,12 @@ type skillFWRoundSkillResponse struct {
 	Ack, Push []byte
 }
 
-func newSkillFWRoundSkillResponse(req *pb.RoundSkill, code int32, push *pb.RoundSkill_S2C_Push) *skillFWRoundSkillResponse {
-	wire, _ := proto.Marshal(push)
-	return &skillFWRoundSkillResponse{Request: proto.Clone(req).(*pb.RoundSkill), Ack: tcpMarshalRoundSkillRsp(code), Push: wire}
+func newSkillFWRoundSkillResponse(req *pb.RoundSkill, code int32, push *pb.RoundSkill_S2C_Push) (*skillFWRoundSkillResponse, error) {
+	wire, err := proto.Marshal(push)
+	if err != nil {
+		return nil, err
+	}
+	return &skillFWRoundSkillResponse{Request: proto.Clone(req).(*pb.RoundSkill), Ack: tcpMarshalRoundSkillRsp(code), Push: wire}, nil
 }
 
 func (reply *skillFWRoundSkillResponse) write(conn net.Conn, state *tcpConnState, msgID int32) {
@@ -500,7 +781,12 @@ func (reply *skillFWRoundSkillResponse) write(conn net.Conn, state *tcpConnState
 }
 
 func (s *TCPServer) replyRoundSkill(conn net.Conn, pkt *TCPPacket, state *tcpConnState, req *pb.RoundSkill, code int32, push *pb.RoundSkill_S2C_Push) {
-	reply := newSkillFWRoundSkillResponse(req, code, push)
+	reply, err := newSkillFWRoundSkillResponse(req, code, push)
+	if err != nil {
+		log.Printf("[TCP] Failed to marshal RoundSkill_S2C_Push: %v", err)
+		s.sendTCPError(conn, state, 9998)
+		return
+	}
 	state.roundSkillResponse = reply
 	state.actionSkillSettled = true
 	state.lastRoundSkillPush = reply.Push
@@ -565,7 +851,13 @@ func (s *TCPServer) gateRoundSkill(conn net.Conn, pkt *TCPPacket, state *tcpConn
 		if reply := state.roundSkillResponse; reply != nil && proto.Equal(reply.Request, req) {
 			reply.write(conn, state, pkt.MsgID)
 		} else {
-			newSkillFWRoundSkillResponse(req, int32(pb.ErrorEnum_ErrorEnum_SysError), eng.BuildEmptyRoundSkillPush()).write(conn, state, pkt.MsgID)
+			fallbackReply, err := newSkillFWRoundSkillResponse(req, int32(pb.ErrorEnum_ErrorEnum_SysError), eng.BuildEmptyRoundSkillPush())
+			if err != nil {
+				log.Printf("[TCP] Failed to marshal fallback RoundSkill_S2C_Push: %v", err)
+				s.sendTCPError(conn, state, 9998)
+				return true
+			}
+			fallbackReply.write(conn, state, pkt.MsgID)
 		}
 		return true
 	}
@@ -616,6 +908,7 @@ func (s *TCPServer) pushEmptyRoundSkill(conn net.Conn, state *tcpConnState) {
 	pushBytes, err := proto.Marshal(push)
 	if err != nil {
 		log.Printf("[B1] 空 6018 组包失败: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	writeTCPPacket(conn, state, int32(pb.Cmd_RoundSkillPush), pushBytes)
@@ -687,9 +980,10 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 			return
 		}
 	}
-	log.Printf("[TCP] RoundEnd round=%d", reReq.GetRound())
+	bUID, bID, bSID := tcpBattleLogCtx(state)
+	log.Printf("[TCP] RoundEnd uid=%d battleId=%d sid=%s round=%d", bUID, bID, bSID, reReq.GetRound())
 
-	if s.combat != nil && s.combat.RTA != nil && s.combat.RTA.IsInLiveBattle(state.uid) {
+	if state.serverType == 5 && s.combat != nil && s.combat.RTA != nil && s.combat.RTA.IsInLiveBattle(state.uid) {
 		s.registerRTAConn(state.uid, conn, state)
 		ack := &pb.RoundEnd_S2C{ErrorCode: proto.Int32(int32(pb.Err_Success))}
 		if ackBytes, err := proto.Marshal(ack); err == nil {
@@ -710,7 +1004,12 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 	resp := &pb.RoundEnd_S2C{
 		ErrorCode: proto.Int32(int32(pb.Err_Success)), // 9
 	}
-	respBytes, _ := proto.Marshal(resp)
+	respBytes, err := proto.Marshal(resp)
+	if err != nil {
+		log.Printf("[TCP] Failed to marshal RoundEnd_S2C: %v", err)
+		s.sendTCPError(conn, state, 9998)
+		return
+	}
 	writeTCPPacket(conn, state, pkt.MsgID, respBytes)
 
 	// 幂等防重与终局重传（CombatMainController.lua:1676-1692 / WaitForServer:39-56）：
@@ -827,8 +1126,18 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 			Round:     proto.Int32(reReq.GetRound()),
 			HasResult: proto.Bool(true),
 		}
-		rePushBytes, _ := proto.Marshal(roundEndPush)
+		rePushBytes, err := proto.Marshal(roundEndPush)
+		if err != nil {
+			log.Printf("[TCP] Failed to marshal RoundEnd_S2C_Push(hasResult=true): %v", err)
+			s.sendTCPError(conn, state, 9998)
+			return
+		}
 		writeTCPPacket(conn, state, int32(pb.Cmd_RoundEndPush), rePushBytes)
+
+		// GVG 两队接力：一队打完敌方一队后，不结束战斗，切换至我方二队 vs 敌方二队并推第二包 6014。
+		if state.battleType == battleTypeGuildGvg && s.tryGvgAdvanceWave2(conn, state, true) {
+			return
+		}
 
 		// ★同一 battleId 内的下一波（多波战斗）：先推进波次并再推一包 6014，
 		// 不收口、不记胜利、不换 battleId。
@@ -853,13 +1162,14 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 		// 【顺序为什么必须在 RecordSectionBattleWin 之前】
 		// 非末波不是"这场战斗赢了"，若提前记账，2003 的 premature-win 守卫
 		// 会看到 LastWonBattle == FinalBattleForSection 而误放行结算。
-		if state.battleType != battleTypeGuildGvg && state.combatEngine != nil && state.combatEngine.AdvanceWave() {
+		if state.battleType != battleTypeGuildGvg && state.battleType != battleTypeArena && state.combatEngine != nil && state.combatEngine.AdvanceWave() {
 			state.combatEngine.RefreshSkillListPb()
 			push := state.combatEngine.BuildBattleStartPush()
 			pushBytes, marshalErr := proto.Marshal(push)
 			if marshalErr != nil {
 				log.Printf("[TCP] marshal wave %d BattleStartPush error: %v",
 					state.combatEngine.GetWave(), marshalErr)
+				s.sendTCPError(conn, state, 9998)
 				return
 			}
 			writeTCPPacket(conn, state, int32(pb.Cmd_BattleStartPush), pushBytes)
@@ -872,7 +1182,9 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 		// 记录本场胜利，供 2003/320005 权威判胜守卫校验「链是否打满」。
 		// C-P0-1：猫球（battleType=19）只允许记录 CatballproblemData 的 battleId（如 23999996），
 		// 禁止把同号暗区战斗（28810001..28810003）写入 lastWonBattle 账本污染暗区进度。
-		if state.battleType == battleTypeCatball {
+		if state.battleType == battleTypeGuildBossSimulate {
+			// GP-9：公会 Boss 模拟作战不写入胜场账本，避免污染正式讨伐或主线记录。
+		} else if state.battleType == battleTypeCatball {
 			if cb, ok := config.GetConfigManager().GetCatballProblem(state.sectionID); ok && cb != nil && cb.BattleID == bId {
 				s.store.RecordSectionBattleWin(state.uid, state.sectionID, bId)
 			} else {
@@ -1001,12 +1313,23 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 		// 跨波次累计：AdvanceWave 只重建 Enemies，Players 的 IsDead 保留，
 		// 因此这里数到的就是整条战斗链的阵亡总数。
 		// RecordBattleDeaths 会置 DeathsRecorded=true，2003 才敢承认「0 阵亡」。
+		var gvgMergedDamage []model.BattleDamageRecord
+		var gvgWave1Done, gvgWave1Win bool
+		if state.battleType == battleTypeGuildGvg {
+			gvgMergedDamage, gvgWave1Done, gvgWave1Win = collectAndFinishGvgTelemetry(state, state.combatEngine)
+		}
 		if state.combatEngine != nil {
 			var deaths int32
-			for _, p := range state.combatEngine.Players {
-				if p != nil && p.IsDead {
+			for pos, p := range state.combatEngine.Players {
+				if p != nil && p.IsDead && !state.battleStartDeadPos[pos] {
 					deaths++
 				}
+			}
+			dmgRecords := state.combatEngine.CollectDamageRecords()
+			enemyKills := state.combatEngine.TotalEnemyKills()
+			bossKills := state.combatEngine.TotalBossKills()
+			if state.battleType == battleTypeGuildGvg && gvgMergedDamage != nil {
+				dmgRecords = gvgMergedDamage
 			}
 			// ---- t3（t2 R3）：一次收口只提交"这场"增量，链累计由 storage 累加 ----
 			//
@@ -1021,28 +1344,43 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 			//
 			// replaySettlement（已结算战斗的合法重放）传 replay=true：一个字节都不
 			// 写、也不推进 DamageEpoch —— 权威那一次的遥测必须保留下来给 2003 用。
-			s.store.RecordBattleChainTelemetry(
-				state.uid, state.sectionID,
-				state.combatEngine.TotalEnemyKills(),
-				state.combatEngine.TotalBossKills(),
-				deaths,
-				state.combatEngine.CollectDamageRecords(),
-				state.replaySettlement,
-			)
+			if state.battleType == battleTypeGuildBossSimulate {
+				s.store.RecordBattleDamageRecords(state.uid, state.sectionID, dmgRecords)
+			} else {
+				s.store.RecordBattleChainTelemetry(
+					state.uid, state.sectionID,
+					enemyKills,
+					bossKills,
+					deaths,
+					dmgRecords,
+					state.replaySettlement,
+				)
+			}
 		}
 
-		// Batch 6B Wave2：GVG 胜利收口先记录本场真实结果，供 HTTP 230030
-		// 精确读取一队/二队存活快照（230030 拿不到 TCP 连接态）。
+		// Batch 6B Wave2 + 两队接力：GVG 最终波收口记录真实 win1/win2，供 HTTP 230030 精确判胜/平/负。
 		if state.battleType == battleTypeGuildGvg && !state.replaySettlement && state.combatEngine != nil {
+			win1, win2 := true, false
+			waveNum := int32(1)
+			if gvgWave1Done {
+				win1 = gvgWave1Win
+				win2 = true
+				waveNum = 2
+			}
 			s.store.RecordGvgBattleResult(state.uid, model.GvgBattleResult{
-				Win:           true,
+				Win:           win1 && win2,
+				Draw:          win1 != win2,
+				TwoWave:       true,
+				Win1:          win1,
+				Win2:          win2,
 				BattleID:      bId,
-				Wave:          state.combatEngine.Wave,
-				Team1Alive:    gvgTeamAlive(state.combatEngine, 1, 4),
-				Team2Alive:    gvgTeamAlive(state.combatEngine, 5, 8),
+				Wave:          waveNum,
+				Team1Alive:    win1,
+				Team2Alive:    win2,
 				At:            time.Now().Unix(),
 				PlaySessionID: state.playSessionID,
 			})
+			clearGvgRelaySession(state)
 		}
 
 		// t15：记录本场对应的地图事件为「已清」（持久化），并标记本场已结算。
@@ -1064,6 +1402,8 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 		// 位置不可上移：SettleBattle 要读本场击杀/阵亡遥测算星级；
 		// 也不可下移到 ClearBuffs 之后：那些遥测随 buff 清空而失效。
 		// 未开挂机会话时 SettleOnHookRound 是空操作，普通关零影响。
+		mohRoundSettled := false
+		battleEndIsWin := true
 		if state.replaySettlement {
 			// t15：合法重放不重复结算/不发奖（幂等），只下发 6021 让客户端出战斗。
 			log.Printf("[TCP] replay settlement battle=%d section=%d: skip MOH settle and rewards (idempotent)",
@@ -1071,7 +1411,7 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 		} else if mohManualStop {
 			log.Printf("[MOH] manual stop: skip post-stop round settlement uid=%d section=%d battle=%d",
 				state.uid, state.sectionID, bId)
-		} else if state.sectionID != 0 && !isBoss && state.battleType != battleTypeGuildGvg {
+		} else if state.sectionID != 0 && !isBoss && state.battleType != battleTypeGuildGvg && state.battleType != battleTypeArena && state.battleType != battleTypeGuildBossSimulate {
 			// 同图代理打完所有必需战斗再结算一轮：
 			// 若本关卡有多场战斗，只有打完终战（FinalBattleForSection）才结算 MOH 轮次；
 			// 中途各战只记胜场并下发 6021 回图寻路，不提前结算轮次或扣体力发奖。
@@ -1094,18 +1434,29 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 				result, settleErr := s.store.SettleOnHookRound(state.uid, state.sectionID, true, state.combatEngine.SupportIDs())
 				if settleErr != nil {
 					log.Printf("[MOH] settle round failed uid=%d section=%d: %v", state.uid, state.sectionID, settleErr)
+					battleEndIsWin = false
 				} else if result != nil && result.Stopped != "" {
-					log.Printf("[MOH] session sealed by %s uid=%d rounds=%d (section=%d)", result.Stopped, state.uid, result.Rounds, state.sectionID)
+					mohRoundSettled = true
+					log.Printf("[MOH] session sealed by %s uid=%d rounds=%d recorded=%v (section=%d)",
+						result.Stopped, state.uid, result.Rounds, result.Recorded, state.sectionID)
 					// t226：服务端单方面收线，必须先告知客户端（6030 → EndOnHook），
 					// 否则它会多开一轮并以「挂机中」状态崩在胜利动画里（见 pushOfflineBattleEnd）。
 					// "manual" 不发：那是客户端自己点停止触发的，它本地已经收过线。
 					if result.Stopped != "manual" {
 						pushOfflineBattleEnd(conn, state, state.uid, result.Stopped)
 					}
+					// 若本轮因零体力/不足体力/超时/次数已满未被记账结算（!result.Recorded），
+					// 不得误推 6021(isWin=true)：按 CDN v106066 MapStateControl.lua:711-718 +
+					// Utility.lua:14769-14771，6030 先设 ServerOfflineBattleEnd=true，随后
+					// 6021(isWin=false) 解除 serverWait='result' 并直接走 6029 结算终战战报。
+					if !result.Recorded {
+						battleEndIsWin = false
+					}
 				}
 				// t228：本轮结算会涨指挥官经验（可能升级），必须把 levelInfo 推回客户端，
 				// 否则代理结算面板右侧读的还是登录缓存（Lv.44 ▶ 42）。
 				if settleErr == nil && result != nil && result.Recorded {
+					mohRoundSettled = true
 					s.pushPlayerLevelExp(conn, state, state.uid)
 					// t235 + MOH 战姬经验/好感实时同步：补齐出战编队 10011.ArmorGirls 与 4017 ArmorGirlHeartPush，
 					// 顺序在 6021 之前、与 levelInfo 同批。
@@ -1117,19 +1468,41 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 
 		// 3. Then Push BattleEnd_S2C_Push (6021) with valid squad to unblock client's serverWait='result'
 		// t20：战斗结束清空所有 buff（属性修正层随之失效，避免带进下一场）。
+		// 须在 ClearBuffs 之前导出 6021 真实战后 Squad/Energy 与同图非终战续战快照，
+		// 以便准确保留永久排异状态 50503000 及真实 HP/CP/CD/阵亡/支援能量。
 		if state.battleType == battleTypeRogue && state.combatEngine != nil {
 			recordRogueBattleEndOutcome(s.store, state.uid, state.sectionID, bId, true, state.combatEngine)
 		}
 		clearWorldBossRelayTeams(state)
+		endSquad := state.squadForBattleEnd(bId)
+		endEnergy := state.supportEnergyForBattleEnd()
+		cfg := config.GetConfigManager()
+		if !state.replaySettlement && !mohRoundSettled && isMapCarryoverEligible(cfg, state) && !isFinalMapEncounterBattle(cfg, state, bId) {
+			if snap := combat.ExportSquadCarryover(state.combatEngine, state.sectionID, state.playSessionID); snap != nil && snap.HasAliveUnit() {
+				state.mapCarryover = snap
+				if s.store != nil {
+					s.store.SaveBattleSessionMapCarryover(state.uid, state.playSessionID, combatCarryoverToModel(snap))
+				}
+			} else {
+				s.clearPersistentMapCarryover(state)
+			}
+		} else {
+			s.clearPersistentMapCarryover(state)
+		}
 		state.combatEngine.ClearBuffs()
 		endPush := &pb.BattleEnd_S2C_Push{
-			IsWin:    proto.Bool(true),
+			IsWin:    proto.Bool(battleEndIsWin),
 			BattleId: proto.Int32(bId),
-			Squad:    state.squadForBattleEnd(bId),
+			Squad:    endSquad,
 			Power:    proto.Int32(0),
-			Energy:   defaultSupportGirlEnergy(state.uid),
+			Energy:   endEnergy,
 		}
-		endBytes, _ := proto.Marshal(endPush)
+		endBytes, err := proto.Marshal(endPush)
+		if err != nil {
+			log.Printf("[TCP] Failed to marshal BattleEnd_S2C_Push: %v", err)
+			s.sendTCPError(conn, state, 9998)
+			return
+		}
 		writeTCPPacket(conn, state, int32(pb.Cmd_BattleEndPush), endBytes)
 		state.lastBattleEndPush = endPush
 		state.battleEnded = true
@@ -1144,7 +1517,11 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 			}
 			// Delayed ForceEnd must not block the per-connection read loop
 			// (heartbeats/pipelined packets would stall for the whole sleep).
+			// Bind the timer to both server shutdown and this session's cancellation
+			// channel so disconnect or same-conn 5001 relogin cancels it immediately
+			// without blocking s.wg.Wait() or leaking 6024 into a closed/new session.
 			token := state.token
+			sessionDone := state.sessionDoneChan()
 			s.wg.Add(1)
 			go func() {
 				defer s.wg.Done()
@@ -1158,11 +1535,30 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 				select {
 				case <-s.quit:
 					return
+				case <-sessionDone:
+					return
 				case <-timer.C:
 				}
+				select {
+				case <-s.quit:
+					return
+				case <-sessionDone:
+					return
+				default:
+				}
 				fePush := &pb.ForceEnd_S2C_Push{}
-				feBytes, _ := proto.Marshal(fePush)
-				if _, err := writeTCPPacket(conn, state, int32(pb.Cmd_ForceEndPush), feBytes); err != nil {
+				feBytes, err := proto.Marshal(fePush)
+				if err != nil {
+					log.Printf("[TCP] Failed to marshal ForceEnd_S2C_Push (token=%s): %v", token, err)
+					return
+				}
+				if !state.isSessionActive(sessionDone) {
+					return
+				}
+				if _, err := writeTCPPacketIfSessionActive(conn, state, sessionDone, int32(pb.Cmd_ForceEndPush), feBytes); err != nil {
+					if errors.Is(err, errSessionCancelled) {
+						return
+					}
 					log.Printf("[TCP] ForceEnd write failed (token=%s): %v", token, err)
 					return
 				}
@@ -1182,6 +1578,18 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 	} else if state.combatEngine != nil && state.combatEngine.IsAllPlayersDead() {
 		if s.tryWorldBossRelayOnPlayerDefeat(conn, state, reReq) {
 			return
+		}
+		if state.battleType == battleTypeGuildGvg && gvgHasWave2Pending(state) {
+			roundEndPush := &pb.RoundEnd_S2C_Push{
+				Round:     proto.Int32(reReq.GetRound()),
+				HasResult: proto.Bool(true),
+			}
+			if rePushBytes, err := proto.Marshal(roundEndPush); err == nil {
+				writeTCPPacket(conn, state, int32(pb.Cmd_RoundEndPush), rePushBytes)
+			}
+			if s.tryGvgAdvanceWave2(conn, state, false) {
+				return
+			}
 		}
 		bId := state.combatEngine.BattleID
 		log.Printf("[TCP] All players defeated for battle %d -> closing with 6021 isWin=false", bId)
@@ -1214,28 +1622,45 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 		// 遥测。20007 的扣血/常规奖励/任务推进全部依赖
 		// ConsumeBattleDamageRecords 读到本场真实伤害；漏写会让「未单场击破而团灭」
 		// 的多轮磨血闭环整段失效（Boss 不掉血、不发奖、demageInfo 为空）。
-		if (state.battleType == battleTypeGuildGvg || state.battleType == battleTypeGuildBoss) &&
+		if (state.battleType == battleTypeGuildGvg || state.battleType == battleTypeGuildBoss || state.battleType == battleTypeGuildBossSimulate || state.battleType == battleTypeArena || state.battleType == battleTypeCatball) &&
 			!state.replaySettlement && state.combatEngine != nil {
 			// 败北分支不走胜利侧遥测（不记 kills/deaths），但 20007/230030 需要
-			// damageInfo/enemyDamageInfo，所以只补伤害明细。
-			s.store.RecordBattleDamageRecords(state.uid, state.sectionID, state.combatEngine.CollectDamageRecords())
-		}
-		if state.battleType == battleTypeGuildGvg && !state.replaySettlement && state.combatEngine != nil {
-			s.store.RecordGvgBattleResult(state.uid, model.GvgBattleResult{
-				Win:           false,
-				BattleID:      bId,
-				Wave:          state.combatEngine.Wave,
-				Team1Alive:    gvgTeamAlive(state.combatEngine, 1, 4),
-				Team2Alive:    gvgTeamAlive(state.combatEngine, 5, 8),
-				At:            time.Now().Unix(),
-				PlaySessionID: state.playSessionID,
-			})
+			// damageInfo/enemyDamageInfo，所以只补伤害明细（GVG 合并 Wave1 pos1..4 + Wave2 pos5..8）。
+			if state.battleType == battleTypeGuildGvg {
+				mergedDamage, wave1Done, wave1Win := collectAndFinishGvgTelemetry(state, state.combatEngine)
+				s.store.RecordBattleDamageRecords(state.uid, state.sectionID, mergedDamage)
+				win1, win2 := false, false
+				waveNum := int32(1)
+				if wave1Done {
+					win1 = wave1Win
+					win2 = false
+					waveNum = 2
+				}
+				s.store.RecordGvgBattleResult(state.uid, model.GvgBattleResult{
+					Win:           false,
+					Draw:          win1 != win2,
+					TwoWave:       true,
+					Win1:          win1,
+					Win2:          win2,
+					BattleID:      bId,
+					Wave:          waveNum,
+					Team1Alive:    win1,
+					Team2Alive:    false,
+					At:            time.Now().Unix(),
+					PlaySessionID: state.playSessionID,
+				})
+				clearGvgRelaySession(state)
+			} else {
+				s.store.RecordBattleDamageRecords(state.uid, state.sectionID, state.combatEngine.CollectDamageRecords())
+			}
 		}
 		if s.store.MOHManualStopBlocks(state.uid, state.playSessionID) {
 			log.Printf("[MOH] manual stop: skip post-stop defeat accounting uid=%d section=%d",
 				state.uid, state.sectionID)
 		} else if state.sectionID != 0 && !isBoss &&
-			state.battleType != battleTypeGuildGvg && state.battleType != battleTypeGuildBoss {
+			state.battleType != battleTypeGuildGvg && state.battleType != battleTypeGuildBoss &&
+			state.battleType != battleTypeGuildBossSimulate && state.battleType != battleTypeArena &&
+			state.battleType != battleTypeCatball && state.battleType != battleTypeRogue {
 			result, settleErr := s.store.SettleOnHookRound(state.uid, state.sectionID, false, state.combatEngine.SupportIDs())
 			if settleErr != nil {
 				log.Printf("[MOH] record defeat failed uid=%d section=%d: %v", state.uid, state.sectionID, settleErr)
@@ -1252,13 +1677,16 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 		if state.battleType == battleTypeRogue && state.combatEngine != nil {
 			recordRogueBattleEndOutcome(s.store, state.uid, state.sectionID, bId, false, state.combatEngine)
 		}
+		endSquad := state.squadForBattleEnd(bId)
+		endEnergy := state.supportEnergyForBattleEnd()
+		s.clearPersistentMapCarryover(state)
 		state.combatEngine.ClearBuffs()
 		endPush := &pb.BattleEnd_S2C_Push{
 			IsWin:    proto.Bool(false),
 			BattleId: proto.Int32(bId),
-			Squad:    state.squadForBattleEnd(bId),
+			Squad:    endSquad,
 			Power:    proto.Int32(0),
-			Energy:   defaultSupportGirlEnergy(state.uid),
+			Energy:   endEnergy,
 		}
 		endBytes, err := proto.Marshal(endPush)
 		if err != nil {
@@ -1280,22 +1708,197 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 			Round:     proto.Int32(reReq.GetRound()),
 			HasResult: proto.Bool(false),
 		}
-		endBytes, _ := proto.Marshal(endPush)
+		endBytes, err := proto.Marshal(endPush)
+		if err != nil {
+			log.Printf("[TCP] Failed to marshal RoundEnd_S2C_Push(hasResult=false): %v", err)
+			s.sendTCPError(conn, state, 9998)
+			return
+		}
 		writeTCPPacket(conn, state, int32(pb.Cmd_RoundEndPush), endBytes)
 	}
 }
 
-// gvgTeamAlive 报告 GVG 一队（pos 1..4）/二队（pos 5..8）是否有存活单位。
-func gvgTeamAlive(engine *combat.CombatEngine, lo, hi int32) bool {
-	if engine == nil {
+// ---- GVG 两队接力会话管理（连接级，与 WorldBoss wbRelayByConn 同模式）----
+
+type gvgRelaySession struct {
+	team1PlayerSnap *combat.SquadInput
+	team2PlayerSnap *combat.SquadInput
+	team1Squad      *pb.BattleSquad
+	team2Squad      *pb.BattleSquad
+	team2EnemySnap  *combat.SquadInput
+	seedBase        string
+	battleID        int32
+	rejectionOn     bool
+	wave            int32
+	wave1Done       bool
+	wave1Win        bool
+	wave1Damage     []model.BattleDamageRecord
+	wave1EnemyKills int32
+	wave1BossKills  int32
+	wave1Deaths     int32
+}
+
+var (
+	gvgRelayMu     sync.Mutex
+	gvgRelayByConn = make(map[*tcpConnState]*gvgRelaySession)
+)
+
+func setGvgRelaySession(state *tcpConnState, sess *gvgRelaySession) {
+	if state == nil {
+		return
+	}
+	gvgRelayMu.Lock()
+	defer gvgRelayMu.Unlock()
+	if sess == nil {
+		delete(gvgRelayByConn, state)
+		return
+	}
+	gvgRelayByConn[state] = sess
+}
+
+func getGvgRelaySession(state *tcpConnState) *gvgRelaySession {
+	if state == nil {
+		return nil
+	}
+	gvgRelayMu.Lock()
+	defer gvgRelayMu.Unlock()
+	return gvgRelayByConn[state]
+}
+
+func clearGvgRelaySession(state *tcpConnState) {
+	setGvgRelaySession(state, nil)
+}
+
+func (sess *gvgRelaySession) hasWave2() bool {
+	return sess != nil &&
+		sess.team2PlayerSnap != nil && len(sess.team2PlayerSnap.Units) > 0 &&
+		sess.team2EnemySnap != nil && len(sess.team2EnemySnap.Units) > 0
+}
+
+func gvgHasWave2Pending(state *tcpConnState) bool {
+	sess := getGvgRelaySession(state)
+	return sess != nil && sess.wave == 1 && sess.hasWave2()
+}
+
+// adjustGvgBattleStartPush 为 GVG 的 6014 同步写入己方/敌方双方 ChangeSide（wave=1 或 2）。
+// 客户端 MapDataControl.GetEnemySide 在 EnumBattle.GuildGvg 下返回 pairs(m_ChangeSide) 首项，
+// MapStateControl.GetSide 依赖双侧同时出现以将 playersidechange 与 enemysidechange 均置 true。
+func adjustGvgBattleStartPush(state *tcpConnState, push *pb.BattleStart_S2C_Push, wave int32) {
+	if state == nil || push == nil || state.battleType != battleTypeGuildGvg {
+		return
+	}
+	if wave < 1 {
+		wave = 1
+	}
+	playerSide := string(combat.SidePlayerFor(state.uid))
+	push.ChangeSide = []*pb.ChangeSide{
+		{Side: proto.String(playerSide), Wave: proto.Int32(wave)},
+		{Side: proto.String(string(combat.SideEnemy)), Wave: proto.Int32(wave)},
+	}
+}
+
+// tryGvgAdvanceWave2 在 GVG 第 1 队战斗分出胜负后，将连接无缝切换至第 2 队（Team2 vs Set2）
+// 并推送第 2 包 6014 BattleStart_S2C_Push（ChangeSide wave=2）。
+func (s *TCPServer) tryGvgAdvanceWave2(conn net.Conn, state *tcpConnState, wave1Win bool) bool {
+	if state == nil || state.battleType != battleTypeGuildGvg || state.combatEngine == nil {
 		return false
 	}
-	for pos := lo; pos <= hi; pos++ {
-		if p := engine.Players[pos]; p != nil && !p.IsDead {
-			return true
+	gvgRelayMu.Lock()
+	sess := gvgRelayByConn[state]
+	if sess == nil || sess.wave != 1 || !sess.hasWave2() {
+		gvgRelayMu.Unlock()
+		return false
+	}
+	sess.wave1Done = true
+	sess.wave1Win = wave1Win
+	sess.wave1Damage = append([]model.BattleDamageRecord(nil), state.combatEngine.CollectDamageRecords()...)
+	sess.wave1EnemyKills = state.combatEngine.TotalEnemyKills()
+	sess.wave1BossKills = state.combatEngine.TotalBossKills()
+	var d int32
+	for _, p := range state.combatEngine.Players {
+		if p != nil && p.IsDead {
+			d++
 		}
 	}
-	return false
+	sess.wave1Deaths = d
+	sess.wave = 2
+	bId := sess.battleID
+	if bId == 0 {
+		bId = state.combatEngine.BattleID
+	}
+	seedBase := sess.seedBase
+	if seedBase == "" {
+		seedBase = state.nextRunSeedSession()
+	}
+	team2PlayerSnap := sess.team2PlayerSnap
+	team2EnemySnap := sess.team2EnemySnap
+	team2Squad := sess.team2Squad
+	rejectionOn := sess.rejectionOn
+	gvgRelayMu.Unlock()
+
+	wave2Engine := combat.NewRTACombatEngine(seedBase+"|w2", bId, state.uid, team2PlayerSnap, team2EnemySnap)
+	wave2Engine.Wave = 2
+	wave2Engine.SetBattleType(battleTypeGuildGvg)
+	wave2Engine.SetRejectionEnabled(rejectionOn)
+	wave2Engine.ConfigureSupport(nil, 0, 0, 0, false)
+	wave2Engine.RefreshSkillListPb()
+
+	state.combatEngine = wave2Engine
+	state.squadSnap = team2PlayerSnap
+	if team2Squad != nil {
+		state.squadPb = team2Squad
+	}
+	state.battleEnded = false
+	state.lastBattleEndPush = nil
+	state.roundEndSettled = false
+	state.roundEndSettledRound = 0
+	state.actionSkillSettled = false
+	state.skillFWCastKey = ""
+	clearNonTurnSupportState(state)
+	state.roundSkillResponse = nil
+	state.skillFWSettlementKey = ""
+	state.skillFWSupportKey = ""
+	s.registerCombatEngine(state.uid, wave2Engine)
+
+	push := wave2Engine.BuildBattleStartPush()
+	adjustGvgBattleStartPush(state, push, 2)
+	pushBytes, marshalErr := proto.Marshal(push)
+	if marshalErr != nil {
+		log.Printf("[TCP] GVG wave 2 BattleStartPush marshal error uid=%d: %v", state.uid, marshalErr)
+		s.sendTCPError(conn, state, 9998)
+		return true
+	}
+	writeTCPPacket(conn, state, int32(pb.Cmd_BattleStartPush), pushBytes)
+	log.Printf("[TCP] GVG battle %d wave 1 finished (win1=%v) -> wave 2 started (6014 pushed, NO BattleEnd)",
+		bId, wave1Win)
+	return true
+}
+
+// collectAndFinishGvgTelemetry 合并 GVG 两波伤害遥测（Wave 1 保持 pos 1..4，Wave 2 移至 pos 5..8，
+// 精确对齐客户端 GuildPVPDataManager.SetBattleAccountRewards 按 pos<=4/>4 拆两队结算面板）。
+func collectAndFinishGvgTelemetry(state *tcpConnState, eng *combat.CombatEngine) (merged []model.BattleDamageRecord, wave1Done bool, wave1Win bool) {
+	if eng == nil {
+		return nil, false, false
+	}
+	cur := eng.CollectDamageRecords()
+	gvgRelayMu.Lock()
+	sess := gvgRelayByConn[state]
+	if sess != nil && sess.wave1Done {
+		wave1Done = true
+		wave1Win = sess.wave1Win
+		merged = make([]model.BattleDamageRecord, 0, len(sess.wave1Damage)+len(cur))
+		merged = append(merged, sess.wave1Damage...)
+		for _, r := range cur {
+			if r.Pos >= 1 && r.Pos <= 4 {
+				r.Pos += 4
+			}
+			merged = append(merged, r)
+		}
+		gvgRelayMu.Unlock()
+		return merged, true, wave1Win
+	}
+	gvgRelayMu.Unlock()
+	return cur, false, false
 }
 
 func (s *TCPServer) handleAutoBattle(conn net.Conn, pkt *TCPPacket, state *tcpConnState) {
@@ -1303,13 +1906,48 @@ func (s *TCPServer) handleAutoBattle(conn net.Conn, pkt *TCPPacket, state *tcpCo
 	if len(pkt.BodyBytes) >= 2 && pkt.BodyBytes[0] == 0x08 {
 		autoVal = pkt.BodyBytes[1]
 	}
+	// P2-6：竞技场（battleType=6）按 SystemconfigData[99900205].data1（默认 0）控制局内是否允许切换自动战斗
+	// （UIAutoCombatCtrl.lua:92-99,862-870）；关闭时锁定当前状态、不改写全局自动偏好、不触发代打。
+	if state.battleType == battleTypeArena {
+		allowToggle := false
+		if cfg := config.GetConfigManager(); cfg != nil {
+			if sc, ok := cfg.GetSystemConfig(99900205); ok && sc != nil && sc.Data1Int() == 1 {
+				allowToggle = true
+			}
+		}
+		if !allowToggle {
+			curVal := byte(0)
+			if state.autoBattle {
+				curVal = 1
+			}
+			writeTCPPacket(conn, state, pkt.MsgID, []byte{0x08, curVal})
+			log.Printf("[TCP] AutoBattle (6022) locked in Arena (99900205==0): uid=%d req=%d keep=%d", state.uid, autoVal, curVal)
+			return
+		}
+	}
 	// t61：记下自动战斗开关并同步落库（t32 回包格式保持逐字节不变）。
 	// 落库失败（缺玩家记录）时不应用请求值：回显安全关值并记错，不静默记成功。
 	// 不新增 errorCode 字段（协议无此表达）；true 仅=记录已更新+快照已排队（2s 防抖，非落盘确认）。
 	wantAuto := autoVal != 0
 	prevAuto := state.autoBattle
 	echoVal := autoVal
-	if s.store.SetAutobattlePref(state.uid, wantAuto) {
+	if state.battleType == battleTypeRogue {
+		// 远途试炼局内 6022 切换自动战斗须同步写入 RogueState.Auto（与 350019 / 6001 口径一致），
+		// 避免污染常规 PVE 全局自动偏好或与客户端 RogueDataManager.GetAuto() 失步。
+		if _, err := s.store.WithCombat(state.uid, func(cs *model.CombatState, _ *model.Player) error {
+			if cs.Rogue == nil {
+				cs.Rogue = &model.RogueState{}
+			}
+			cs.Rogue.Auto = wantAuto
+			return nil
+		}); err == nil {
+			state.autoBattle = wantAuto
+		} else {
+			log.Printf("[TCP] AutoBattle (6022) rogue persist failed: uid=%d auto=%d err=%v, echo off", state.uid, autoVal, err)
+			state.autoBattle = false
+			echoVal = 0
+		}
+	} else if s.store.SetAutobattlePref(state.uid, wantAuto) {
 		state.autoBattle = wantAuto
 	} else {
 		log.Printf("[TCP] AutoBattle (6022) persist failed: uid=%d auto=%d, echo off", state.uid, autoVal)
@@ -1393,6 +2031,7 @@ func (s *TCPServer) handleSwitchEvent(conn net.Conn, pkt *TCPPacket, state *tcpC
 	swFields, swErr := pb.ParseFields(pkt.BodyBytes)
 	if swErr != nil {
 		log.Printf("[TCP] SwitchEvent (6009) 解析失败: %v", swErr)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	swEventID := swFields.Int32(1)
@@ -1423,6 +2062,7 @@ func (s *TCPServer) handleAutoTarget(conn net.Conn, pkt *TCPPacket, state *tcpCo
 	atFields, atErr := pb.ParseFields(pkt.BodyBytes)
 	if atErr != nil {
 		log.Printf("[TCP] AutoTarget (6025) 解析失败: %v", atErr)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	state.autoTargetSide = atFields.String(1)
@@ -1446,6 +2086,7 @@ func (s *TCPServer) handleEdoTensei(conn net.Conn, pkt *TCPPacket, state *tcpCon
 	etFields, etErr := pb.ParseFields(pkt.BodyBytes)
 	if etErr != nil {
 		log.Printf("[TCP] EdoTensei (6026) 解析失败: %v", etErr)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	wantRevive := etFields.Bool(1)
@@ -1462,6 +2103,7 @@ func (s *TCPServer) handleEdoTensei(conn net.Conn, pkt *TCPPacket, state *tcpCon
 	info.InBattle = proto.Bool(true)
 	etRsp := appendVarintInt32(nil, 1, int32(pb.Err_Success))
 	if infoBytes, mErr := proto.Marshal(info); mErr == nil {
+		s.clearPersistentMapCarryover(state)
 		etRsp = protowire.AppendTag(etRsp, 2, protowire.BytesType)
 		etRsp = protowire.AppendBytes(etRsp, infoBytes)
 		log.Printf("[TCP] EdoTensei (6026): uid=%d reviveTimes=%d", state.uid, info.GetReviveTimes())
@@ -1475,4 +2117,397 @@ func (s *TCPServer) handleEdoTensei(conn net.Conn, pkt *TCPPacket, state *tcpCon
 	// 正常路径是 WriteChatSaveBuffer（SocketReqCenter.lua:410-436）包进 9100 SyncPacket，
 	// 由 9100 的 inner-command 循环落地（见本文件 SyncLogPacket case）。但 ServerReqSave
 	// 重发/旧包可能直接以 10034 到达 battle 连接，这里给直发路径补上同样的落地 + ACK。
+}
+
+// buildArenaEnemySquadInput 构造演习（bType=6）6013 敌方队伍快照（combat.SideEnemy）：
+//  1. targetID > 0 且为本服真实玩家：读取其 PVP.DefendSet（最多 4 位，含真实装备/套装/专武/超级猫球/军衔光环）；
+//     若目标尚未保存防守编队则回退其默认编队；
+//  2. targetID < 0（客户端标准机器人/训练 NPC 线号 -robotID）或目标非真实玩家：
+//     按 ArenarobotData -> BattleData -> EnemywaveData -> ArenamaderobotData 真值链构造真实 AG 敌方队伍。
+func buildArenaEnemySquadInput(store *storage.Store, attackerUID, targetID int32, rejectionOn bool) *combat.SquadInput {
+	if targetID == 0 {
+		return nil
+	}
+	if store != nil && targetID > 0 && targetID != attackerUID {
+		if store.HasPlayer(targetID) {
+			if snap := buildArenaPlayerDefenderSquad(store, targetID, rejectionOn); snap != nil && len(snap.Units) > 0 {
+				return snap
+			}
+		}
+	}
+	robotID := targetID
+	if robotID < 0 {
+		robotID = -robotID
+	}
+	return buildArenaRobotEnemySquad(robotID, rejectionOn)
+}
+
+// adjustArenaBattleStartPush 为演习（bType=6）6014 BattleStart_S2C_Push 填入真实攻守指挥官名与等级
+// （客户端 UICombatCtrl.lua:670-681 直接展示 BattlePlayerInfo.name 与 level）。
+func adjustArenaBattleStartPush(store *storage.Store, state *tcpConnState, push *pb.BattleStart_S2C_Push) {
+	if state == nil || push == nil || state.battleType != battleTypeArena || len(push.Info) == 0 {
+		return
+	}
+	playerSide := string(combat.SidePlayerFor(state.uid))
+	enemySide := string(combat.SideEnemy)
+
+	var atkName string
+	var atkLevel int32
+	if store != nil && state.uid > 0 {
+		if p, ok := store.GetPlayer(state.uid); ok && p != nil {
+			atkName = p.Name
+			atkLevel = p.Level
+		}
+	}
+
+	var oppName string
+	var oppLevel int32
+	if store != nil && state.sectionID > 0 && state.sectionID != state.uid && store.HasPlayer(state.sectionID) {
+		if dp, ok := store.GetPlayer(state.sectionID); ok && dp != nil {
+			oppName = dp.Name
+			oppLevel = dp.Level
+		}
+	} else if state.sectionID != 0 {
+		absID := state.sectionID
+		if absID < 0 {
+			absID = -absID
+		}
+		if cfg := config.GetConfigManager(); cfg != nil {
+			if r, ok := cfg.ArenaRobotByID(absID); ok && r != nil {
+				oppName = r.Name
+				oppLevel = r.ArenaLevel
+			}
+		}
+	}
+
+	for _, bi := range push.Info {
+		if bi == nil {
+			continue
+		}
+		switch bi.GetSide() {
+		case playerSide:
+			if atkName != "" {
+				bi.Name = proto.String(atkName)
+			}
+			if atkLevel > 0 {
+				bi.Level = proto.Int32(atkLevel)
+			}
+		case enemySide:
+			if oppName != "" {
+				bi.Name = proto.String(oppName)
+			}
+			if oppLevel > 0 {
+				bi.Level = proto.Int32(oppLevel)
+			}
+		}
+	}
+}
+
+func buildArenaPlayerDefenderSquad(store *storage.Store, defenderUID int32, rejectionOn bool) *combat.SquadInput {
+	snap, _ := buildArenaPlayerDefenderSquadWithPB(store, defenderUID, rejectionOn)
+	return snap
+}
+
+func rewriteBattleSquadSide(sq *pb.BattleSquad, side combat.UnitSide) {
+	if sq == nil {
+		return
+	}
+	sideStr := string(side)
+	for _, bag := range sq.GetArmorGirls() {
+		if bag == nil || bag.GetAg() == nil {
+			continue
+		}
+		bag.Ag.Side = proto.String(sideStr)
+		for _, sk := range bag.Ag.GetSkilllist() {
+			if sk != nil {
+				sk.Side = proto.String(sideStr)
+			}
+		}
+		// MapDataManager.lua:582 (InitCombatTeamInfo) 无条件读取 _agData.showbufflist.bufflist；
+		// buildCatballSquadFromSpecs 产出 nil Showbufflist，而 BuildSquadSnapshotWithSquad 产出 side="player"，
+		// 此处统一补齐/改写为目标阵营，避免 6001 预加载真实防守方时客户端 nil 解引用。
+		if bag.Ag.Showbufflist == nil {
+			bag.Ag.Showbufflist = combat.EmptyBuffStateBag(side, bag.Ag.GetPos())
+		} else {
+			bag.Ag.Showbufflist.Side = proto.String(sideStr)
+		}
+	}
+}
+
+func buildArenaPlayerDefenderSquadWithPB(store *storage.Store, defenderUID int32, rejectionOn bool) (*combat.SquadInput, *pb.BattleSquad) {
+	if store == nil || defenderUID <= 0 {
+		return nil, nil
+	}
+	cfg := config.GetConfigManager()
+	cs, _ := store.CombatSnapshot(defenderUID)
+	var defendSlots []*model.PVPFormationSlot
+	if cs != nil && cs.PVP != nil && len(cs.PVP.DefendSet) > 0 {
+		defendSlots = append([]*model.PVPFormationSlot(nil), cs.PVP.DefendSet...)
+		sort.SliceStable(defendSlots, func(i, j int) bool { return defendSlots[i].Position < defendSlots[j].Position })
+	}
+	if len(defendSlots) == 0 {
+		snap, pbSq := game.BuildSquadSnapshotWithSquad(store.SnapshotSquadDataSource(), defenderUID, 0, 0, rejectionOn)
+		if snap != nil && len(snap.Units) > 0 {
+			snap.Side = combat.SideEnemy
+			rewriteBattleSquadSide(pbSq, combat.SideEnemy)
+			return snap, pbSq
+		}
+		return nil, nil
+	}
+
+	agByGUID := make(map[int32]*model.ArmorGirl)
+	for _, ag := range store.SnapshotPlayerArmorGirls(defenderUID) {
+		if ag != nil {
+			agByGUID[ag.GUID] = ag
+		}
+	}
+	playerEquips := store.SnapshotPlayerEquips(defenderUID)
+	eqByID := make(map[int32]*model.PlayerEquip, len(playerEquips))
+	for _, eq := range playerEquips {
+		if eq != nil {
+			eqByID[eq.ID] = eq
+		}
+	}
+
+	specs := make([]*storage.CatBallBattleUnitSpec, 0, 4)
+	usedPos := make(map[int32]bool, 4)
+	usedGUID := make(map[int32]bool, 4)
+	agMeta := make(map[int32]*model.ArmorGirl, 4)
+	for _, slot := range defendSlots {
+		if slot == nil || slot.Position < 1 || slot.Position > 4 || slot.ArmorGirlID <= 0 {
+			continue
+		}
+		if usedPos[slot.Position] || usedGUID[slot.ArmorGirlID] {
+			continue
+		}
+		ag := agByGUID[slot.ArmorGirlID]
+		if ag == nil {
+			continue
+		}
+		usedPos[slot.Position] = true
+		usedGUID[slot.ArmorGirlID] = true
+
+		wornIDs := store.WornEquipIDs(defenderUID, ag.GUID)
+		var scb *model.SuperCatBall
+		if ag.SuperCatBallId != 0 {
+			scb, _ = store.GetPlayerSuperCatBall(defenderUID, ag.SuperCatBallId)
+		}
+		var weaponW *model.ArmorGirlWeapon
+		if w, ok := store.GetArmorGirlWeapon(defenderUID, ag.GUID); ok && w != nil {
+			weaponW = w
+		}
+		deps := game.AttrDeps{
+			WornEquipIDs:    wornIDs,
+			PlayerEquips:    playerEquips,
+			SuperCatBall:    scb,
+			ExclusiveWeapon: game.WeaponPanelBonus(ag.TableID, weaponW),
+			InPVP:           1,
+		}
+		info := game.BuildArmorGirlInfo(ag, deps)
+		if info == nil || info.GetTableId() <= 0 || info.GetLastAttrs() == nil {
+			continue
+		}
+		var suitIDs []int32
+		for _, eid := range wornIDs {
+			pe := eqByID[eid]
+			if pe == nil {
+				continue
+			}
+			// 与 game.equipSuitIDOf 对齐：优先使用装备实例的 SuitID；仅在实例未落盘 SuitID 时回退配表首个套装。
+			// EquiplistData_Xls.suitId 是掉落候选池（多套候选），绝不能遍历激活全部候选套装。
+			sid := pe.SuitID
+			if sid <= 0 && cfg != nil {
+				if eqCfg, ok := cfg.GetEquip(pe.TableID); ok && eqCfg != nil && len(eqCfg.SuitID) > 0 {
+					sid = eqCfg.SuitID[0]
+				}
+			}
+			if sid > 0 {
+				suitIDs = append(suitIDs, sid)
+			}
+		}
+		specs = append(specs, &storage.CatBallBattleUnitSpec{
+			Position:  slot.Position,
+			AgInfo:    info,
+			SuitBuffs: combat.CalcActiveSuitBuffs(suitIDs),
+			Weapon:    weaponW,
+			CatBall:   scb,
+		})
+		agMeta[slot.Position] = ag
+		if len(specs) >= 4 {
+			break
+		}
+	}
+	if len(specs) == 0 {
+		snap, pbSq := game.BuildSquadSnapshotWithSquad(store.SnapshotSquadDataSource(), defenderUID, 0, 0, rejectionOn)
+		if snap != nil && len(snap.Units) > 0 {
+			snap.Side = combat.SideEnemy
+			rewriteBattleSquadSide(pbSq, combat.SideEnemy)
+			return snap, pbSq
+		}
+		return nil, nil
+	}
+	sort.Slice(specs, func(i, j int) bool { return specs[i].Position < specs[j].Position })
+	snap, pbSq := buildCatballSquadFromSpecs(defenderUID, combat.SideEnemy, specs, rejectionOn)
+	if snap != nil {
+		snap.Side = combat.SideEnemy
+		for i, u := range snap.Units {
+			if u == nil || i >= len(specs) {
+				continue
+			}
+			if ag := agMeta[specs[i].Position]; ag != nil {
+				u.Rank = ag.Rank
+				u.RankAura = append(game.RankAuraSpecs(ag.TableID, ag.Rank), game.AwakeAuraSpecs(ag.TableID, ag.AwakeLevel)...)
+				if ag.FavorTime != 0 {
+					u.OathRippleIDs = game.FavorRemouldActiveTableIDs(ag.FavorRemouldAttrs)
+				}
+			}
+		}
+	}
+	rewriteBattleSquadSide(pbSq, combat.SideEnemy)
+	return snap, pbSq
+}
+
+func buildArenaRobotEnemySquad(robotID int32, rejectionOn bool) *combat.SquadInput {
+	cfg := config.GetConfigManager()
+	if cfg == nil || robotID <= 0 {
+		return nil
+	}
+	robot, ok := cfg.ArenaRobotByID(robotID)
+	if !ok || robot == nil {
+		return nil
+	}
+	battleID := robot.BattleID
+	if battleID <= 0 {
+		battleID = robot.ID
+	}
+	battleCfg, ok := cfg.GetBattle(battleID)
+	if !ok || battleCfg == nil || len(battleCfg.EnemyWave) == 0 {
+		return nil
+	}
+	waveCfg, ok := cfg.GetEnemyWave(battleCfg.EnemyWave[0])
+	if !ok || waveCfg == nil || len(waveCfg.EnemyWaveInfo) == 0 {
+		return nil
+	}
+	specs := make([]*storage.CatBallBattleUnitSpec, 0, 4)
+	madeMeta := make(map[int32]*config.ArenaMadeRobotConfig, 4)
+	for idx, madeID := range waveCfg.EnemyWaveInfo {
+		if madeID <= 0 {
+			continue
+		}
+		pos := int32(idx + 1)
+		made, ok := cfg.ArenaMadeRobot(madeID)
+		if !ok || made == nil || made.ArmorGirlID <= 0 {
+			continue
+		}
+		agCfg, hasAG := cfg.GetArmorGirl(made.ArmorGirlID)
+		if !hasAG || agCfg == nil || agCfg.ShowAG == 0 {
+			continue
+		}
+		level := made.AgLevel
+		if level <= 0 {
+			level = 1
+		}
+		star := made.AgStar
+		if star <= 0 {
+			star = 1
+		}
+		var skills []*model.ArmorGirlSkill
+		for i, skID := range agCfg.SkillInfo {
+			if skID <= 0 {
+				continue
+			}
+			skLv := int32(1)
+			if i < len(made.SkillLevel) && made.SkillLevel[i] > 0 {
+				skLv = made.SkillLevel[i]
+			}
+			skills = append(skills, &model.ArmorGirlSkill{ID: skID, Level: skLv})
+		}
+		ag := &model.ArmorGirl{
+			GUID:       80000000 + robotID*10 + pos,
+			TableID:    made.ArmorGirlID,
+			Level:      level,
+			Star:       star,
+			AwakeLevel: made.AgAwake,
+			Rank:       made.AgRank,
+			Skills:     skills,
+		}
+		info := game.BuildArmorGirlInfo(ag, game.AttrDeps{})
+		if info == nil || info.GetTableId() <= 0 || info.GetLastAttrs() == nil {
+			continue
+		}
+		specs = append(specs, &storage.CatBallBattleUnitSpec{
+			Position: pos,
+			AgInfo:   info,
+		})
+		madeMeta[pos] = made
+		if len(specs) >= 4 {
+			break
+		}
+	}
+	if len(specs) == 0 {
+		return nil
+	}
+	sort.Slice(specs, func(i, j int) bool { return specs[i].Position < specs[j].Position })
+	snap, _ := buildCatballSquadFromSpecs(0, combat.SideEnemy, specs, rejectionOn)
+	if snap != nil {
+		snap.Side = combat.SideEnemy
+		for i, u := range snap.Units {
+			if u == nil || i >= len(specs) {
+				continue
+			}
+			if made := madeMeta[specs[i].Position]; made != nil {
+				u.Rank = made.AgRank
+				u.RankAura = append(game.RankAuraSpecs(made.ArmorGirlID, made.AgRank), game.AwakeAuraSpecs(made.ArmorGirlID, made.AgAwake)...)
+			}
+		}
+	}
+	return snap
+}
+
+// applyGuildBossPursuitHPOnBattleStart 在正式公会 Boss（battleType=12）开战时（6014 构造前），
+// 若当前指挥官对该难度存在未过期的追击进度（0 < RemainHP < 1000），按千分比缩放 Boss 开场血量，
+// 确保战斗中血量与 20000/20007 追击残血一致；非追击态、模拟作战（13）或无公会夹具均为无副作用空操作。
+func applyGuildBossPursuitHPOnBattleStart(store *storage.Store, uid, sectionID int32, engine *combat.CombatEngine) {
+	if store == nil || engine == nil || uid <= 0 || sectionID <= 0 {
+		return
+	}
+	now := time.Now().Unix()
+	var remainMilli int64
+	store.GuildRead(func(gw *storage.GuildWorld) {
+		g := gw.GuildOf(uid)
+		if g == nil || g.Boss == nil {
+			return
+		}
+		var e *model.GuildBossEntry
+		if prog := g.Boss.PlayerProgress[uid]; prog != nil && prog.Bosses != nil {
+			e = prog.Bosses[sectionID]
+		} else if !g.Boss.LegacyMigrated && g.Boss.Bosses != nil {
+			e = g.Boss.Bosses[sectionID]
+		}
+		if e == nil || !e.PursuitActive {
+			return
+		}
+		if e.PursuitExpireAt > 0 && now >= e.PursuitExpireAt {
+			return
+		}
+		if e.RemainHP > 0 && e.RemainHP < 1000 {
+			remainMilli = e.RemainHP
+		}
+	})
+	if remainMilli <= 0 || remainMilli >= 1000 {
+		return
+	}
+	for _, em := range engine.Enemies {
+		if em == nil || em.MaxHP <= 0 {
+			continue
+		}
+		scaled := int32(int64(em.MaxHP) * remainMilli / 1000)
+		if scaled < 1 {
+			scaled = 1
+		}
+		if scaled > em.MaxHP {
+			scaled = em.MaxHP
+		}
+		em.HP = scaled
+	}
 }

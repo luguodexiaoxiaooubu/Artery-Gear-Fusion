@@ -122,8 +122,8 @@ func (e *CombatEngine) t409ReturnBoostLocked(f *CombatFighter) {
 	if !ok {
 		return
 	}
-	for _, st := range []int32{t409StAtkUp, t409StCritDmg} {
-		if !t52Roll(prob) {
+	for idx, st := range []int32{t409StAtkUp, t409StCritDmg} {
+		if !e.rollT52PercentLocked(f, prob, "t409:return:"+itoa32(st), uint16(idx)) {
 			continue
 		}
 		spec := BuffSpecFromConfig(st, dur)

@@ -20,11 +20,6 @@ type SkillFWLiveCastInput struct {
 	Override                            *CombatSkill
 }
 
-func (rt *SkillFWLiveRuntime) ActionCastKeyLocked(actorID int32) string {
-	e := rt.Engine
-	return fmt.Sprintf("action:b%d:w%d:r%d:t%d:a%d", e.BattleID, e.Wave, e.Round, e.roundStartTurnID, actorID)
-}
-
 func (rt *SkillFWLiveRuntime) ActionCastKeyForActorLocked(actor SkillFWActorRef) string {
 	e := rt.Engine
 	return fmt.Sprintf("action:b%d:w%d:r%d:t%d:a:%d:%d:%d",

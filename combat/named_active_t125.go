@@ -355,11 +355,10 @@ func (e *CombatEngine) t125LethalNullifyLocked(target *CombatFighter, dmg int32)
 		target.T125Pending = t125Pending{SkillID: want, RatePct: sp.RatePct, ForceAOE: sp.ForceAOE, NoAssist: sp.NoAssist}
 		target.T125LastTriggerRound = e.Round
 		if sp.ResetName != "" {
-			if rid, _ := t125ResolveNamedSkill(sp.OwnerOv, sp.ResetName); rid != 0 {
-				for _, s := range target.Skills {
-					if s != nil && s.OverviewID == rid {
-						s.CurrentCD = 0
-					}
+			rid, _ := t125ResolveNamedSkill(sp.OwnerOv, sp.ResetName)
+			for _, s := range target.Skills {
+				if s != nil && ((rid != 0 && s.OverviewID == rid) || t125SkillMatchesName(sp.OwnerOv, s.OverviewID, sp.ResetName)) {
+					s.CurrentCD = 0
 				}
 			}
 		}
@@ -571,37 +570,28 @@ func (e *CombatEngine) t125QueueAssistLocked(actor *CombatFighter, sk *CombatSki
 		if heal < 1 {
 			heal = 1
 		}
-		if _, banned := e.buffStateInfluenceLocked(helper, IsBanHealInfluence); banned {
+		actual, banned := e.applyFighterHealLocked(actor, helper, sk, heal, "t125_assist_heal")
+		if banned {
 			heal = 0
 		}
-		before := helper.HP
-		if heal > 0 {
-			helper.HP += e.applyHealReceivedModifiersLocked(helper, heal)
-			if helper.MaxHP > 0 && helper.HP > helper.MaxHP {
-				helper.HP = helper.MaxHP
+		if res != nil {
+			if actual > 0 {
+				res.TargetHits = append(res.TargetHits, e.healHit(helper, actual))
+			} else {
+				res.TargetHits = append(res.TargetHits, e.healHit(helper, heal))
 			}
 		}
-		damageTrace{
-			Engine: e, Source: "t125_assist_heal", Actor: actor, Target: helper, Skill: sk, DmgType: 5,
-			Heal: true, HpBefore: before, HpAfter: helper.HP,
-		}.emit()
-		if res != nil {
-			res.TargetHits = append(res.TargetHits, e.healHit(helper, heal))
-		}
 	}
-	dmg, _ := e.singleHitDamageLocked(helper, target, helper.EffectiveAtk(), 1.0)
-	if dmg < 1 {
-		dmg = 1
-	}
-	sumID, branchID, ovID := t60BasicSkillIDs(helper)
-	e.t60Actions = append(e.t60Actions, t60Action{
-		Stageparam: 4, ActorSide: helper.Side, ActorPos: helper.Position,
-		TargetSide: target.Side, TargetPos: target.Position,
-		DamageValue: dmg, FinalHp: target.HP, FinalShield: target.Shield,
-		SkillSumID: sumID, SkillBranchID: branchID, SkillOvID: ovID,
+	out, _ := e.queueSingleHitActionLocked(singleHitActionSpec{
+		Stageparam: 4,
+		Actor:      helper,
+		Target:     target,
+		Skill:      t60UsableBasicSkill(helper),
+		Rate:       1.0,
+		Kind:       oathAttackAssist,
 	})
 	log.Printf("[T125] 援助攻击入队 battleId=%d side=%s pos=%d helper=%d(atk=%d) target=%d dmg=%d healPct=%.1f best=%v",
-		e.BattleID, actor.Side, actor.Position, helper.Position, helper.EffectiveAtk(), target.Position, dmg, sp.HealPct, sp.BestNeedsNoDebuff)
+		e.BattleID, actor.Side, actor.Position, helper.Position, helper.EffectiveAtk(), target.Position, out.Dmg, sp.HealPct, sp.BestNeedsNoDebuff)
 }
 
 // t125LastAppliedRate 只供测试：最近一次被原文改写接管后的实际技能倍率。

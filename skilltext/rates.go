@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // ---------------------------------------------------------------------------
@@ -232,14 +233,18 @@ func FirstClause(raw string) string {
 // 默认表：进程内一次加载（真机 Lua 优先，客户端导出作兜底）
 // ---------------------------------------------------------------------------
 
-var (
-	defaultOnce  sync.Once
-	defaultTable *RateTable
+type defaultRateSnapshot struct {
+	table *RateTable
 
-	// t36/N1：与 defaultTable **同一次加载**的原始条目缓存。
+	// t36/N1：与 table **同一次加载**的原始条目缓存。
 	// DescTable（原始文案回落层）复用它，避免为了取文案而二次读盘
 	// （I18nData_Xls.lua 5MB，二次加载会让启动日志与耗时都翻倍）。
-	defaultEntries []Entry
+	entries []Entry
+}
+
+var (
+	defaultRateMu  sync.Mutex
+	defaultRatePtr atomic.Pointer[defaultRateSnapshot]
 )
 
 // i18nCandidates 是 I18nData_Xls.lua 的候选路径。服务端一般在 server/ 下启动，
@@ -394,37 +399,59 @@ func loadShards(candidates []string) (perFile [][]Entry, perSource []string, ski
 	return perFile, perSource, skippedDup
 }
 
-// DefaultTable 返回进程内共享的只读索引；首次调用时加载文案文件。
+func hasI18nCandidatesOverride() bool {
+	i18nOverrideMu.RLock()
+	has := len(i18nCandidatesOverride) > 0
+	i18nOverrideMu.RUnlock()
+	return has
+}
+
+// DefaultTable 返回进程内共享的只读索引；首次调用时复用 getSharedI18n 单次扫盘结果。
 //
 // 加载失败不是致命错误（只读工具层）：返回空表 ⇒ 所有技能 fail-open 保持现值，
 // 只打一条日志。加载成功后 TotalRate 的替换由 config.ResolveSkill 逐条裁决。
 func DefaultTable() *RateTable {
-	defaultOnce.Do(func() {
-		// AGF_I18N_LUA 单文件覆盖时保持旧语义（单文件，不合并）。
-		if p := strings.TrimSpace(os.Getenv("AGF_I18N_LUA")); p != "" {
-			if entries, err := LoadI18nFile(p, SourceDeviceLua); err == nil {
-				defaultEntries = entries
-				defaultTable = BuildRateTable(entries)
-				log.Printf("[SkillText] 文案倍率表已加载(显式路径): path=%s entries=%d usable=%d", p, defaultTable.Entries(), defaultTable.Usable())
-				return
-			}
-			log.Printf("[SkillText] 显式文案路径读取失败（fail-open）: path=%s", p)
-			defaultTable = BuildRateTable(nil)
-			return
-		}
-		perFile, perSource, skippedDup := loadShards(i18nCandidates())
-		if len(perFile) == 0 {
+	if st := defaultRatePtr.Load(); st != nil {
+		return st.table
+	}
+	defaultRateMu.Lock()
+	defer defaultRateMu.Unlock()
+	if st := defaultRatePtr.Load(); st != nil {
+		return st.table
+	}
+
+	shared := getSharedI18n()
+	var (
+		tbl     *RateTable
+		entries []Entry
+	)
+	explicitPath := ""
+	if !hasI18nCandidatesOverride() {
+		explicitPath = strings.TrimSpace(os.Getenv("AGF_I18N_LUA"))
+	}
+	if shared.rateFileCount == 0 {
+		if explicitPath != "" {
+			log.Printf("[SkillText] 显式文案路径读取失败（fail-open）: path=%s", explicitPath)
+		} else {
 			log.Printf("[SkillText] 未找到 I18nData_Xls.lua（fail-open，保持现有倍率）；可用 AGF_I18N_LUA 指定路径")
-			defaultTable = BuildRateTable(nil)
-			return
 		}
-		merged, conflicts, counts := MergeEntriesFirstWins(perFile, perSource)
-		defaultEntries = merged
-		defaultTable = BuildRateTable(merged)
-		log.Printf("[SkillText] 文案倍率表已加载(分片合并): files=%d skipped_dup=%d entries=%d usable=%d conflicts=%d counts=%v",
-			len(perFile), skippedDup, defaultTable.Entries(), defaultTable.Usable(), conflicts, counts)
-	})
-	return defaultTable
+		tbl = BuildRateTable(nil)
+	} else {
+		entries = shared.rateEntries
+		tbl = BuildRateTable(entries)
+		if explicitPath != "" {
+			log.Printf("[SkillText] 文案倍率表已加载(显式路径): path=%s entries=%d usable=%d", explicitPath, tbl.Entries(), tbl.Usable())
+		} else {
+			log.Printf("[SkillText] 文案倍率表已加载(分片合并): files=%d skipped_dup=%d entries=%d usable=%d conflicts=%d",
+				shared.rateFileCount, shared.rateSkippedDup, tbl.Entries(), tbl.Usable(), shared.rateConflicts)
+		}
+	}
+	st := &defaultRateSnapshot{
+		table:   tbl,
+		entries: entries,
+	}
+	defaultRatePtr.Store(st)
+	return st.table
 }
 
 // TableFromFile 从指定文件建立索引（测试与一次性比对用）。
@@ -438,16 +465,25 @@ func TableFromFile(path string) (*RateTable, error) {
 
 // SetDefaultTableForTest 覆盖进程内默认表（仅测试用；传 nil 恢复为未加载状态）。
 func SetDefaultTableForTest(t *RateTable) {
-	defaultOnce = sync.Once{}
-	defaultTable = t
-	defaultEntries = nil
-	if t != nil {
-		defaultOnce.Do(func() {}) // 标记已加载，避免被 DefaultTable 覆盖
+	defaultRateMu.Lock()
+	defer defaultRateMu.Unlock()
+	if t == nil {
+		defaultRatePtr.Store(nil)
+		return
 	}
+	defaultRatePtr.Store(&defaultRateSnapshot{
+		table:   t,
+		entries: nil,
+	})
 }
 
 // loadedEntries 返回 DefaultTable 首次加载时看到的原始条目（可能为 nil）。
-func loadedEntries() []Entry { return defaultEntries }
+func loadedEntries() []Entry {
+	if st := defaultRatePtr.Load(); st != nil {
+		return st.entries
+	}
+	return nil
+}
 
 // ---------------------------------------------------------------------------
 // t14 / P1-1：文案倍率运行期回滚开关（AGF_TEXT_DAMAGE）

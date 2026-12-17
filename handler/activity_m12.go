@@ -42,6 +42,7 @@ const (
 	m12KindAlchemyEnd     = "m12_alchemy_end"
 	m12KindAlchemyFinish  = "m12_alchemy_finish"
 	m12KindAlchemyBalance = "m12_alchemy_balance"
+	m12KindAlchemyInit    = "m12_alchemy_init"
 	m12KindPointRankRewd  = "m12_point_rank"
 )
 
@@ -503,25 +504,97 @@ func (h *ActivityM12Handler) HandleAlchemyExploreFinish(uid int32, body []byte) 
 }
 
 // HandleAlchemyTaskFinish 处理 12024 AlchemyTaskFinish。
-// 首次提交发奖并记完成；重复提交幂等（不再发奖）。areas/unfinishedTask 按配表现态。
+// 依据 AlchemytaskData_Xls（37 条任务）：
+//   - 重复提交幂等返回 Success（不重复扣料/发奖，areas 为空避免重复弹窗）；
+//   - 首次提交校验 preTask 与 taskItem 材料余额，扣减耗材并发放 taskReward；
+//   - 仅下发本次新解锁的区域（state 由 0->1），balance 覆盖本次受影响道具（含扣到 0 的材料）。
 func (h *ActivityM12Handler) HandleAlchemyTaskFinish(uid int32, body []byte) ([]byte, *HandlerSync) {
 	req, err := pb.UnmarshalAlchemyTaskFinish(body)
 	if err != nil || req == nil || req.TaskID <= 0 {
 		return pb.MarshalAlchemyTaskFinishS2CFull(int32(pb.Err_ParamError), 0, nil, nil, nil, nil, nil), nil
 	}
-	if _, ok := h.cfg.GetAlchemyExplore(req.TaskID); !ok {
+	taskCfg, ok := config.GetAlchemyTask(req.TaskID)
+	if !ok || taskCfg == nil {
 		return pb.MarshalAlchemyTaskFinishS2CFull(int32(pb.Err_ParamError), 0, nil, nil, nil, nil, nil), nil
 	}
-	first := h.store.ActExtMark(uid, m12KindAlchemyFinish, req.TaskID, 1)
-	var items []pb.AjaxAlchemyItem
-	if first {
-		row, _ := h.cfg.GetAlchemyExplore(req.TaskID)
-		items = alchemyItems(row.Rewards)
-		h.grantAlchemyItems(uid, items)
+	alchemyID := req.AlchemyID
+	if alchemyID <= 0 {
+		alchemyID = 1
 	}
+	h.ensureAlchemyInitialItems(uid, alchemyID)
+
 	claimed := h.store.ActExtAll(uid, m12KindAlchemyFinish)
-	finishTasks, unfinished, areas := h.alchemyState(claimed)
-	return pb.MarshalAlchemyTaskFinishS2CFull(int32(pb.Err_Success), req.TaskID, items, finishTasks, unfinished, areas, h.alchemyBalance(uid)), nil
+	if claimed[req.TaskID] != 0 {
+		finishTasks, unfinished, _ := h.alchemyState(claimed)
+		return pb.MarshalAlchemyTaskFinishS2CFull(int32(pb.Err_Success), req.TaskID, nil, finishTasks, unfinished, nil, h.alchemyBalance(uid)), nil
+	}
+	for _, preID := range taskCfg.PreTasks {
+		if claimed[preID] == 0 {
+			return pb.MarshalAlchemyTaskFinishS2CFull(int32(pb.ErrorEnum_ErrorEnum_NotUpToCondition), req.TaskID, nil, nil, nil, nil, nil), nil
+		}
+	}
+	for _, cost := range taskCfg.TaskItems {
+		if cost.ItemID <= 0 || cost.Count <= 0 {
+			continue
+		}
+		if h.store.ActExtValue(uid, m12KindAlchemyBalance, cost.ItemID) < cost.Count {
+			return pb.MarshalAlchemyTaskFinishS2CFull(int32(pb.ErrorEnum_ErrorEnum_NotUpToCondition), req.TaskID, nil, nil, nil, nil, nil), nil
+		}
+	}
+
+	_, _, beforeAreas := h.alchemyState(claimed)
+	beforeState := make(map[int32]int32, len(beforeAreas))
+	for _, a := range beforeAreas {
+		beforeState[a.ID] = a.State
+	}
+
+	affectedIDs := make([]int32, 0, len(taskCfg.TaskItems)+len(taskCfg.TaskRewards))
+	for _, cost := range taskCfg.TaskItems {
+		if cost.ItemID <= 0 || cost.Count <= 0 {
+			continue
+		}
+		cur := h.store.ActExtValue(uid, m12KindAlchemyBalance, cost.ItemID)
+		next := cur - cost.Count
+		if next < 0 {
+			next = 0
+		}
+		h.store.ActExtSet(uid, m12KindAlchemyBalance, cost.ItemID, next)
+		affectedIDs = append(affectedIDs, cost.ItemID)
+	}
+	items := alchemyItems(taskCfg.TaskRewards)
+	h.grantAlchemyItems(uid, items)
+	for _, it := range items {
+		if it.ID > 0 {
+			affectedIDs = append(affectedIDs, it.ID)
+		}
+	}
+	h.store.ActExtMark(uid, m12KindAlchemyFinish, req.TaskID, 1)
+
+	claimed = h.store.ActExtAll(uid, m12KindAlchemyFinish)
+	finishTasks, unfinished, afterAreas := h.alchemyState(claimed)
+	var newlyUnlocked []pb.AjaxAlchemyExploreArea
+	for _, a := range afterAreas {
+		if beforeState[a.ID] == 0 && a.State == 1 {
+			newlyUnlocked = append(newlyUnlocked, a)
+		}
+	}
+	return pb.MarshalAlchemyTaskFinishS2CFull(int32(pb.Err_Success), req.TaskID, items, finishTasks, unfinished, newlyUnlocked, h.alchemyBalanceWithIDs(uid, affectedIDs)), nil
+}
+
+// ensureAlchemyInitialItems 按 AlchemyinitialData_Xls 幂等补发初始材料（每账号仅一次，绝不以余额为 0 判断）。
+func (h *ActivityM12Handler) ensureAlchemyInitialItems(uid, alchemyID int32) {
+	if h.store == nil || uid <= 0 || alchemyID <= 0 {
+		return
+	}
+	if !h.store.ActExtMark(uid, m12KindAlchemyInit, alchemyID, 1) {
+		return
+	}
+	initRows := config.AlchemyInitialItems(alchemyID)
+	items := make([]pb.AjaxAlchemyItem, 0, len(initRows))
+	for _, row := range initRows {
+		items = append(items, pb.AjaxAlchemyItem{ID: row.ItemID, Count: row.Count})
+	}
+	h.grantAlchemyItems(uid, items)
 }
 
 // grantAlchemyItems 把 ALCHEMYITEM 写入莱莎炼金独立库存。
@@ -540,14 +613,29 @@ func (h *ActivityM12Handler) grantAlchemyItems(uid int32, items []pb.AjaxAlchemy
 	}
 }
 
-// alchemyBalance 返回 12024 balance[]（客户端 ReplaceItems 会整项替换）。
+// alchemyBalance 返回仓库中全部 count>0 的炼金道具（供 12020 推送与幂等回放）。
 func (h *ActivityM12Handler) alchemyBalance(uid int32) []pb.AjaxAlchemyItem {
+	return h.alchemyBalanceWithIDs(uid, nil)
+}
+
+// alchemyBalanceWithIDs 返回全部正库存及本次受影响（含扣减至 0）的炼金道具，
+// 供客户端 ReplaceItems 准确把消耗光的材料同步为 0。
+func (h *ActivityM12Handler) alchemyBalanceWithIDs(uid int32, mustInclude []int32) []pb.AjaxAlchemyItem {
 	all := h.store.ActExtAll(uid, m12KindAlchemyBalance)
-	ids := make([]int32, 0, len(all))
+	idSet := make(map[int32]bool, len(all)+len(mustInclude))
 	for id, n := range all {
 		if n > 0 {
-			ids = append(ids, id)
+			idSet[id] = true
 		}
+	}
+	for _, id := range mustInclude {
+		if id > 0 {
+			idSet[id] = true
+		}
+	}
+	ids := make([]int32, 0, len(idSet))
+	for id := range idSet {
+		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	out := make([]pb.AjaxAlchemyItem, 0, len(ids))
@@ -557,10 +645,11 @@ func (h *ActivityM12Handler) alchemyBalance(uid int32) []pb.AjaxAlchemyItem {
 	return out
 }
 
-// alchemyState 按 20 行配表推导 12024 的 finishTask/unfinishedTask/areas。
-// areas 共 5 组，每组 4 个任务全部完成时 state=1；客户端 SetTravelData/AddUnlockAreas 消费。
+// alchemyState 按 AlchemytaskData_Xls（37 条任务）与 AlchemyexploregroupData_Xls（5 个区域）推导现态：
+//   - 区域 1（areaUnlockCondition={1} Void）默认解锁 state=1；
+//   - 区域 2..5 依 ConditionData（118..121 = RyzaTask{1, 5/12/19/28}）完成对应任务后解锁 state=1。
 func (h *ActivityM12Handler) alchemyState(claimed map[int32]int32) ([]int32, []int32, []pb.AjaxAlchemyExploreArea) {
-	ids := h.cfg.AlchemyExploreIDs()
+	ids := config.AlchemyTaskIDs()
 	finish := make([]int32, 0, len(claimed))
 	unfinished := make([]int32, 0, len(ids))
 	for _, id := range ids {
@@ -570,19 +659,35 @@ func (h *ActivityM12Handler) alchemyState(claimed map[int32]int32) ([]int32, []i
 			unfinished = append(unfinished, id)
 		}
 	}
-	areas := make([]pb.AjaxAlchemyExploreArea, 0, 5)
-	for a := int32(1); a <= 5; a++ {
-		state := int32(0)
-		done := 0
-		for _, id := range ids {
-			if (id-1)/4+1 == a && claimed[id] != 0 {
-				done++
+	groups := config.AlchemyExploreGroups()
+	areas := make([]pb.AjaxAlchemyExploreArea, 0, len(groups))
+	for _, grp := range groups {
+		unlocked := true
+		for _, condID := range grp.AreaUnlockConditions {
+			cond, ok := config.GetConditionConfig(condID)
+			if !ok || cond == nil {
+				unlocked = false
+				break
+			}
+			switch cond.Condition {
+			case "Void":
+				// 默认开放
+			case "RyzaTask":
+				if len(cond.Params) < 2 || claimed[cond.Params[1]] == 0 {
+					unlocked = false
+				}
+			default:
+				unlocked = false
+			}
+			if !unlocked {
+				break
 			}
 		}
-		if done == 4 {
+		state := int32(0)
+		if unlocked {
 			state = 1
 		}
-		areas = append(areas, pb.AjaxAlchemyExploreArea{ID: a, State: state})
+		areas = append(areas, pb.AjaxAlchemyExploreArea{ID: grp.ID, State: state})
 	}
 	return finish, unfinished, areas
 }
@@ -640,8 +745,12 @@ func (h *ActivityM12Handler) BuildSignRewardPush(day, id int32, rewards []*pb.Re
 	return pb.MarshalSignRewardPush(day, id, rewards)
 }
 
-// BuildAlchemyPush 构造 12020 AlchemyPush；endTime 读 12021 写入的现态，不再写死 3600。
+// BuildAlchemyPush 构造 12020 AlchemyPush；含初始材料幂等补发、仓库库存、5 区域状态与当前探险任务。
 func (h *ActivityM12Handler) BuildAlchemyPush(uid, alchemyID int32) []byte {
+	if h == nil || h.store == nil || uid <= 0 || alchemyID <= 0 {
+		return nil
+	}
+	h.ensureAlchemyInitialItems(uid, alchemyID)
 	claimed := h.store.ActExtAll(uid, m12KindAlchemyFinish)
 	finishTasks, unfinished, areas := h.alchemyState(claimed)
 	curTask := h.store.ActExtValue(uid, m12KindAlchemyTask, alchemyID)
@@ -649,7 +758,7 @@ func (h *ActivityM12Handler) BuildAlchemyPush(uid, alchemyID int32) []byte {
 	if curTask > 0 {
 		curEndTime = uint32(h.store.ActExtValue(uid, m12KindAlchemyEnd, alchemyID))
 	}
-	return pb.MarshalAlchemyPush(alchemyID, finishTasks, unfinished, areas, curTask, curEndTime)
+	return pb.MarshalAlchemyPushWithRepo(alchemyID, h.alchemyBalance(uid), finishTasks, unfinished, areas, curTask, curEndTime)
 }
 
 // BuildEventScorePush 构造 12026 EventScorePush。

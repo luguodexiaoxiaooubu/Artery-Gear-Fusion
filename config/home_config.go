@@ -3,7 +3,10 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
+	"os"
 	"path/filepath"
 )
 
@@ -311,29 +314,11 @@ func (m *ConfigManager) GetHomeRoom(roomID int32) (*HomeRoomConfig, bool) {
 	return c, ok
 }
 
-// HomeRooms 返回全部房间配置（按 id 升序，供 bootstrap 播种房间列表）。
-func (m *ConfigManager) HomeRooms() []*HomeRoomConfig {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if m.sortedStaticCachesReady {
-		return cloneSlice(m.homeRoomsSorted)
-	}
-	return buildSortedNonNilValues(m.homeRooms, func(v *HomeRoomConfig) int32 { return v.ID })
-}
-
 // GetHomeRoomPoint 按 pointId 取房间点位配置。
 func (m *ConfigManager) GetHomeRoomPoint(pointID int32) (*HomeRoomPointConfig, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	c, ok := m.homeRoomPoints[pointID]
-	return c, ok
-}
-
-// GetHomeComfortable 按 id 取舒适度配置。
-func (m *ConfigManager) GetHomeComfortable(id int32) (*HomeComfortableConfig, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	c, ok := m.homeComfortables[id]
 	return c, ok
 }
 
@@ -369,13 +354,13 @@ func (m *ConfigManager) GetHomeEvent(eventID int32) (*HomeEventConfig, bool) {
 // eventChra 的第一列就是该主键；ShowID 是客户端 showAgXls 的主键（普通 AG 为
 // ArmorgirlData.showAG，支援为 SupportagData.showAG），用于判断事件所需角色是否在房间。
 func (m *ConfigManager) GetHomeRoleAni(id int32) (*HomeRoleAniConfig, bool) {
-	c, ok := homeRoleAniDataByID[id]
+	c, ok := GetHomeRoleAniConfig(id)
 	return c, ok && c != nil
 }
 
 // GetHomeRoleAniByShowID 按 showId 反查家园角色演出行（暂无调用，留给条件扩展）。
 func (m *ConfigManager) GetHomeRoleAniByShowID(showID int32) (*HomeRoleAniConfig, bool) {
-	c, ok := homeRoleAniByShowID[showID]
+	c, ok := GetHomeRoleAniByShowID(showID)
 	return c, ok && c != nil
 }
 
@@ -421,19 +406,6 @@ func (m *ConfigManager) GetExpeditionLevel(level int32) (*ExpeditionLevelConfig,
 	defer m.mu.RUnlock()
 	c, ok := m.expeditionLevels[level]
 	return c, ok
-}
-
-// ExpeditionMaxLevel 返回远征舰最高等级。
-func (m *ConfigManager) ExpeditionMaxLevel() int32 {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	var mx int32
-	for lv := range m.expeditionLevels {
-		if lv > mx {
-			mx = lv
-		}
-	}
-	return mx
 }
 
 // GetExpeditionSlot 按 slotId 取远征队伍槽位配置。
@@ -483,13 +455,19 @@ func (m *ConfigManager) loadHomeConfigs(actualDir string) error {
 	return nil
 }
 
-// loadHomeTable 是 loadJSONMap 的家园族特化版：额外做行数下限硬对账。
+// loadHomeTable 是 loadJSONMap 的家园/扩展族特化版：
+// 缺失或行数少于后期热更基线时记录提示并降级，支持仅原版基础 APK 启动；
+// 若文件存在但 JSON 损坏仍返回错误。
 func loadHomeTable[T any](path string, target *map[int32]*T, name string, minRows int) error {
 	if err := loadJSONMap(path, target); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			log.Printf("[CONFIG] %s 未找到：跳过（基础 APK 模式）", name)
+			return nil
+		}
 		return fmt.Errorf("failed to load %s: %w", name, err)
 	}
 	if len(*target) < minRows {
-		return fmt.Errorf("%s has %d rows, expected at least %d (Lua 重建对账失败)", name, len(*target), minRows)
+		log.Printf("[CONFIG] %s 加载 %d 行（低于完整热更基线 %d，按当前配表版本继续）", name, len(*target), minRows)
 	}
 	return nil
 }

@@ -1,7 +1,5 @@
 package combat
 
-import "os"
-
 // t35：生命周期剩余有证子句 —— 个体回合开始/结束原语。
 //
 // 时点定义（合同要求：不得用「整巡」或 NextRound 探针冒充个体回合）：
@@ -27,6 +25,10 @@ const t35OverviewSelfTurnEndAllyPush int32 = 15002084
 // onActorTurnEndLocked 个体回合结束分发（调用方持 e.mu）。
 // 目前只有一条已证子句；新子句按 OverviewID 分派，不在此猜关键词。
 func (e *CombatEngine) onActorTurnEndLocked(actor *CombatFighter) {
+	e.onActorTurnEndWithExtraLocked(actor, false)
+}
+
+func (e *CombatEngine) onActorTurnEndWithExtraLocked(actor *CombatFighter, enteringExtra bool) {
 	if e == nil || actor == nil || actor.IsDead {
 		return
 	}
@@ -38,7 +40,8 @@ func (e *CombatEngine) onActorTurnEndLocked(actor *CombatFighter) {
 	// t320：15904704「敌方每 4 次回合结束时赋予自身 2 状态 / 敌方回合结束时推进自身 10%」。
 	// 与 t239 同为一个真实「个体回合结束」入口；只在这里派发，回合开始不重复挂。
 	e.t320OnActorTurnEndLocked(actor)
-	for _, sk := range actor.Skills {
+	for _, slot := range skillFWLiveFighterSlots(actor) {
+		sk := actor.Skills[slot]
 		if sk == nil {
 			continue
 		}
@@ -66,10 +69,14 @@ func (e *CombatEngine) onActorTurnEndLocked(actor *CombatFighter) {
 	e.t311TurnEndLocked(actor)
 	e.phase3bS04OnTurnEndLocked(actor)
 	e.superCatOnTurnEndLocked(actor)
-	// t21 组06：修罗 15004603/04/07/08 原文「任意角色回合结束时若自身能量值为 0，则结束
+	// t21 组06 + B9：修罗 15004603/04/07/08 原文「任意角色回合结束时若自身能量值为 0，则结束
 	// 「修罗模式」」——「任意角色」⇒ 每个个体回合结束都扫描双方持有者；放在 t35 的
 	// 「自身回合结束消耗 15 能量」之后求值，保证先扣能、再判 0（同一次回合结束内生效）。
-	e.heroBatch06ShuraModeExitSweepLocked()
+	// 当即将进入追加回合（enteringExtra=true）时暂缓 sweep，与 6018 heroBatch06ShuraModeExitStagesForPushLocked
+	// 对齐，待追加回合结束后由 6018 正式下发 15004609 解除变身段；普通回合末触发的 sweep 会写入 6016.Patchlist。
+	if !enteringExtra {
+		e.heroBatch06ShuraModeExitSweepLocked()
+	}
 	// b02-lane03 组03：15002514 内嵌「…及自身每 N 次回合结束时赋予自身〈状态命中上升〉」——
 	// 只数持有者自己的回合结束（原文「自身每 N 次」），与「任意目标回合开始」是两个独立时点。
 	e.l03MilvisPassiveOnTurnEndLocked(actor)
@@ -80,6 +87,8 @@ func (e *CombatEngine) onActorTurnEndLocked(actor *CombatFighter) {
 	e.b03MeiGrantBubbleLocked(actor)
 	e.b03MeiOnEnemyTurnEndLocked(actor)
 	e.wbEnrageOnFieldTurnEndLocked(actor)
+	e.bossAuditOnActorTurnEndLocked(actor)
+	e.heroAuditOnActorTurnEndLocked(actor)
 }
 
 // t35SelfTurnEndAllyPushLocked 15002084 的实施：条件「任意敌方存在眩晕」，
@@ -196,6 +205,8 @@ func (e *CombatEngine) onActorTurnStartLocked(actor *CombatFighter) {
 	// 必须在 pomo 早退之前：首回合门与清除不走 pomo 开关。
 	e.t311TurnStartLocked(actor)
 	e.phase3bS04OnTurnStartLocked(actor)
+	e.bossAuditOnActorTurnStartLocked(actor)
+	e.heroAuditOnActorTurnStartLocked(actor)
 	e.t249Clear15902005ImmortalWhenAloneLocked()
 	e.superCatOnTurnStartLocked(actor)
 	e.oathRefreshTurnStartStatesLocked()
@@ -235,7 +246,8 @@ func (e *CombatEngine) onActorTurnStartLocked(actor *CombatFighter) {
 		if f == nil || f.IsDead || !t35HasState(f, t35PomoStateID) {
 			continue
 		}
-		for _, sk := range f.Skills {
+		for _, slot := range skillFWLiveFighterSlots(f) {
+			sk := f.Skills[slot]
 			if sk == nil {
 				continue
 			}
@@ -250,11 +262,7 @@ func (e *CombatEngine) onActorTurnStartLocked(actor *CombatFighter) {
 // 15008104 已有 I18n/JSON 双证 10%，改由 t225 默认执行，不受本开关影响；
 // 本开关只服务 15008107（回合数/状态种类等与同族仍存在未裁决冲突）。
 func t35PomoPushEnabled() bool {
-	switch os.Getenv("AGF_T35_POMO_PUSH") {
-	case "1", "true", "TRUE", "on", "ON":
-		return true
-	}
-	return false
+	return envSwitchT35PomoPush.enabled()
 }
 
 // t35HasState 判定单位身上是否存在指定状态（Duration>0，与 IsFighterStunned 同口径）。

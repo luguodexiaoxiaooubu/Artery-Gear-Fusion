@@ -10,38 +10,63 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"server/config"
+	"server/logging"
 	"server/storage"
 )
 
-const defaultListenAddress = "127.0.0.1:40090"
+const (
+	defaultListenAddress          = "127.0.0.1:40090"
+	defaultGMInflightDrainTimeout = 1500 * time.Millisecond
+)
 
 var gmListenFn = net.Listen
 
 //go:embed web/*
 var webFiles embed.FS
 
+// WebFS returns the embedded GM web assets rooted at the web/ directory.
+func WebFS() fs.FS {
+	sub, err := fs.Sub(webFiles, "web")
+	if err != nil {
+		return webFiles
+	}
+	return sub
+}
+
 type Options struct {
-	ListenAddr        string
-	AllowLAN          bool
-	Token             string
-	CredentialPath    string
-	BackupDir         string
-	AuditPath         string
-	IconDir           string
-	OnlineCount       func() int
-	ActiveBattleCount func() int
-	RuntimeStats      func() RuntimeStatsSnapshot
-	NotifyRewards     func(context.Context, int32) DeliveryResult
-	NotifyMail        func(context.Context, int32)
-	NotifyMailResult  func(context.Context, int32) DeliveryResult
-	NotifyOperations  func(context.Context) DeliveryResult
-	NotifyFleetPlan   func(context.Context) DeliveryResult
+	ListenAddr                  string
+	AllowLAN                    bool
+	AllowPortFallback           *bool
+	Token                       string
+	CredentialPath              string
+	BackupDir                   string
+	AuditPath                   string
+	IconDir                     string
+	OnlineCount                 func() int
+	ActiveBattleCount           func() int
+	RuntimeStats                func() RuntimeStatsSnapshot
+	ServerEndpoints             func() RuntimeEndpoints
+	OnlinePlayers               func() []OnlinePlayerSession
+	KickPlayer                  func(uid int32, reason string) bool
+	ListCategoryLogs            func() []CategoryLogEntry
+	ReadCategoryLogTail         func(category string, maxLines int, keyword string) ([]string, error)
+	ListUserLogs                func() []UserLogEntry
+	ReadUserLogTail             func(uid int32, maxLines int, keyword string) ([]string, error)
+	ListBroadcastMailCampaigns  func() []BroadcastMailCampaignView
+	RevokeBroadcastMailCampaign func(campaignID string) error
+	SendBroadcastMail           func(params BroadcastMailSendParams, beforeCommit func() (string, error)) (BroadcastMailSendOutcome, bool, error)
+	NotifyRewards               func(context.Context, int32) DeliveryResult
+	NotifyMail                  func(context.Context, int32)
+	NotifyMailResult            func(context.Context, int32) DeliveryResult
+	NotifyOperations            func(context.Context) DeliveryResult
+	NotifyFleetPlan             func(context.Context) DeliveryResult
 }
 
 // DeliverySession describes one authenticated TCP session considered by a GM
@@ -75,18 +100,23 @@ type Server struct {
 	ops     *operationsState
 
 	auth                  *sessionStore
+	loginLimiter          *loginRateLimiter
 	passwords             *passwordStore
 	icons                 *iconRegistry
+	mux                   *http.ServeMux
 	handler               http.Handler
 	http                  *http.Server
 	listener              net.Listener
 	enforceLoopbackRemote atomic.Bool
+	inflightMu            sync.RWMutex
+	stopping              bool
+	inflightWG            sync.WaitGroup
 	mu                    sync.Mutex
 	operationMu           sync.Mutex
 }
 
 func NewServer(store *storage.Store, cfg *config.ConfigManager, opts Options) (*Server, error) {
-	if opts.CredentialPath == "" && opts.Token == "" {
+	if opts.CredentialPath == "" && strings.TrimSpace(opts.Token) == "" {
 		return nil, errors.New("GM token is required")
 	}
 	if opts.BackupDir == "" {
@@ -117,13 +147,14 @@ func NewServer(store *storage.Store, cfg *config.ConfigManager, opts Options) (*
 	}
 
 	s := &Server{
-		store:     store,
-		cfg:       cfg,
-		options:   opts,
-		ops:       newOperationsState(),
-		auth:      auth,
-		passwords: passwords,
-		icons:     loadIconRegistry(opts.IconDir),
+		store:        store,
+		cfg:          cfg,
+		options:      opts,
+		ops:          newOperationsState(),
+		auth:         auth,
+		loginLimiter: newLoginRateLimiter(),
+		passwords:    passwords,
+		icons:        loadIconRegistry(opts.IconDir),
 	}
 
 	mux := http.NewServeMux()
@@ -134,10 +165,14 @@ func NewServer(store *storage.Store, cfg *config.ConfigManager, opts Options) (*
 	mux.HandleFunc("/app.js", s.handleStatic)
 	s.registerIcons(mux)
 	s.registerPlayers(mux)
+	s.registerOnlinePlayers(mux)
+	s.registerMailCampaigns(mux)
+	s.registerLogsAndAudit(mux)
 	s.registerSaveTransfer(mux)
 	s.registerEquip(mux)
 	s.registerOperations(mux)
 	s.registerRuntimeMetrics(mux)
+	s.mux = mux
 	s.handler = s.protect(mux)
 	return s, nil
 }
@@ -153,7 +188,13 @@ func (s *Server) Start() error {
 	if addr == "" {
 		addr = defaultListenAddress
 	}
-	listener, fellBack, firstErr, err := listenGM(addr, s.options.AllowLAN)
+	allowAltPorts := true
+	allowEphemeral := goruntime.GOOS == "android"
+	if s.options.AllowPortFallback != nil {
+		allowAltPorts = *s.options.AllowPortFallback
+		allowEphemeral = *s.options.AllowPortFallback
+	}
+	listener, fellBack, firstErr, err := listenGMWithPolicy(addr, s.options.AllowLAN, allowAltPorts, allowEphemeral)
 	if err != nil {
 		return fmt.Errorf("GM listen %s: %w", addr, err)
 	}
@@ -170,8 +211,16 @@ func (s *Server) Start() error {
 		MaxHeaderBytes:    32 << 10,
 	}
 	s.enforceLoopbackRemote.Store(!s.options.AllowLAN && isWildcardListenAddr(listener.Addr()))
+	s.inflightMu.Lock()
+	s.stopping = false
+	s.inflightMu.Unlock()
 	s.listener = listener
 	s.http = server
+	if s.options.AllowLAN && server.TLSConfig == nil && !isGMCookieSecureEnabled() {
+		log.Printf("[GM][SECURITY][WARN] GM server listening on %s with AllowLAN enabled over plaintext HTTP; "+
+			"credentials and session cookies are unprotected on the LAN (terminate TLS via reverse proxy and set AGF_GM_COOKIE_SECURE=1)",
+			listener.Addr().String())
+	}
 
 	go func() {
 		err := server.Serve(listener)
@@ -199,6 +248,10 @@ type gmListenAttempt struct {
 }
 
 func listenGM(addr string, allowLAN bool) (ln net.Listener, fellBack bool, firstErr error, err error) {
+	return listenGMWithPolicy(addr, allowLAN, true, goruntime.GOOS == "android")
+}
+
+func listenGMWithPolicy(addr string, allowLAN, allowAltPorts, allowEphemeral bool) (ln net.Listener, fellBack bool, firstErr error, err error) {
 	host, port, splitErr := net.SplitHostPort(addr)
 	if splitErr != nil {
 		ln, err = gmListenFn("tcp", addr)
@@ -224,11 +277,14 @@ func listenGM(addr string, allowLAN bool) (ln net.Listener, fellBack bool, first
 	}
 
 	candidatePorts := []string{port}
-	if port != "0" {
-		for _, p := range []string{"40091", "40092", "40190", "0"} {
+	if port != "0" && allowAltPorts {
+		for _, p := range []string{"40091", "40092", "40190"} {
 			if p != port {
 				candidatePorts = append(candidatePorts, p)
 			}
+		}
+		if allowEphemeral {
+			candidatePorts = append(candidatePorts, "0")
 		}
 	}
 
@@ -331,18 +387,95 @@ func (s *Server) Stop(ctx context.Context) error {
 			shutdownErr = errors.Join(err, server.Close())
 		}
 	}
+	s.inflightMu.Lock()
+	s.stopping = true
+	s.inflightMu.Unlock()
+	if !s.waitInflight(defaultGMInflightDrainTimeout) {
+		shutdownErr = errors.Join(shutdownErr, errors.New("GM server timed out waiting for in-flight requests"))
+	}
 	if s.icons != nil {
 		_ = s.icons.Close()
 	}
 	return shutdownErr
 }
 
+func (s *Server) waitInflight(timeout time.Duration) bool {
+	if timeout <= 0 {
+		timeout = defaultGMInflightDrainTimeout
+	}
+	done := make(chan struct{})
+	go func() {
+		s.inflightWG.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
+// LocalDesktopHandler serves GM API and icon endpoints directly in-process for the
+// native desktop application without requiring password login or opening a TCP port.
+// External/browser HTTP traffic continues to go through s.Handler() (s.protect).
+func (s *Server) LocalDesktopHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.inflightMu.RLock()
+		if s.stopping {
+			s.inflightMu.RUnlock()
+			writeError(w, http.StatusServiceUnavailable, "GM server is shutting down")
+			return
+		}
+		s.inflightWG.Add(1)
+		s.inflightMu.RUnlock()
+		defer s.inflightWG.Done()
+
+		if r.URL.Path == "/api/session" {
+			w.Header().Set("X-AGF-Version", logging.VersionSummary())
+			switch r.Method {
+			case http.MethodGet, http.MethodPost:
+				writeJSON(w, http.StatusOK, struct {
+					Authenticated  bool   `json:"authenticated"`
+					SetupRequired  bool   `json:"setupRequired"`
+					BuildVersion   string `json:"buildVersion"`
+					BuildCommit    string `json:"buildCommit"`
+					VersionSummary string `json:"versionSummary"`
+				}{
+					Authenticated:  true,
+					SetupRequired:  false,
+					BuildVersion:   logging.BuildVersion,
+					BuildCommit:    logging.BuildCommit,
+					VersionSummary: logging.VersionSummary(),
+				})
+				return
+			case http.MethodDelete:
+				writeJSON(w, http.StatusOK, map[string]bool{"authenticated": false})
+				return
+			}
+		}
+		s.mux.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) protect(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.inflightMu.RLock()
+		if s.stopping {
+			s.inflightMu.RUnlock()
+			setSecurityHeaders(w)
+			writeError(w, http.StatusServiceUnavailable, "GM server is shutting down")
+			return
+		}
+		s.inflightWG.Add(1)
+		s.inflightMu.RUnlock()
+		defer s.inflightWG.Done()
 		setSecurityHeaders(w)
 		if s.enforceLoopbackRemote.Load() && !isLoopbackRemoteAddr(r.RemoteAddr) {
 			writeError(w, http.StatusForbidden, "forbidden remote address")
@@ -448,7 +581,7 @@ func sameOriginMutation(r *http.Request) bool {
 	}
 
 	scheme := "http"
-	if r.TLS != nil {
+	if r.TLS != nil || isForwardedHTTPS(r) {
 		scheme = "https"
 	}
 	if !strings.EqualFold(origin.Scheme, scheme) {

@@ -9,11 +9,15 @@ const (
 
 // HardChapterUnlockRequirement describes the verified entry gates for one hard
 // chapter. The global hard-mode gate above applies to every row in this table.
+// AltNormalPrerequisiteID holds an optional alternate verified normal-chapter
+// prerequisite (e.g. Hard Ch 9 accepts MapeventData ev 20081102 -> 16100811 as
+// well as Normal 9-10 -> 16100810 for legacy/I18n compatibility).
 type HardChapterUnlockRequirement struct {
 	ChapterID                int32
 	NormalChapterID          int32
 	EntranceSectionID        int32
 	NormalPrerequisiteID     int32
+	AltNormalPrerequisiteID  int32
 	PreviousHardChapterID    int32
 	PreviousHardFinalSection int32
 }
@@ -85,7 +89,8 @@ var hardChapterUnlockRequirements = [...]HardChapterUnlockRequirement{
 		ChapterID:                30020009,
 		NormalChapterID:          30010009,
 		EntranceSectionID:        16300801,
-		NormalPrerequisiteID:     16100810,
+		NormalPrerequisiteID:     16100811, // MapeventData_Xls ev 20081102 -> 16300801
+		AltNormalPrerequisiteID:  16100810, // Normal 9-10 (I18n / legacy compatibility)
 		PreviousHardChapterID:    30020008,
 		PreviousHardFinalSection: 16300710,
 	},
@@ -93,7 +98,7 @@ var hardChapterUnlockRequirements = [...]HardChapterUnlockRequirement{
 		ChapterID:                30020010,
 		NormalChapterID:          30010010,
 		EntranceSectionID:        16300901,
-		NormalPrerequisiteID:     16100910,
+		NormalPrerequisiteID:     16100915, // Normal 10-10 (MapeventData_Xls ev 20091504 -> 16300901; 16100910 is 10-7)
 		PreviousHardChapterID:    30020009,
 		PreviousHardFinalSection: 16300810,
 	},
@@ -183,9 +188,11 @@ var hardChapterBranchRules = [...]HardChapterBranchGate{
 	{ChapterID: 30020009, SectionID: 16300821, PrerequisiteSectionID: 16300803},
 }
 
-// HardSectionRoad preserves the exact SectionData_Xls.sectionRoad relation for
-// verified hard chapters 1-17. Empty-road roots and final cross-chapter fields
-// are not inferred from ids; the few verified exceptions are named explicitly.
+// HardSectionRoad preserves the authoritative intra-chapter unlock edges for
+// verified hard chapters 1-17 (aligned with MapeventData_Xls type=2 triggers,
+// including branch roots 16300521 <- 16300504 and 16300921 <- 16300903).
+// Empty-road roots and final cross-chapter fields are not inferred from ids;
+// the few verified exceptions are named explicitly.
 type HardSectionRoad struct {
 	ChapterID int32
 	SectionID int32
@@ -275,7 +282,7 @@ var hardChapterSectionRoads = map[int32][]HardSectionRoad{
 		{ChapterID: 30020006, SectionID: 16300508, Roads: []int32{16300507}},
 		{ChapterID: 30020006, SectionID: 16300509, Roads: []int32{16300508}},
 		{ChapterID: 30020006, SectionID: 16300510, Roads: []int32{16300509}},
-		{ChapterID: 30020006, SectionID: 16300521, Roads: []int32{16300502}},
+		{ChapterID: 30020006, SectionID: 16300521, Roads: []int32{16300504}}, // MapeventData_Xls ev 30050404 & I18n: Hard 6-4
 		{ChapterID: 30020006, SectionID: 16300522, Roads: []int32{16300521}},
 		{ChapterID: 30020006, SectionID: 16300523, Roads: []int32{16300522}},
 		{ChapterID: 30020006, SectionID: 16300524, Roads: []int32{16300507}},
@@ -342,7 +349,7 @@ var hardChapterSectionRoads = map[int32][]HardSectionRoad{
 		{ChapterID: 30020010, SectionID: 16300908, Roads: []int32{16300907}},
 		{ChapterID: 30020010, SectionID: 16300909, Roads: []int32{16300908}},
 		{ChapterID: 30020010, SectionID: 16300910, Roads: []int32{16300909}},
-		{ChapterID: 30020010, SectionID: 16300921, Roads: []int32{16300902}},
+		{ChapterID: 30020010, SectionID: 16300921, Roads: []int32{16300903}}, // MapeventData_Xls ev 30090304: Hard 10-3
 		{ChapterID: 30020010, SectionID: 16300922, Roads: []int32{16300921}},
 		{ChapterID: 30020010, SectionID: 16300923, Roads: []int32{16300922}},
 		{ChapterID: 30020010, SectionID: 16300924, Roads: []int32{16300923}},
@@ -530,21 +537,6 @@ func HardChapterSectionRoads(chapterID int32) []HardSectionRoad {
 	for i, rule := range rules {
 		out[i] = rule
 		out[i].Roads = append([]int32(nil), rule.Roads...)
-	}
-	return out
-}
-
-// HardChapterSectionSuccessors returns sections whose sectionRoad references
-// sectionID inside the same hard chapter.
-func HardChapterSectionSuccessors(chapterID, sectionID int32) []int32 {
-	out := make([]int32, 0)
-	for _, rule := range hardChapterSectionRoads[chapterID] {
-		for _, road := range rule.Roads {
-			if road == sectionID {
-				out = append(out, rule.SectionID)
-				break
-			}
-		}
 	}
 	return out
 }

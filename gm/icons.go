@@ -93,30 +93,32 @@ func (r *iconRegistry) readAsset(filename string) ([]byte, error) {
 }
 
 func detectDefaultGMDataDirs() []string {
-	candidates := make([]string, 0, 8)
-	if exePath, err := os.Executable(); err == nil && strings.TrimSpace(exePath) != "" {
-		candidates = append(candidates, filepath.Join(filepath.Dir(exePath), "data", "gm"))
-	}
-	candidates = append(candidates,
-		filepath.Join("data", "gm"),
-		filepath.Join("..", "data", "gm"),
-		filepath.Join("server", "data", "gm"),
-		filepath.Join("..", "..", "data", "gm"),
-		filepath.Join("..", "..", "server", "data", "gm"),
-		filepath.Join("..", "..", "..", "server", "data", "gm"),
-	)
-	return candidates
-}
-
-func detectDefaultIconDir() string {
-	for _, base := range detectDefaultGMDataDirs() {
-		candidate := filepath.Join(base, "icons")
-		manifestPath := filepath.Join(candidate, "manifest.json")
-		if info, err := os.Stat(manifestPath); err == nil && !info.IsDir() {
-			return candidate
+	candidates := make([]string, 0, 6)
+	seen := make(map[string]struct{}, 6)
+	add := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
 		}
+		clean := filepath.Clean(dir)
+		if _, dup := seen[clean]; dup {
+			return
+		}
+		seen[clean] = struct{}{}
+		candidates = append(candidates, clean)
 	}
-	return ""
+	if dataDir := strings.TrimSpace(os.Getenv("AGF_DATA_DIR")); dataDir != "" {
+		add(filepath.Join(dataDir, "gm"))
+	}
+	if exePath, err := os.Executable(); err == nil && strings.TrimSpace(exePath) != "" {
+		exeDir := filepath.Dir(exePath)
+		add(filepath.Join(exeDir, "data", "gm"))
+		add(filepath.Join(exeDir, "..", "data", "gm"))
+	}
+	add(filepath.Join("data", "gm"))
+	add(filepath.Join("..", "data", "gm"))
+	add(filepath.Join("server", "data", "gm"))
+	return candidates
 }
 
 func isRegularFile(path string) bool {

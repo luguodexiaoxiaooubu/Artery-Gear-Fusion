@@ -30,11 +30,13 @@ var (
 	reT299FrostAll = regexp.MustCompile("(?:自身受到攻击时[，,])?若敌方所有目标均处于冰凝封禁状态[，,]则使受到攻击伤害降低\\s*(\\d+)\\s*%")
 	// 15018502 族：攻击者速度 >160/200/240 → 12%/18%/24%。
 	reT299Speed = regexp.MustCompile("自身受到攻击时[，,]根据攻击者的速度大于(\\d+)/(\\d+)/(\\d+)使自身受到伤害降低(\\d+)%/(\\d+)%/(\\d+)%")
+	// HERO-P1-06：仅 Rank 2+（15018506/09/10）含全体攻击友方扩展子句，基础 15018502 无此句。
+	reT299SpeedAoeAlly = regexp.MustCompile("自身受到全体攻击时[，,]使该效果对全体己方目标生效")
 	// 15016467/468/477/478/487/488：攻击者每 1 个增益状态使其伤害提升 N%（等价自身受到伤害降低）。
 	// 15019705/708/710：按受击目标攻击力每 N 点→M%，自身 cap A%、其它友方 cap B%。
 	reT299AtkPer = regexp.MustCompile("每\\s*(\\d+)\\s*攻击力[，,]使为目标提供的伤害降低效果提升\\s*(\\d+)\\s*%[，,]最多使自身伤害降低效果提升至\\s*(\\d+)\\s*%[，,]最多使自身外友方目标伤害降低效果提升至\\s*(\\d+)\\s*%")
-	// 15019109：受到攻击时若自身处于式神融合状态→降低 N%（取最大）。
-	reT299Fusion = regexp.MustCompile("受到攻击时[，,]若自身处于式神融合状态[，,]则使自身受到伤害降低\\s*(\\d+)\\s*%")
+	// 15019102/05/07/08（暴击攻击时）及 15019109（攻击时）：若自身处于式神融合状态→降低 N%（取最大）。
+	reT299Fusion = regexp.MustCompile("受到(?:暴击)?攻击时[，,]若自身处于式神融合状态[，,]则使自身受到伤害降低\\s*(\\d+)\\s*%")
 	// 15016468：受到攻击时若自身处于增益状态→使攻击者的伤害提升量减少 N%（加减合并，可为负）。
 	reT299DmgUpMinus = regexp.MustCompile("自身受到攻击时若处于增益状态[，,]则使攻击者的伤害提升量减少\\s*(\\d+)\\s*%")
 	// 15016467 族：受到攻击伤害高于 N 点→为自身清除 M 个增益状态。
@@ -46,105 +48,124 @@ var (
 
 // t299ReductionPctLocked 返回本 hit 的条件减伤百分比（取各机制最大值）与命中来源标签。
 func (e *CombatEngine) t299ReductionPctLocked(victim, attacker *CombatFighter, isAoe bool) (int32, string) {
-	if e == nil || victim == nil || attacker == nil || e.passivesDisabled {
+	if e == nil || victim == nil || attacker == nil {
 		return 0, ""
 	}
 	best, tag := int32(0), ""
-	for _, sk := range victim.Skills {
-		if sk == nil || sk.SkillLevel <= 0 || sk.OverviewID <= 0 {
-			continue
-		}
-		ov, lv := sk.OverviewID, sk.SkillLevel
-		// M1 按自身损失生命 + 首击
-		if m, ok := e.t12MatchLocked(ov, lv, reT299Loss); ok {
-			base := parseT12Int(m[1], 0)
-			per := parseT12Int(m[2], 0)
-			step := parseT12Int(m[3], 0)
-			capV := parseT12Int(m[4], 0)
-			if base > 0 && per > 0 && step > 0 && capV > 0 {
-				lost := t299LostPct(victim)
-				v := base + (lost/per)*step
-				if v > capV {
-					v = capV
+	// HERO-P0-14: 格蕾丝〈识藏明锋〉(50192210) 为状态效果（非被动），受非识藏目标攻击减伤 60%，与其它减伤取最大。
+	if v := heroAuditDuelIncomingDRPct(victim, attacker); v > best {
+		best, tag = v, "duel:50192210"
+	}
+	if e.passivesDisabled {
+		return best, tag
+	}
+	// HERO-P0-09: 鹿目圆专武 15401111..14 自身首回合开始前减伤 12%/30%，并入取最大减伤池。
+	if v := e.heroAuditMadokaDRPctLocked(victim); v > best {
+		best, tag = v, "madoka:firstturn"
+	}
+	// HERO-P1-05: SP 修罗 15000902/05/06 能量减伤 10%/15%/20%，并入取最大减伤池并受 passivesDisabled/5114 约束。
+	if v := e.b02ShuraDRPctForT299Locked(victim); v > best {
+		best, tag = v, "shura:cp"
+	}
+	if !e.fighterHasPassiveLockLocked(victim) {
+		for _, sk := range victim.Skills {
+			if sk == nil || sk.SkillLevel <= 0 || sk.OverviewID <= 0 {
+				continue
+			}
+			ov, lv := sk.OverviewID, sk.SkillLevel
+			// M1 按自身损失生命 + 首击
+			if m, ok := e.t12MatchLocked(ov, lv, reT299Loss); ok {
+				base := parseT12Int(m[1], 0)
+				per := parseT12Int(m[2], 0)
+				step := parseT12Int(m[3], 0)
+				capV := parseT12Int(m[4], 0)
+				if base > 0 && per > 0 && step > 0 && capV > 0 {
+					lost := t299LostPct(victim)
+					v := base + (lost/per)*step
+					if v > capV {
+						v = capV
+					}
+					if v > best {
+						best, tag = v, "loss:"+itoa32(ov)
+					}
+				}
+			}
+			if m, ok := e.t12MatchLocked(ov, lv, reT299First); ok {
+				if first, ok2 := e.t299FirstHit(victim, ov); ok2 {
+					if v := parseT12Int(m[1], 0); first && v > best {
+						best, tag = v, "first:"+itoa32(ov)
+					}
+				}
+			}
+			// M2 敌方状态条件（烧伤 / 冰凝封禁）
+			if m, ok := e.t12MatchLocked(ov, lv, reT299BurnAll); ok {
+				if _, all := t299FoeMarkers(e, attacker.Side, "烧伤"); all {
+					if v := parseT12Int(m[1], 0); v > best {
+						best, tag = v, "burn-all:"+itoa32(ov)
+					}
+				}
+			}
+			if m, ok := e.t12MatchLocked(ov, lv, reT299FrostAll); ok {
+				if _, all := t299FoeMarkers(e, attacker.Side, "冰凝封禁"); all {
+					if v := parseT12Int(m[1], 0); v > best {
+						best, tag = v, "frost-all:"+itoa32(ov)
+					}
+				}
+			}
+			if m, ok := e.t12MatchLocked(ov, lv, reT299BurnAny); ok {
+				if anyFoe, _ := t299FoeMarkers(e, attacker.Side, "烧伤"); anyFoe {
+					if v := parseT12Int(m[1], 0); v > best {
+						best, tag = v, "burn-any:"+itoa32(ov)
+					}
+				}
+			}
+			if m, ok := e.t12MatchLocked(ov, lv, reT299FrostAny); ok {
+				if anyFoe, _ := t299FoeMarkers(e, attacker.Side, "冰凝封禁"); anyFoe {
+					if v := parseT12Int(m[1], 0); v > best {
+						best, tag = v, "frost-any:"+itoa32(ov)
+					}
+				}
+			}
+			// M3 攻击者速度档位
+			if m, ok := e.t12MatchLocked(ov, lv, reT299Speed); ok {
+				t1, t2, t3 := t299Atoi(m[1]), t299Atoi(m[2]), t299Atoi(m[3])
+				s1, s2, s3 := t299Atoi(m[4]), t299Atoi(m[5]), t299Atoi(m[6])
+				spd := attacker.EffectiveSpd()
+				v := int32(0)
+				if t3 > 0 && spd > t3 {
+					v = s3
+				} else if t2 > 0 && spd > t2 {
+					v = s2
+				} else if t1 > 0 && spd > t1 {
+					v = s1
 				}
 				if v > best {
-					best, tag = v, "loss:"+itoa32(ov)
+					best, tag = v, "speed:"+itoa32(ov)
 				}
-			}
-		}
-		if m, ok := e.t12MatchLocked(ov, lv, reT299First); ok {
-			if first, ok2 := e.t299FirstHit(victim, ov); ok2 {
-				if v := parseT12Int(m[1], 0); first && v > best {
-					best, tag = v, "first:"+itoa32(ov)
-				}
-			}
-		}
-		// M2 敌方状态条件（烧伤 / 冰凝封禁）
-		if m, ok := e.t12MatchLocked(ov, lv, reT299BurnAll); ok {
-			if _, all := t299FoeMarkers(e, attacker.Side, "烧伤"); all {
-				if v := parseT12Int(m[1], 0); v > best {
-					best, tag = v, "burn-all:"+itoa32(ov)
-				}
-			}
-		}
-		if m, ok := e.t12MatchLocked(ov, lv, reT299FrostAll); ok {
-			if _, all := t299FoeMarkers(e, attacker.Side, "冰凝封禁"); all {
-				if v := parseT12Int(m[1], 0); v > best {
-					best, tag = v, "frost-all:"+itoa32(ov)
-				}
-			}
-		}
-		if m, ok := e.t12MatchLocked(ov, lv, reT299BurnAny); ok {
-			if anyFoe, _ := t299FoeMarkers(e, attacker.Side, "烧伤"); anyFoe {
-				if v := parseT12Int(m[1], 0); v > best {
-					best, tag = v, "burn-any:"+itoa32(ov)
-				}
-			}
-		}
-		if m, ok := e.t12MatchLocked(ov, lv, reT299FrostAny); ok {
-			if anyFoe, _ := t299FoeMarkers(e, attacker.Side, "冰凝封禁"); anyFoe {
-				if v := parseT12Int(m[1], 0); v > best {
-					best, tag = v, "frost-any:"+itoa32(ov)
-				}
-			}
-		}
-		// M3 攻击者速度档位
-		if m, ok := e.t12MatchLocked(ov, lv, reT299Speed); ok {
-			t1, t2, t3 := t299Atoi(m[1]), t299Atoi(m[2]), t299Atoi(m[3])
-			s1, s2, s3 := t299Atoi(m[4]), t299Atoi(m[5]), t299Atoi(m[6])
-			spd := attacker.EffectiveSpd()
-			v := int32(0)
-			if t3 > 0 && spd > t3 {
-				v = s3
-			} else if t2 > 0 && spd > t2 {
-				v = s2
-			} else if t1 > 0 && spd > t1 {
-				v = s1
-			}
-			if v > best {
-				best, tag = v, "speed:"+itoa32(ov)
 			}
 		}
 	}
 	// M6 能量阈值（15000907 / 15000909）：≥20/40/60 → 16/24/32%。
-	for _, sk := range victim.Skills {
-		if sk == nil || sk.SkillLevel <= 0 || sk.OverviewID <= 0 {
-			continue
-		}
-		if sk.OverviewID != 15000907 && sk.OverviewID != 15000909 {
-			continue
-		}
-		// 能量值 = CombatFighter.CP（t216 的「基础能量值」同字段，BaseCP 为上限）。
-		v := int32(0)
-		if victim.CP >= 60 {
-			v = 32
-		} else if victim.CP >= 40 {
-			v = 24
-		} else if victim.CP >= 20 {
-			v = 16
-		}
-		if v > best {
-			best, tag = v, "energy"
+	if !e.fighterHasPassiveLockLocked(victim) {
+		for _, sk := range victim.Skills {
+			if sk == nil || sk.SkillLevel <= 0 || sk.OverviewID <= 0 {
+				continue
+			}
+			if sk.OverviewID != 15000907 && sk.OverviewID != 15000909 {
+				continue
+			}
+			// 能量值 = CombatFighter.CP（t216 的「基础能量值」同字段，BaseCP 为上限）。
+			v := int32(0)
+			if victim.CP >= 60 {
+				v = 32
+			} else if victim.CP >= 40 {
+				v = 24
+			} else if victim.CP >= 20 {
+				v = 16
+			}
+			if v > best {
+				best, tag = v, "energy"
+			}
 		}
 	}
 	if best < 0 {
@@ -194,28 +215,29 @@ func (e *CombatEngine) t299SideReductionPctLocked(victim, attacker *CombatFighte
 					}
 				}
 			}
-			// M3 群体扩展：全体攻击时，友方的 15018502 族也把速度档减伤给到被打的友方。
-			if isAoe && ally != victim {
-				if m, ok := e.t12MatchLocked(ov, lv, reT299Speed); ok {
-					t1, t2, t3 := t299Atoi(m[1]), t299Atoi(m[2]), t299Atoi(m[3])
-					s1, s2, s3 := t299Atoi(m[4]), t299Atoi(m[5]), t299Atoi(m[6])
-					spd := attacker.EffectiveSpd()
-					v := int32(0)
-					if t3 > 0 && spd > t3 {
-						v = s3
-					} else if t2 > 0 && spd > t2 {
-						v = s2
-					} else if t1 > 0 && spd > t1 {
-						v = s1
-					}
-					if v > best {
-						best, tag = v, "speed-aoe:"+itoa32(ov)
+			// M3 群体扩展：仅含「自身受到全体攻击时，使该效果对全体己方目标生效」的 Rank2+ 15018506/09/10 才给友方。
+			if isAoe && ally != victim && !e.fighterHasPassiveLockLocked(ally) {
+				if _, okAoe := e.t12MatchLocked(ov, lv, reT299SpeedAoeAlly); okAoe {
+					if m, ok := e.t12MatchLocked(ov, lv, reT299Speed); ok {
+						t1, t2, t3 := t299Atoi(m[1]), t299Atoi(m[2]), t299Atoi(m[3])
+						s1, s2, s3 := t299Atoi(m[4]), t299Atoi(m[5]), t299Atoi(m[6])
+						spd := attacker.EffectiveSpd()
+						v := int32(0)
+						if t3 > 0 && spd > t3 {
+							v = s3
+						} else if t2 > 0 && spd > t2 {
+							v = s2
+						} else if t1 > 0 && spd > t1 {
+							v = s1
+						}
+						if v > best {
+							best, tag = v, "speed-aoe:"+itoa32(ov)
+						}
 					}
 				}
 			}
-			// M7 式神融合（15019109）：只有自身处于融合状态才生效；15019109 原文为
-			// 「受到攻击时，若自身处于式神融合状态，则使自身受到伤害降低」，对所有攻击均生效。
-			if ally == victim {
+			// M7 式神融合（15019102/05/07/08 暴击减伤；15019109 全攻击减伤）：均在 t299 取最大池内结算。
+			if ally == victim && !e.fighterHasPassiveLockLocked(victim) {
 				if m, ok := e.t12MatchLocked(ov, lv, reT299Fusion); ok && t299HasFusionState(victim) {
 					if ov == 15019109 || t299OwnsSkill(victim, 15019119) || e.t296LastHitCrit {
 						if v := t299Atoi(m[1]); v > best {
@@ -321,24 +343,21 @@ func (e *CombatEngine) t299ClearOnHighDamageLocked(victim *CombatFighter, dmg in
 	}
 }
 
-// t299RemoveGainBuffsLocked 清除 n 个增益（按 bsInfluence ∈ (0,5000) 口径，与计数一致）。
+// t299RemoveGainBuffsLocked 清除 n 个增益（按 bsInfluence ∈ (0,5000) 口径，与计数一致），
+// 经 removeFighterBuffsLocked 自动同步护盾账本与轨迹日志。
 func (e *CombatEngine) t299RemoveGainBuffsLocked(f *CombatFighter, n int32) {
 	mgr := config.GetConfigManager()
 	removed := int32(0)
-	kept := f.Buffs[:0]
-	for _, b := range f.Buffs {
-		if b != nil && removed < n {
-			if st, ok := mgr.GetBuffState(b.StateID); ok && st != nil && st.Influence > 0 && st.Influence < 5000 {
-				removed++
-				continue
-			}
+	e.removeFighterBuffsLocked(f, "t299_remove_gain", func(b *CombatBuff) bool {
+		if removed >= n {
+			return false
 		}
-		kept = append(kept, b)
-	}
-	f.Buffs = kept
-	if removed > 0 {
-		e.clipShieldBuffsLocked(f)
-	}
+		if st, ok := mgr.GetBuffState(b.StateID); ok && st != nil && st.Influence > 0 && st.Influence < 5000 {
+			removed++
+			return true
+		}
+		return false
+	})
 }
 
 // t299RefreshCPAtkLocked：15001502「每 1 点能量提升自身 1% 攻击力，任意角色回合开始时刷新」。

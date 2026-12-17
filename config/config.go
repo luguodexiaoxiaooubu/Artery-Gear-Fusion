@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 type ArmorGirlConfig struct {
@@ -35,6 +36,8 @@ type ArmorGirlConfig struct {
 	CP int32 `json:"cp"`
 	// BaseSC = 特殊资源开局初始/上限（例如 10000191 蕾拉 baseSC=4）。
 	BaseSC int32 `json:"baseSC"`
+	// Resist = ArmorgirlData_Xls.resist 列（如 10010042 "abcdefghj1"）。
+	Resist string `json:"resist"`
 	// SpAG = 是否 SP 战姬（1=SP，7 位：004/009/185/191/193/197/215）。
 	SpAG int32 `json:"spAG"`
 	// AGFragment = 对应 SP 战姬专属碎片道具 ID（1501..1507 / 0）。
@@ -50,6 +53,14 @@ type ArmorGirlConfig struct {
 	OathSkillpool2       int32 `json:"oathSkillpool2"`
 	OathCostItem3        int32 `json:"oathCostItem3"`
 	OathSkillpool3       int32 `json:"oathSkillpool3"`
+}
+
+// ResistMask parses ArmorGirlConfig.Resist into EnemyResistMask (e.g. 10010042 "abcdefghj1").
+func (c *ArmorGirlConfig) ResistMask() EnemyResistMask {
+	if c == nil {
+		return 0
+	}
+	return ParseEnemyResist(c.Resist)
 }
 
 type CustomMadeAGConfig struct {
@@ -114,6 +125,14 @@ type EnemyConfig struct {
 	// Resist = EnemyData_Xls.resist 列（敌方先天免疫配置串，由 'a'..'p' 与 '1'/'2' 组成；
 	// 客户端 UI 展示映射见 SystemconfigData_Xls[99900033].data3 与 I18nData buffresist_Word_*/Desc_*）。
 	Resist string `json:"resist"`
+	// HOLD-CFG-05 (CFG-P2-03): EnemyData 战斗/元数据列精确映射。
+	BaseSC     int32 `json:"baseSC"`
+	SPReward   int32 `json:"spReward"`
+	Career     int32 `json:"career"`
+	AgForce    int32 `json:"agForce"`
+	AgTeam     int32 `json:"agTeam"`
+	Quality    int32 `json:"quality"`
+	EnemyPower int32 `json:"enemypower"`
 }
 
 // ResistMask 解析 EnemyConfig.Resist 为结构化免疫掩码。
@@ -404,7 +423,7 @@ type SectionConfig struct {
 	// SkipBattle 允许跳过战斗动画直接结算（SectionData_Xls.skipBattle；
 	// 722 个关卡为 1）。这类关卡允许未打满战斗链就上报胜利，2003 的
 	// premature-win 守卫必须放过它们。
-	SkipBattle int32 `json:"skipBattle"`
+	SkipBattle int32 `json:"SkipBattle"`
 	// SectionStar 是本关的 3 个星条件 id（SectionData_Xls.sectionStar），
 	// 指向 SectionstarData_Xls；StarRewardID 是星奖励 id 列表
 	// （SectionData_Xls.starRewardId，当前全表只有 1002 = 锻素结晶，
@@ -443,6 +462,9 @@ type SectionConfig struct {
 	EventCoin          int32   `json:"eventCoin"`
 	RecommendTeam      int32   `json:"Recommendteam"`
 	SkipConsume        IntList `json:"SkipConsume"`
+	// HOLD-CFG-09 (CFG-P2-08): 困难章节/新章节前置关卡门控列。
+	ChapterBreakLock int32 `json:"Chapterbreaklock"`
+	NewSectionCheck  int32 `json:"newsectioncheck"`
 }
 
 // SectionStarConfig 对应 SectionstarData_Xls：关卡星级条件（40 行）。
@@ -536,6 +558,21 @@ type EventQuestGroupConfig struct {
 	// 出现在该组的 EventquestData 行里，否则客户端的 chapterlevels 与 2005 下发
 	// 的 section 集合会对不上（curChapter 判定错位）。
 	Leves LooseIntList `json:"leves"`
+	// HOLD-CFG-09 (CFG-P2-08): 资源本每周开放星期列表（1=周一..7=周日）。
+	UnlockDay IntList `json:"unlockDay"`
+}
+
+// IsOpenOnWeekday 判定该日常/资源副本组在指定星期（1=周一..7=周日）是否处于配表开放日。
+func (c *EventQuestGroupConfig) IsOpenOnWeekday(weekday int32) bool {
+	if c == nil || len(c.UnlockDay) == 0 {
+		return true
+	}
+	for _, d := range c.UnlockDay {
+		if d == weekday {
+			return true
+		}
+	}
+	return false
 }
 
 // EventQuestConfig 对应 EventquestData_Xls：分组 -> 关卡（EventQuest.id 是
@@ -580,8 +617,17 @@ type EventQuestConfig struct {
 }
 
 type ConfigManager struct {
-	mu sync.RWMutex
+	mu          sync.RWMutex
+	reloadEpoch atomic.Uint64
 	configData
+
+	// CG-05: per-instance skill classification caches (lock order: m.mu -> m.skillClassMu).
+	// Kept outside configData so swapConfigFieldsLocked never copies sync.RWMutex by value.
+	skillClassMu    sync.RWMutex
+	skillClassBuilt bool
+	playerFamilySet map[int32]struct{}
+	enemySkillSet   map[int32]struct{}
+	enemyOnlySet    map[int32]struct{}
 
 	operationMu                  sync.RWMutex
 	operationPath                string
@@ -997,7 +1043,9 @@ type configData struct {
 	// Optional tables absorbed into ConfigManager lifecycle so reloads stay consistent.
 	extraPropUpCosts map[int32]*ExtraPropUpCostConfig
 	equipResearchLvs map[equipResearchKey]*EquipResearchLvConfig
+	equipFusionMap   map[equipFusionKey]*EquipFusionConfig
 	storeLimits      map[int32]*StoreLimitConfig
+	specialGoods     map[int32]*SpecialGoodsConfig
 
 	// sharedItemCosts holds the merged ItemcostData_Xls (_0/_1/_2) table loaded once per ConfigManager.
 	itemCosts map[int32]*ItemCostConfig
@@ -1009,10 +1057,10 @@ type configData struct {
 }
 
 var (
-	globalConfigMgr  *ConfigManager
-	globalConfigErr  error
-	configOnce       sync.Once
-	configFatalEntry = func(format string, args ...any) {
+	globalConfigMgrAtomic atomic.Pointer[ConfigManager]
+	globalConfigErr       error
+	configOnce            sync.Once
+	configFatalEntry      = func(format string, args ...any) {
 		log.Fatalf(format, args...)
 	}
 )
@@ -1032,12 +1080,29 @@ func loadDefaultConfigOrFatal(mgr *ConfigManager) error {
 // GetConfigManager returns singleton instance
 func GetConfigManager() *ConfigManager {
 	configOnce.Do(func() {
-		globalConfigMgr = newStagedConfigManager()
+		mgr := newStagedConfigManager()
 		// Auto load default directory. Fail fast: a server running on empty
 		// configs would silently serve fallback stats to every battle.
-		_ = loadDefaultConfigOrFatal(globalConfigMgr)
+		_ = loadDefaultConfigOrFatal(mgr)
+		globalConfigMgrAtomic.Store(mgr)
 	})
-	return globalConfigMgr
+	return globalConfigMgrAtomic.Load()
+}
+
+// PeekLoadedConfigManager returns the loaded global ConfigManager singleton without
+// triggering initialization, or nil if GetConfigManager has not finished loading yet.
+func PeekLoadedConfigManager() *ConfigManager {
+	mgr := globalConfigMgrAtomic.Load()
+	if mgr == nil || !mgr.IsLoaded() {
+		return nil
+	}
+	return mgr
+}
+
+// PeekConfigManager is an alias of PeekLoadedConfigManager for concurrency-safe reads
+// of the global ConfigManager singleton without triggering lazy initialization.
+func PeekConfigManager() *ConfigManager {
+	return PeekLoadedConfigManager()
 }
 
 // IsLoaded 报告配表是否已完整加载。

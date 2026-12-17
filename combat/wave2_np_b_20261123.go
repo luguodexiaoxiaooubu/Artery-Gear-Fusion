@@ -7,7 +7,179 @@ import (
 )
 
 func init() {
+	RegisterSkillFullModifierPartition("PART01", wave2NpBPart01Rules)
 	RegisterSkillFullModifierPartition("PART04", wave2NpBPart04Rules)
+}
+
+var wave2NpBPart01Rules = map[int32]SkillFullModifierRule{
+	// B26: Activity/Story Boss Asura 「化身修罗」 (15004698 Simple / 15004699 Normal):
+	// I18n: 「修罗模式：生命值低于50%时，进入『修罗模式』，技能效果获得提升。」
+	// Skillsum 11904607/11904608 (skillType=2, branch=13904607/13904608); evolSkill 15004692/94/96 -> 15004693/95/97.
+	15004698: wave2NpBAsuraMorphRule(),
+	15004699: wave2NpBAsuraMorphRule(),
+}
+
+// wave2NpBRecordBoundaryPatchLocked dedup-appends f into pendingBoundaryPatches so the next
+// 6016 RoundStart_S2C_Push delivers an updated CombatUnitDataBag via Patchlist (DelayDisplayPatch).
+func wave2NpBRecordBoundaryPatchLocked(e *CombatEngine, f *CombatFighter) {
+	if e == nil || f == nil || f.IsDead {
+		return
+	}
+	for _, p := range e.pendingBoundaryPatches {
+		if p.Side == f.Side && p.Pos == f.Position {
+			return
+		}
+	}
+	e.pendingBoundaryPatches = append(e.pendingBoundaryPatches, DeadUnit{Side: f.Side, Pos: f.Position})
+}
+
+// wave2NpBBuildMorphCastLocked constructs a non-passive, zero-CD, Passives=nil clone of a boss
+// morph passive (matching phase3bS04NightWitchMorphCastLocked / t249Heal15902005Locked) so
+// t35RunExtraLocked emits a real skillType=2 stage in 6018 Fightlist without re-attaching stripped
+// 5004 Immortal passives.
+func wave2NpBBuildMorphCastLocked(boss *CombatFighter, passiveSk *CombatSkill) (*CombatSkill, int32) {
+	if boss == nil || passiveSk == nil {
+		return nil, 0
+	}
+	slot := int32(0)
+	for _, s := range skillFullSortedSkillSlots(boss) {
+		if cur := boss.Skills[s]; cur != nil && cur.OverviewID == passiveSk.OverviewID {
+			slot = s
+			break
+		}
+	}
+	if slot == 0 {
+		slot = passiveSk.SkillPos
+	}
+	if slot == 0 {
+		slot = 4
+	}
+	base := passiveSk
+	if base.SumID <= 0 || base.SkillType == 0 || base.BranchID <= 0 {
+		lv := base.SkillLevel
+		if lv <= 0 {
+			lv = 1
+		}
+		if mgr := config.GetConfigManager(); mgr != nil {
+			if rs := mgr.ResolveSkill(base.OverviewID, lv); rs != nil {
+				if resolved := skillFromResolved(rs); resolved != nil {
+					base = resolved
+				}
+			}
+		}
+	}
+	morphCast := *base
+	morphCast.IsPassive = false
+	morphCast.Cooldown = 0
+	morphCast.CurrentCD = 0
+	morphCast.Passives = nil
+	return &morphCast, slot
+}
+
+// wave2NpBExecuteMorphLocked executes a boss morph either via a 6018 stageparam=4 extra stage
+// (when e.inStage) or directly + 6016 boundary Patchlist/heal wire (when !e.inStage, e.g. DOT/aux boundary).
+func (e *CombatEngine) wave2NpBExecuteMorphLocked(boss *CombatFighter, passiveSk *CombatSkill, keyPrefix string, healed int32) {
+	if e == nil || boss == nil || boss.IsDead || passiveSk == nil {
+		return
+	}
+	morphCast, morphSlot := wave2NpBBuildMorphCastLocked(boss, passiveSk)
+	if e.inStage && morphCast != nil && morphSlot > 0 {
+		ran := e.t35RunExtraLocked(t35ExtraReq{
+			actor:            boss.ID,
+			actorRef:         t35ActorRefForEngineLocked(e, boss),
+			actorRefRequired: true,
+			slot:             morphSlot,
+			targetPos:        boss.Position,
+			stageparam:       4,
+			key:              t35EventKey(keyPrefix, boss.ID, passiveSk.OverviewID) + "|wave=" + itoa32(e.Wave),
+			skill:            morphCast,
+		})
+		if ran {
+			return
+		}
+	}
+	useSk := passiveSk
+	if morphCast != nil {
+		useSk = morphCast
+	}
+	e.morphLocked(boss, useSk, nil)
+	if !e.inStage {
+		if healed > 0 && IsValidBuffEffectID(genericHealBuffEffectID) {
+			e.queueBuffEffectLocked(buffEffectWire{
+				Side:     string(boss.Side),
+				Pos:      boss.Position,
+				EffectID: genericHealBuffEffectID,
+				Param1:   float32(healed),
+				Param2:   float32(boss.HP),
+				Param3:   float32(boss.Shield),
+			})
+		}
+		wave2NpBRecordBoundaryPatchLocked(e, boss)
+	}
+}
+
+// wave2NpBSummonFromSkillSumLocked resolves verified SkillsumData.stParam SummonSpecs and summons
+// minions onto caster's team (skipping caster.Position so synthetic 1-enemy fixtures never overwrite boss).
+func (e *CombatEngine) wave2NpBSummonFromSkillSumLocked(caster *CombatFighter, sumID, sourceOvID int32, res *SkillExecutionResult) {
+	if e == nil || caster == nil || caster.IsDead || sumID <= 0 {
+		return
+	}
+	cfgMgr := config.GetConfigManager()
+	if cfgMgr == nil {
+		return
+	}
+	sum, ok := cfgMgr.GetSkillSum(sumID)
+	if !ok || sum == nil {
+		return
+	}
+	rawSpecs := sum.SummonSpecs()
+	if len(rawSpecs) == 0 {
+		return
+	}
+	specs := make([]config.SummonSpec, 0, len(rawSpecs))
+	for _, sp := range rawSpecs {
+		if sp.PosIndex == caster.Position {
+			continue
+		}
+		specs = append(specs, sp)
+	}
+	if len(specs) == 0 {
+		return
+	}
+	e.summonLocked(caster, &CombatSkill{
+		OverviewID:  sourceOvID,
+		SumID:       sumID,
+		SkillType:   SkillTypeSummon,
+		SummonSpecs: specs,
+	}, res)
+}
+
+func wave2NpBAsuraMorphRule() SkillFullModifierRule {
+	return SkillFullModifierRule{
+		OnAttackedHit: func(e *CombatEngine, defender, _ *CombatFighter, castSk, passiveSk *CombatSkill, _ int32, _ bool, _ bool, _ bool, _ *SkillExecutionResult) {
+			if e == nil || e.passivesDisabled || defender == nil || defender.IsDead || passiveSk == nil {
+				return
+			}
+			if castSk != nil && castSk.IsPassive {
+				return
+			}
+			maxHP := defender.EffectiveMaxHP()
+			if maxHP <= 0 || int64(defender.HP)*2 >= int64(maxHP) {
+				return
+			}
+			st := wave2NpBStateForEngine(e)
+			ref := e.SkillFWLiveLocked().ActorLocked(defender)
+			st.mu.Lock()
+			if st.onceMorph[ref] {
+				st.mu.Unlock()
+				return
+			}
+			st.onceMorph[ref] = true
+			st.mu.Unlock()
+
+			e.wave2NpBExecuteMorphLocked(defender, passiveSk, "wave2npb:asura:morph", 0)
+		},
+	}
 }
 
 type wave2NpBEngineState struct {
@@ -17,19 +189,22 @@ type wave2NpBEngineState struct {
 	onceMorph        map[SkillFWActorRef]bool
 }
 
-var wave2NpBEngineStates sync.Map // *CombatEngine -> *wave2NpBEngineState
-
 func wave2NpBStateForEngine(e *CombatEngine) *wave2NpBEngineState {
-	if v, ok := wave2NpBEngineStates.Load(e); ok {
-		return v.(*wave2NpBEngineState)
+	if e == nil {
+		return nil
+	}
+	if st := e.wave2NpBState.Load(); st != nil {
+		return st
 	}
 	st := &wave2NpBEngineState{
 		ownTurns15704103: make(map[SkillFWActorRef]int32),
 		last15704103Turn: make(map[SkillFWActorRef]uint64),
 		onceMorph:        make(map[SkillFWActorRef]bool),
 	}
-	actual, _ := wave2NpBEngineStates.LoadOrStore(e, st)
-	return actual.(*wave2NpBEngineState)
+	if e.wave2NpBState.CompareAndSwap(nil, st) {
+		return st
+	}
+	return e.wave2NpBState.Load()
 }
 
 var wave2NpBPart04Rules = map[int32]SkillFullModifierRule{
@@ -60,108 +235,190 @@ var wave2NpBPart04Rules = map[int32]SkillFullModifierRule{
 			if castSk == nil || castSk.IsPassive {
 				return
 			}
-			maxHP := defender.EffectiveMaxHP()
-			if maxHP <= 0 || int64(defender.HP)*2 >= int64(maxHP) {
-				return
-			}
-			st := wave2NpBStateForEngine(e)
-			ref := e.SkillFWLiveLocked().ActorLocked(defender)
-			st.mu.Lock()
-			if st.onceMorph[ref] {
-				st.mu.Unlock()
-				return
-			}
-			st.onceMorph[ref] = true
-			st.mu.Unlock()
-
-			e.ExecuteDispelLocked(defender, 2, 0)
-			rawHeal := maxHP * 30 / 100
-			if rawHeal < 1 {
-				rawHeal = 1
-			}
-			skillFullHealFighterLocked(e, defender, defender, rawHeal, res)
-			e.morphLocked(defender, passiveSk, nil)
-			if len(defender.Buffs) > 0 {
-				kept := defender.Buffs[:0]
-				for _, b := range defender.Buffs {
-					if b != nil && b.StateID == 150901806 {
-						continue
-					}
-					kept = append(kept, b)
-				}
-				defender.Buffs = kept
-			}
-
-			var growSlot int32
-			var growSk *CombatSkill
-			for _, slot := range skillFullSortedSkillSlots(defender) {
-				if s := defender.Skills[slot]; s != nil && s.OverviewID == 15901805 {
-					growSlot = slot
-					growSk = s
-					break
-				}
-			}
-			if growSk != nil {
-				var tgt *CombatFighter
-				if attacker != nil && !attacker.IsDead && attacker.HP > 0 && attacker.Side != defender.Side {
-					tgt = attacker
-				} else if foes := e.t47LivingFoesLocked(defender); len(foes) > 0 {
-					tgt = foes[0]
-				}
-				if tgt != nil {
-					e.t35RunExtraLocked(t35ExtraReq{
-						actor:            defender.ID,
-						actorRef:         t35ActorRefForEngineLocked(e, defender),
-						actorRefRequired: true,
-						slot:             growSlot,
-						targetPos:        tgt.Position,
-						key:              "wave2npb:15901804:grow|" + itoa32(defender.ID) + "|" + itoa32(tgt.ID) + "|" + itoa32(e.Round),
-						stageparam:       4,
-						skill:            growSk,
-					})
-				}
-			}
+			e.wave2NpBTrigger15901804MorphLocked(defender, attacker, passiveSk, res)
 		},
 	},
+}
+
+func (e *CombatEngine) wave2NpBTrigger15901804MorphLocked(defender, attacker *CombatFighter, passiveSk *CombatSkill, res *SkillExecutionResult) bool {
+	if e == nil || e.passivesDisabled || defender == nil || defender.IsDead || passiveSk == nil {
+		return false
+	}
+	maxHP := defender.EffectiveMaxHP()
+	if maxHP <= 0 || int64(defender.HP)*2 >= int64(maxHP) {
+		return false
+	}
+	st := wave2NpBStateForEngine(e)
+	ref := e.SkillFWLiveLocked().ActorLocked(defender)
+	st.mu.Lock()
+	if st.onceMorph[ref] {
+		st.mu.Unlock()
+		return false
+	}
+	st.onceMorph[ref] = true
+	st.mu.Unlock()
+
+	e.ExecuteDispelLocked(defender, 2, 0)
+	rawHeal := maxHP * 30 / 100
+	if rawHeal < 1 {
+		rawHeal = 1
+	}
+	healed := skillFullHealFighterLocked(e, defender, defender, rawHeal, res)
+	e.removeFighterBuffsLocked(defender, "wave2_np_b_morph_strip", func(b *CombatBuff) bool {
+		return b.StateID == 150901806
+	})
+	if len(passiveSk.Passives) > 0 {
+		keptPassives := make([]int32, 0, len(passiveSk.Passives))
+		for _, pid := range passiveSk.Passives {
+			if pid == 150901806 {
+				continue
+			}
+			keptPassives = append(keptPassives, pid)
+		}
+		passiveSk.Passives = keptPassives
+	}
+	// B17: emit real 15901804/11901804 (skillType=2) morph stage in 6018 (or boundary patch on !inStage).
+	e.wave2NpBExecuteMorphLocked(defender, passiveSk, "wave2npb:15901804:morph", healed)
+	e.removeFighterBuffsLocked(defender, "wave2_np_b_morph_strip", func(b *CombatBuff) bool {
+		return b.StateID == 150901806
+	})
+	// B20: I18n 「召唤新的部下」 via verified Skillsum 11901810 (「双子黑atk2首次变身后召唤技能」, 20163113 pos 1/2).
+	e.wave2NpBSummonFromSkillSumLocked(defender, 11901810, passiveSk.OverviewID, res)
+
+	// B20: I18n 「使用『野蛮生长』(15901806)进行追加攻击」 (NOT 15901805 「代价偿还」).
+	// Note: 「该次攻击伤害降低」 has no numeric percentage in Skillbranch 13901806/13901810 or I18n; do not fabricate one.
+	if e.inStage {
+		var growSlot int32
+		var growSk *CombatSkill
+		for _, slot := range skillFullSortedSkillSlots(defender) {
+			if s := defender.Skills[slot]; s != nil && s.OverviewID == 15901806 {
+				growSlot = slot
+				growSk = s
+				break
+			}
+		}
+		if growSk != nil {
+			var tgt *CombatFighter
+			if attacker != nil && !attacker.IsDead && attacker.HP > 0 && attacker.Side != defender.Side {
+				tgt = attacker
+			} else if foes := e.t47LivingFoesLocked(defender); len(foes) > 0 {
+				tgt = foes[0]
+			}
+			if tgt != nil {
+				// Zero-CD clone so 15901806's initCD=3 never blocks the morph follow-up cast or alters real CD.
+				growCast := *growSk
+				growCast.Cooldown = 0
+				growCast.CurrentCD = 0
+				e.t35RunExtraLocked(t35ExtraReq{
+					actor:            defender.ID,
+					actorRef:         t35ActorRefForEngineLocked(e, defender),
+					actorRefRequired: true,
+					slot:             growSlot,
+					targetPos:        tgt.Position,
+					key:              "wave2npb:15901804:grow|" + itoa32(defender.ID) + "|" + itoa32(tgt.ID) + "|" + itoa32(e.Round),
+					stageparam:       4,
+					skill:            &growCast,
+				})
+			}
+		}
+	}
+	return true
+}
+
+func (e *CombatEngine) wave2NpBTriggerCageMorphLocked(defender *CombatFighter, passiveSk *CombatSkill, res *SkillExecutionResult) bool {
+	if e == nil || e.passivesDisabled || defender == nil || defender.IsDead || passiveSk == nil {
+		return false
+	}
+	maxHP := defender.EffectiveMaxHP()
+	if maxHP <= 0 || int64(defender.HP)*2 >= int64(maxHP) {
+		return false
+	}
+	st := wave2NpBStateForEngine(e)
+	ref := e.SkillFWLiveLocked().ActorLocked(defender)
+	st.mu.Lock()
+	if st.onceMorph[ref] {
+		st.mu.Unlock()
+		return false
+	}
+	st.onceMorph[ref] = true
+	st.mu.Unlock()
+
+	e.ExecuteDispelLocked(defender, 2, 0)
+	rawHeal := maxHP * 10 / 100
+	if rawHeal < 1 {
+		rawHeal = 1
+	}
+	healed := skillFullHealFighterLocked(e, defender, defender, rawHeal, res)
+	if defender.Proceeding > 0 {
+		e.addProceedingBypassResistLocked(defender, -defender.Proceeding)
+	}
+	for _, foe := range e.t47LivingFoesLocked(defender) {
+		out := e.singleHitDamageWithKindLocked(defender, foe, defender.EffectiveAtk(), 1.0, passiveSk, oathAttackFollowup)
+		if out.Dmg < 1 {
+			out.Dmg = 1
+		}
+		skillFullDealBonusDamageOutcomeLocked(e, defender, foe, out, res)
+	}
+	// B19: I18n 「并重新召唤自己的部下」 from verified Skillsum 11900404 (Normal) / 11900412 (Hard).
+	summonSumID := int32(11900404)
+	if passiveSk.OverviewID == 15900413 {
+		summonSumID = 11900412
+	}
+	e.wave2NpBSummonFromSkillSumLocked(defender, summonSumID, passiveSk.OverviewID, res)
+	// B17: emit real 15900406/11900406 or 15900413/11900411 (skillType=2) morph stage in 6018 (or boundary patch on !inStage).
+	e.wave2NpBExecuteMorphLocked(defender, passiveSk, "wave2npb:cage:morph", healed)
+	return true
 }
 
 func wave2NpBCageMorphRule() SkillFullModifierRule {
 	return SkillFullModifierRule{
 		OnAttackedHit: func(e *CombatEngine, defender, _ *CombatFighter, _ *CombatSkill, passiveSk *CombatSkill, _ int32, _ bool, _ bool, _ bool, res *SkillExecutionResult) {
-			if e == nil || e.passivesDisabled || defender == nil || defender.IsDead || passiveSk == nil {
-				return
-			}
-			maxHP := defender.EffectiveMaxHP()
-			if maxHP <= 0 || int64(defender.HP)*2 >= int64(maxHP) {
-				return
-			}
-			st := wave2NpBStateForEngine(e)
-			ref := e.SkillFWLiveLocked().ActorLocked(defender)
-			st.mu.Lock()
-			if st.onceMorph[ref] {
-				st.mu.Unlock()
-				return
-			}
-			st.onceMorph[ref] = true
-			st.mu.Unlock()
-
-			e.ExecuteDispelLocked(defender, 2, 0)
-			rawHeal := maxHP * 10 / 100
-			if rawHeal < 1 {
-				rawHeal = 1
-			}
-			skillFullHealFighterLocked(e, defender, defender, rawHeal, res)
-			defender.Proceeding = 0.0
-			for _, foe := range e.t47LivingFoesLocked(defender) {
-				dmg, _ := e.singleHitDamageLocked(defender, foe, defender.EffectiveAtk(), 1.0)
-				if dmg < 1 {
-					dmg = 1
-				}
-				skillFullDealBonusDamageLocked(e, defender, foe, dmg, res)
-			}
-			e.morphLocked(defender, passiveSk, nil)
+			e.wave2NpBTriggerCageMorphLocked(defender, passiveSk, res)
 		},
 	}
+}
+
+func (e *CombatEngine) wave2NpBTrigger90FCageMorphLocked(defender *CombatFighter, passiveSk *CombatSkill, res *SkillExecutionResult) bool {
+	if e == nil || e.passivesDisabled || defender == nil || defender.IsDead || passiveSk == nil {
+		return false
+	}
+	maxHP := defender.EffectiveMaxHP()
+	if maxHP <= 0 || int64(defender.HP)*2 >= int64(maxHP) {
+		return false
+	}
+	st := wave2NpBStateForEngine(e)
+	ref := e.SkillFWLiveLocked().ActorLocked(defender)
+	st.mu.Lock()
+	if st.onceMorph[ref] {
+		st.mu.Unlock()
+		return false
+	}
+	st.onceMorph[ref] = true
+	st.mu.Unlock()
+
+	e.ExecuteDispelLocked(defender, 2, 0)
+	e.removeFighterBuffsLocked(defender, "wave2_np_b_cage_strip", func(b *CombatBuff) bool {
+		return b.StateID == 150910404
+	})
+	if len(passiveSk.Passives) > 0 {
+		keptPassives := make([]int32, 0, len(passiveSk.Passives))
+		for _, pid := range passiveSk.Passives {
+			if pid == 150910404 {
+				continue
+			}
+			keptPassives = append(keptPassives, pid)
+		}
+		passiveSk.Passives = keptPassives
+	}
+	// User-authorized calibration (2026-11-28): heal 30% EffectiveMaxHP on morph (matches 15901804).
+	rawHeal := maxHP * 30 / 100
+	if rawHeal < 1 {
+		rawHeal = 1
+	}
+	healed := skillFullHealFighterLocked(e, defender, defender, rawHeal, res)
+	// B17: emit real 15910406/11910406 (skillType=2) morph stage in 6018 (or boundary patch on !inStage).
+	e.wave2NpBExecuteMorphLocked(defender, passiveSk, "wave2npb:tower90:morph", healed)
+	return true
 }
 
 // wave2NpB90FCageMorphRule wires 15910406 (Tower 90F Boss Iron Cage 「癫狂」):
@@ -172,53 +429,29 @@ func wave2NpBCageMorphRule() SkillFullModifierRule {
 func wave2NpB90FCageMorphRule() SkillFullModifierRule {
 	return SkillFullModifierRule{
 		OnAttackedHit: func(e *CombatEngine, defender, _ *CombatFighter, _ *CombatSkill, passiveSk *CombatSkill, _ int32, _ bool, _ bool, _ bool, res *SkillExecutionResult) {
-			if e == nil || e.passivesDisabled || defender == nil || defender.IsDead || passiveSk == nil {
-				return
-			}
-			maxHP := defender.EffectiveMaxHP()
-			if maxHP <= 0 || int64(defender.HP)*2 >= int64(maxHP) {
-				return
-			}
-			st := wave2NpBStateForEngine(e)
-			ref := e.SkillFWLiveLocked().ActorLocked(defender)
-			st.mu.Lock()
-			if st.onceMorph[ref] {
-				st.mu.Unlock()
-				return
-			}
-			st.onceMorph[ref] = true
-			st.mu.Unlock()
-
-			e.ExecuteDispelLocked(defender, 2, 0)
-			if len(defender.Buffs) > 0 {
-				kept := defender.Buffs[:0]
-				for _, b := range defender.Buffs {
-					if b != nil && b.StateID == 150910404 {
-						continue
-					}
-					kept = append(kept, b)
-				}
-				defender.Buffs = kept
-			}
-			if len(passiveSk.Passives) > 0 {
-				keptPassives := make([]int32, 0, len(passiveSk.Passives))
-				for _, pid := range passiveSk.Passives {
-					if pid == 150910404 {
-						continue
-					}
-					keptPassives = append(keptPassives, pid)
-				}
-				passiveSk.Passives = keptPassives
-			}
-			// User-authorized calibration (2026-11-28): heal 30% EffectiveMaxHP on morph (matches 15901804).
-			rawHeal := maxHP * 30 / 100
-			if rawHeal < 1 {
-				rawHeal = 1
-			}
-			skillFullHealFighterLocked(e, defender, defender, rawHeal, res)
-			e.morphLocked(defender, passiveSk, nil)
+			e.wave2NpBTrigger90FCageMorphLocked(defender, passiveSk, res)
 		},
 	}
+}
+
+// wave2NpBCheckLethalProtectMorphLocked (B18) dispatches the boss morph transition when lethal
+// DOT (buff_tick.go) or aux/counter/chase damage (text_derived_t64.go) clamped an unmorphed
+// 15910406 / 15900406 / 15900413 / 15901804 boss to HP=1 via 5004 Immortal or
+// wave2NpBLethalMorphProtectLocked, eliminating permanent 1-HP soft-locks.
+func (e *CombatEngine) wave2NpBCheckLethalProtectMorphLocked(f, attacker *CombatFighter, res *SkillExecutionResult) bool {
+	if e == nil || e.passivesDisabled || f == nil || f.IsDead {
+		return false
+	}
+	if sk := skillFullFighterHoldsSkillLocked(f, 15910406); sk != nil {
+		return e.wave2NpBTrigger90FCageMorphLocked(f, sk, res)
+	}
+	if sk := skillFullFighterHoldsSkillLocked(f, 15900406, 15900413); sk != nil {
+		return e.wave2NpBTriggerCageMorphLocked(f, sk, res)
+	}
+	if sk := skillFullFighterHoldsSkillLocked(f, 15901804); sk != nil {
+		return e.wave2NpBTrigger15901804MorphLocked(f, attacker, sk, res)
+	}
+	return false
 }
 
 // wave2NpBOnTurnEndLocked increments own-turn counter for 15704103 (deduped by roundStartTurnID),

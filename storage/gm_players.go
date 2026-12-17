@@ -63,10 +63,28 @@ type GMPlayerItem struct {
 }
 
 type GMPlayerArmorGirl struct {
-	GUID    int32 `json:"guid"`
-	TableID int32 `json:"tableId"`
-	Level   int32 `json:"level"`
-	Star    int32 `json:"star"`
+	GUID           int32 `json:"guid"`
+	TableID        int32 `json:"tableId"`
+	Level          int32 `json:"level"`
+	Star           int32 `json:"star"`
+	Rank           int32 `json:"rank,omitempty"`
+	IsLock         bool  `json:"isLock,omitempty"`
+	WornEquipCount int   `json:"wornEquipCount,omitempty"`
+	InHome         bool  `json:"inHome,omitempty"`
+	InExpedition   bool  `json:"inExpedition,omitempty"`
+	InPVP          bool  `json:"inPvp,omitempty"`
+	InFormation    bool  `json:"inFormation,omitempty"`
+}
+
+type GMPlayerEquip struct {
+	ID       int32 `json:"id"`
+	TableID  int32 `json:"tableId"`
+	SuitID   int32 `json:"suitId"`
+	Enhanced int32 `json:"enhanced"`
+	Quality  int32 `json:"quality"`
+	IsLock   bool  `json:"isLock,omitempty"`
+	AgID     int32 `json:"agId,omitempty"`
+	Mark     int32 `json:"mark,omitempty"`
 }
 
 type GMPlayerGacha struct {
@@ -83,6 +101,7 @@ type GMPlayerChapter struct {
 type GMPlayerDetail struct {
 	Player     GMPlayerProfile     `json:"player"`
 	Items      []GMPlayerItem      `json:"items"`
+	Equips     []GMPlayerEquip     `json:"equips"`
 	ArmorGirls []GMPlayerArmorGirl `json:"armorGirls"`
 	Gacha      []GMPlayerGacha     `json:"gacha"`
 	Chapters   []GMPlayerChapter   `json:"chapters"`
@@ -122,6 +141,7 @@ type gmReceipt struct {
 	Kind        string
 	Fingerprint string
 	Grant       GMRewardResult
+	Reclaim     GMReclaimResult
 	Mail        GMMailSendResult
 	UID         int32
 	Revision    uint64
@@ -232,6 +252,7 @@ func (s *Store) GMPlayerSnapshot(uid int32) (GMPlayerDetail, bool) {
 		Power:    projPower,
 	}
 	detail.Items = make([]GMPlayerItem, 0)
+	detail.Equips = make([]GMPlayerEquip, 0)
 	detail.ArmorGirls = make([]GMPlayerArmorGirl, 0)
 	detail.Gacha = make([]GMPlayerGacha, 0)
 	detail.Chapters = make([]GMPlayerChapter, 0)
@@ -241,12 +262,57 @@ func (s *Store) GMPlayerSnapshot(uid int32) (GMPlayerDetail, bool) {
 			detail.Items = append(detail.Items, GMPlayerItem{ID: item.ID, Count: item.Count})
 		}
 	}
+	wornCountByAG := make(map[int32]int)
+	for _, eq := range s.playerEquips[uid] {
+		if eq == nil || eq.ID <= 0 {
+			continue
+		}
+		if eq.AgID > 0 {
+			wornCountByAG[eq.AgID]++
+		}
+		detail.Equips = append(detail.Equips, GMPlayerEquip{
+			ID:       eq.ID,
+			TableID:  eq.TableID,
+			SuitID:   eq.SuitID,
+			Enhanced: eq.Enhanced,
+			Quality:  eq.Quality,
+			IsLock:   eq.IsLock,
+			AgID:     eq.AgID,
+			Mark:     eq.Mark,
+		})
+	}
+	inFormationAG := make(map[int32]bool)
+	for _, f := range s.playerFormations[uid] {
+		if f == nil {
+			continue
+		}
+		for _, slot := range f.Slots {
+			if slot != nil && slot.ArmorGirlGUID > 0 {
+				inFormationAG[slot.ArmorGirlGUID] = true
+			}
+		}
+		for _, assist := range f.Assist {
+			if assist > 0 {
+				inFormationAG[assist] = true
+			}
+		}
+	}
 	for _, girl := range s.playerArmorGirls[uid] {
 		if girl == nil {
 			continue
 		}
 		detail.ArmorGirls = append(detail.ArmorGirls, GMPlayerArmorGirl{
-			GUID: girl.GUID, TableID: girl.TableID, Level: girl.Level, Star: girl.Star,
+			GUID:           girl.GUID,
+			TableID:        girl.TableID,
+			Level:          girl.Level,
+			Star:           girl.Star,
+			Rank:           girl.Rank,
+			IsLock:         girl.IsLock,
+			WornEquipCount: wornCountByAG[girl.GUID],
+			InHome:         s.armorGirlHomeRoomIDLocked(uid, girl.GUID) > 0,
+			InExpedition:   s.isArmorGirlInActiveExpeditionLocked(uid, girl.GUID),
+			InPVP:          s.isArmorGirlInPVPDefendLocked(uid, girl.GUID),
+			InFormation:    inFormationAG[girl.GUID],
 		})
 	}
 	for _, pool := range s.playerGacha[uid] {
@@ -274,6 +340,7 @@ func (s *Store) GMPlayerSnapshot(uid int32) (GMPlayerDetail, bool) {
 	}
 
 	sort.Slice(detail.Items, func(i, j int) bool { return detail.Items[i].ID < detail.Items[j].ID })
+	sort.Slice(detail.Equips, func(i, j int) bool { return detail.Equips[i].ID < detail.Equips[j].ID })
 	sort.Slice(detail.ArmorGirls, func(i, j int) bool { return detail.ArmorGirls[i].GUID < detail.ArmorGirls[j].GUID })
 	sort.Slice(detail.Gacha, func(i, j int) bool { return detail.Gacha[i].PoolID < detail.Gacha[j].PoolID })
 	sort.Slice(detail.Chapters, func(i, j int) bool { return detail.Chapters[i].ID < detail.Chapters[j].ID })
@@ -369,6 +436,7 @@ func (s *Store) lookupGMReceiptLocked(key, fingerprint string) (gmReceipt, bool,
 		return gmReceipt{}, false, ErrGMRequestConflict
 	}
 	receipt.Grant = cloneGMRewardResult(receipt.Grant)
+	receipt.Reclaim = cloneGMReclaimResult(receipt.Reclaim)
 	return receipt, true, nil
 }
 

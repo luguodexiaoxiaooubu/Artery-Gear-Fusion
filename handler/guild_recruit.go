@@ -89,6 +89,11 @@ func (h *GuildHandler) handleJoinApply(uid int32, body []byte) []byte {
 			code = errKickCdTime24h
 			return
 		}
+		// FunctionopenData[2]=30：未达同盟解锁等级不得申请入盟。
+		if gw.PlayerLevel(uid) < guildCreateMinLevel {
+			code = errGuildInsufficientLevel
+			return
+		}
 		appliedAny := false
 		for _, gid := range ids {
 			g := gw.Guild(gid)
@@ -207,6 +212,11 @@ func (h *GuildHandler) handlePassApply(uid int32, body []byte) []byte {
 			code = errJoinedOtherGuild
 			return
 		}
+		// P2：FunctionopenData[2]=30，未达公会开启等级不得通过申请审批入会。
+		if gw.PlayerLevel(target) < guildCreateMinLevel {
+			code = errGuildInsufficientLevel
+			return
+		}
 		// t6：冷却期内的玩家不能被审批入会（否则踢人冷却可被会长绕过）。
 		if until := gw.JoinCdUntil(target); until > now {
 			code = errKickCdTime24h
@@ -301,6 +311,11 @@ func (h *GuildHandler) handlePassInviteMe(uid int32, body []byte) []byte {
 			code = errOperationNotAllow
 			return
 		}
+		// P2：FunctionopenData[2]=30，未达公会开启等级不得通过邀请入会。
+		if gw.PlayerLevel(uid) < guildCreateMinLevel {
+			code = errGuildInsufficientLevel
+			return
+		}
 		// t6：冷却期内不能通过邀请入会。
 		if until := gw.JoinCdUntil(uid); until > now {
 			code = errKickCdTime24h
@@ -387,6 +402,11 @@ func (h *GuildHandler) handleInvitePlayer(uid int32, body []byte) []byte {
 		}
 		if gw.GuildOf(target) != nil {
 			code = errJoinedOtherGuild
+			return
+		}
+		// P2：FunctionopenData[2]=30，禁止向未达公会开启等级的玩家发送邀请。
+		if gw.PlayerLevel(target) < guildCreateMinLevel {
+			code = errGuildInsufficientLevel
 			return
 		}
 		if g.MaxNum > 0 && g.MemberCount() >= g.MaxNum {

@@ -250,22 +250,49 @@ func (s *Store) SettleOnHookRound(uid, sectionID int32, isWin bool, support []in
 		if p := s.players[uid]; p != nil {
 			settlePlayerPowerLocked(p, now)
 		}
-		// 每轮基础能源与 2003 结算真实扣费同源（t60 + EventQuest + 全活动表）：必须在
-		// settleBattleLocked 与扣减资源本次数之前按当轮状态计算；0 体力/纯门票关为 0。
-		roundCost := s.requiredPowerCostForBattleLocked(uid, sectionID, activeSubID, settleType, isTrialStageForSettle(pve, sectionID), now)
+		// 每轮基础能源与 2003 结算真实扣费同源（t60 + EventQuest + 全活动表 + 目标歼灭 1060 减能凭证）：
+		// 必须在 settleBattleLocked 与扣减资源本次数之前按当轮状态计算；券尽自动回退全价体力。
+		baseRoundCost := s.requiredPowerCostForBattleLocked(uid, sectionID, activeSubID, settleType, isTrialStageForSettle(pve, sectionID), now)
+		wantVoucher := moh.UsePowerItem
+		roundCharge := s.resolveCounterfeitHalfEnergyLocked(uid, sectionID, settleType, baseRoundCost, wantVoucher, 1, now)
+		roundCost := roundCharge.PowerCost
 
-		// 自动补充能源：体力不足一场时按 3006 现买（买完仍不足则照旧结算，
-		// settleBattleLocked 会把体力扣到 0，玩家面板如实显示）。
+		// 自动补充能源：体力不足一场时按 3006 现买；若买完仍不足一场真实能耗
+		// （零体力或部分体力不足），不得放行结算或钳制为免费/残血轮次，直接封存挂机
+		// （Stopped="power"）、清 3008="0" 并冻结终战战报，交网关先推 6030 再收口。
+		prevBuyTimes := moh.BuyPowerTimes
 		s.mohEnsurePowerLocked(uid, moh, st, roundCost)
-		powerAvail := int32(0)
+		curPower := int32(0)
 		if p := s.players[uid]; p != nil {
-			powerAvail = p.Power
+			curPower = p.Power
+		}
+		if roundCost > 0 && curPower < roundCost {
+			moh.SealedAt = now
+			res.Stopped = "power"
+			res.Rounds = int32(len(moh.Rounds))
+			if err := s.freezeMOHFinalReportLocked(uid, pve, moh, res.Stopped); err != nil {
+				s.mohClearOnHookingOptionLocked(uid)
+				s.savePlayerLocked(uid)
+				return res, err
+			}
+			s.mohClearOnHookingOptionLocked(uid)
+			s.savePlayerLocked(uid)
+			log.Printf("[MOH] round skip uid=%d: insufficient power have=%d need=%d rounds=%d",
+				uid, curPower, roundCost, len(moh.Rounds))
+			return res, nil
 		}
 
 		// battleType 取挂机会话自身的记录值（model.MOHSession.BattleType，
 		// 开始挂机时由客户端 10019 上报并落库），不硬填常量：挂机会话打的是哪种
 		// 玩法，结算就必须走哪种记账分支（t12：周 BOSS=10 与塔层 id 重叠）。
-		_, rewards, _, agExpList, granted, err := s.settleBattleLocked(uid, sectionID, isWin, nil, 0, settleType)
+		_, rewards, _, agExpList, granted, err := s.settleBattleLocked(
+			uid, sectionID, isWin, nil, 0, settleType,
+			settleBattleOptions{
+				settledAt:    now,
+				battleType:   settleType,
+				usePowerItem: wantVoucher,
+			},
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -273,22 +300,26 @@ func (s *Store) SettleOnHookRound(uid, sectionID int32, isWin bool, support []in
 		res.Settled = true
 		// t235：本轮的入包快照（货币/道具/新装备/战姬）交给网关补 10011，
 		// 与 2003 路径（server/network/http_cmd_battle.go）保持同一口径。
+		if granted != nil && moh.BuyPowerTimes > prevBuyTimes && moh.BuyPowerItemID > 0 {
+			if !pb.AllowedCurrencyID(moh.BuyPowerItemID) {
+				granted.Items = append(granted.Items, &model.PlayerItem{
+					ID:         moh.BuyPowerItemID,
+					Count:      s.itemCountLocked(uid, moh.BuyPowerItemID),
+					UpdateTime: pb.NextSyncUpdateTimeMS(),
+				})
+			}
+		}
 		res.Grant = granted
 
-		// 实际扣费 = min(结算前体力, 本轮基础能源)：与 settleBattleLocked 的
-		// 扣费口径一致（那里同样按「够则扣满、不够扣到 0」处理）。
-		cost := powerAvail
-		if cost > roundCost {
-			cost = roundCost
-		}
-		if cost < 0 {
-			cost = 0
-		}
-		res.Cost = cost
+		// 实际扣费直接取 settleBattleLocked 权威扣减的 PowerCost（含 1060 折减与低体钳制），
+		// 与 ConsumedCosts（含 1060 凭证消耗）一并写入 round.Cost。
+		cost := int32(0)
 		var extraCosts []*pb.Reward
 		if granted != nil {
+			cost = granted.PowerCost
 			extraCosts = granted.ConsumedCosts
 		}
+		res.Cost = cost
 		if cost > 0 || len(extraCosts) > 0 {
 			round.Cost = mohRewardsToDelta(BuildMOHSettleCosts(cost, extraCosts))
 		}
@@ -307,9 +338,34 @@ func (s *Store) SettleOnHookRound(uid, sectionID int32, isWin bool, support []in
 
 		// 自动分解装备 / 自动退役战姬：本轮刚入手的低星物件立刻换成资源，
 		// 返还算进同一条 history[].reward（面板「合计报酬」才含这部分金币）。
+		// 同步把自动分解产生的货币增量与最新背包道具快照补入 granted，确保
+		// pushOnHookRoundDelta 在 6021 之前下发的 10011 含分解后的权威终值。
 		sold := s.mohAutoSellLocked(uid, st, granted)
 		if len(sold) > 0 {
 			round.Reward = append(round.Reward, mohRewardsToDelta(sold)...)
+			if granted != nil {
+				sellTS := pb.NextSyncUpdateTimeMS()
+				bucket := s.playerItems[uid]
+				for _, rw := range sold {
+					if rw == nil || rw.GetDefId() <= 0 || rw.GetCount() <= 0 {
+						continue
+					}
+					defID := rw.GetDefId()
+					if pb.AllowedCurrencyID(defID) {
+						granted.Currency = append(granted.Currency, &pb.PlayerChangeReward{
+							DefID:      defID,
+							Count:      rw.GetCount(),
+							UpdateTime: sellTS,
+						})
+					}
+					if bucket != nil {
+						if it := bucket[defID]; it != nil {
+							cp := *it
+							granted.Items = append(granted.Items, &cp)
+						}
+					}
+				}
+			}
 		}
 	} else {
 		// t6：败北轮次补出战编队零经验条目。败北不结算、无 agExpList，
@@ -331,6 +387,23 @@ func (s *Store) SettleOnHookRound(uid, sectionID int32, isWin bool, support []in
 	}
 	if stop == "" && int32(len(moh.Rounds)) >= limit {
 		stop = "count"
+	}
+	if stop == "" && isWin {
+		nextSubID := moh.Type2
+		if nextSubID == 0 && pve.ActiveSession != nil && pve.ActiveSession.SectionID == sectionID {
+			nextSubID = pve.ActiveSession.Type2
+		}
+		nextBaseCost := s.requiredPowerCostForBattleLocked(uid, sectionID, nextSubID, settleType, isTrialStageForSettle(pve, sectionID), now)
+		nextCharge := s.resolveCounterfeitHalfEnergyLocked(uid, sectionID, settleType, nextBaseCost, moh.UsePowerItem, 1, now)
+		if nextCharge.PowerCost > 0 {
+			remPower := int32(0)
+			if p := s.players[uid]; p != nil {
+				remPower = p.Power
+			}
+			if remPower < nextCharge.PowerCost && !s.mohCanAutoBuyPowerLocked(uid, st) {
+				stop = "power"
+			}
+		}
 	}
 	if stop != "" {
 		moh.SealedAt = now
@@ -443,6 +516,34 @@ func (s *Store) mohEnsurePowerLocked(uid int32, moh *model.MOHSession, st *model
 		log.Printf("[MOH] auto buy power uid=%d type=%d gained=%d item=%d times=%d",
 			uid, buyType, gained, itemID, moh.BuyPowerTimes)
 	}
+}
+
+// mohCanAutoBuyPowerLocked 只读检查玩家当前是否仍能按 3006 自动补充至少一次体力。
+// Caller must hold s.mu.
+func (s *Store) mohCanAutoBuyPowerLocked(uid int32, st *model.MOHSettings) bool {
+	if st == nil {
+		return false
+	}
+	var buyType int32
+	switch st.AutoBuyStrength {
+	case mohBuyPowerItem:
+		buyType = 1
+	case mohBuyPowerDiamond:
+		buyType = 2
+	default:
+		return false
+	}
+	row, ok := PhysicalconversionTable[buyType]
+	if !ok || row.Specifi <= 0 {
+		return false
+	}
+	if row.ExchangeLimit >= 0 && buyType != 2 && s.powerBuyCountLocked(uid, buyType) >= row.ExchangeLimit {
+		return false
+	}
+	if row.Cost > 0 && !s.costBalanceLocked(uid, row.ItemID, row.Cost) {
+		return false
+	}
+	return true
 }
 
 // mohAutoSellLocked 按 3004/3013（装备）与 3005（战姬）退役本轮新入手的物件。

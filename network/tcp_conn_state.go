@@ -12,6 +12,8 @@ import (
 // tcpConnState tracks per-connection session info
 type tcpConnState struct {
 	writeMu              sync.Mutex
+	sessionDoneMu        sync.Mutex
+	sessionDone          chan struct{}
 	token                string
 	accountID            string
 	uid                  int32
@@ -163,20 +165,32 @@ type tcpConnState struct {
 	// SignDataManager.GetData/GetCanData 全 nil，签到面板为空。
 	signPushSent bool
 
-	// passHomePushUID 记录 15000 NowEventPass_S2C 已经为哪个 uid 主动下发过（t17）。
+	// passHomePushUID 记录 310000 BattlePassPush（新版舰队计划主页数据；故意不发旧版
+	// 15000 NowEventPass 以隐藏旧入口）已经为哪个 uid 主动下发过。
 	//
-	// 用 uid 而不是 bool 做幂等键：同一条连接可能重登/换号（5001 复位块
-	// 不清推送标记），passEnterEntity 是**玩家相关**数据（已领取等级行），
-	// 换号后必须重发，否则新号的通行证进度会显示上一个号的状态。
+	// 用 uid 而不是 bool 做幂等键：同一条连接可能重登/换号，通行证进度是玩家相关数据，
+	// 5001 重登在 resetForRelogin 中清零，换号后必须重发，否则新号会看到旧状态。
 	passHomePushUID int32
 
 	// superCatPushSent 保证 4055 AllSuperCatBallPush 每连接最多补推一次。
-	// 5001 重登的 state 复位块（:947-965）故意不清它：同连接重登/换号
-	// 不重复推送（handover_residuals_requirements.md R1.3）。
+	// 5001 重登的 state 复位块故意不清它：同连接重登/换号不重复推送
+	// （handover_residuals_requirements.md R1.3）。
 	superCatPushSent bool
 
 	// heartPushSentUID 记录 4017 ArmorGirlHeartPush 已主动兜底推过的 uid。
 	heartPushSentUID int32
+
+	// NP-05：每会话登录尾推幂等/短路缓存（全部在 resetForRelogin 清零）。
+	//   loginInfoServedUID      —— 已观测到 s.store.LoginInfoServed(uid)==true 的 uid（避免每包重复查锁）
+	//   loginTailCheckedUID     —— 已完成整套登录尾推核验的 uid（后续包直接短路，仅保留无锁跨天检查）
+	//   loginDayRecordedKey     —— 已调用 RecordLoginDay 的 05:00 服务日键（跨天时重新触发）
+	//   handBookShowPushSentUID —— 已检查/下发 4037 HandBookShowPush 的 uid
+	//   alchemyPushSentUID      —— 已检查/下发 12020 AlchemyPush 的 uid
+	loginInfoServedUID      int32
+	loginTailCheckedUID     int32
+	loginDayRecordedKey     string
+	handBookShowPushSentUID int32
+	alchemyPushSentUID      int32
 
 	// squadSnap / squadPb 是 EnterSection 时定格的「本次进图编队」（t14）。
 	//   squadSnap —— 6004 FightStart 造战斗引擎用（非序章），
@@ -187,6 +201,14 @@ type tcpConnState struct {
 	// NewPrologueCombatEngine，逐字节保持旧行为。
 	squadSnap *combat.SquadInput
 	squadPb   *pb.BattleSquad
+
+	// mapCarryover 是同图跨坐标多遇敌点（主线/困难/迷宫/活动走图）的战后续战快照，
+	// 严格绑定 SectionID + PlaySessionID + BattleType；在终战/退关/战败/MOH 轮结算/
+	// 新 6001/5001 重登/6026 复活等生命周期边界彻底清零，绝不串关或串轮。
+	mapCarryover *combat.SquadCarryoverSnapshot
+	// battleStartDeadPos 记录本场 6013 开战时已阵亡的站位集合（用于 6019 收口死亡遥测增量计账，
+	// 避免跨遇敌点带入的已阵亡单位被重复计入 RecordBattleChainTelemetry）。
+	battleStartDeadPos map[int32]bool
 
 	// autoBattle 是 6022 Cmd_AutoBattle 的「自动战斗开关」权威副本（t32）。
 	//
@@ -205,6 +227,10 @@ type tcpConnState struct {
 	// 需要按玩家选敌出手时读这两个字段；6025 本身无 errorCode，回包就是确认。
 	autoTargetSide string
 	autoTargetPos  int32
+
+	// pushedCurrency 记录当前单包 dispatch 期间已由业务处理器写入 10011 的货币终值（defID -> count），
+	// 供 tcp_server.go handleConn 尾部的通用 CurrencyDelta 跳过已推货币，消除双重 10011 推送。
+	pushedCurrency map[int32]int32
 
 	// battleEnded 记录当前战斗是否已推送 6021 终局结算。
 	// 收到重复 6019 时回执 ACK 并重传 6020/6021，不重复推进波次/胜场/奖励/状态（幂等性与可靠交付）。
@@ -312,6 +338,82 @@ func (st *tcpConnState) hasFought(battleID int32) bool {
 	return st.foughtBattles[battleID]
 }
 
+// sessionDoneChan returns the cancellation channel for the current login
+// session, lazily initializing it so zero-valued tcpConnState structs work safely.
+func (st *tcpConnState) sessionDoneChan() <-chan struct{} {
+	if st == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	st.sessionDoneMu.Lock()
+	defer st.sessionDoneMu.Unlock()
+	if st.sessionDone == nil {
+		st.sessionDone = make(chan struct{})
+	}
+	return st.sessionDone
+}
+
+// cancelSession idempotently closes the current session cancellation channel
+// so delayed per-session goroutines exit promptly on disconnect.
+func (st *tcpConnState) cancelSession() {
+	if st == nil {
+		return
+	}
+	st.sessionDoneMu.Lock()
+	defer st.sessionDoneMu.Unlock()
+	if st.sessionDone == nil {
+		ch := make(chan struct{})
+		close(ch)
+		st.sessionDone = ch
+		return
+	}
+	select {
+	case <-st.sessionDone:
+	default:
+		close(st.sessionDone)
+	}
+}
+
+// rotateSessionDone cancels any delayed goroutines attached to the previous
+// login session and installs a fresh open cancellation channel for the new login.
+func (st *tcpConnState) rotateSessionDone() <-chan struct{} {
+	if st == nil {
+		return nil
+	}
+	st.sessionDoneMu.Lock()
+	defer st.sessionDoneMu.Unlock()
+	if st.sessionDone != nil {
+		select {
+		case <-st.sessionDone:
+		default:
+			close(st.sessionDone)
+		}
+	}
+	ch := make(chan struct{})
+	st.sessionDone = ch
+	return ch
+}
+
+// isSessionActive reports whether expected is still the active, uncancelled
+// session cancellation channel for st.
+func (st *tcpConnState) isSessionActive(expected <-chan struct{}) bool {
+	if st == nil || expected == nil {
+		return false
+	}
+	st.sessionDoneMu.Lock()
+	defer st.sessionDoneMu.Unlock()
+	if st.sessionDone != expected {
+		return false
+	}
+	select {
+	case <-st.sessionDone:
+		return false
+	default:
+		return true
+	}
+}
+
 func (st *tcpConnState) resetForRelogin() {
 	if st == nil {
 		return
@@ -361,9 +463,16 @@ func (st *tcpConnState) resetForRelogin() {
 	st.activityConfigPushSent = false
 	st.signPushSent = false
 	st.passHomePushUID = 0
+	st.loginInfoServedUID = 0
+	st.loginTailCheckedUID = 0
+	st.loginDayRecordedKey = ""
+	st.handBookShowPushSentUID = 0
+	st.alchemyPushSentUID = 0
 	// C-P1-2：4055 AllSuperCatBallPush 为每连接最多一次的幂等契约，5001 重登必须保留 superCatPushSent。
 	st.squadSnap = nil
 	st.squadPb = nil
+	st.mapCarryover = nil
+	st.battleStartDeadPos = nil
 	st.autoBattle = false
 	st.autoTargetSide = ""
 	st.autoTargetPos = 0
@@ -380,20 +489,94 @@ func (st *tcpConnState) resetForRelogin() {
 	st.skillFWSupportSeq = 0
 	st.lastRoundSkillPush = nil
 	st.lastRoundSkillPushRound = 0
+	st.pushedCurrency = nil
+}
+
+func (st *tcpConnState) resetDispatchSyncState() {
+	if st == nil {
+		return
+	}
+	st.pushedCurrency = nil
+}
+
+func (st *tcpConnState) notePushedCurrency(rewards []pb.PlayerChangeReward) {
+	if st == nil || len(rewards) == 0 {
+		return
+	}
+	if st.pushedCurrency == nil {
+		st.pushedCurrency = make(map[int32]int32, len(rewards))
+	}
+	for _, r := range rewards {
+		if r.DefID > 0 {
+			st.pushedCurrency[r.DefID] = r.Count
+		}
+	}
+}
+
+func (st *tcpConnState) filterUnpushedCurrency(rewards []pb.PlayerChangeReward) []pb.PlayerChangeReward {
+	if st == nil || len(st.pushedCurrency) == 0 || len(rewards) == 0 {
+		return rewards
+	}
+	out := make([]pb.PlayerChangeReward, 0, len(rewards))
+	for _, r := range rewards {
+		if pushedCount, ok := st.pushedCurrency[r.DefID]; ok && pushedCount == r.Count {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// clearMapCarryover 彻底清理同图跨遇敌点续战快照与开战阵亡基线。
+func (st *tcpConnState) clearMapCarryover() {
+	if st == nil {
+		return
+	}
+	st.mapCarryover = nil
+	st.battleStartDeadPos = nil
+}
+
+// recordBattleStartDeadPlayers 记下本场 6013 开战时我方已阵亡站位，
+// 供 6019 收口遥测只累计本场新增阵亡，不重复计账。
+func (st *tcpConnState) recordBattleStartDeadPlayers() {
+	if st == nil {
+		return
+	}
+	if st.combatEngine == nil {
+		st.battleStartDeadPos = nil
+		return
+	}
+	st.battleStartDeadPos = st.combatEngine.PlayerDeadPositions()
 }
 
 // squadForBattleEnd 返回 6021 BattleEnd_S2C_Push 要下发的编队（t14）。
 //
-// 非序章：直接用 EnterSection 定格的那份编队（与 6001 的 Squad 是同一份数据），
-// 否则结算界面显示的是另一队人 —— 改造前恒发序章试用队，
-// 实机即"战斗里打的是妮欧/布鲁，结算却仍是序章队"。
+// 非序章：克隆 EnterSection 定格的那份编队并覆盖战后真实 HP/CP/CD/阵亡/排异，
+// 保持与 6001 同源的同时把战后真实状态同步回客户端地图 UI；
 // 序章：没有快照，保持 buildPrologueSquadForBattle 的旧行为。
 func (st *tcpConnState) squadForBattleEnd(battleID int32) *pb.BattleSquad {
 	if st == nil {
 		return buildPrologueSquadForBattle(battleID, 0)
 	}
 	if st.squadPb != nil {
+		if st.combatEngine != nil && st.sectionID != prologueSectionID && st.battleType != 0 {
+			return combat.BuildBattleEndSquad(st.squadPb, st.combatEngine)
+		}
 		return st.squadPb
 	}
 	return buildPrologueSquadForBattle(battleID, st.uid)
+}
+
+// supportEnergyForBattleEnd 返回 6021 BattleEnd_S2C_Push 的 Energy 字段。
+// 序章保持 defaultSupportGirlEnergy 零变化；非序章从真实战斗引擎导出战后支援能量与支援战姬列表。
+func (st *tcpConnState) supportEnergyForBattleEnd() []*pb.SupportGirlEnergy {
+	if st == nil {
+		return defaultSupportGirlEnergy(0)
+	}
+	if st.combatEngine != nil && st.sectionID != prologueSectionID && st.battleType != 0 {
+		if energy := st.combatEngine.BuildBattleEndSupportEnergy(); len(energy) > 0 {
+			return energy
+		}
+	}
+	return defaultSupportGirlEnergy(st.uid)
 }

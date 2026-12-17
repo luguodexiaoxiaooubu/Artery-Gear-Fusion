@@ -141,11 +141,33 @@ func (e *CombatEngine) executeExtraSkillStageLocked(req t35ExtraReq) *SkillExecu
 	parentSpawned, parentTarget := e.stageSpawned, e.curTargetPos
 	parentActor, parentState, parentInStage := e.CurrentActor, e.State, e.inStage
 	parentSuppressAssist := e.t125SuppressAssist
-	parentExecutingCounter, parentDamageOnlyCast := e.executingCounter, e.damageOnlyCast
+	parentExecutingCounter, parentExecutingAssist, parentDamageOnlyCast := e.executingCounter, e.executingAssist, e.damageOnlyCast
+	stHA := e.heroAuditStateLocked()
+	parentStageParam := stHA.extraActionStageParam
+	effStageParam := req.stageparam
+	if effStageParam == 0 {
+		if req.counter {
+			effStageParam = 3
+		} else {
+			effStageParam = 4
+		}
+	}
+	stHA.extraActionStageParam = effStageParam
 	e.executingCounter = parentExecutingCounter || req.counter
+	if req.counter {
+		e.executingAssist = false
+	}
 	e.damageOnlyCast = req.damageOnly
 	defer func() {
-		e.executingCounter, e.damageOnlyCast = parentExecutingCounter, parentDamageOnlyCast
+		stHA.extraActionStageParam = parentStageParam
+		e.executingCounter, e.executingAssist, e.damageOnlyCast = parentExecutingCounter, parentExecutingAssist, parentDamageOnlyCast
+		e.LastSkillRes = parentResult
+		e.stagePreEffects, e.stagePostEffects = parentPreEffects, parentPostEffects
+		e.stagePreStates, e.stagePostStates = parentPreStates, parentPostStates
+		e.stageStateAppliances = parentApplications
+		e.stageSpawned, e.curTargetPos = parentSpawned, parentTarget
+		e.CurrentActor, e.State, e.inStage = parentActor, parentState, parentInStage
+		e.t125SuppressAssist = parentSuppressAssist
 	}()
 	e.stagePreEffects = nil
 	e.stagePostEffects = nil
@@ -170,6 +192,9 @@ func (e *CombatEngine) executeExtraSkillStageLocked(req t35ExtraReq) *SkillExecu
 		}
 	}()
 	if res != nil && res.ErrorCode == 0 {
+		if req.counter {
+			e.bossAuditOnAnyCounterExecutedLocked()
+		}
 		if holder := req.awake16004Holder; holder != nil {
 			live := holder.Skills[req.slot]
 			if live == req.skill {
@@ -183,6 +208,9 @@ func (e *CombatEngine) executeExtraSkillStageLocked(req t35ExtraReq) *SkillExecu
 		if stageparam == 0 {
 			stageparam = 4 // ADDITION is the named-follow-up and assist channel.
 		}
+		if len(res.nestedPreEffects) > 0 && len(e.stagePreEffects) == 0 {
+			e.stagePreEffects = res.nestedPreEffects
+		}
 		if len(res.nestedPreStates) > 0 && len(e.stagePreStates) == 0 {
 			e.stagePreStates = res.nestedPreStates
 		}
@@ -191,6 +219,9 @@ func (e *CombatEngine) executeExtraSkillStageLocked(req t35ExtraReq) *SkillExecu
 		}
 		if len(res.nestedStateAppliances) > 0 && len(e.stageStateAppliances) == 0 {
 			e.stageStateAppliances = res.nestedStateAppliances
+		}
+		if len(res.nestedSpawned) > 0 && len(e.stageSpawned) == 0 {
+			e.stageSpawned = res.nestedSpawned
 		}
 		emptyAttackStage := e.isAttackExtraResultLocked(previewSk, res) &&
 			len(res.TargetHits) == 0 && len(res.ShareEchoes) == 0 &&
@@ -235,13 +266,6 @@ func (e *CombatEngine) executeExtraSkillStageLocked(req t35ExtraReq) *SkillExecu
 		}
 	}
 
-	e.LastSkillRes = parentResult
-	e.stagePreEffects, e.stagePostEffects = parentPreEffects, parentPostEffects
-	e.stagePreStates, e.stagePostStates = parentPreStates, parentPostStates
-	e.stageStateAppliances = parentApplications
-	e.stageSpawned, e.curTargetPos = parentSpawned, parentTarget
-	e.CurrentActor, e.State, e.inStage = parentActor, parentState, parentInStage
-	e.t125SuppressAssist = parentSuppressAssist
 	return res
 }
 
@@ -367,7 +391,7 @@ func (e *CombatEngine) extraResultStageLocked(res *SkillExecutionResult, stagepa
 	for _, dead := range res.DeadUnits {
 		deadInStage[pushUnitKey{side: string(dead.Side), pos: dead.Pos}] = true
 	}
-	targets := make([]*pb.TargetUnitDataBag, 0, len(res.TargetHits))
+	targets := make([]*pb.TargetUnitDataBag, 0, len(res.TargetHits)+len(res.ShareEchoes))
 	for _, hit := range res.TargetHits {
 		if hit.ViaPostbe && hit.DmgType == 5 {
 			continue
@@ -389,6 +413,23 @@ func (e *CombatEngine) extraResultStageLocked(res *SkillExecutionResult, stagepa
 			PosIndex: proto.Int32(hit.PosIndex), FinalHp: proto.Int32(hit.FinalHp),
 			NumSide: proto.String(string(hit.Side)), FinalShield: proto.Int32(hit.FinalShield),
 			MainTarget: proto.Bool(hit.MainTarget), OrigenIndex: proto.Int32(origen),
+		})
+	}
+	// BUG-WIRE-04：追加/反击舞台同步投影 res.ShareEchoes（与 MAIN 舞台 engine_push.go:685-704 同口径），
+	// 使援护/分摊者在额外行动段中的真实扣血/扣盾同步到客户端；OrigenIndex 恒等于 PosIndex（换位仅限 MAIN）。
+	for _, echo := range res.ShareEchoes {
+		if !deadInStage[pushUnitKey{side: string(echo.Side), pos: echo.PosIndex}] && e.pushFighterGoneLocked(string(echo.Side), echo.PosIndex) {
+			continue
+		}
+		finalHp, finalShield := echo.FinalHp, echo.FinalShield
+		if f := e.fighterLocked(echo.Side, echo.PosIndex); f != nil {
+			finalHp, finalShield = f.HP, f.Shield
+		}
+		targets = append(targets, &pb.TargetUnitDataBag{
+			DmgType: proto.Int32(echo.DmgType), FinalValue: proto.Int32(echo.DamageValue),
+			PosIndex: proto.Int32(echo.PosIndex), FinalHp: proto.Int32(finalHp),
+			NumSide: proto.String(string(echo.Side)), FinalShield: proto.Int32(finalShield),
+			MainTarget: proto.Bool(false), OrigenIndex: proto.Int32(echo.PosIndex),
 		})
 	}
 	deaths := make([]*pb.CombatDeathDataBag, 0, len(res.DeadUnits))

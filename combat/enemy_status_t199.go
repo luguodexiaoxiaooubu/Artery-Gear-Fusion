@@ -95,7 +95,7 @@ func t199IsEnemyActiveSkill(actor *CombatFighter, sk *CombatSkill) bool {
 	if sk == nil || sk.IsPassive || sk.OverviewID <= 0 {
 		return false
 	}
-	if actor != nil && actor.Side != SideEnemy {
+	if actor != nil && !actor.usesEnemySkillDefinitions() {
 		return false
 	}
 	mgr := config.GetConfigManager()
@@ -103,11 +103,12 @@ func t199IsEnemyActiveSkill(actor *CombatFighter, sk *CombatSkill) bool {
 }
 
 type t199DispelParse struct {
-	verb        string
-	targetType  int32
-	count       int
-	probability int32
-	shorten     int
+	verb           string
+	targetType     int32
+	count          int
+	probability    int32
+	shorten        int
+	skippedTrigger bool
 }
 
 var t199DispelCache sync.Map // "ov/lv" -> t199DispelParse
@@ -173,14 +174,19 @@ func t199ParseDispel(overviewID, level int32) t199DispelParse {
 			continue
 		}
 		// 跳过延迟到回合开始/结束才触发的条件句（如 15016463「自身回合开始时，若自身仍处于防护罩状态，则为自身清除全部减益状态」），
-		// 避免施放当刻提前净化。
+		// 避免施放当刻提前净化；同时标记 skippedTrigger 禁止下游回退到旧 ParseDispelSpecFromDesc。
 		if strings.Contains(sent, "回合开始时") || strings.Contains(sent, "回合结束时") {
+			st.skippedTrigger = true
 			continue
 		}
 		subClauses := t199CommaClauses(sent)
 		for idx, rawClause := range subClauses {
 			clause := strings.TrimSpace(rawClause)
-			if clause == "" || t199IsNonActionDispelClause(clause) {
+			if clause == "" {
+				continue
+			}
+			if t199IsNonActionDispelClause(clause) {
+				st.skippedTrigger = true
 				continue
 			}
 			// 支持「使目标增益状态减少 N 回合」（如 15006381）以及「缩短…增益状态…N 回合」。
@@ -302,6 +308,11 @@ func t199DispelSpecForActor(actor *CombatFighter, sk *CombatSkill) DispelSpec {
 	}
 	st := t199ParseDispel(sk.OverviewID, sk.SkillLevel)
 	if st.targetType == 0 {
+		// B-P0-04：当 t199 已显式跳过延迟/条件/否定驱散子句（如 15016463）且本技能无其他主动驱散子句时，
+		// 严禁静默回退到旧 t67/ParseDispelSpecFromDesc。
+		if st.skippedTrigger {
+			return DispelSpec{}
+		}
 		return base
 	}
 	spec := base

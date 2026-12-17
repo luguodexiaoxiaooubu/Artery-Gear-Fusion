@@ -159,13 +159,37 @@ func (e *CombatEngine) blocksBuffByImmunityLocked(f *CombatFighter, newDef *conf
 	return namedSkillImmunityBlocksForState(f, newDef.Influence, stateID)
 }
 
+// fighterHasImmunityBuff reports whether f currently holds an active Immunity buff
+// (bsInfluence = 5003, HelpData 100201 desc10: "不会被新产生的减益状态及效果影响").
+func fighterHasImmunityBuff(f *CombatFighter) bool {
+	if f == nil || f.IsDead || len(f.Buffs) == 0 {
+		return false
+	}
+	mgr := config.GetConfigManager()
+	for _, b := range f.Buffs {
+		if b == nil {
+			continue
+		}
+		if b.StateID == BuffInfluenceImmunity || b.StateID == SuitBuffImmuneState {
+			return true
+		}
+		if mgr != nil {
+			if st, ok := mgr.GetBuffState(b.StateID); ok && st != nil && IsImmunityInfluence(st.Influence) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // fighterImmuneToGaugeReduceLocked reports whether f is 100% immune to external
-// action-gauge reduction (EnemyData.resist contains '1', or 15002702 Lv6 100% passive).
+// action-gauge reduction (EnemyData.resist contains '1', active 5003 Immunity buff,
+// or 15002702 Lv6 100% passive).
 func (e *CombatEngine) fighterImmuneToGaugeReduceLocked(f *CombatFighter) bool {
 	if f == nil || f.IsDead {
 		return false
 	}
-	if f.InnateResist.ImmuneGaugeReduce() {
+	if f.InnateResist.ImmuneGaugeReduce() || fighterHasImmunityBuff(f) {
 		return true
 	}
 	if e == nil || (!e.passivesDisabled && !e.fighterHasPassiveLockLocked(f)) {
@@ -179,12 +203,12 @@ func (e *CombatEngine) fighterImmuneToGaugeReduceLocked(f *CombatFighter) bool {
 }
 
 // fighterImmuneToCooldownExtend reports whether f is immune to external cooldown
-// extension (EnemyData.resist contains '2').
+// extension (EnemyData.resist contains '2' or active 5003 Immunity buff).
 func fighterImmuneToCooldownExtend(f *CombatFighter) bool {
 	if f == nil || f.IsDead {
 		return false
 	}
-	return f.InnateResist.ImmuneCooldownExtend()
+	return f.InnateResist.ImmuneCooldownExtend() || fighterHasImmunityBuff(f)
 }
 
 func (e *CombatEngine) fighterImmuneToCooldownExtendLocked(f *CombatFighter) bool {

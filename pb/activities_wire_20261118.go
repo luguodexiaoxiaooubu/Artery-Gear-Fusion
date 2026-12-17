@@ -8,21 +8,19 @@ import (
 
 // MarshalRewardTreeNodePushInts 按 Activity.proto 编码 RewardTreeNode_S2C_Push：
 func MarshalRewardTreeNodePushInts(nodeIDs []int32, lastNodeID, promotionID int32) []byte {
-	b, _ := proto.Marshal(&RewardTreeNode_S2C_Push{
+	return marshalProtoOrLog("MarshalRewardTreeNodePushInts", &RewardTreeNode_S2C_Push{
 		NodeList:    nodeIDs,
 		LastNodeId:  proto.Int32(lastNodeID),
 		PromotionId: proto.Int32(promotionID),
 	})
-	return b
 }
 
 // MarshalPointRankItem 编码 Activity.proto PointRank{id=1, isGet=2}。
 func MarshalPointRankItem(id int32, isGet bool) []byte {
-	b, _ := proto.Marshal(&PointRank{
+	return marshalProtoOrLog("MarshalPointRankItem", &PointRank{
 		Id:    proto.Int32(id),
 		IsGet: proto.Bool(isGet),
 	})
-	return b
 }
 
 // AjaxGlobalBossStepReward 对应 GlobalBoss.proto GlobalBossStepReward。
@@ -99,10 +97,9 @@ func MarshalGlobalBossMainFullS2C(errorCode, promotionID int32, groups []AjaxGlo
 			},
 		})
 	}
-	b, _ := proto.Marshal(&GlobalBossMain_S2C{
+	return marshalProtoOrLog("MarshalGlobalBossMainFullS2C", &GlobalBossMain_S2C{
 		ErrorCode:   proto.Int32(errorCode),
 		PromotionId: proto.Int32(promotionID),
 		GroupInfo:   pbGroups,
 	})
-	return b
 }

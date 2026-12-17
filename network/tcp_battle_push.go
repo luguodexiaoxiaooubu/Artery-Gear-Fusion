@@ -164,17 +164,49 @@ func (s *TCPServer) pushOnHookRoundDelta(conn net.Conn, state *tcpConnState, uid
 	pc := &pb.PlayerChangeInfo{}
 	var grantGirls []*pb.ArmorGirlInfo
 	if grant != nil {
-		for _, r := range grant.Currency {
-			if r == nil || !pb.AllowedCurrencyID(r.DefID) {
-				continue
+		// 10011 currencyInfo 必须携带操作后权威绝对余额终值（客户端 SetDataFromPushData
+		// 为覆写语义 mCoinDict[defId].num = count）；严禁直接透传 grant.Currency 的增量 delta。
+		// 覆盖核心发放货币（grant.Currency）、非体力入场扣费币种（grant.ConsumedCosts）
+		// 以及以背包镜像存储的扩展/活动币种（grant.Items 中命中 AllowedCurrencyID 者）。
+		ts := pb.NextSyncUpdateTimeMS()
+		seenCurr := make(map[int32]bool)
+		addCurrBalance := func(defID int32) {
+			if defID <= 0 || seenCurr[defID] || !pb.AllowedCurrencyID(defID) {
+				return
 			}
-			pc.Currency = append(pc.Currency, *r)
+			seenCurr[defID] = true
+			if s == nil || s.store == nil || uid <= 0 {
+				return
+			}
+			pc.Currency = append(pc.Currency, pb.PlayerChangeReward{
+				DefID:      defID,
+				Count:      s.store.CurrencyBalance(uid, defID),
+				UpdateTime: ts,
+			})
 		}
+		for _, r := range grant.Currency {
+			if r != nil {
+				addCurrBalance(r.DefID)
+			}
+		}
+		for _, c := range grant.ConsumedCosts {
+			if c != nil {
+				addCurrBalance(c.GetDefId())
+			}
+		}
+		itemIdx := make(map[int32]int, len(grant.Items))
 		for _, it := range grant.Items {
 			if it == nil || it.ID <= 0 || it.Count < 0 {
 				continue
 			}
-			pc.Items = append(pc.Items, pb.PlayerChangeItem{ID: it.ID, Count: it.Count, UpdateTime: it.UpdateTime})
+			entry := pb.PlayerChangeItem{ID: it.ID, Count: it.Count, UpdateTime: it.UpdateTime}
+			if idx, ok := itemIdx[it.ID]; ok {
+				pc.Items[idx] = entry
+			} else {
+				itemIdx[it.ID] = len(pc.Items)
+				pc.Items = append(pc.Items, entry)
+			}
+			addCurrBalance(it.ID)
 		}
 		for _, e := range grant.Equips {
 			if e == nil {

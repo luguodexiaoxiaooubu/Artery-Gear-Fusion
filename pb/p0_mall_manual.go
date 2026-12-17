@@ -127,15 +127,21 @@ func storeToProto(s *Store) *MsgStore {
 	return out
 }
 
-func marshalGoods(g *Goods) []byte {
-	b, _ := proto.Marshal(goodsToProto(g))
-	return b
+func marshalGoods(g *Goods) ([]byte, error) {
+	if g == nil {
+		return nil, nil
+	}
+	return proto.Marshal(goodsToProto(g))
+}
+
+// TryMarshalStore 编码 STORE 并返回编码错误。
+func TryMarshalStore(s *Store) ([]byte, error) {
+	return proto.Marshal(storeToProto(s))
 }
 
 // MarshalStore 编码 STORE（3005 StoreAllList 与后续复用）。
 func MarshalStore(s *Store) []byte {
-	b, _ := proto.Marshal(storeToProto(s))
-	return b
+	return marshalProtoOrLog("MarshalStore", storeToProto(s))
 }
 
 // BuyGoods 是 3002 请求体。
@@ -246,7 +252,11 @@ func MarshalBuyGoodsS2C(m *BuyGoodsS2C) ([]byte, error) {
 		b.Varint(2, int64(m.StoreID))
 	}
 	if m.HasGoods && m.Goods != nil {
-		b.Msg(3, marshalGoods(m.Goods))
+		raw, err := marshalGoods(m.Goods)
+		if err != nil {
+			return nil, fmt.Errorf("marshal goods: %w", err)
+		}
+		b.Msg(3, raw)
 	}
 	if m.HasNum || m.Num != 0 {
 		b.Varint(4, int64(m.Num))
@@ -261,7 +271,11 @@ func MarshalBuyGoodsS2C(m *BuyGoodsS2C) ([]byte, error) {
 		if g == nil {
 			continue
 		}
-		b.Msg(7, marshalGoods(g))
+		raw, err := marshalGoods(g)
+		if err != nil {
+			return nil, fmt.Errorf("marshal openGoods: %w", err)
+		}
+		b.Msg(7, raw)
 	}
 	for _, r := range m.Rewards {
 		if r == nil {

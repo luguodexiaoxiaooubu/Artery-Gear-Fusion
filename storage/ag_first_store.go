@@ -2,6 +2,7 @@ package storage
 
 import (
 	"fmt"
+	"sort"
 	"time"
 
 	"server/config"
@@ -262,6 +263,14 @@ const (
 	ArmorGirlSaleInvalid
 	// ArmorGirlSaleInHome 表示请求里包含正驻留在母舰房间中的战姬（不可退役）。
 	ArmorGirlSaleInHome
+	// ArmorGirlSaleLocked 表示请求里包含已锁定的战姬（不可退役）。
+	ArmorGirlSaleLocked
+	// ArmorGirlSaleHasEquip 表示请求里包含穿戴装备的战姬（不可退役）。
+	ArmorGirlSaleHasEquip
+	// ArmorGirlSaleInExpedition 表示请求里包含正在执行远征任务的战姬（不可退役）。
+	ArmorGirlSaleInExpedition
+	// ArmorGirlSaleInPVP 表示请求里包含处于演习防守编队中的战姬（不可退役）。
+	ArmorGirlSaleInPVP
 )
 
 // CommitArmorGirlSale 在单锁内完成 4016 的真实删除与发放：
@@ -297,11 +306,24 @@ func (s *Store) commitArmorGirlSaleLocked(uid int32, guids []int32, rewards []*p
 			return ArmorGirlSaleInvalid, nil
 		}
 		seen[g] = true
-		if _, ok := s.findPlayerArmorGirlLocked(uid, g); !ok {
+		ag, ok := s.findPlayerArmorGirlLocked(uid, g)
+		if !ok || ag == nil {
 			return ArmorGirlSaleMissing, nil
+		}
+		if ag.IsLock {
+			return ArmorGirlSaleLocked, nil
+		}
+		if len(WornEquipIDsFrom(s.playerEquips[uid], g)) > 0 {
+			return ArmorGirlSaleHasEquip, nil
 		}
 		if s.armorGirlHomeRoomIDLocked(uid, g) > 0 {
 			return ArmorGirlSaleInHome, nil
+		}
+		if s.isArmorGirlInActiveExpeditionLocked(uid, g) {
+			return ArmorGirlSaleInExpedition, nil
+		}
+		if s.isArmorGirlInPVPDefendLocked(uid, g) {
+			return ArmorGirlSaleInPVP, nil
 		}
 	}
 	s.migrateSuperCatBallsLocked(uid)
@@ -317,6 +339,16 @@ func (s *Store) commitArmorGirlSaleLocked(uid int32, guids []int32, rewards []*p
 		kept = append(kept, ag)
 	}
 	s.playerArmorGirls[uid] = kept
+	// 防御性清理任何仍指向已删除战姬的装备归属（如 ID==0 历史脏项），确保绝不遗留悬挂 AgID。
+	if equips := s.playerEquips[uid]; len(equips) > 0 {
+		for i, pe := range equips {
+			if pe != nil && seen[pe.AgID] {
+				cp := *pe
+				cp.AgID = 0
+				equips[i] = &cp
+			}
+		}
+	}
 	// 统一清理编队出战位、主界面看板以及母舰房间对已删除战姬的悬挂引用；
 	// Assist 槽位仅在 4016 历史上按实例 GUID 过滤以保持既有兼容。
 	for _, f := range s.playerFormations[uid] {
@@ -560,7 +592,7 @@ func (s *Store) CommitArmorGirlReset(uid, guid int32, plan *ArmorGirlResetPlan) 
 	if !ok || ag == nil {
 		return ArmorGirlResetMissing, nil, nil
 	}
-	if ag.IsLock || s.agInFormationLocked(uid, guid) || s.agInShowGroupLocked(uid, guid) {
+	if ag.IsLock || s.agInFormationLocked(uid, guid) || s.agInShowGroupLocked(uid, guid) || s.isArmorGirlInPVPDefendLocked(uid, guid) {
 		return ArmorGirlResetBlocked, nil, nil
 	}
 
@@ -673,17 +705,10 @@ func (s *Store) TechTreeStarNum(uid, treeID int32) int32 {
 }
 
 // techTreeStarNumLocked 复刻客户端 m_StarNum 累加口径：树的全部节点（rootNode 起
-// 沿 childNode 图遍历，去重）中，每个节点 agId 取玩家该战姬实例已达的最高星级。
+// 沿 childNode 图遍历，去重）中，每个节点 agId 取玩家历史已达的最高星级
+// （与客户端 UIHb_TechTreeDetailCtrl.lua:139 PlayerDataManager.GetPlayerAGStat(agId).maxStar 一致）。
 func (s *Store) techTreeStarNumLocked(cfg *config.AGGrowth, player *model.Player, tree *config.TechTreeConfig) int32 {
-	maxStar := map[int32]int32{}
-	for _, ag := range s.playerArmorGirls[player.UID] {
-		if ag == nil {
-			continue
-		}
-		if ag.Star > maxStar[ag.TableID] {
-			maxStar[ag.TableID] = ag.Star
-		}
-	}
+	maxStar := s.playerStatMapLocked(player.UID)
 	var total int32
 	for _, node := range techTreeNodes(cfg, tree) {
 		if node.AGID <= 0 {
@@ -692,6 +717,76 @@ func (s *Store) techTreeStarNumLocked(cfg *config.AGGrowth, player *model.Player
 		total += maxStar[node.AGID]
 	}
 	return total
+}
+
+// techTreePlayerOwnsAGLocked 检查玩家图鉴/持有记录是否拥有指定战姬或支援战姬（对齐客户端
+// UIHb_TechTreeDetailCtrl.lua:401-405,547-551：HANDBOOK_TYPE.AG || HANDBOOK_TYPE.SUPPORT_AG）。
+// 兼容老存档幂等：同时认可当前持有战姬、历史最高星级记录（含曾拥有后出售）、支援战姬列表及持久化图鉴组。
+func (s *Store) techTreePlayerOwnsAGLocked(uid, agID int32) bool {
+	if s == nil || uid <= 0 || agID <= 0 {
+		return false
+	}
+	for _, ag := range s.playerArmorGirls[uid] {
+		if ag != nil && ag.TableID == agID {
+			return true
+		}
+	}
+	if stats := s.playerStatMapLocked(uid); stats[agID] > 0 {
+		return true
+	}
+	for _, sg := range s.playerSupportGirls[uid] {
+		if sg != nil && sg.ID == agID {
+			return true
+		}
+	}
+	if hb := s.playerHandbook[uid]; len(hb) > 0 {
+		if gid, ok := config.HandbookAGGroupIDForTableID(agID); ok && hb[gid] != nil {
+			return true
+		}
+		if gid, ok := config.HandbookSupportGroupIDForID(agID); ok && hb[gid] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// techTreeDefaultUnlockedNodes 返回一棵已开放科技树中默认解锁的文件节点 ID（升序）：
+// 仅包含 agId == 0 且 unlockStarNum <= 0 的可达文件节点；
+// 若节点配置了 UnLockAgId / UnLockAgNum > 0（如 id=7,8,9,29），必须满足图鉴/持有数量 >= UnLockAgNum
+// （对齐客户端 UIHb_TechTreeDetailCtrl.lua:400-407,546-553）。
+// 注意：tree 2/5/6/8 的 rootNode 自身带有 unlockStarNum > 0（12/18 星），必须随 4033 领奖解锁，不可按 rootNode 盲目放行。
+func techTreeDefaultUnlockedNodes(cfg *config.AGGrowth, tree *config.TechTreeConfig, ownsAG func(int32) bool) []int32 {
+	if cfg == nil || tree == nil || tree.Open != 1 || len(tree.RootNode) == 0 {
+		return nil
+	}
+	var out []int32
+	for _, node := range techTreeNodes(cfg, tree) {
+		if node == nil || node.AGID != 0 || node.UnlockStarNum > 0 {
+			continue
+		}
+		if node.UnLockAgNum > 0 && len(node.UnLockAgID) > 0 {
+			if ownsAG == nil {
+				continue
+			}
+			var owned int32
+			seen := make(map[int32]bool, len(node.UnLockAgID))
+			for _, agID := range node.UnLockAgID {
+				if agID <= 0 || seen[agID] {
+					continue
+				}
+				seen[agID] = true
+				if ownsAG(agID) {
+					owned++
+				}
+			}
+			if owned < node.UnLockAgNum {
+				continue
+			}
+		}
+		out = append(out, node.ID)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
 }
 
 // techTreeNodes 返回一棵科技树的全部节点（rootNode 起 BFS，去重）。
@@ -758,7 +853,8 @@ func (s *Store) CommitTechTreeReward(uid, treeID, rewardID int32) (TechTreeRewar
 	}
 
 	player.TechTreeReceivedRewardIDs = append(player.TechTreeReceivedRewardIDs, rewardID)
-	state := ensureTechTreeLocked(player, treeID, tree.RootNode)
+	ownsAG := func(agID int32) bool { return s.techTreePlayerOwnsAGLocked(uid, agID) }
+	state := ensureTechTreeLocked(player, treeID, techTreeDefaultUnlockedNodes(cfg, tree, ownsAG))
 	for _, nodeID := range row.UnlockNode {
 		if !techTreeContainsInt32(state.UnlockID, nodeID) {
 			state.UnlockID = append(state.UnlockID, nodeID)
@@ -768,16 +864,20 @@ func (s *Store) CommitTechTreeReward(uid, treeID, rewardID int32) (TechTreeRewar
 	return TechTreeRewardOK, granted, nil
 }
 
-// ensureTechTreeLocked 取（或创建）玩家的某棵树进度；新建时把 rootNode 记为首批
-// 已解锁节点（客户端把 rootNode 视为默认可达节点）。
-func ensureTechTreeLocked(player *model.Player, treeID int32, rootNode []int32) *model.TechTreeState {
+// ensureTechTreeLocked 取（或创建）玩家的某棵树进度，并确保默认 0 星文件节点已并入。
+func ensureTechTreeLocked(player *model.Player, treeID int32, defaultNodes []int32) *model.TechTreeState {
 	for _, t := range player.TechTrees {
 		if t != nil && t.ID == treeID {
+			for _, nodeID := range defaultNodes {
+				if !techTreeContainsInt32(t.UnlockID, nodeID) {
+					t.UnlockID = append(t.UnlockID, nodeID)
+				}
+			}
 			return t
 		}
 	}
 	state := &model.TechTreeState{ID: treeID}
-	for _, nodeID := range rootNode {
+	for _, nodeID := range defaultNodes {
 		if !techTreeContainsInt32(state.UnlockID, nodeID) {
 			state.UnlockID = append(state.UnlockID, nodeID)
 		}
@@ -795,11 +895,16 @@ func techTreeContainsInt32(list []int32, want int32) bool {
 	return false
 }
 
-// TechTreeInfo 按玩家存档的科技树进度组装 4035/4038 的 TECHTREEINFO：
-// receivedRewardId 来自 Player.TechTreeReceivedRewardIDs，
-// trees{id, unlockId} 来自 Player.TechTrees；未领取/未解锁时返回空列表而非 nil，
-// 与客户端「必填数组为空也要传 []」的契约一致（Msg.proto:836-839 注释）。
+// TechTreeInfo 按玩家存档与配表组装 10002/4035/4038 的 TECHTREEINFO：
+//   - receivedRewardId 来自 Player.TechTreeReceivedRewardIDs；
+//   - trees{id, unlockId} 幂等合并：
+//     1) 全部已开放科技树中 agId == 0 && unlockStarNum <= 0 的默认文件节点（老/新存档均自动可读，避免客户端弹「获得0颗星后即可解锁」）；
+//     2) 已领取奖励 TechTreeReceivedRewardIDs 对应配表的 unlockNode；
+//     3) 存档中已持久化的 Player.TechTrees；
+//   - 未领取/无解锁时仍返回非 nil 空列表（Msg.proto:836-839 契约）。
 func (s *Store) TechTreeInfo(uid int32) *pb.TechTreeInfo {
+	cfg, _ := config.GetAGGrowth()
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	info := &pb.TechTreeInfo{
@@ -811,14 +916,75 @@ func (s *Store) TechTreeInfo(uid int32) *pb.TechTreeInfo {
 		return info
 	}
 	info.ReceivedRewardId = append(info.ReceivedRewardId, player.TechTreeReceivedRewardIDs...)
+
+	claimedSet := make(map[int32]bool, len(player.TechTreeReceivedRewardIDs))
+	for _, rid := range player.TechTreeReceivedRewardIDs {
+		claimedSet[rid] = true
+	}
+
+	merged := make(map[int32]map[int32]bool)
+	addUnlock := func(treeID, nodeID int32) {
+		if treeID <= 0 || nodeID <= 0 {
+			return
+		}
+		set := merged[treeID]
+		if set == nil {
+			set = make(map[int32]bool)
+			merged[treeID] = set
+		}
+		set[nodeID] = true
+	}
+
+	if cfg != nil {
+		ownsAG := func(agID int32) bool { return s.techTreePlayerOwnsAGLocked(uid, agID) }
+		for _, tree := range cfg.TechTrees() {
+			if tree == nil || tree.Open != 1 {
+				continue
+			}
+			for _, nodeID := range techTreeDefaultUnlockedNodes(cfg, tree, ownsAG) {
+				addUnlock(tree.ID, nodeID)
+			}
+			for _, rid := range tree.StarRewards {
+				if !claimedSet[rid] {
+					continue
+				}
+				if row, ok := cfg.TechTreeReward(rid); ok && row != nil {
+					for _, nodeID := range row.UnlockNode {
+						addUnlock(tree.ID, nodeID)
+					}
+				}
+			}
+		}
+	}
+
 	for _, st := range player.TechTrees {
-		if st == nil {
+		if st == nil || st.ID <= 0 {
 			continue
 		}
-		id := st.ID
+		if merged[st.ID] == nil {
+			merged[st.ID] = make(map[int32]bool)
+		}
+		for _, nodeID := range st.UnlockID {
+			addUnlock(st.ID, nodeID)
+		}
+	}
+
+	treeIDs := make([]int32, 0, len(merged))
+	for tid := range merged {
+		treeIDs = append(treeIDs, tid)
+	}
+	sort.Slice(treeIDs, func(i, j int) bool { return treeIDs[i] < treeIDs[j] })
+	for _, tid := range treeIDs {
+		set := merged[tid]
+		unlocks := make([]int32, 0, len(set))
+		for nid := range set {
+			unlocks = append(unlocks, nid)
+		}
+		sort.Slice(unlocks, func(i, j int) bool { return unlocks[i] < unlocks[j] })
+		id := tid
 		info.Trees = append(info.Trees, &pb.TechTree{
 			Id:       &id,
-			UnlockId: append([]int32{}, st.UnlockID...),
+			UnlockId: unlocks,
 		})
 	}
 	return info

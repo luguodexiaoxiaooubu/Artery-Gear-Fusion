@@ -411,21 +411,20 @@ func t239HitSpecOf(f *CombatFighter) (t239HitSpec, bool) {
 	return t239HitSpec{}, false
 }
 
-// ——— t239 第三批：受击叠自身状态、自身行动后解除（15980442 / 15980443）———
+// ——— t239 第三批：受击叠自身状态、自身行动后解除（15980441 / 15980442 / 15980443）———
 //
-// 原文（逐字）：`受到攻击时，自身叠加防御力上升状态与攻击力上升状态，直到自身行动后解除。`
-//   - 触发时点 = **受到攻击时**（真实命中后入口）；
-//   - 目标是**自身**（holder 自己），不是敌方、不是队友；
-//   - 解除时点 = **自身行动后**（行动后 = 下个自身回合结束时清除，见 t239ClearHitGrantsLocked）；
-//   - 具体授予的状态与数值全部由配表 ActiveBuffSpecsForSkill 提供，不手写状态 id/数值。
-var t239HitGrantSkills = []int32{15980442, 15980443}
+// 原文（逐字）：`受到攻击时，自身叠加防御力上升状态（与攻击力上升状态），直到自身行动后解除。`
+//   - 触发时点 = **受到攻击时**（真实命中后入口），受 passivesDisabled 门控；
+//   - 目标是**自身**（holder 自己），使用铁笼姬专属不可驱散状态 150980413(bsType=0 防御力上升) / 150980412(bsType=0 攻击力上升)；
+//   - 解除时点 = **自身行动后**（行动后 = 下个自身回合结束时清除，见 t239ClearHitGrantsLocked）。
+var t239HitGrantSkills = []int32{15980441, 15980442, 15980443}
 
 // t239HitGrantLabel 该技能授予状态时使用的 label（与 active_buffs.go 施加口径一致）。
 func t239HitGrantLabel(ovID int32) string { return "active:" + itoa32(ovID) }
 
-// t239OnHitGrantSelfLocked 受击后把自身技能状态叠给自己（同源同态刷新，不叠数值）。
+// t239OnHitGrantSelfLocked 受击后把自身技能状态叠给自己（不可驱散 bsType=0，同名刷新，受 passivesDisabled 门控）。
 func (e *CombatEngine) t239OnHitGrantSelfLocked(victim *CombatFighter) {
-	if e == nil || victim == nil || victim.IsDead {
+	if e == nil || e.passivesDisabled || victim == nil || victim.IsDead {
 		return
 	}
 	for _, ovID := range t239HitGrantSkills {
@@ -433,13 +432,17 @@ func (e *CombatEngine) t239OnHitGrantSelfLocked(victim *CombatFighter) {
 		if sk == nil || sk.SkillLevel <= 0 {
 			continue
 		}
-		for _, sp := range ActiveBuffSpecsForSkill(sk.OverviewID, sk.SkillLevel) {
-			if sp.StateID <= 0 {
+		var stateIDs []int32
+		switch ovID {
+		case 15980441:
+			stateIDs = []int32{150980413}
+		case 15980442, 15980443:
+			stateIDs = []int32{150980412, 150980413}
+		}
+		for _, stateID := range stateIDs {
+			bs := BuffSpecFromConfig(stateID, 99)
+			if bs == nil {
 				continue
-			}
-			bs := BuffSpecFromConfig(sp.StateID, 1)
-			if sp.Duration > 0 {
-				bs.Duration = sp.Duration
 			}
 			bs.SourceSide = victim.Side
 			bs.SourcePos = victim.Position
@@ -458,13 +461,11 @@ func (e *CombatEngine) t239ClearHitGrantsLocked(actor *CombatFighter) {
 	for _, ovID := range t239HitGrantSkills {
 		want[t239HitGrantLabel(ovID)] = true
 	}
-	kept := actor.Buffs[:0]
-	for _, b := range actor.Buffs {
-		if b == nil || !want[b.Label] {
-			kept = append(kept, b)
-			continue
+	e.removeFighterBuffsLocked(actor, "t239_clear_hit_grants", func(b *CombatBuff) bool {
+		if !want[b.Label] {
+			return false
 		}
 		log.Printf("[Combat] t239 受击叠层到期解除 actor=%s pos=%d state=%d label=%s", actor.Name, actor.Position, b.StateID, b.Label)
-	}
-	actor.Buffs = kept
+		return true
+	})
 }

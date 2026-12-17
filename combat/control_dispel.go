@@ -96,8 +96,8 @@ func isControlBuffState(stateID int32) bool {
 //   - 不改任何 wire 字段：解除后下一次 6018 的 showbufflist 自然不带该状态，
 //     不新增 CmdID、不改 TargetUnitDatabag 八字段。
 //
-// 调用点（两处）：engine_skill.go 技能命中实际扣血后、buff_tick.go 两条 DOT 结算实际扣血后。
-// 未接线（如实披露）：反伤（t85）、共感反噬（t35）造成的伤害不解除宕机。
+// 调用点（四处）：skillfw_live_effects.go 技能命中实际扣血后、buff_tick.go 两条 DOT 结算实际扣血后、
+// event_death_t226_family15100.go 反伤实际扣血后、buff_query.go 共感反噬实际扣血后。
 // 返回被解除的状态 ID（供测试与日志），wire 层不使用。
 func (e *CombatEngine) removeDowntimeOnDamageLocked(f *CombatFighter) []int32 {
 	if e == nil || f == nil || f.IsDead || len(f.Buffs) == 0 {
@@ -310,8 +310,11 @@ func removeFighterBuffsInternal(target *CombatFighter, targetType int32, count i
 			if isShieldBuffState(b.StateID) {
 				shieldRemoved = true
 			}
-			log.Printf("[Combat] 驱散状态 target=%s side=%s pos=%d stateId=%d type=%d label=%s",
-				target.Name, target.Side, target.Position, b.StateID, cfg.Type, b.Label)
+			log.Printf("[Combat] %s 驱散状态 target=%s side=%s pos=%d stateId=%d type=%d label=%s",
+				combatLogCtx(eng), target.Name, target.Side, target.Position, b.StateID, cfg.Type, b.Label)
+			if eng != nil {
+				eng.logBuffEventLocked("dispel", target, b, "")
+			}
 		} else {
 			kept = append(kept, b)
 		}
@@ -357,22 +360,84 @@ func ParseDispelSpecFromDesc(desc string) DispelSpec {
 	return spec
 }
 
+func stripDispelPassiveAndTurnTriggers(clean string) string {
+	lines := strings.Split(strings.ReplaceAll(clean, "\r\n", "\n"), "\n")
+	keptLines := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		// B-P0-01 / B-P0-04：截断主动技能后附带的被动段落（保留 15021503/06/07/09 等「使用该技能前」主动正文）。
+		if strings.HasPrefix(trimmed, "被动能力") ||
+			strings.HasPrefix(trimmed, "获得被动") ||
+			strings.HasPrefix(trimmed, "被动：") ||
+			strings.HasPrefix(trimmed, "被动:") {
+			break
+		}
+		keptLines = append(keptLines, trimmed)
+	}
+	joined := strings.Join(keptLines, "\n")
+	keptSents := make([]string, 0, 4)
+	for _, sent := range strings.FieldsFunc(joined, func(r rune) bool {
+		return r == '。' || r == '；' || r == ';' || r == '\n'
+	}) {
+		s := strings.TrimSpace(sent)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "回合开始时") ||
+			strings.Contains(s, "回合结束时") ||
+			strings.Contains(s, "处于可用状态") ||
+			strings.Contains(s, "受到致死攻击时") ||
+			strings.Contains(s, "受到攻击时") ||
+			strings.Contains(s, "受击时") ||
+			strings.Contains(s, "下1次使用") ||
+			strings.Contains(s, "下 1 次使用") {
+			continue
+		}
+		keptSents = append(keptSents, s)
+	}
+	return strings.Join(keptSents, "。")
+}
+
+func stripDispelNegatedTokens(s string) string {
+	for _, neg := range []string{
+		"不可清除", "无法清除", "不能被清除", "无法被清除", "不可被清除",
+		"不可解除", "无法解除", "不能被解除", "不能解除",
+	} {
+		s = strings.ReplaceAll(s, neg, "")
+	}
+	return s
+}
+
+func stripNonGainStateWords(s string) string {
+	for _, tok := range []string{"不可强化", "禁止强化", "无法强化"} {
+		s = strings.ReplaceAll(s, tok, "")
+	}
+	return s
+}
+
 func parseDispelSpecFromDescUncached(desc string) DispelSpec {
-	clean := stripSkillTextTags(desc)
+	clean := stripDispelPassiveAndTurnTriggers(stripSkillTextTags(desc))
+	if clean == "" {
+		return DispelSpec{}
+	}
 	spec := DispelSpec{}
 	// —— 旧口径逐字保留：解除 / 驱散 / 净化 + 原有短语表 ——
-	if strings.Contains(clean, "解除") || strings.Contains(clean, "驱散") || strings.Contains(clean, "净化") {
-		if strings.Contains(clean, "解除强化") || strings.Contains(clean, "驱散强化") ||
-			strings.Contains(clean, "解除目标强化") || strings.Contains(clean, "解除敌方强化") ||
-			strings.Contains(clean, "个强化状态") || strings.Contains(clean, "所有强化状态") ||
-			strings.Contains(clean, "全部强化状态") || strings.Contains(clean, "强化状态解除") {
+	cleanForLegacy := stripNonGainStateWords(stripDispelNegatedTokens(clean))
+	if strings.Contains(cleanForLegacy, "解除") || strings.Contains(cleanForLegacy, "驱散") || strings.Contains(cleanForLegacy, "净化") {
+		if strings.Contains(cleanForLegacy, "解除强化") || strings.Contains(cleanForLegacy, "驱散强化") ||
+			strings.Contains(cleanForLegacy, "解除目标强化") || strings.Contains(cleanForLegacy, "解除敌方强化") ||
+			strings.Contains(cleanForLegacy, "个强化状态") || strings.Contains(cleanForLegacy, "所有强化状态") ||
+			strings.Contains(cleanForLegacy, "全部强化状态") || strings.Contains(cleanForLegacy, "强化状态解除") {
 			spec.IsDispel = true
 			spec.TargetType = 1
-		} else if strings.Contains(clean, "解除弱化") || strings.Contains(clean, "驱散弱化") ||
-			strings.Contains(clean, "解除自身弱化") || strings.Contains(clean, "解除我方弱化") ||
-			strings.Contains(clean, "个弱化状态") || strings.Contains(clean, "所有弱化状态") ||
-			strings.Contains(clean, "全部弱化状态") || strings.Contains(clean, "弱化状态解除") ||
-			strings.Contains(clean, "净化") {
+		} else if strings.Contains(cleanForLegacy, "解除弱化") || strings.Contains(cleanForLegacy, "驱散弱化") ||
+			strings.Contains(cleanForLegacy, "解除自身弱化") || strings.Contains(cleanForLegacy, "解除我方弱化") ||
+			strings.Contains(cleanForLegacy, "个弱化状态") || strings.Contains(cleanForLegacy, "所有弱化状态") ||
+			strings.Contains(cleanForLegacy, "全部弱化状态") || strings.Contains(cleanForLegacy, "弱化状态解除") ||
+			strings.Contains(cleanForLegacy, "净化") {
 			spec.IsDispel = true
 			spec.TargetType = 2
 		}
@@ -394,18 +459,17 @@ func parseDispelSpecFromDescUncached(desc string) DispelSpec {
 			if containsAnySub(cl, []string{"延长", "缩短"}) || !containsAnySub(cl, []string{"清除", "移除", "消除"}) {
 				continue
 			}
-			// 跳过「不可清除 / 无法清除 / 不可解除 / 无法解除的〈不可强化〉状态」这类修饰语而非主动驱散动词的子句。
-			strippedNeg := cl
-			for _, neg := range []string{"不可清除", "无法清除", "不可解除", "无法解除", "不能被解除", "不能解除"} {
-				strippedNeg = strings.ReplaceAll(strippedNeg, neg, "")
-			}
+			// 跳过「不可清除 / 无法清除 / 不能被清除 / 不可解除 / 无法解除的〈不可强化〉状态」这类修饰语而非主动驱散动词的子句。
+			strippedNeg := stripDispelNegatedTokens(cl)
 			if !containsAnySub(strippedNeg, []string{"清除", "移除", "消除"}) {
 				continue
 			}
-			if containsAnySub(cl, []string{"强化", "增益"}) {
+			// B-P0-01：剥离状态名「不可强化 / 禁止强化 / 无法强化」再检查「强化/增益」（修复 15022002/04/11 误伤）。
+			gainChecked := stripNonGainStateWords(strippedNeg)
+			if containsAnySub(gainChecked, []string{"强化", "增益"}) {
 				hasStrong = true
 			}
-			if containsAnySub(cl, []string{"弱化", "减益"}) {
+			if containsAnySub(strippedNeg, []string{"弱化", "减益"}) {
 				hasWeak = true
 			}
 		}
@@ -446,7 +510,7 @@ func hasDispelVerbInClause(cl string) bool {
 	if containsAnySub(cl, []string{"延长", "缩短"}) {
 		return false
 	}
-	stripped := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(cl, "不可清除", ""), "无法清除", ""), "不可解除", "")
+	stripped := stripDispelNegatedTokens(cl)
 	return containsAnySub(stripped, []string{"解除", "驱散", "清除", "移除", "消除", "净化"})
 }
 
@@ -456,6 +520,9 @@ func hasDispelAllClause(clean string) bool {
 			continue
 		}
 		// 仅当同一子句内含驱散/净化动词时才认「全部/所有」（排除「延长全部增益状态」「减少全部技能冷却时间」）。
+		if strings.Contains(cl, "冷却") && !containsAnySub(cl, []string{"增益", "减益", "强化", "弱化"}) {
+			continue
+		}
 		if !hasDispelVerbInClause(cl) {
 			continue
 		}
@@ -513,4 +580,121 @@ func (e *CombatEngine) ExecuteDispelLocked(target *CombatFighter, targetType int
 		})
 	}
 	return removed
+}
+
+// hasDispellableBuffOfType 检查目标当前是否至少持有 1 个可被驱散/净化的指定类型状态（1=增益, 2=减益），
+// 严格沿用 removeFighterBuffsInternal 的 Duration>0、bsType 与 isUnchangingBuffState 判定。
+func hasDispellableBuffOfType(target *CombatFighter, targetType int32) bool {
+	if target == nil || len(target.Buffs) == 0 {
+		return false
+	}
+	mgr := config.GetConfigManager()
+	if mgr == nil {
+		return false
+	}
+	for _, b := range target.Buffs {
+		if b == nil || b.Duration <= 0 {
+			continue
+		}
+		cfg, ok := cachedBuffStateConfig(mgr, b.StateID)
+		if !ok || cfg == nil {
+			continue
+		}
+		var isBuffMatch bool
+		if targetType == 1 {
+			isBuffMatch = (cfg.Type == 1 || isShieldBuffState(b.StateID)) && cfg.Type != 3
+		} else if targetType == 2 {
+			isBuffMatch = (cfg.Type == 2 || cfg.Type == 4 || isControlBuffState(b.StateID)) && cfg.Type != 3
+		}
+		if !isBuffMatch || isUnchangingBuffState(b.StateID) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// dispelSkillIgnoresResist 检查主动技能原文是否明确声明驱散「无视状态抗性 / 无视抗性 / 必定」。
+// [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-08b
+func dispelSkillIgnoresResist(sk *CombatSkill) bool {
+	if sk == nil || sk.OverviewID <= 0 {
+		return false
+	}
+	mgr := config.GetConfigManager()
+	if mgr == nil {
+		return false
+	}
+	ov, ok := mgr.GetSkillOverview(sk.OverviewID)
+	if !ok || ov == nil {
+		return false
+	}
+	lv := sk.SkillLevel
+	if lv <= 0 {
+		lv = 1
+	}
+	desc := ov.ActiveDescForExactParse(lv)
+	if desc == "" {
+		desc = ov.ActiveDescForParse(lv)
+	}
+	if desc == "" {
+		return false
+	}
+	clean := stripDispelPassiveAndTurnTriggers(stripSkillTextTags(desc))
+	if clean == "" {
+		return false
+	}
+	if containsAnySub(clean, []string{"无视状态抗性", "无视效果抗性", "无视抗性", "必定解除", "必定清除", "必定驱散", "必定移除"}) {
+		return true
+	}
+	for _, cl := range splitDispelClauses(clean) {
+		if !hasDispelVerbInClause(cl) {
+			continue
+		}
+		if strings.Contains(cl, "必定") || (strings.Contains(cl, "无视") && strings.Contains(cl, "抗性")) {
+			return true
+		}
+	}
+	return false
+}
+
+// hostileDispelResistedLocked 判定敌对主动驱散增益（targetType=1）是否被效果抵抗拦截。
+// [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-08b：
+//   - 同阵营 / 无施法者 / 原文含「无视状态抗性 / 无视抗性 / 必定」不进抵抗门；
+//   - 当目标具备有效状态抗性（EffectiveRes + 瞬时抗性 > 0）、FixedResist > 0 或单测显式挂接抵抗钩子时，
+//     走统一 stateResistBlockLocked 校验效果命中 vs 状态抗性；
+//   - 对零抗性目标（EffectiveRes==0 && FixedResist==0）在未挂测试钩子时不误触 13% 保底抵抗，保持既有零抗驱散契约。
+func (e *CombatEngine) hostileDispelResistedLocked(actor, target *CombatFighter, sk *CombatSkill, cause string) bool {
+	if e == nil || actor == nil || target == nil || actor.Side == target.Side {
+		return false
+	}
+	if dispelSkillIgnoresResist(sk) {
+		return false
+	}
+	effRes := target.EffectiveRes() + e.heroAuditResBonusPermilleLocked(target)
+	if effRes <= 0 && target.FixedResist <= 0 && debuffResistanceHookForTest == nil && !effectHitRollerCustom {
+		return false
+	}
+	return e.stateResistBlockLocked(actor, target, resistGateSpec{LegacyHostile: true}, cause, uint16(target.Position)) != resistNotBlocked
+}
+
+// ExecuteHostileDispelWithResistLocked 执行敌对主动驱散增益（targetType=1），
+// 除原文明确「无视状态抗性 / 无视抗性 / 必定」或同阵营净化外，统一经 hostileDispelResistedLocked
+// 校验效果命中 vs 状态抗性并在抵抗时排发 PseudoBuffEffectResist (-2)。
+// [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-08b
+func (e *CombatEngine) ExecuteHostileDispelWithResistLocked(actor, target *CombatFighter, sk *CombatSkill, count int, cause string) []*CombatBuff {
+	if e == nil || target == nil || target.IsDead {
+		return nil
+	}
+	if !hasDispellableBuffOfType(target, 1) {
+		return nil
+	}
+	if e.hostileDispelResistedLocked(actor, target, sk, cause) {
+		e.queueBuffEffectLocked(buffEffectWire{
+			Side:     string(target.Side),
+			Pos:      target.Position,
+			EffectID: PseudoBuffEffectResist,
+		})
+		return nil
+	}
+	return e.ExecuteDispelLocked(target, 1, count)
 }

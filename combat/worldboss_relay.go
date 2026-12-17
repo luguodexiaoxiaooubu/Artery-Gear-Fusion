@@ -33,6 +33,7 @@ func (e *CombatEngine) SwapWorldBossPlayerTeam(nextSnap *SquadInput) bool {
 	}
 
 	e.Players = newPlayers
+	e.initTeamProceedingLocked(side)
 	e.Round = 1
 	e.State = StateInit
 	e.CurrentActor = nil

@@ -36,7 +36,8 @@ var (
 	// t248 F1（原文取值口径）：句内百分比只有**直接修饰驱散动词**时才属于本句的驱散概率
 	// （「有 N% 概率解除…」）。像「解除目标 1 个增益状态，有 65% 概率造成〈不可恢复〉」这种
 	// 百分比修饰的是**状态施加**（走主动状态概率表），驱散必须无条件执行，否则会把 65 当驱散概率。
-	reT248ProbVerb = regexp.MustCompile("([0-9]+(?:\\.[0-9]+)?)\\s*%\\s*的?\\s*(?:概率|几率|机率)\\s*(?:解除|驱散|净化|清除|移除|消除)")
+	// B-P1-01：允许「概率」与动词之间出现「额外」（如 15017903「有 50% 的概率额外清除全体目标 1 个增益状态」）。
+	reT248ProbVerb = regexp.MustCompile("([0-9]+(?:\\.[0-9]+)?)\\s*%\\s*的?\\s*(?:概率|几率|机率)\\s*(?:额外\\s*)?(?:解除|驱散|净化|清除|移除|消除)")
 	t248Cache      sync.Map
 )
 
@@ -55,7 +56,9 @@ func t248DispelClausesForSkill(overviewID, level int32) []t248DispelClause {
 	}
 	for _, sent := range t199Clauses(t199ActiveSection(text)) {
 		sent = strings.TrimSpace(sent)
-		if sent == "" || strings.Contains(sent, "回合开始时") || strings.Contains(sent, "回合结束时") {
+		// B-P0-03 / B-P1-02：跳过按敌方存活人数分支句（15405303/04）与延迟至下次技能后触发句（15600184）。
+		if sent == "" || strings.Contains(sent, "回合开始时") || strings.Contains(sent, "回合结束时") ||
+			strings.Contains(sent, "当敌方目标数目") || strings.Contains(sent, "下1次使用") || strings.Contains(sent, "下 1 次使用") {
 			continue
 		}
 		for _, clause := range t199CommaClauses(sent) {

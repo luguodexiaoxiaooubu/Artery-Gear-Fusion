@@ -103,6 +103,19 @@ func (t *SkillFWActorTranslator) SkillFWResolveActor(side string, pos int32) (Sk
 	return ref, ok
 }
 
+// skillFWCastBindingContains 冻结 FinalBinding 是否含该技能（主技能或已生效副槽）。
+func skillFWCastBindingContains(b SkillFWFinalBinding, key SkillFWSkillKey) bool {
+	if b.Main == key {
+		return true
+	}
+	for _, s := range b.Slots {
+		if s == key {
+			return true
+		}
+	}
+	return false
+}
+
 // SkillFWResolveSkill 技能键 → 该单位冻结绑定内的 (overviewID, level)。
 // overviewID 取自 SourceSlot（存档源），level 取自同槽；绑定外技能返回 false。
 func (t *SkillFWActorTranslator) SkillFWResolveSkill(actor SkillFWActorRef, key SkillFWSkillKey) (int32, int32, bool) {

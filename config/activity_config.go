@@ -60,9 +60,10 @@ type ActivityEventConfig struct {
 	// 时间窗口（unix 秒）：StartTime/EndTime 决定 12003 是否拒绝。
 	StartTime int64 `json:"startTime"`
 	EndTime   int64 `json:"endTime"`
-	// PointRank / RandomGroup 等其余字段本批不使用，按需再补。
-	PointRank   LooseIntList `json:"pointRank"`
-	RandomGroup LooseIntList `json:"randomGroup"`
+	// PointRank / RandomGroup / MiniGameType 用于 12003 活动详情与小游戏装配。
+	PointRank    LooseIntList `json:"pointRank"`
+	RandomGroup  LooseIntList `json:"randomGroup"`
+	MiniGameType int32        `json:"miniGameType"`
 }
 
 // ActivitySubConfig 对应 TimeevntsubData_Xls（活动子表）。
@@ -82,6 +83,9 @@ type ActivitySubConfig struct {
 	SectionID  int32  `json:"sectionId"`
 	ActivityID int32  `json:"activityId"`
 	LockDes    string `json:"lockDes"`
+	// HOLD-CFG-09 (CFG-P2-08): 活动子玩法开放条件及参数列。
+	OpenCondition IntList `json:"openCondition"`
+	Param         IntList `json:"param"`
 }
 
 // ActivityChapterConfig 对应 TimeeventchapterData_Xls（活动章节表）。
@@ -101,6 +105,9 @@ type ActivityChapterConfig struct {
 	ActivityID int32 `json:"activityId"`
 	// SubID 真源全表恒 0（已实测 222/222），因此不能用来反查 sub。
 	SubID int32 `json:"subId"`
+	// HOLD-CFG-09 (CFG-P2-08): 活动章节解锁条件及参数列。
+	UnlockCondition IntList `json:"unlockCondition"`
+	UnlockParam1    IntList `json:"unlockParam1"`
 }
 
 // EventTaskReward 是 EventtaskData_Xls.rewards 的元素。
@@ -127,6 +134,16 @@ type EventTaskConfig struct {
 	Time     int32 `json:"time"`
 	NextTask int32 `json:"nextTask"`
 	Fresh    int32 `json:"fresh"`
+	// HOLD-CFG-09 (CFG-P2-08): 活动开启后第 N 天解锁该任务（0=开服即开放）。
+	StartAfterDay int32 `json:"startAfterDay"`
+}
+
+// IsUnlockedForEventDay 判定活动任务在活动开启第 eventDay 天（1-based）是否已解锁。
+func (c *EventTaskConfig) IsUnlockedForEventDay(eventDay int32) bool {
+	if c == nil || c.StartAfterDay <= 0 {
+		return true
+	}
+	return eventDay >= c.StartAfterDay
 }
 
 // EventTaskGroupConfig 对应 EventtaskgroupData_Xls（活动任务组表）。
@@ -278,6 +295,73 @@ func (m *ConfigManager) GetActivityChapter(id int32) (*ActivityChapterConfig, bo
 	defer m.mu.RUnlock()
 	cfg, ok := m.activityChapters[id]
 	return cfg, ok
+}
+
+// ActivityReplayEventID 返回限时活动在 TimeeventchapterData_Xls 中关联的常驻回放活动 ID（无关联返回 0）。
+func (m *ConfigManager) ActivityReplayEventID(eventID int32) int32 {
+	if m == nil || eventID <= 0 {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	best := int32(0)
+	for _, ch := range m.activityChapters {
+		if ch == nil || ch.BelongEvent != eventID || ch.ReplayBelongEvent <= 0 {
+			continue
+		}
+		if best == 0 || ch.ReplayBelongEvent < best {
+			best = ch.ReplayBelongEvent
+		}
+	}
+	return best
+}
+
+// ActivityDisplayChapterIDs 返回归属某活动的全部章节 ID（升序去重），用于 GM 展示名称解析。
+func (m *ConfigManager) ActivityDisplayChapterIDs(eventID int32) []int32 {
+	if m == nil || eventID <= 0 {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	seen := make(map[int32]struct{}, 4)
+	add := func(id int32) {
+		if id <= 0 {
+			return
+		}
+		if _, exists := m.activityChapters[id]; !exists {
+			return
+		}
+		seen[id] = struct{}{}
+	}
+	for id, ch := range m.activityChapters {
+		if ch == nil {
+			continue
+		}
+		if ch.BelongEvent == eventID || ch.ReplayBelongEvent == eventID {
+			add(id)
+		}
+	}
+	if ev, ok := m.activityEvents[eventID]; ok && ev != nil {
+		for _, sid := range ev.SubEvent {
+			sub, sok := m.activitySubs[sid]
+			if !sok || sub == nil {
+				continue
+			}
+			add(sub.ChapterID)
+			for _, cid := range sub.ExtraID {
+				add(cid)
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]int32, 0, len(seen))
+	for id := range seen {
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
 }
 
 // ActivityChapterOfSection 反查某关卡属于哪个活动章节（t54 活动关独立进度容器用）。
@@ -518,7 +602,7 @@ type EventStoreConfig struct {
 	EventStoreChar  int32  `json:"eventStoreChar"`
 	Dialogue        int32  `json:"dialogue"`
 	GoodBg          string `json:"goodBg"`
-	Bgm             int32  `json:"bgm"`
+	Bgm             int32  `json:"Bgm"`
 	UnlockCondition int32  `json:"unlockCondition"`
 }
 
@@ -536,7 +620,7 @@ type EventGoodsConfig struct {
 	Times        int32        `json:"times"`
 	RefreshType  LooseIntList `json:"refreshType"`
 	DisCountTime int32        `json:"disCountTime"`
-	GiftType     int32        `json:"giftType"`
+	GiftType     int32        `json:"GiftType"`
 	GoodsLimit   LooseIntList `json:"goodsLimit"`
 	TipID        int32        `json:"tipId"`
 }
@@ -562,9 +646,9 @@ type TicketBossConfig struct {
 	UnlockCondition    LooseIntList `json:"unlockCondition"`
 	UnlockParam1       LooseIntList `json:"unlockParam1"`
 	UnlockParam2       LooseIntList `json:"unlockParam2"`
-	SkipBattle         int32        `json:"skipBattle"`
-	SkipConsume        LooseIntList `json:"skipConsume"`
-	SkipRewardID       LooseIntList `json:"skipRewardid"`
+	SkipBattle         int32        `json:"SkipBattle"`
+	SkipConsume        LooseIntList `json:"SkipConsume"`
+	SkipRewardID       LooseIntList `json:"SkipRewardid"`
 	BossName           string       `json:"bossName"`
 	BossDesc           string       `json:"bossDesc"`
 }

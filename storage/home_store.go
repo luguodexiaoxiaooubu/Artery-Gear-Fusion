@@ -113,6 +113,17 @@ type HomeState struct {
 	FirstResourceReceived bool `json:"first_resource_received"`
 	// Initialized 标记已按配表播种，避免重复播种覆盖玩家进度。
 	Initialized bool `json:"initialized"`
+	// OwnerUID 非持久化字段，由 homeStateOf / WithHomeState / HomeStateFor 填充，
+	// 供 ensureHomeSeeded 等未显式透传 uid 的调用点结合玩家进度判定开放条件。
+	OwnerUID int32 `json:"-"`
+}
+
+// PlayerLocked 返回写锁内 uid 对应的 Player 指针（供 WithHomeState 闭包内读取，调用者须持 s.mu）。
+func (s *Store) PlayerLocked(uid int32) *model.Player {
+	if s == nil || uid <= 0 {
+		return nil
+	}
+	return s.players[uid]
 }
 
 // homeStateOf 返回 uid 的家园状态指针（惰性建空壳；调用者须持锁）。
@@ -122,8 +133,10 @@ func (s *Store) homeStateOf(uid int32) *HomeState {
 	}
 	st := s.homeStates[uid]
 	if st == nil {
-		st = &HomeState{}
+		st = &HomeState{OwnerUID: uid}
 		s.homeStates[uid] = st
+	} else if st.OwnerUID == 0 && uid > 0 {
+		st.OwnerUID = uid
 	}
 	return st
 }
@@ -139,9 +152,13 @@ func (s *Store) HomeStateFor(uid int32) (*HomeState, bool) {
 	}
 	st := s.homeStates[uid]
 	if st == nil {
-		return &HomeState{}, true
+		return &HomeState{OwnerUID: uid}, true
 	}
-	return cloneHomeState(st), true
+	cp := cloneHomeState(st)
+	if cp.OwnerUID == 0 {
+		cp.OwnerUID = uid
+	}
+	return cp, true
 }
 
 // WithHomeState 在写锁内对家园状态就地变更并落盘（防抖）。
@@ -536,13 +553,66 @@ func (s *Store) armorGirlHomeRoomIDLocked(uid, agGUID int32) int32 {
 }
 
 // ArmorGirlHomeRoomID 返回指定战姬在玩家母舰中的房间 ID（0 表示不在房间中）。
+// 跳过非可入住设施（HomeroomData.type != 1，如 6 号电梯），防止老存档残留脏数据污染登录态。
 func (s *Store) ArmorGirlHomeRoomID(uid, agGUID int32) int32 {
 	if s == nil || agGUID <= 0 {
 		return 0
 	}
+	cfg := config.GetConfigManager()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.armorGirlHomeRoomIDLocked(uid, agGUID)
+	roomID := s.armorGirlHomeRoomIDLocked(uid, agGUID)
+	if roomID > 0 && cfg != nil {
+		if rc, ok := cfg.GetHomeRoom(roomID); ok && rc != nil && rc.Type != 1 {
+			return 0
+		}
+	}
+	return roomID
+}
+
+// IsArmorGirlInActiveExpedition 返回战姬在该家园中是否处于进行中（未结算）的远征任务中。
+func (st *HomeState) IsArmorGirlInActiveExpedition(agGUID int32) bool {
+	if st == nil || agGUID <= 0 {
+		return false
+	}
+	for _, ar := range st.ExpeditionShip.Area {
+		if ar == nil {
+			continue
+		}
+		for _, m := range ar.Mission {
+			if m == nil || m.Settled || m.Team == nil {
+				continue
+			}
+			for _, id := range m.Team.ArmorGirlID {
+				if id == agGUID {
+					return true
+				}
+			}
+			if m.Team.LeaderID == agGUID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isArmorGirlInActiveExpeditionLocked 返回指定战姬是否处于进行中的远征任务中。
+// Caller must hold s.mu.
+func (s *Store) isArmorGirlInActiveExpeditionLocked(uid, agGUID int32) bool {
+	if s == nil || agGUID <= 0 {
+		return false
+	}
+	return s.homeStates[uid].IsArmorGirlInActiveExpedition(agGUID)
+}
+
+// IsArmorGirlInActiveExpedition 返回指定战姬是否处于进行中的远征任务中。
+func (s *Store) IsArmorGirlInActiveExpedition(uid, agGUID int32) bool {
+	if s == nil || agGUID <= 0 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.isArmorGirlInActiveExpeditionLocked(uid, agGUID)
 }
 
 // ArmorGirlHomeRoomMap 返回玩家当前所有在母舰房间中的战姬映射（agGUID -> roomID）。
@@ -550,6 +620,7 @@ func (s *Store) ArmorGirlHomeRoomMap(uid int32) map[int32]int32 {
 	if s == nil {
 		return nil
 	}
+	cfg := config.GetConfigManager()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	st := s.homeStates[uid]
@@ -560,6 +631,11 @@ func (s *Store) ArmorGirlHomeRoomMap(uid int32) map[int32]int32 {
 	for _, rm := range st.MasterShip.Rooms {
 		if rm == nil || rm.ID <= 0 {
 			continue
+		}
+		if cfg != nil {
+			if rc, ok := cfg.GetHomeRoom(rm.ID); ok && rc != nil && rc.Type != 1 {
+				continue
+			}
 		}
 		for _, id := range rm.ArmorGirl {
 			if id <= 0 {
@@ -634,6 +710,55 @@ func (s *Store) clearHomeRoomRefsLocked(uid int32, removed map[int32]bool) {
 			rm.ArmorGirl = kept
 		}
 	}
+}
+
+// PruneNonRoomFacilitiesLocked 幂等剥离老存档中误播种的非入住设施（HomeroomData.type != 1，
+// 如 6 号电梯间）及其归属设施套装（如 70000811）。
+// 客户端 HomeFurnitureControl.InitRoomFurntureList:361-391/462/492 会本地自动加载电梯并初始化
+// 寻路网格；若由服务端下发，UIHouseInfoCtrl/UIHomeAGSelectCtrl 会将其拼成未定义的 "home_name_6"。
+// 剥离房间仅解除入住占用，不触碰玩家战姬本体。调用方须持 s.mu 写锁。
+func PruneNonRoomFacilitiesLocked(st *HomeState, cfg *config.ConfigManager) bool {
+	if st == nil || cfg == nil {
+		return false
+	}
+	changed := false
+	if len(st.MasterShip.Rooms) > 0 {
+		kept := st.MasterShip.Rooms[:0]
+		for _, rm := range st.MasterShip.Rooms {
+			if rm == nil {
+				changed = true
+				continue
+			}
+			if rc, ok := cfg.GetHomeRoom(rm.ID); ok && rc != nil && rc.Type != 1 {
+				changed = true
+				continue
+			}
+			kept = append(kept, rm)
+		}
+		if len(kept) == 0 {
+			st.MasterShip.Rooms = nil
+		} else {
+			st.MasterShip.Rooms = kept
+		}
+	}
+	if len(st.MasterShip.FurnishSuit) > 0 {
+		keptSuits := st.MasterShip.FurnishSuit[:0]
+		for _, sid := range st.MasterShip.FurnishSuit {
+			if suit, ok := cfg.GetFurnitureSuit(sid); ok && suit != nil && suit.RoomID > 0 {
+				if rc, rok := cfg.GetHomeRoom(suit.RoomID); rok && rc != nil && rc.Type != 1 {
+					changed = true
+					continue
+				}
+			}
+			keptSuits = append(keptSuits, sid)
+		}
+		if len(keptSuits) == 0 {
+			st.MasterShip.FurnishSuit = nil
+		} else {
+			st.MasterShip.FurnishSuit = keptSuits
+		}
+	}
+	return changed
 }
 
 // RepairMasterShipUnlockLocked 按 HomeshiplevelData_Xls[1].defaultOpen 幂等自愈老存档的

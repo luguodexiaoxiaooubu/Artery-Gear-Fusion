@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"encoding/json"
 	"log"
 	"os"
 	"path/filepath"
@@ -9,6 +8,10 @@ import (
 	"server/config"
 	"server/model"
 )
+
+// peekLoadedConfigForLoad returns the already-loaded ConfigManager without triggering
+// lazy loading inside Store.mu. Swappable in tests to simulate pre-config cold Load().
+var peekLoadedConfigForLoad = config.PeekLoadedConfigManager
 
 // snapshotPathOverride lets tests isolate persistence from production data.
 var snapshotPathOverride = ""
@@ -93,6 +96,7 @@ type storeSnapshot struct {
 	PlayerArmorGirlWeapons     map[int32]map[int32]*model.ArmorGirlWeapon `json:"player_armor_girl_weapons"`
 	NextSuperCatBallID         int32                                      `json:"next_super_cat_ball_id"`
 	LastSuperCatBallUpdateTime int64                                      `json:"last_super_cat_ball_update_time"`
+	LastArmorGirlUpdateTime    int64                                      `json:"last_armor_girl_update_time"`
 	// RankSeedReset 是 Task-Fix-01 一次性存量迁移标记：true 表示历史种子值
 	// rank==1 已归 0（见 storage/armorgirl_rank.go）。必须随快照/全局库持久化，
 	// 否则每次冷启动都会重跑迁移、把玩家合法升到的 rank 1 抹掉。
@@ -100,6 +104,8 @@ type storeSnapshot struct {
 	// StarterLockNormalized 是一次性初始战姬锁清洗标记：true 表示已完成历史
 	// t61 种子默认锁清理，后续玩家主动锁定妮欧/布鲁不再被重置。
 	StarterLockNormalized bool `json:"starter_lock_normalized_v1"`
+	// SchemaVersion 是全局库一次性启动迁移的单调版本号（0 表示未执行过版本化迁移）。
+	SchemaVersion int32 `json:"schema_version,omitempty"`
 	// CmdID 4006 装备强化：以下字段老快照不存在时为零值，冷启动兼容。
 	PlayerEquips        map[int32][]*model.PlayerEquip `json:"player_equips"`
 	PlayerStones        map[int32]map[int32]int32      `json:"player_stones"`
@@ -168,96 +174,6 @@ func (s *Store) Save() error {
 	return s.saveToPath(snapshotFile())
 }
 
-// saveToPath marshals the current state and atomically writes it to path.
-//
-// 拆出来是为了让防抖 flush 能写入「arm 定时器那一刻」定下的目标路径，而不是
-// 触发时重新去读全局路径。旧实现（flush -> Save -> snapshotFile()）在测试
-// 串行切换全局路径的场景下，会让上一个 Store 的尾包写进下一个用例的快照
-// 文件，表现为 "snapshot missing equip ..." 一类的跨用例污染。
-//
-// Callers must NOT hold s.mu.
-// buildSnapshotRLocked assembles the serializable snapshot from memory.
-// Caller must hold (at least) s.mu.RLock.
-//
-// t57：返回的是与 live store 完全断开的深拷贝（非别名）。saveToPath 在
-// RUnlock 之后仍要遍历 snap 的全部 map 做分片 + 落盘；若直接返回别名，
-// 2s 防抖 flush 与 handler 写并发即 concurrent map fatal（t55 全量实测，
-// Go 不可恢复）。此处一次性 JSON 往返拷贝：Marshal 读到的是 RLock 下的
-// 定点数据，Unmarshal 产出完全私有对象，RUnlock 后遍历零共享。相对逐类型
-// 手写拷贝：新增域自动覆盖、零遗漏，且与落盘编码器（putXMap+json tag）同构，
-// 静止存档的落盘字节与修复前逐字节一致（per-entry Marshal 本就丢未导出字段）。
-// 拷贝失败返回 error（saveToPath 直接失败 + 防抖重试），绝不静默回退别名。
-func (s *Store) buildSnapshotRLocked() (*storeSnapshot, error) {
-	snap := &storeSnapshot{
-		Accounts:                   s.accounts,
-		Players:                    s.players,
-		PlayerByAccount:            s.playerByAccount,
-		PlayerByName:               s.playerByName,
-		TokenToUID:                 s.tokenToUID,
-		AccountTokens:              s.accountTokens,
-		PlayerArmorGirls:           s.playerArmorGirls,
-		PlayerSupportGirls:         s.playerSupportGirls,
-		PlayerFormations:           s.playerFormations,
-		PlayerDIYGroups:            s.playerDIYGroups,
-		PowerBuyCounts:             s.powerBuyCounts,
-		ClaimedExpTasks:            s.claimedExpTasks,
-		ClaimedExpScores:           s.claimedExpScores,
-		RedPointReads:              s.redPointReads,
-		PlayerPveStates:            s.playerPveStates,
-		NextUID:                    s.loadNextUID(),
-		NextAGUID:                  s.loadNextAGUID(),
-		NextTempUID:                s.loadNextTempUID(),
-		PlayerSuperCatBalls:        s.playerSuperCatBalls,
-		PlayerArmorGirlWeapons:     s.playerArmorGirlWeapons,
-		NextSuperCatBallID:         s.loadNextSuperCatBallID(),
-		LastSuperCatBallUpdateTime: s.lastSuperCatBallUpdateTime,
-		RankSeedReset:              s.rankSeedReset,
-		StarterLockNormalized:      s.starterLockNormalized,
-		PlayerEquips:               s.playerEquips,
-		PlayerStones:               s.playerStones,
-		LastEquipUpdateTime:        s.equipUpdateTimeWatermark(),
-		PlayerItems:                s.playerItems,
-		PlayerTasks:                s.playerTasks,
-		PlayerMails:                s.playerMails,
-		PlayerHandbook:             s.playerHandbook,
-		LastItemUpdateTime:         s.lastItemUpdateTime,
-		PlayerPurchases:            s.playerPurchases,
-		StoreRefreshes:             s.storeRefreshes,
-		PlayerGacha:                s.playerGacha,
-		PlayerAutoSkillNames:       s.playerAutoSkillNames,
-		PlayerAutoBattleConfigs:    s.playerAutoBattleConfigs,
-		ChatHistory:                s.chatHistory,
-		PlayerFriends:              s.playerFriends,
-		HomeStates:                 s.homeStates,
-		PlayerSigns:                s.playerSigns,
-		PlayerPrestiges:            s.playerPrestiges,
-		PassStates:                 s.passStates,
-		ActivityExtClaims:          s.activityExtClaims,
-		NineTaskStates:             s.nineTaskStates,
-		ActivityPvpStates:          s.activityPvpStates,
-		AgSocialStates:             s.agSocialStates,
-		MallExtStates:              s.mallExtStates,
-		PlayerEquipPreinstalls:     s.playerEquipPreinstalls,
-		TaskCounters:               s.snapshotTaskCounters(),
-		Guilds:                     s.guilds,
-		PlayerGuild:                s.playerGuild,
-		NextGuildID:                s.loadNextGuildID(),
-		GuildJoinCds:               s.guildJoinCd,
-		SectionRecommendTeams:      s.sectionRecommendTeams,
-		WorldBossHistory:           s.snapshotWorldBossHistoryRLocked(),
-		WorldBossLinkView:          s.snapshotWorldBossLinkViewRLocked(),
-	}
-	raw, err := json.Marshal(snap)
-	if err != nil {
-		return nil, err
-	}
-	out := &storeSnapshot{}
-	if err := json.Unmarshal(raw, out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (s *Store) assembleGlobalOnlySnapshotRLocked() *storeSnapshot {
 	return &storeSnapshot{
 		Accounts:                   s.accounts,
@@ -270,11 +186,13 @@ func (s *Store) assembleGlobalOnlySnapshotRLocked() *storeSnapshot {
 		NextAGUID:                  s.loadNextAGUID(),
 		NextTempUID:                s.loadNextTempUID(),
 		LastEquipUpdateTime:        s.equipUpdateTimeWatermark(),
-		LastItemUpdateTime:         s.lastItemUpdateTime,
+		LastItemUpdateTime:         s.itemUpdateTimeWatermark(),
 		NextSuperCatBallID:         s.loadNextSuperCatBallID(),
-		LastSuperCatBallUpdateTime: s.lastSuperCatBallUpdateTime,
+		LastSuperCatBallUpdateTime: s.superCatBallUpdateTimeWatermark(),
+		LastArmorGirlUpdateTime:    s.armorGirlUpdateTimeWatermark(),
 		RankSeedReset:              s.rankSeedReset,
 		StarterLockNormalized:      s.starterLockNormalized,
+		SchemaVersion:              s.schemaVersion,
 		Guilds:                     s.guilds,
 		PlayerGuild:                s.playerGuild,
 		NextGuildID:                s.loadNextGuildID(),
@@ -289,21 +207,6 @@ func (s *Store) assembleGlobalOnlySnapshotRLocked() *storeSnapshot {
 // 不可变 SQLite 行集合，彻底消除深拷贝往返（Marshal+Unmarshal+Marshal）。
 func (s *Store) buildGlobalOnlyEncodedRLocked() (*encodedDBSnapshot, error) {
 	return encodeSnapshotToDBRows(s.assembleGlobalOnlySnapshotRLocked(), true)
-}
-
-// buildGlobalOnlySnapshotRLocked 仅深拷贝全局库字段（索引+账号+聊天+公会+水位），
-// 不遍历任何玩家分片私有域。调用方持 s.mu.RLock。
-func (s *Store) buildGlobalOnlySnapshotRLocked() (*storeSnapshot, error) {
-	snap := s.assembleGlobalOnlySnapshotRLocked()
-	raw, err := json.Marshal(snap)
-	if err != nil {
-		return nil, err
-	}
-	out := &storeSnapshot{}
-	if err := json.Unmarshal(raw, out); err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 func stringSliceContains(xs []string, target string) bool {
@@ -417,7 +320,6 @@ func (s *Store) assemblePlayerShardSnapshotRLocked(uid int32) (*storeSnapshot, b
 	hasData := false
 	accts, names, toks := s.lookupUIDReverseIndexRLocked(uid)
 	if len(accts) > 0 {
-		hasData = true
 		shard.PlayerByAccount = make(map[string]int32, len(accts))
 		for _, acct := range accts {
 			shard.PlayerByAccount[acct] = uid
@@ -436,14 +338,12 @@ func (s *Store) assemblePlayerShardSnapshotRLocked(uid int32) (*storeSnapshot, b
 		}
 	}
 	if len(names) > 0 {
-		hasData = true
 		shard.PlayerByName = make(map[string]int32, len(names))
 		for _, name := range names {
 			shard.PlayerByName[name] = uid
 		}
 	}
 	if len(toks) > 0 {
-		hasData = true
 		shard.TokenToUID = make(map[string]int32, len(toks))
 		for _, tok := range toks {
 			shard.TokenToUID[tok] = uid
@@ -589,7 +489,10 @@ func (s *Store) assemblePlayerShardSnapshotRLocked(uid int32) (*storeSnapshot, b
 		hasData = true
 		shard.PlayerAutoBattleConfigs = map[int32]*AutoBattleConfig{uid: v}
 	}
-	return shard, hasData
+	if !hasData {
+		return &storeSnapshot{}, false
+	}
+	return shard, true
 }
 
 // buildPlayerShardEncodedRLocked 在 RLock 下直接把单个 uid 的分片编码为不可变 SQLite 行与 SHA256 摘要，
@@ -661,11 +564,13 @@ func (s *Store) buildAllEncodedRLocked() (*encodedDBSnapshot, map[int32]*encoded
 		NextAGUID:                  s.loadNextAGUID(),
 		NextTempUID:                s.loadNextTempUID(),
 		LastEquipUpdateTime:        s.equipUpdateTimeWatermark(),
-		LastItemUpdateTime:         s.lastItemUpdateTime,
+		LastItemUpdateTime:         s.itemUpdateTimeWatermark(),
 		NextSuperCatBallID:         s.loadNextSuperCatBallID(),
-		LastSuperCatBallUpdateTime: s.lastSuperCatBallUpdateTime,
+		LastSuperCatBallUpdateTime: s.superCatBallUpdateTimeWatermark(),
+		LastArmorGirlUpdateTime:    s.armorGirlUpdateTimeWatermark(),
 		RankSeedReset:              s.rankSeedReset,
 		StarterLockNormalized:      s.starterLockNormalized,
+		SchemaVersion:              s.schemaVersion,
 		NextGuildID:                s.loadNextGuildID(),
 	}
 	globalEnc, err := encodeSnapshotToDBRows(buildGlobalSnapshot(shallow), true)
@@ -685,24 +590,6 @@ func (s *Store) buildAllEncodedRLocked() (*encodedDBSnapshot, map[int32]*encoded
 		shardEncs[uid] = enc
 	}
 	return globalEnc, shardEncs, uids, nil
-}
-
-// buildPlayerShardSnapshotRLocked 仅装配并深拷贝单个脏 uid 的分片快照。
-// 调用方持 s.mu.RLock；干净分片完全不被读取、序列化或写入。
-func (s *Store) buildPlayerShardSnapshotRLocked(uid int32) (*storeSnapshot, error) {
-	shard, hasData := s.assemblePlayerShardSnapshotRLocked(uid)
-	if !hasData {
-		return &storeSnapshot{}, nil
-	}
-	raw, err := json.Marshal(shard)
-	if err != nil {
-		return nil, err
-	}
-	out := &storeSnapshot{}
-	if err := json.Unmarshal(raw, out); err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 // saveToPath persists the current state to the SQLite file derived from path.
@@ -769,47 +656,183 @@ func (s *Store) Load() error {
 	}
 	sources = append(sources, shardSnaps...)
 	watermarksChanged := s.normalizeIDWatermarksLocked(sources...)
+	// ST-08：清洗悬空（无活玩家）及已被当前 accountTokens 取代的历史 token_to_uid 条目。
+	s.pruneStaleTokensLocked()
 	// t80：分片里的旧 stones 必须在合并后再迁移一次（SQLite 路径的玩家账本来自 shard）。
 	s.migrateLegacyStonesLocked()
 	// t6：玩家档案来自分片（snap.Players 在 SQLite 路径下为 nil），因此旧档补齐
 	// 必须在合并分片之后统一跑一遍；applySnapshotLocked 里的那次只覆盖旧 JSON 路径。
-	if n := normalizeAllLegacyProfileOwned(s.players); n > 0 {
-		log.Printf("[STORE] 资料族已拥有列表旧档补齐: %d 个账号（分片合并后）", n)
+	if changedUIDs := normalizeAllLegacyProfileOwnedUIDs(s.players); len(changedUIDs) > 0 {
+		for _, uid := range changedUIDs {
+			s.markPlayerDirtyLocked(uid)
+		}
+		log.Printf("[STORE] 资料族已拥有列表旧档补齐: %d 个账号（分片合并后）", len(changedUIDs))
 	}
-	for _, p := range s.players {
-		normalizePlayerLevelExpLocked(p)
+	if pruned := s.pruneDanglingPendingRemouldLocked(); pruned > 0 {
+		log.Printf("[STORE] 存量悬空 PendingRemouldEquip 清理完成: %d 个账号", pruned)
+	}
+	if cfg := peekLoadedConfigForLoad(); cfg != nil && cfg.IsLoaded() {
+		for uid, p := range s.players {
+			if normalizePlayerLevelExpWithConfigLocked(p, cfg) {
+				s.markPlayerDirtyLocked(uid)
+			}
+		}
+		for uid, list := range s.playerEquips {
+			uidChanged := false
+			for _, e := range list {
+				if normalizeEquipSubAttrLocksWithConfig(e, cfg) {
+					uidChanged = true
+				}
+			}
+			if p := s.players[uid]; p != nil && p.PendingRemouldEquip != nil {
+				if normalizeEquipSubAttrLocksWithConfig(p.PendingRemouldEquip, cfg) {
+					uidChanged = true
+				}
+			}
+			if uidChanged {
+				s.markPlayerDirtyLocked(uid)
+			}
+		}
+	} else {
+		for uid := range s.players {
+			s.recordDeferredConfigRepairLocked(uid)
+		}
+		for uid := range s.playerEquips {
+			s.recordDeferredConfigRepairLocked(uid)
+		}
 	}
 	if len(shardSnaps) > 0 {
 		log.Printf("[STORE] loaded shards: %d (global accts=%d players=%d)", len(shardSnaps), len(s.accounts), len(s.players))
 	}
-	s.migrateLegacySkipTicketsLocked()
+	if s.schemaVersion < CurrentStorageSchemaVersion {
+		s.migrateLegacySkipTicketsLocked()
+	}
 	s.applyArmorGirlRankSeedResetLocked()
 	s.applyStarterLockNormalizedLocked()
-	if !hasData {
-		// 只有分片、没有全局库（副本被单独拷贝等）：补写全局索引，避免下次启动又当首次。
-		s.saveGlobalLocked()
-	} else if watermarksChanged {
-		// 校正值必须落回全局库；否则在防抖窗口内再次崩溃仍会保留旧水位。
-		s.saveGlobalLocked()
+	if !hasData || watermarksChanged {
+		// 只有分片无全局库，或水位发生校正：必须落回全局库，防崩溃回退。
+		s.markGlobalDirtyLocked()
+	}
+	if s.globalDirty || s.allShardsDirty || len(s.dirtyUIDs) > 0 {
+		s.saveDirtyLocked()
 	}
 	return nil
+}
+
+// pruneDanglingPendingRemouldLocked clears any player.PendingRemouldEquip whose equip ID
+// no longer exists in s.playerEquips[uid], preventing legacy saves from being permanently
+// stuck on 4036 (ErrorEnum_EquipRemouldNotChoice). Strictly idempotent.
+// Caller must hold s.mu write lock.
+func (s *Store) pruneDanglingPendingRemouldLocked() int {
+	if len(s.players) == 0 {
+		return 0
+	}
+	pruned := 0
+	for uid, p := range s.players {
+		if p == nil || p.PendingRemouldEquip == nil {
+			continue
+		}
+		targetID := p.PendingRemouldEquip.ID
+		exists := false
+		if targetID > 0 {
+			for _, e := range s.playerEquips[uid] {
+				if e != nil && e.ID == targetID {
+					exists = true
+					break
+				}
+			}
+		}
+		if !exists {
+			p.PendingRemouldEquip = nil
+			s.markPlayerDirtyLocked(uid)
+			pruned++
+		}
+	}
+	return pruned
+}
+
+// pruneStaleTokensLocked deletes dangling token_to_uid entries (pointing to a uid with no
+// live player) and historical tokens superseded by the player's active accountTokens entry.
+// Marks global + affected live player shards dirty so cleaned tokens persist out of SQLite.
+// Caller must hold s.mu write lock.
+func (s *Store) pruneStaleTokensLocked() int {
+	if len(s.tokenToUID) == 0 {
+		return 0
+	}
+	activeByUID := make(map[int32]map[string]struct{}, len(s.players))
+	addActive := func(uid int32, tok string) {
+		if uid <= 0 || tok == "" {
+			return
+		}
+		set := activeByUID[uid]
+		if set == nil {
+			set = make(map[string]struct{}, 1)
+			activeByUID[uid] = set
+		}
+		set[tok] = struct{}{}
+	}
+	for uid, p := range s.players {
+		if p != nil && p.AccountID != "" {
+			addActive(uid, s.accountTokens[p.AccountID])
+		}
+	}
+	for acct, uid := range s.playerByAccount {
+		if uid > 0 && s.players[uid] != nil {
+			addActive(uid, s.accountTokens[acct])
+		}
+	}
+	removed := 0
+	for tok, uid := range s.tokenToUID {
+		if s.players[uid] == nil {
+			delete(s.tokenToUID, tok)
+			removed++
+			continue
+		}
+		if activeSet := activeByUID[uid]; len(activeSet) > 0 {
+			if _, keep := activeSet[tok]; !keep {
+				delete(s.tokenToUID, tok)
+				s.markPlayerDirtyLocked(uid)
+				removed++
+			}
+		}
+	}
+	if removed > 0 {
+		s.markGlobalDirtyLocked()
+		log.Printf("[STORE] pruned %d stale/dangling token_to_uid entries on load", removed)
+	}
+	return removed
 }
 
 // applySnapshotLocked installs snap into memory (nil map = keep current,
 // 老快照缺键向后兼容语义保持不变）。Caller must hold s.mu.
 func (s *Store) applySnapshotLocked(snap *storeSnapshot) {
 	s.invalidateUIDIndex()
+	// 重载快照时同步覆盖 schemaVersion（老夹具缺键为 0），保证重载迁移幂等。
+	s.schemaVersion = snap.SchemaVersion
+	loadedCfg := peekLoadedConfigForLoad()
+	cfgReady := loadedCfg != nil && loadedCfg.IsLoaded()
 	if snap.Accounts != nil {
 		s.accounts = snap.Accounts
 	}
 	if snap.Players != nil {
 		s.players = snap.Players
 		// t6：资料族「已拥有列表」旧档补齐（nil → 建号默认值；当前佩戴项只补不删）。
-		if n := normalizeAllLegacyProfileOwned(s.players); n > 0 {
-			log.Printf("[STORE] 资料族已拥有列表旧档补齐: %d 个账号（OwnNameCards/OwnCommanderBGs/HeadIcons/HeadIconFrames）", n)
+		if changedUIDs := normalizeAllLegacyProfileOwnedUIDs(s.players); len(changedUIDs) > 0 {
+			for _, uid := range changedUIDs {
+				s.markPlayerDirtyLocked(uid)
+			}
+			log.Printf("[STORE] 资料族已拥有列表旧档补齐: %d 个账号（OwnNameCards/OwnCommanderBGs/HeadIcons/HeadIconFrames）", len(changedUIDs))
 		}
-		for _, p := range s.players {
-			normalizePlayerLevelExpLocked(p)
+		if cfgReady {
+			for uid, p := range s.players {
+				if normalizePlayerLevelExpWithConfigLocked(p, loadedCfg) {
+					s.markPlayerDirtyLocked(uid)
+				}
+			}
+		} else {
+			for uid := range s.players {
+				s.recordDeferredConfigRepairLocked(uid)
+			}
 		}
 	}
 	if snap.PlayerByAccount != nil {
@@ -830,12 +853,20 @@ func (s *Store) applySnapshotLocked(snap *storeSnapshot) {
 		// 脏存档兼容：star==0 会让客户端 m_agMaxLvDic[0] 为 nil 并崩溃。
 		for uid, list := range s.playerArmorGirls {
 			playerLockNorm := skipGlobalLockNorm || (s.players[uid] != nil && s.players[uid].StarterLockNormalized)
+			uidChanged := false
 			for _, ag := range list {
-				NormalizeArmorGirlStar(ag)
-				if !playerLockNorm {
-					NormalizeArmorGirlLock(ag)
+				if NormalizeArmorGirlStar(ag) {
+					uidChanged = true
 				}
-				NormalizeArmorGirlRank(ag)
+				if !playerLockNorm && NormalizeArmorGirlLock(ag) {
+					uidChanged = true
+				}
+				if NormalizeArmorGirlRank(ag) {
+					uidChanged = true
+				}
+			}
+			if uidChanged {
+				s.markPlayerDirtyLocked(uid)
 			}
 		}
 	}
@@ -897,23 +928,50 @@ func (s *Store) applySnapshotLocked(snap *storeSnapshot) {
 	if snap.StarterLockNormalized {
 		s.starterLockNormalized = true
 	}
-	if snap.LastSuperCatBallUpdateTime > 0 {
-		s.lastSuperCatBallUpdateTime = snap.LastSuperCatBallUpdateTime
-	}
+	s.raiseSuperCatBallUpdateTimeWatermark(snap.LastSuperCatBallUpdateTime)
+	s.raiseArmorGirlUpdateTimeWatermark(snap.LastArmorGirlUpdateTime)
 	// CmdID 4006 装备强化：老快照没有这三项 → 保持空/零（向后兼容）
 	if snap.PlayerEquips != nil {
 		s.playerEquips = snap.PlayerEquips
 		// t25：脏存档兼容 —— suitId 非法会让客户端 Utility.FilterEquip
 		// 直接 nil 索引崩溃（仓库面板从此再也打不开，见 equip_suit_normalize.go）。
-		equipCfg := config.GetConfigManager()
-		for _, list := range s.playerEquips {
-			for _, e := range list {
-				NormalizeEquipSuitID(e, equipCfg)
-				// t5：主属性空壳（attr_0/0）的存量坏档在这里补配表值，只补空不覆盖。
-				NormalizeEquipMainAttrs(e, equipCfg)
-				// t8：存量 ExtraQuality<=0 坏档在这里补齐配表星级，对齐素材资格。
-				NormalizeEquipExtraQuality(e, equipCfg)
+		// ST-03：Load 期只探测已就绪配表，绝不在 Store.mu 内触发同步全量加载。
+		if cfgReady {
+			for uid, list := range s.playerEquips {
+				uidChanged := false
+				for _, e := range list {
+					if NormalizeEquipSuitID(e, loadedCfg) {
+						uidChanged = true
+					}
+					// t5：主属性空壳（attr_0/0）的存量坏档在这里补配表值，只补空不覆盖。
+					if NormalizeEquipMainAttrs(e, loadedCfg) {
+						uidChanged = true
+					}
+					// t8：存量 ExtraQuality<=0 坏档在这里补齐配表星级，对齐素材资格。
+					if NormalizeEquipExtraQuality(e, loadedCfg) {
+						uidChanged = true
+					}
+					// 存量误锁副词条修复：已达解锁强化等级却仍 Lock=true 的词条恢复为 Lock=false。
+					if normalizeEquipSubAttrLocksWithConfig(e, loadedCfg) {
+						uidChanged = true
+					}
+				}
+				if p := s.players[uid]; p != nil && p.PendingRemouldEquip != nil {
+					if normalizeEquipSubAttrLocksWithConfig(p.PendingRemouldEquip, loadedCfg) {
+						uidChanged = true
+					}
+				}
+				if uidChanged {
+					s.markPlayerDirtyLocked(uid)
+				}
 			}
+		} else {
+			for uid := range s.playerEquips {
+				s.recordDeferredConfigRepairLocked(uid)
+			}
+		}
+		if snap.Players != nil {
+			s.pruneDanglingPendingRemouldLocked()
 		}
 	}
 	if snap.PlayerStones != nil {
@@ -941,9 +999,7 @@ func (s *Store) applySnapshotLocked(snap *storeSnapshot) {
 	if snap.PlayerHandbook != nil {
 		s.playerHandbook = snap.PlayerHandbook
 	}
-	if snap.LastItemUpdateTime > 0 {
-		s.lastItemUpdateTime = snap.LastItemUpdateTime
-	}
+	s.raiseItemUpdateTimeWatermark(snap.LastItemUpdateTime)
 	// t51 商店流：老快照无这两项 → 保持空 map（首次写入时惰性建桶）
 	if snap.PlayerPurchases != nil {
 		s.playerPurchases = snap.PlayerPurchases
@@ -985,8 +1041,14 @@ func (s *Store) applySnapshotLocked(snap *storeSnapshot) {
 	}
 	if snap.PlayerPrestiges != nil {
 		s.playerPrestiges = snap.PlayerPrestiges
-		for uid := range s.playerPrestiges {
-			s.syncPlayerPowerBonusLocked(uid)
+		if cfgReady {
+			for uid := range s.playerPrestiges {
+				s.syncPlayerPowerBonusLocked(uid)
+			}
+		} else {
+			for uid := range s.playerPrestiges {
+				s.recordDeferredConfigRepairLocked(uid)
+			}
 		}
 	}
 	if snap.PassStates != nil {
@@ -1088,13 +1150,18 @@ func NewStore() *Store {
 		guildJoinCd:             make(map[int32]int64),
 		sectionRecommendTeams:   make(map[int32][]*model.RecommendTeamRecord),
 		// t62：专属武装默认空（绝不赠送候选专武）。
-		playerArmorGirlWeapons: make(map[int32]map[int32]*model.ArmorGirlWeapon),
-		nextUID:                100001,
-		nextAGUID:              1,
-		nextSuperCatBallID:     1,
-		nextTempUID:            900000001,
-		dirtyUIDs:              make(map[int32]struct{}),
-		newlyFinishedTasks:     make(map[int32]map[int32]struct{}),
-		playerWriteEpoch:       make(map[int32]uint64),
+		playerArmorGirlWeapons:   make(map[int32]map[int32]*model.ArmorGirlWeapon),
+		nextUID:                  100001,
+		nextAGUID:                1,
+		nextSuperCatBallID:       1,
+		nextTempUID:              900000001,
+		dirtyUIDs:                make(map[int32]struct{}),
+		deferredConfigRepairUIDs: make(map[int32]struct{}),
+		newlyFinishedTasks:       make(map[int32]map[int32]struct{}),
+		playerWriteEpoch:         make(map[int32]uint64),
+		broadcastMail: broadcastMailState{
+			campaigns: make(map[string]*BroadcastMailCampaign),
+			delivered: make(map[int32]map[string]int32),
+		},
 	}
 }

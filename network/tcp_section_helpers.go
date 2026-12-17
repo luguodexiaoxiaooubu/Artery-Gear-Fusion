@@ -153,7 +153,7 @@ func (s *TCPServer) buildMOHFinalReportEnterSection(
 		Offline:       &pb.OfflineOption{Num: proto.Int32(offlineNum)},
 		History:       history,
 		PromotionId:   proto.Int32(frozen.GetPromotionId()),
-		UsePowerItem:  proto.Bool(false),
+		UsePowerItem:  proto.Bool(final.UsePowerItem),
 		Power:         proto.Int32(0),
 		RemainingTime: proto.Int32(0),
 	}
@@ -754,7 +754,16 @@ func buildCatballSquadFromSpecs(uid int32, side combat.UnitSide, specs []*storag
 			IsDied:   proto.Bool(false),
 		})
 
+		awakeLevel := spec.AwakeLevel
+		if awakeLevel <= 0 && base != nil {
+			awakeLevel = base.GetAwakeLevel()
+		}
+		rankAura := game.RankAuraSpecs(tableID, rank)
+		if awakeAura := game.AwakeAuraSpecs(tableID, awakeLevel); len(awakeAura) > 0 {
+			rankAura = append(rankAura, awakeAura...)
+		}
 		u := &combat.SquadUnitInput{
+			Position:    pos,
 			GUID:        base.GetId(),
 			TableID:     tableID,
 			ShowID:      showAG,
@@ -776,7 +785,7 @@ func buildCatballSquadFromSpecs(uid int32, side combat.UnitSide, specs []*storag
 			Remould:     remould,
 			Weary:       weary,
 			Skills:      skillsMap,
-			RankAura:    game.RankAuraSpecs(tableID, rank),
+			RankAura:    rankAura,
 		}
 		if spec.CatBall != nil && spec.CatBall.TableID > 0 {
 			u.SuperCatBallID = spec.CatBall.TableID
@@ -794,8 +803,12 @@ func buildCatballSquadFromSpecs(uid int32, side combat.UnitSide, specs []*storag
 	if len(units) == 0 {
 		return nil, nil
 	}
+	// 猫球难题（battleType=19）不绑定玩家普通编队：Id 必须为 0（对齐 GVG，见 game/squad.go:610-652）。
+	// 若发 Id=1，客户端 UIAutoCombatCtrl.initData（work/device_lua_all/UIAutoCombatCtrl.lua:232-240,288-299）
+	// 会按 FormationDataManager.GetItem(1) 取普通 1 号编队，绕过 :235-236 提前返回，
+	// 并在 :288-299 找不到猫球出战战姬导致 AgData 为 nil 崩溃，进而跳过 InitAgIcon 引发 6014 RefreshData 连锁崩溃。
 	return &combat.SquadInput{Side: side, Units: units}, &pb.BattleSquad{
-		Id:            proto.Int32(1),
+		Id:            proto.Int32(0),
 		ArmorGirls:    bags,
 		SupportType:   proto.Int32(0),
 		SupportEnergy: proto.Int32(0),

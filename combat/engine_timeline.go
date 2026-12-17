@@ -54,23 +54,17 @@ func (rt *SkillFWLiveRuntime) AdvanceTimelineLocked() *CombatFighter {
 		e.actedThisRound = make(map[string]bool)
 	}
 
-	if extra := e.popExtraTurnLocked(); extra != nil {
-		return rt.selectActorWithExtraLocked(extra, true)
+	// Consume CurrentActor's bar if its regular turn ended without ExecuteSkill
+	// (e.g., stunned/skipped/DOT death or timeline-only loops), so it can never jam
+	// at >=1.0. Normal casts already set actor.Proceeding = 0 before post-action pushes
+	// and mark currentActorGaugeConsumed = true, so >=1.0 gauge pushes are preserved!
+	if prev := e.CurrentActor; prev != nil && !e.currentTurnIsExtra && !e.currentActorGaugeConsumed {
+		prev.Proceeding = 0
+		e.currentActorGaugeConsumed = true
 	}
 
-	// A unit that already acted must not keep a saturated bar, otherwise it
-	// would block the queue forever (the live round=5 deadlock).
-	if len(e.actedThisRound) > 0 {
-		for _, p := range e.Players {
-			if p != nil && p.Proceeding >= 1.0 && e.actedThisRound[e.actorKeyLocked(p)] {
-				p.Proceeding = 0
-			}
-		}
-		for _, em := range e.Enemies {
-			if em != nil && em.Proceeding >= 1.0 && e.actedThisRound[e.actorKeyLocked(em)] {
-				em.Proceeding = 0
-			}
-		}
+	if extra := e.popExtraTurnLocked(); extra != nil {
+		return rt.selectActorWithExtraLocked(extra, true)
 	}
 
 	// Everyone alive has acted -> new round.
@@ -104,42 +98,38 @@ func (rt *SkillFWLiveRuntime) AdvanceTimelineLocked() *CombatFighter {
 	}
 
 	// Advance until someone charges up.
+	// HelpData 100301: ALL living non-frozen units advance together by speed so fast
+	// units can lap slow units and >=100% gauge pushes let an already-acted unit act again.
+	// actedThisRound only tracks full-cycle completion (CycleRound / Weary) and never locks turns.
 	type pendingStep struct {
 		f   *CombatFighter
 		inc float32
 	}
 	var pendBuf [16]pendingStep
 	pend := pendBuf[:0]
-	hasActed := len(e.actedThisRound) > 0
 	for _, p := range e.Players {
-		if p != nil && !p.IsDead && (!hasActed || !e.actedThisRound[e.actorKeyLocked(p)]) && !fighterHasActionBarFreeze(p) && !e.wave2NpBHasFrozenGauge(p) {
+		if p != nil && !p.IsDead && !fighterHasActionBarFreeze(p) && !e.wave2NpBHasFrozenGauge(p) {
 			pend = append(pend, pendingStep{f: p, inc: float32(p.EffectiveSpd()) / 100000.0 * proceedingPerStep})
 		}
 	}
 	for _, em := range e.Enemies {
-		if em != nil && !em.IsDead && (!hasActed || !e.actedThisRound[e.actorKeyLocked(em)]) && !fighterHasActionBarFreeze(em) && !e.wave2NpBHasFrozenGauge(em) {
+		if em != nil && !em.IsDead && !fighterHasActionBarFreeze(em) && !e.wave2NpBHasFrozenGauge(em) {
 			pend = append(pend, pendingStep{f: em, inc: float32(em.EffectiveSpd()) / 100000.0 * proceedingPerStep})
 		}
 	}
+	// Advance simultaneously step-by-step until at least one pending unit reaches >= 1.0.
+	// Do not clamp at 1.0 here so higher overflow decides act order (HelpData 100301).
 	if len(pend) > 0 {
-		// Note: highestCharged() above already returned nil (no pending unit has
-		// Proceeding > 1.0), and clamping each step at 1.0 guarantees no unit can
-		// exceed 1.0 during this loop, so highestCharged() stays nil throughout.
-		for i := range pend {
-			p := pend[i].f
-			inc := pend[i].inc
-			if inc == 0 {
-				continue
-			}
-			proc := p.Proceeding
-			for step := 0; step < 1000; step++ {
-				proc += inc
-				if proc > 1.0 {
-					proc = 1.0
-					break
+		for step := 0; step < 1000; step++ {
+			for i := range pend {
+				if pend[i].inc == 0 {
+					continue
 				}
+				pend[i].f.Proceeding += pend[i].inc
 			}
-			p.Proceeding = proc
+			if u := e.highestCharged(); u != nil {
+				return rt.selectActorLocked(u)
+			}
 		}
 	}
 
@@ -170,20 +160,19 @@ func (e *CombatEngine) pendingActors() []*CombatFighter {
 	return out
 }
 
-// highestCharged returns the living, not-yet-acted unit with the top progression,
+// highestCharged returns the living, non-frozen unit with the top progression,
 // or nil when none has reached 1.0. Callers must hold e.mu.
 func (e *CombatEngine) highestCharged() *CombatFighter {
 	var best *CombatFighter
 	var bestProc float32 = 1.0
 	var bestPos int32
 	bestSideRank := 2
-	hasActed := len(e.actedThisRound) > 0
 	consider := func(m map[int32]*CombatFighter, sideRank int) {
 		for _, u := range m {
-			if u == nil || u.IsDead || u.Proceeding < 1.0 || (hasActed && e.actedThisRound[e.actorKeyLocked(u)]) || e.wave2NpBHasFrozenGauge(u) {
+			if u == nil || u.IsDead || u.Proceeding < 1.0 || e.wave2NpBHasFrozenGauge(u) {
 				continue
 			}
-			if u.Proceeding > bestProc || (u.Proceeding == bestProc && best != nil && (sideRank < bestSideRank || (sideRank == bestSideRank && u.Position < bestPos))) {
+			if best == nil || u.Proceeding > bestProc || (u.Proceeding == bestProc && (sideRank < bestSideRank || (sideRank == bestSideRank && u.Position < bestPos))) {
 				best, bestProc, bestPos, bestSideRank = u, u.Proceeding, u.Position, sideRank
 			}
 		}
@@ -193,16 +182,27 @@ func (e *CombatEngine) highestCharged() *CombatFighter {
 	return best
 }
 
-// fastestPending returns the pending unit with the highest speed. Callers must hold e.mu.
+// fastestPending returns the fastest eligible unit as a stall-prevention fallback.
+// Prefers units not yet marked in actedThisRound when speeds are tied/zero so
+// zero-speed fixtures still rotate fairly through every living unit. Callers must hold e.mu.
 func (e *CombatEngine) fastestPending() *CombatFighter {
 	var best *CombatFighter
-	bestSpd := int32(0)
-	for _, u := range e.pendingActors() {
-		spd := u.EffectiveSpd() // 含 buff 的速度（「速度下降70%」会直接改变出手顺序）
-		if best == nil || spd > bestSpd {
-			best, bestSpd = u, spd
+	bestSpd := int32(-1)
+	bestPending := false
+	consider := func(m map[int32]*CombatFighter) {
+		for _, u := range sortedFighters(m) {
+			if u.IsDead || e.wave2NpBHasFrozenGauge(u) {
+				continue
+			}
+			spd := u.EffectiveSpd()
+			pending := !e.actedThisRound[e.actorKeyLocked(u)]
+			if best == nil || (pending && !bestPending) || (pending == bestPending && spd > bestSpd) {
+				best, bestSpd, bestPending = u, spd, pending
+			}
 		}
 	}
+	consider(e.Players)
+	consider(e.Enemies)
 	return best
 }
 
@@ -224,15 +224,22 @@ func (rt *SkillFWLiveRuntime) selectActorLocked(u *CombatFighter) *CombatFighter
 
 func (rt *SkillFWLiveRuntime) selectActorWithExtraLocked(u *CombatFighter, isExtra bool) *CombatFighter {
 	e := rt.Engine
-	// t35：个体回合结束时点 = 控制权从一个单位交给**另一个**单位的瞬间。
-	// 同一单位的追加回合（extraTurnQueue 弹回自己）不算其回合结束，故以 prev != u 为界。
-	if prev := e.CurrentActor; prev != nil && prev != u {
-		e.onActorTurnEndLocked(prev)
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-ENG-06：统一追加回合与常规回合的个体回合结束边界，
+	// 与 6019 RunActorRoundEndLocked 对齐：无论是否同单位追加回合（isExtra && prev == u），
+	// 上一行动结束时均触发 onActorTurnEndLocked(prev)，避免 buff tick 与 SkillAll "turn-end" 割裂。
+	if prev := e.CurrentActor; prev != nil {
+		prevBoundary := e.inBoundarySettlement
+		e.inBoundarySettlement = true
+		e.onActorTurnEndWithExtraLocked(prev, isExtra)
+		e.inBoundarySettlement = prevBoundary
 	}
 	e.currentTurnIsExtra = isExtra
 	if !isExtra {
 		e.actedThisRound[e.actorKeyLocked(u)] = true
-		u.Proceeding = 1.0
+		e.currentActorGaugeConsumed = false
+		if u.Proceeding < 1.0 {
+			u.Proceeding = 1.0
+		}
 	}
 	e.CurrentActor = u
 	e.State = StateTurnReady
@@ -265,10 +272,16 @@ func (rt *SkillFWLiveRuntime) selectActorWithExtraLocked(u *CombatFighter, isExt
 		wasAlive := !u.IsDead
 		prevBoundary := e.inBoundarySettlement
 		e.inBoundarySettlement = true
-		rt.SettleActorStatusesLocked(u)
+		e.arenaFieldRuleOnTurnStartLocked()
+		if !u.IsDead {
+			rt.SettleActorStatusesLocked(u)
+		}
 		e.inBoundarySettlement = prevBoundary
 		if wasAlive && u.IsDead {
 			e.recordBoundaryDeathLocked(u)
+			e.logTurnSkipLocked(u, "dead_dot")
+		} else if !u.IsDead && IsFighterStunned(u) {
+			e.logTurnSkipLocked(u, "stunned")
 		}
 	}
 	return u
@@ -291,10 +304,10 @@ func (e *CombatEngine) currentCycleRoundLocked() int32 {
 }
 
 // queueExtraTurnLocked 追加回合唯一入口（调用方持 e.mu）。
-// 5115 禁制结界（bsInfluence=5115，Duration>0）拦截入队；到期/无结界照常入队；
+// 5115 禁制结界（自身）与 5116 绝对秩序（对侧敌方）均拦截入队；到期/无结界照常入队；
 // 死者不入队。消费通道 popExtraTurnLocked 不受影响（t151）。
 func (e *CombatEngine) queueExtraTurnLocked(actor *CombatFighter) {
-	if actor != nil && !actor.IsDead && !FighterForbidsExtraTurn(actor) {
+	if actor != nil && !actor.IsDead && !e.FighterForbidsExtraTurnLocked(actor) {
 		e.extraTurnQueue = append(e.extraTurnQueue, actorKey(actor))
 	}
 }
@@ -346,6 +359,7 @@ func (e *CombatEngine) addProceedingWithOptionsLocked(actor *CombatFighter, amou
 			amount *= e.phase2bZeroFourGaugeGainScaleLocked(actor)
 			amount *= e.phase3bGaugePushScaleLocked(actor)
 			amount *= e.hero150138GaugeGainScaleLocked(actor)
+			amount *= e.bossAuditEnemyATBGainScaleLocked(actor)
 			if amount == 0 {
 				return
 			}
@@ -384,9 +398,6 @@ func (e *CombatEngine) addProceedingWithOptionsLocked(actor *CombatFighter, amou
 	}
 	before := actor.Proceeding
 	actor.Proceeding += amount
-	if actor.Proceeding > 1.0 {
-		actor.Proceeding = 1.0
-	}
 	if actor.Proceeding < 0 {
 		actor.Proceeding = 0
 	}
@@ -402,12 +413,53 @@ func (e *CombatEngine) addProceedingWithOptionsLocked(actor *CombatFighter, amou
 	// 否则客户端只在 6016 的 roleproceedlist 刷新（画面无平滑滑动）。
 	// 段内 → postbe(10)；段外 → roundendbe(8)（queueBuffEffectLocked 统一分流）。
 	// 顺序：按 addProceeding 的调用顺序追加，客户端按数组顺序播放。
+	// #3 显示保护：内部保留 >=1.0 溢出真值用于先后排序，wire 下发截断到 [0, 1.0]。
+	wireProceeding := actor.Proceeding
+	if wireProceeding > 1.0 {
+		wireProceeding = 1.0
+	}
 	e.queueBuffEffectLocked(buffEffectWire{
 		Side:     string(actor.Side),
 		Pos:      actor.Position,
 		EffectID: proceedingEffectID,
-		Param1:   actor.Proceeding,
+		Param1:   wireProceeding,
 	})
+}
+
+// initTeamProceedingLocked 在战斗/波次/接力初始化时为指定阵营每名单位按 SkillFWBattleRNG
+// 抽取严格落在 [0, 0.05) 的初始行动条（HelpData：开局敌我随机提升 0~5%）。调用方必须已持 e.mu。
+func (e *CombatEngine) initTeamProceedingLocked(side UnitSide) {
+	if e == nil {
+		return
+	}
+	team := e.teamForSideLocked(side)
+	if len(team) == 0 {
+		return
+	}
+	rt := e.SkillFWLiveLocked()
+	wave := e.Wave
+	if wave <= 0 {
+		wave = 1
+	}
+	for _, f := range sortedFighters(team) {
+		if f == nil {
+			continue
+		}
+		key := SkillFWRollKey{
+			BattleID:     int64(e.BattleID),
+			Scope:        SkillFWIdemScopeCast,
+			InvocationID: uint64(wave),
+			Axis:         SkillFWRollAxisInitialProceeding,
+			Cause:        "init_proceeding:" + string(f.Side) + "#" + itoa32(f.Position),
+			Ordinal:      uint16(f.Position),
+		}
+		idx, issues := rt.RNG.SkillFWDrawIndex(key, 500, "initial_proceeding")
+		if skillFWHasBlockingIssue(issues) || idx < 0 {
+			f.Proceeding = 0
+			continue
+		}
+		f.Proceeding = float32(idx) / 10000.0
+	}
 }
 
 // AddProceedingForTest 供跨包测试直接验证行动条推拉与 5109 束缚门禁。

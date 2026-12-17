@@ -133,7 +133,7 @@ func (e *CombatEngine) t114PierceNamedCDLocked(victim, attacker *CombatFighter) 
 			n = v
 		}
 	}
-	if t60Roll(prob) {
+	if e.rollT60PercentLocked(victim, prob, "t114:hitb:cd:"+itoa32(holder.OverviewID), uint16(victim.Position)) {
 		t114ReduceOwnedFamilyCD(victim, t114HouFaIDs, n)
 	}
 	if e.t114AttackWasPiercingLocked(attacker, victim) {

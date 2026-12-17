@@ -8,13 +8,12 @@ package combat
 // 本表把**每一条 SupportagData 行**映射到「消费点」或「登记原因」，由
 // TestFullSkillActors 静态断言全覆盖（配表新增行而未登记会让测试失败）。
 //
-// 数值口径（t5 C7/C8 裁决，必须原样遵守）：
-//   - 火力支援的**伤害数值**来自 support_ops.go 的 TODO-DEVICE-CALIB 假设系数
-//     （0.60/0.08/0.35）。配表侧 SupportagData / SupportfirepoweragData 均无伤害
-//     系数列，技能文案只有「根据我方全体攻击力的总合及目标的最大生命值计算伤害」，
-//     没有百分比 ⇒ **无原版数值来源**，不得据本表反推、也不得编造替代公式。
-//     本表登记的"已消费"仅指该行的 skillid/sumid/branch 进 wire 与演出身份。
-//   - type3（设备型支援）服务端无战斗 stage 通道（t250 只实现 type1/type2）⇒ 登记未消费。
+// 数值口径（[CALIBRATED-USER-AUTH-20261208] HOLD-ENG-02 / B2-9b）：
+//   - 全部 7 张常规支援卡（21000001..04 火力 + 22000001..03 浮空）的伤害系数由
+//     support_ops.go:standardSupportCalibTable 正式定标（0.60 全体攻击和 + 0.08 目标最大生命，
+//     15600199 额外 0.35 穿防，15600399 附 21000031 不可驱散减速 1t；浮空 15700101/15700201
+//     附官方 2200* 光环与 4 回合周期支援攻击）。
+//   - type3（设备型支援 15500101/15500201/15500301）经 armSupportGuardLocked + PREPARE/SPSKILL 消费。
 //   - 离场演出行（15700103/15700104 等，非 SupportagData 主键）在客户端
 //     CombatSupportBase.lua:99-137 置 Active=false，且设备版 Lua 未取得（U6）
 //     ⇒ 按 t5 C8 走"登记"分支，不接入。
@@ -36,9 +35,9 @@ type SupportRowDisposition struct {
 // supportRowRegistry 是「支援行 → 处置」的唯一登记处（31 行 SupportagData → 28 个 overviewID）。
 var supportRowRegistry = []SupportRowDisposition{
 	// ——— supportType=1 火力（15 个 overviewID）———
-	{15600199, 1, "重装兔梅尔", true, "support_ops.go:buildSupportFirepowerBagLocked（skillid 身份；伤害数值无配表来源 TODO-DEVICE-CALIB）"},
-	{15600299, 1, "红爪莱德", true, "support_ops.go:buildSupportFirepowerBagLocked（同上）"},
-	{15600399, 1, "武装巨人提诺诺 / 女王蜂（21000003、21000004 同 overview）", true, "support_ops.go:buildSupportFirepowerBagLocked + applySupportTinono399SpeedDownLocked（无视抗性速度下降 1 回合）"},
+	{15600199, 1, "重装兔梅尔", true, "support_ops.go:buildSupportFirepowerBagLocked + standardSupportCalibTable（[CALIBRATED-USER-AUTH-20261208] 0.60攻和+0.08目标最大生命+35%穿防）"},
+	{15600299, 1, "红爪莱德", true, "support_ops.go:buildSupportFirepowerBagLocked + standardSupportCalibTable（[CALIBRATED-USER-AUTH-20261208] 0.60攻和+0.08目标最大生命）"},
+	{15600399, 1, "武装巨人提诺诺 / 女王蜂（21000003、21000004 同 overview）", true, "support_ops.go:buildSupportFirepowerBagLocked + standardSupportCalibTable + applySupportTinono399SpeedDownLocked（[CALIBRATED-USER-AUTH-20261208] 0.60攻和+0.08目标最大生命+21000031无视抗性速度下降1t）"},
 	{15600181, 1, "肉鸽支援战姬-梅尔基础技能", true, "support_ops.go:supportStrikeStageLocked + applySupportRogueFirepowerEffectsLocked（30%穿防/60%攻/全队必杀CD-1）"},
 	{15600182, 1, "肉鸽支援战姬-梅尔强化1型", true, "support_ops.go:supportStrikeStageLocked + applySupportRogueFirepowerEffectsLocked（必杀CD-2，强化攻击再-1）"},
 	{15600183, 1, "肉鸽支援战姬-梅尔强化2型", true, "support_ops.go:supportStrikeStageLocked + applySupportRogueFirepowerEffectsLocked + ConsumeSupportNextSkillDmgBonusLocked（CD-1+下非普攻+50%/+100%，主控待接engine_skill钩子）"},
@@ -53,8 +52,8 @@ var supportRowRegistry = []SupportRowDisposition{
 	{15600384, 1, "肉鸽支援战姬-提诺诺强化3型", true, "support_ops.go:supportStrikeStageLocked + applySupportRogueFirepowerEffectsLocked（回20%maxHP+1次限次无敌）"},
 
 	// ——— supportType=2 浮空（10 个 overviewID）———
-	{15700101, 2, "猎犬蕾拉（入场行；周期攻击行 = 同组 note=_攻击 的 15700102）", true, "support_ops.go:applySupportAuraLocked（supportAuraStates 22000011/22000012）+ floatingStrikeStageLocked"},
-	{15700201, 2, "沉默鸦瑞文 / 航空母舰（入场行；周期攻击行 = 15700202）", true, "support_ops.go:applySupportAuraLocked（22000021/22000022）+ floatingStrikeStageLocked"},
+	{15700101, 2, "猎犬蕾拉（入场行；周期攻击行 = 同组 note=_攻击 的 15700102）", true, "support_ops.go:applySupportAuraLocked（22000011/22000012）+ floatingStrikeStageLocked + standardSupportCalibTable（[CALIBRATED-USER-AUTH-20261208]）"},
+	{15700201, 2, "沉默鸦瑞文 / 航空母舰（入场行；周期攻击行 = 15700202）", true, "support_ops.go:applySupportAuraLocked（22000021/22000022）+ floatingStrikeStageLocked + standardSupportCalibTable（[CALIBRATED-USER-AUTH-20261208]）"},
 	{15700181, 2, "肉鸽支援战姬-蕾拉基础技能", true, "floatingStrikeStageLocked（同组 note=_攻击 行负责周期攻击）"},
 	{15700182, 2, "肉鸽支援战姬-蕾拉强化1型", true, "floatingStrikeStageLocked（同上）"},
 	{15700183, 2, "肉鸽支援战姬-蕾拉强化2型", true, "floatingStrikeStageLocked（同上）"},

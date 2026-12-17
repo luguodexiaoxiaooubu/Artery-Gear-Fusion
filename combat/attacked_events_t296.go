@@ -151,7 +151,7 @@ func (e *CombatEngine) t296OncePerCycleRound(f *CombatFighter, skillID int32, ru
 	return true
 }
 
-// t296RoundOnce 一段时间内（每 N 回合）最多一次：记录上次触发的回合号。
+// t296RoundOnce 一段时间内（每 N 回合）最多一次：记录上次触发的大回合号（currentCycleRoundLocked）。
 func (e *CombatEngine) t296EveryNRounds(f *CombatFighter, skillID int32, rule string, n int32) bool {
 	if n <= 0 {
 		return true
@@ -159,11 +159,12 @@ func (e *CombatEngine) t296EveryNRounds(f *CombatFighter, skillID int32, rule st
 	if e.t296Gate == nil {
 		e.t296Gate = map[string]int32{}
 	}
+	cur := e.currentCycleRoundLocked()
 	key := actorKey(f) + "|" + itoa32(skillID) + "|" + rule
-	if last, ok := e.t296Gate[key]; ok && e.Round-last < n {
+	if last, ok := e.t296Gate[key]; ok && cur-last < n {
 		return false
 	}
-	e.t296Gate[key] = e.Round
+	e.t296Gate[key] = cur
 	return true
 }
 
@@ -273,17 +274,15 @@ func (e *CombatEngine) t296QueueNamedCounter(holder, attacker *CombatFighter, sk
 		IsFighterStunned(holder) || fighterHasSkillLock(holder) || t35CounterQueuedFor(e, holder) {
 		return false
 	}
-	dmg, _ := e.singleHitDamageLocked(holder, attacker, holder.EffectiveAtk(), 1.0)
-	if dmg < 1 {
-		dmg = 1
-	}
-	e.t60Actions = append(e.t60Actions, t60Action{
-		Stageparam: 3, ActorSide: holder.Side, ActorPos: holder.Position,
-		TargetSide: attacker.Side, TargetPos: attacker.Position,
-		DamageValue: dmg, FinalHp: attacker.HP, FinalShield: attacker.Shield,
-		SkillSumID: sk.SumID, SkillBranchID: sk.BranchID, SkillOvID: sk.OverviewID,
+	e.queueSingleHitActionLocked(singleHitActionSpec{
+		Stageparam:       3,
+		Actor:            holder,
+		Target:           attacker,
+		Skill:            sk,
+		Rate:             1.0,
+		Kind:             oathAttackCounter,
+		NotifySpecialHit: true,
 	})
-	e.t114OnSpecialHitLocked(attacker, 3)
 	return true
 }
 
@@ -331,14 +330,15 @@ func (e *CombatEngine) t296QueueFullProfileShieldCounter(holder, attacker *Comba
 	if holder.IsDead || attacker.IsDead || holder.Side == attacker.Side {
 		return false
 	}
-	// slot 用持有者技能表实找（指针优先，其次同 Overview/Level/Pos），不猜。
+	// slot 用持有者技能表按槽位升序实找（指针优先，其次同 Overview/Level/Pos），不猜。
 	slot := int32(-1)
-	for i, cand := range holder.Skills {
+	for _, i := range skillFWLiveFighterSlots(holder) {
+		cand := holder.Skills[i]
 		if cand == nil {
 			continue
 		}
 		if cand == sk || (cand.OverviewID == sk.OverviewID && cand.SkillLevel == sk.SkillLevel && cand.SkillPos == sk.SkillPos) {
-			slot = int32(i)
+			slot = i
 			break
 		}
 	}
@@ -418,19 +418,39 @@ func (e *CombatEngine) t296OnAttackedWithPolicyLocked(victim, attacker *CombatFi
 				}
 			}
 		}
-		// P3 为友方全体推进行动条 P%（两种原文写法）
-		if pct, ok := e.t216FltOfLocked(ov, lv, reT296PushAllAllies); ok {
-			for _, ally := range e.t296AliveAllies(victim, false) {
-				e.addProceedingLocked(ally, float32(pct)/100.0)
-			}
-		} else if pct, ok := e.t216FltOfLocked(ov, lv, reT296PushAlliesB); ok {
-			for _, ally := range e.t296AliveAllies(victim, true) {
-				e.addProceedingLocked(ally, float32(pct)/100.0)
+		// P3 为友方全体推进行动条 P%（两种原文写法；A-P0-05：15900707 由 skills_full_mod_part04 OnAttackedHit 独占）
+		if ov != 15900707 {
+			if pct, ok := e.t216FltOfLocked(ov, lv, reT296PushAllAllies); ok {
+				for _, ally := range e.t296AliveAllies(victim, false) {
+					e.addProceedingLocked(ally, float32(pct)/100.0)
+				}
+			} else if pct, ok := e.t216FltOfLocked(ov, lv, reT296PushAlliesB); ok {
+				for _, ally := range e.t296AliveAllies(victim, true) {
+					e.addProceedingLocked(ally, float32(pct)/100.0)
+				}
 			}
 		}
-		// P4 受到攻击时增加自身行动条 P%（与 216 A2「推进自身行动条」措辞不同，各归各的规则）
-		if pct, ok := e.t216FltOfLocked(ov, lv, reT296PushSelf); ok {
-			e.addProceedingLocked(victim, float32(pct)/100.0)
+		// P4 受到攻击时增加自身行动条 P%（与 216 A2「推进自身行动条」措辞不同，各归各的规则；
+		// A-P0-05 & B-P1-07：15111703 由 skills_full_mod_part04 按「敌方有处于束缚状态的目标时」独占）
+		if ov != 15111703 {
+			if pct, ok := e.t216FltOfLocked(ov, lv, reT296PushSelf); ok {
+				allowSelfPush := true
+				for _, rawTxt := range t144ExactTextsReadOnly(ov, lv, e.textDescEnabledLocked()) {
+					if strings.Contains(config.StripDescTags(rawTxt), "敌方有处于束缚状态的目标时") {
+						allowSelfPush = false
+						for _, foe := range e.t47LivingFoesLocked(victim) {
+							if t296HasStateInfluence(foe, 5109) {
+								allowSelfPush = true
+								break
+							}
+						}
+						break
+					}
+				}
+				if allowSelfPush {
+					e.addProceedingLocked(victim, float32(pct)/100.0)
+				}
+			}
 		}
 		// C1/C2 同属 counter 域：仅本次 allowCounter 为真时才进 pattern/RNG。
 		if allowCounter {
@@ -439,7 +459,7 @@ func (e *CombatEngine) t296OnAttackedWithPolicyLocked(victim, attacker *CombatFi
 				// 防御力上升 = BuffstateData influence 1002（turn_start_f8_impl.go:28 f8sItemDefUp 50999002；
 				// support_ops.go:51 记 50999052 也是 1002），不用序号猜。
 				if p := parseT12Int(m[1], 0); p > 0 && t296HasStateInfluence(victim, t296InfluenceDefUp) {
-					if t296Roll(p) {
+					if e.rollT296PercentLocked(victim, p, "t296:counter-defup:"+itoa32(ov), uint16(victim.Position)) {
 						if csk := t60UsableBasicSkill(victim); csk != nil {
 							e.t296QueueNamedCounter(victim, attacker, csk)
 						}
@@ -452,7 +472,7 @@ func (e *CombatEngine) t296OnAttackedWithPolicyLocked(victim, attacker *CombatFi
 					p := parseT12Int(m[1], 0)
 					name := strings.TrimSpace(m[2])
 					if p > 0 && name != "" {
-						if t296Roll(p) {
+						if e.rollT296PercentLocked(victim, p, "t296:counter-named:"+itoa32(ov), uint16(victim.Position)) {
 							if named := t296CounterSkill(victim, name, ov, lv); named != nil {
 								e.t296QueueNamedCounter(victim, attacker, named)
 							}
@@ -465,7 +485,7 @@ func (e *CombatEngine) t296OnAttackedWithPolicyLocked(victim, attacker *CombatFi
 		if m, ok := e.t12MatchLocked(ov, lv, reT296TauntAttacker); ok {
 			p := parseT12Int(m[1], 0)
 			dur := parseT12Int(m[2], 0)
-			if p > 0 && dur > 0 && t296Roll(p) {
+			if p > 0 && dur > 0 && e.rollT296PercentLocked(attacker, p, "t296:taunt:"+itoa32(ov), uint16(attacker.Position)) {
 				if spec := t296SpecFor(ov, lv, BuffInfluenceTaunt, BuffInfluenceTauntAreaAll, BuffInfluenceTauntAreaGroup); spec != nil {
 					spec.Duration = dur
 					spec.Label = "t296:taunt:" + itoa32(ov)
@@ -478,7 +498,7 @@ func (e *CombatEngine) t296OnAttackedWithPolicyLocked(victim, attacker *CombatFi
 		}
 		// S1 P% 概率获得追加回合
 		if p, ok := e.t216IntOfLocked(ov, lv, reT296ExtraTurn); ok {
-			if t296Roll(p) {
+			if e.rollT296PercentLocked(victim, p, "t296:extraturn:"+itoa32(ov), uint16(victim.Position)) {
 				e.t39QueueExtraTurnPostLocked(victim)
 			}
 		}
@@ -495,34 +515,38 @@ func (e *CombatEngine) t296OnAttackedWithPolicyLocked(victim, attacker *CombatFi
 				}
 			}
 		}
-		// S3 P% 概率对攻击者造成速度下降 M 回合
-		if m, ok := e.t12MatchLocked(ov, lv, reT296AtkSpeedLow); ok {
-			p := parseT12Int(m[1], 0)
-			dur := parseT12Int(m[2], 0)
-			if p > 0 && dur > 0 && t296Roll(p) {
-				if spec := t296SpecFor(ov, lv); spec != nil {
-					spec.Duration = dur
-					spec.Label = "t296:spddown:" + itoa32(ov)
-					spec.SourceSide, spec.SourcePos = victim.Side, victim.Position
-					e.applyBuffLocked(attacker.Side, attacker.Position, spec)
+		// S3 P% 概率对攻击者造成速度下降 M 回合（A-P1-02：SkillAll 已接管受击 ApplyStatus 时让位）
+		if e.skillFWLive == nil || !e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(victim, sk, "hit", SkillFWOpApplyStatus) {
+			if m, ok := e.t12MatchLocked(ov, lv, reT296AtkSpeedLow); ok {
+				p := parseT12Int(m[1], 0)
+				dur := parseT12Int(m[2], 0)
+				if p > 0 && dur > 0 && e.rollT296PercentLocked(attacker, p, "t296:spddown:"+itoa32(ov), uint16(attacker.Position)) {
+					if spec := t296SpecFor(ov, lv); spec != nil {
+						spec.Duration = dur
+						spec.Label = "t296:spddown:" + itoa32(ov)
+						spec.SourceSide, spec.SourcePos = victim.Side, victim.Position
+						e.applyBuffLocked(attacker.Side, attacker.Position, spec)
+					}
 				}
 			}
 		}
-		// S4 不存在防御力上升则赋予防御力上升 M 回合（可带推条），每回合 1 次
-		if m, ok := e.t12MatchLocked(ov, lv, reT296DefUpAbsent); ok {
-			dur := parseT12Int(m[1], 0)
-			pct := float64(0)
-			if len(m) > 2 {
-				pct = t275Flt(m[2])
-			}
-			if dur > 0 && !t296HasStateInfluence(victim, t296InfluenceDefUp) && e.t296OncePerRound(victim, ov, "defup") {
-				if spec := t296SpecFor(ov, lv); spec != nil {
-					spec.Duration = dur
-					spec.Label = "t296:defup:" + itoa32(ov)
-					spec.SourceSide, spec.SourcePos = victim.Side, victim.Position
-					e.applyBuffLocked(victim.Side, victim.Position, spec)
-					if pct > 0 {
-						e.addProceedingLocked(victim, float32(pct)/100.0)
+		// S4 不存在防御力上升则赋予防御力上升 M 回合（可带推条），每回合 1 次（A-P1-03：SkillAll 已接管受击 ApplyStatus 时让位，确保单一节流账本）
+		if e.skillFWLive == nil || !e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(victim, sk, "hit", SkillFWOpApplyStatus) {
+			if m, ok := e.t12MatchLocked(ov, lv, reT296DefUpAbsent); ok {
+				dur := parseT12Int(m[1], 0)
+				pct := float64(0)
+				if len(m) > 2 {
+					pct = t275Flt(m[2])
+				}
+				if dur > 0 && !t296HasStateInfluence(victim, t296InfluenceDefUp) && e.t296OncePerRound(victim, ov, "defup") {
+					if spec := t296SpecFor(ov, lv); spec != nil {
+						spec.Duration = dur
+						spec.Label = "t296:defup:" + itoa32(ov)
+						spec.SourceSide, spec.SourcePos = victim.Side, victim.Position
+						e.applyBuffLocked(victim.Side, victim.Position, spec)
+						if pct > 0 {
+							e.addProceedingLocked(victim, float32(pct)/100.0)
+						}
 					}
 				}
 			}
@@ -558,8 +582,8 @@ func (e *CombatEngine) t296OnAttackedWithPolicyLocked(victim, attacker *CombatFi
 					}
 					for _, tgt := range targets {
 						extra := landedDamage
-						if full, _ := e.singleHitDamageLocked(victim, tgt, landedDamage, 1.0); full > 0 && full < landedDamage {
-							cut := landedDamage - full
+						if full := e.singleHitDamageLocked(victim, tgt, landedDamage, 1.0); full.Dmg > 0 && full.Dmg < landedDamage {
+							cut := landedDamage - full.Dmg
 							pierceCut := cut * (100 - shot.pierce) / 100
 							extra = landedDamage - pierceCut
 						}
@@ -572,33 +596,36 @@ func (e *CombatEngine) t296OnAttackedWithPolicyLocked(victim, attacker *CombatFi
 			}
 		}
 		// S8 15901018：反射伤害（基础 N% + 暴击额外 K%）与高伤赋予命中率/防御上升。
-		if m, ok := e.t12MatchLocked(ov, lv, reT296HitCap); ok {
-			basePct := parseT12Int(m[2], 0)
-			critPct := parseT12Int(m[3], 0)
-			if landedDamage > 0 && basePct > 0 {
-				refl := int32(int64(landedDamage) * int64(basePct) / 100)
-				if e.t296LastHitCrit && critPct > 0 {
-					refl += int32(int64(landedDamage) * int64(critPct) / 100)
-				}
-				if refl > 0 {
-					e.t64ApplyAuxDamageLocked(victim, attacker, refl)
+		// A-P0-06：若 SkillFullModifierRule.OnAttackedHit 已接管该技能（如 15901018），t296 让位以防双倍反伤与双挂状态。
+		if rule, hasFull := lookupSkillFullModifierRule(ov); !hasFull || rule.OnAttackedHit == nil {
+			if m, ok := e.t12MatchLocked(ov, lv, reT296HitCap); ok {
+				basePct := parseT12Int(m[2], 0)
+				critPct := parseT12Int(m[3], 0)
+				if landedDamage > 0 && basePct > 0 {
+					refl := int32(int64(landedDamage) * int64(basePct) / 100)
+					if e.t296LastHitCrit && critPct > 0 {
+						refl += int32(int64(landedDamage) * int64(critPct) / 100)
+					}
+					if refl > 0 {
+						e.t64ApplyAuxDamageLocked(victim, attacker, refl)
+					}
 				}
 			}
-		}
-		if m, ok := e.t12MatchLocked(ov, lv, reT296HitCapBuff); ok {
-			thr := parseT12Int(m[1], 0)
-			dur := parseT12Int(m[2], 0)
-			maxHP := victim.EffectiveMaxHP()
-			if thr > 0 && dur > 0 && landedDamage > 0 && maxHP > 0 &&
-				int64(landedDamage)*100 > int64(thr)*int64(maxHP) {
-				for _, sp := range ActiveBuffSpecsForSkill(ov, lv) {
-					spec := BuffSpecFromConfig(sp.StateID, dur)
-					if spec == nil {
-						continue
+			if m, ok := e.t12MatchLocked(ov, lv, reT296HitCapBuff); ok {
+				thr := parseT12Int(m[1], 0)
+				dur := parseT12Int(m[2], 0)
+				maxHP := victim.EffectiveMaxHP()
+				if thr > 0 && dur > 0 && landedDamage > 0 && maxHP > 0 &&
+					int64(landedDamage)*100 > int64(thr)*int64(maxHP) {
+					for _, sp := range ActiveBuffSpecsForSkill(ov, lv) {
+						spec := BuffSpecFromConfig(sp.StateID, dur)
+						if spec == nil {
+							continue
+						}
+						spec.Label = "t296:hitcapbuff:" + itoa32(ov)
+						spec.SourceSide, spec.SourcePos = victim.Side, victim.Position
+						e.applyBuffLocked(victim.Side, victim.Position, spec)
 					}
-					spec.Label = "t296:hitcapbuff:" + itoa32(ov)
-					spec.SourceSide, spec.SourcePos = victim.Side, victim.Position
-					e.applyBuffLocked(victim.Side, victim.Position, spec)
 				}
 			}
 		}
@@ -679,7 +706,7 @@ func (e *CombatEngine) t296OnAttackedWithPolicyLocked(victim, attacker *CombatFi
 								p = up
 							}
 						}
-						if t296Roll(p) {
+						if e.rollT296PercentLocked(holder, p, "t296:counter-allypos:"+itoa32(ov), uint16(holder.Position)) {
 							name := ""
 							if mn, ok3 := e.t12MatchLocked(ov, lv, reT296CounterSkillName); ok3 {
 								name = strings.TrimSpace(mn[1])

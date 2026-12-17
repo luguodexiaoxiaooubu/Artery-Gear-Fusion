@@ -38,10 +38,11 @@ func (s *Store) migrateLegacySkipTicketsLocked() int {
 		count, found := s.migrateLegacySkipTicketLocked(uid)
 		if found && count > 0 {
 			moved += int(count)
+			s.markPlayerDirtyLocked(uid)
 		}
 	}
 	if moved > 0 {
-		s.saveLocked()
+		s.saveDirtyLocked()
 		log.Printf("[STORE] migrated legacy 1603 skip-ticket items into currency balances: %d", moved)
 	}
 	return moved

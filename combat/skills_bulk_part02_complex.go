@@ -19,6 +19,25 @@ func init() {
 			})
 		}
 	}
+	// 15012703 / 15012704：〈吸引火力〉(50999510) 已由 activeSpecAdjustRules 丢弃并由
+	// skills_full_mod_part02 part02GrantHighestMaxHPAllyTaunt 独占；移除原表冗余 Chance=0 占位项（含 15012704 重复项）。
+	for _, ov := range []int32{15012703, 15012704} {
+		for lv := int32(1); lv <= 2; lv++ {
+			key := SkillFWLiveSkillKey(false, ov, lv)
+			effs := skillsFullPart02ComplexTable[key]
+			if len(effs) == 0 {
+				continue
+			}
+			kept := make([]SkillAllEffect, 0, len(effs))
+			for _, ef := range effs {
+				if ef.Action == SkillFWOpApplyStatus && ef.Chance == 0 && ef.StateID == 40300002 {
+					continue
+				}
+				kept = append(kept, ef)
+			}
+			skillsFullPart02ComplexTable[key] = kept
+		}
+	}
 }
 
 func skillsFullPart02ComplexRule(key SkillFWSkillKey, _ CombatSkill) ([]SkillAllEffect, bool) {

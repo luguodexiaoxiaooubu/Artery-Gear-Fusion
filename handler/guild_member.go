@@ -141,6 +141,8 @@ func (h *GuildHandler) handleCreate(uid int32, body []byte) []byte {
 func (h *GuildHandler) handleQuit(uid int32, body []byte) []byte {
 	var code int32 = errOK
 	var pairs []guildWirePair
+	now := guildNow()
+	kickCd := guildKickCdSeconds()
 	h.store.GuildTx(func(gw *storage.GuildWorld) {
 		g := gw.GuildOf(uid)
 		if g == nil {
@@ -153,6 +155,13 @@ func (h *GuildHandler) handleQuit(uid int32, body []byte) []byte {
 		}
 		gw.RemoveMember(g, uid)
 		removeApplies(gw, uid)
+		// GP-7：主动退会同样写入 24h 入盟冷却（GuildconfigData[2009].data1=86400）。
+		if kickCd > 0 {
+			if gw.GuildJoinCd == nil {
+				gw.GuildJoinCd = map[int32]int64{}
+			}
+			gw.GuildJoinCd[uid] = now + kickCd
+		}
 		if g.MemberCount() == 0 {
 			delete(gw.Guilds, g.ID)
 		}
@@ -175,6 +184,8 @@ func (h *GuildHandler) handleDisbandWithPeers(uid int32, body []byte) ([]byte, [
 	var player *pb.GuildPlayerWire
 	var guildName string
 	var peers []int32
+	now := guildNow()
+	kickCd := guildKickCdSeconds()
 	h.store.GuildTx(func(gw *storage.GuildWorld) {
 		g := gw.GuildOf(uid)
 		if g == nil {
@@ -186,11 +197,23 @@ func (h *GuildHandler) handleDisbandWithPeers(uid int32, body []byte) ([]byte, [
 			return
 		}
 		guildName = g.Name
+		// GP-7：解散同盟写入会长 24h 入盟冷却（UIGuildCreateCtrl.lua:225 GuildconfigData[2009]）。
+		cdUntil := int64(0)
+		if kickCd > 0 {
+			cdUntil = now + kickCd
+			if gw.GuildJoinCd == nil {
+				gw.GuildJoinCd = map[int32]int64{}
+			}
+			gw.GuildJoinCd[uid] = cdUntil
+		}
 		m := g.Members[uid]
 		if m != nil {
 			cp := *m
 			cp.GuildID = 0
 			cp.PermissionLevel = 0
+			if cdUntil > 0 {
+				cp.CdTime = cdUntil
+			}
 			player = memberToWire(&cp)
 		}
 		for memberUID := range g.Members {
@@ -353,12 +376,19 @@ func (h *GuildHandler) handlePermissionChange(uid int32, body []byte) []byte {
 			code = errOperationNotAllow
 			return
 		}
-		// 只允许在「普通成员(0) / 副会长(2)」之间切换，会长(1)不可转让（17026 为 dead_enum）。
-		if level != 0 && level != 2 {
+		// GP-6：支持 0=普通成员、2=副会长、1=转让会长（UIGuildOperateTipCtrl.lua:120-145）。
+		// 转让会长时把 target 升为 1、原会长降为普通成员 0 并同步 g.PresidentUID。
+		if level != 0 && level != 1 && level != 2 {
 			code = errOperationNotAllow
 			return
 		}
-		g.Members[target].PermissionLevel = level
+		if level == 1 {
+			g.Members[target].PermissionLevel = 1
+			g.Members[uid].PermissionLevel = 0
+			g.PresidentUID = target
+		} else {
+			g.Members[target].PermissionLevel = level
+		}
 		pairs = collectGuildWires([]*model.GuildRecord{g}, true)
 	})
 	h.fillChats(pairs)

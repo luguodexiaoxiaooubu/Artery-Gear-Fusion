@@ -15,6 +15,7 @@ func (s *TCPServer) handleALLPoolInfo(conn net.Conn, pkt *TCPPacket, state *tcpC
 		writeTCPPacket(conn, state, pkt.MsgID, b)
 	} else {
 		log.Printf("[TCP] ALLPoolInfo marshal 失败: %v", err)
+		s.sendTCPError(conn, state, 9998)
 	}
 }
 
@@ -29,6 +30,7 @@ func (s *TCPServer) handleDrawCard(conn net.Conn, pkt *TCPPacket, state *tcpConn
 		writeTCPPacket(conn, state, pkt.MsgID, b)
 	} else {
 		log.Printf("[TCP] DrawCard marshal 失败: %v", err)
+		s.sendTCPError(conn, state, 9998)
 		return
 	}
 	// 10011 夹层 + 7006 同保底组概率同步推（与 HTTP 双通一致）。
@@ -37,6 +39,7 @@ func (s *TCPServer) handleDrawCard(conn net.Conn, pkt *TCPPacket, state *tcpConn
 			pc := &pb.PlayerChangeInfo{Currency: sync.Currencies, Items: sync.ConsumedItems, ArmorGirls: sync.AGInfos, Equips: sync.Equips}
 			if pcBytes, err := pb.MarshalPlayerChangeInfo(pc); err == nil && len(pcBytes) > 0 {
 				writeTCPPacket(conn, state, int32(pb.CmdEnum_CmdEnum_PlayerChangeInfo), pcBytes)
+				state.notePushedCurrency(pc.Currency)
 			}
 		}
 		if ptBytes, err := s.gachaHandler.BuildPoolTypePush(state.uid); err == nil && len(ptBytes) > 0 {
@@ -61,11 +64,13 @@ func (s *TCPServer) handleCardGetReward(conn net.Conn, pkt *TCPPacket, state *tc
 				pc := &pb.PlayerChangeInfo{Currency: stepSync.Currencies, ArmorGirls: stepSync.AGInfos, Equips: stepSync.Equips}
 				if pcBytes, perr := pb.MarshalPlayerChangeInfo(pc); perr == nil && len(pcBytes) > 0 {
 					writeTCPPacket(conn, state, int32(pb.CmdEnum_CmdEnum_PlayerChangeInfo), pcBytes)
+					state.notePushedCurrency(pc.Currency)
 				}
 			}
 		}
 	} else {
 		log.Printf("[TCP] CardGetReward marshal 失败: %v", err)
+		s.sendTCPError(conn, state, 9998)
 	}
 }
 
@@ -80,6 +85,7 @@ func (s *TCPServer) handleGetHistoryRecord(conn net.Conn, pkt *TCPPacket, state 
 		writeTCPPacket(conn, state, pkt.MsgID, b)
 	} else {
 		log.Printf("[TCP] HistoryRecord marshal 失败: %v", err)
+		s.sendTCPError(conn, state, 9998)
 	}
 }
 
@@ -104,6 +110,7 @@ func (s *TCPServer) handleDrawCardNew(conn net.Conn, pkt *TCPPacket, state *tcpC
 		}
 	} else {
 		log.Printf("[TCP] DrawCardNew marshal 失败")
+		s.sendTCPError(conn, state, 9998)
 	}
 }
 
@@ -121,10 +128,12 @@ func (s *TCPServer) handleSelectResult(conn net.Conn, pkt *TCPPacket, state *tcp
 			pc := &pb.PlayerChangeInfo{ArmorGirls: sync.AGInfos}
 			if pcBytes, err := pb.MarshalPlayerChangeInfo(pc); err == nil && len(pcBytes) > 0 {
 				writeTCPPacket(conn, state, int32(pb.CmdEnum_CmdEnum_PlayerChangeInfo), pcBytes)
+				state.notePushedCurrency(pc.Currency)
 			}
 		}
 	} else {
 		log.Printf("[TCP] SelectResult marshal 失败")
+		s.sendTCPError(conn, state, 9998)
 	}
 }
 
@@ -142,6 +151,7 @@ func (s *TCPServer) handleBuyCard(conn net.Conn, pkt *TCPPacket, state *tcpConnS
 		}
 	} else {
 		log.Printf("[TCP] BuyCard marshal 失败: %v", err)
+		s.sendTCPError(conn, state, 9998)
 	}
 }
 
@@ -159,5 +169,6 @@ func (s *TCPServer) handleCardCurrencyTransformClear(conn net.Conn, pkt *TCPPack
 		}
 	} else {
 		log.Printf("[TCP] TransformClear marshal 失败: %v", err)
+		s.sendTCPError(conn, state, 9998)
 	}
 }

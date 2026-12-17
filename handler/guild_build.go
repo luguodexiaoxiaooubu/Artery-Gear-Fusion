@@ -87,14 +87,16 @@ func (h *GuildHandler) handleSupportList(uid int32, body []byte) []byte {
 	var code int32 = errOK
 	var infos []*pb.GuildSupportInfoWire
 	var guildName string
+	now := guildNow()
 	h.store.GuildTx(func(gw *storage.GuildWorld) {
 		g := gw.GuildOf(uid)
 		if g == nil {
 			code = errNotInGuild
 			return
 		}
+		ensureGuildDaily(g, now)
 		guildName = g.Name
-		infos = supportWires(g)
+		infos = supportWires(g, uid)
 	})
 	for _, info := range infos {
 		if info.GuildPlayer != nil {
@@ -136,12 +138,14 @@ func (h *GuildHandler) handleInitSupport(uid int32, body []byte) []byte {
 	if !validItem {
 		code = errOperationNotAllow
 	} else {
+		now := guildNow()
 		h.store.GuildTx(func(gw *storage.GuildWorld) {
 			g := gw.GuildOf(uid)
 			if g == nil {
 				code = errNotInGuild
 				return
 			}
+			ensureGuildDaily(g, now)
 			m := g.Members[uid]
 			if m == nil {
 				code = errNotInGuild
@@ -152,22 +156,31 @@ func (h *GuildHandler) handleInitSupport(uid int32, body []byte) []byte {
 				code = errGuildSupportInitRepeat
 				return
 			}
+			supNum := supEntry.SupNum
+			if supNum <= 0 {
+				supNum = 1
+			}
 			supMax := guildSupportMaxNum
 			if supEntry.MaxNum > 0 {
 				supMax = supEntry.MaxNum
 			}
 			m.TodaySupportInit = 1
-			m.MaxSupportNum = supMax
+			if m.MaxSupportNum <= 0 {
+				m.MaxSupportNum = guildSupportMaxNum
+			}
 			guildName = g.Name
 			st := g.SupportState(uid)
+			st.RequesterUID = uid
 			st.ItemID = itemID
 			st.ExclID = supEntry.ID
-			if st.SingleSupportNum <= 0 {
-				st.SingleSupportNum = 1
-			}
+			st.SingleSupportNum = supNum
+			st.SupportNum = 0
 			st.SupportMaxNum = supMax
-			st.RefreshTime = guildNow()
-			infos := supportWires(g)
+			st.ReceivedNum = 0
+			st.State = 0
+			st.Supporters = map[int32]bool{}
+			st.RefreshTime = now
+			infos := supportWires(g, uid)
 			for _, i := range infos {
 				if i.GuildPlayer != nil && i.GuildPlayer.UID == uid {
 					info = i
@@ -189,23 +202,22 @@ func (h *GuildHandler) handleInitSupport(uid int32, body []byte) []byte {
 	return b.Bytes()
 }
 
-// handleSupport 对应 17024 GuildSupport：支援公会成员的助战单位（来源 GuildsupportData_Xls）。
+// handleSupport 对应 17024 GuildSupport：支援公会成员的助战请求（来源 GuildsupportData_Xls）。
 func (h *GuildHandler) handleSupport(uid int32, body []byte) []byte {
 	f, err := pb.ParseFields(body)
 	if err != nil {
 		return errRsp(errOperationNotAllow)
 	}
-	itemID := f.Int32(1)
-	supEntry, validItem := findGuildSupportByItem(itemID)
-	if !validItem {
+	targetOrItemID := f.Int32(1)
+	if targetOrItemID <= 0 {
 		return errRsp(errOperationNotAllow)
 	}
 
 	now := guildNow()
 	day := guildDayStart(now)
 	res := h.store.CommitGuildSupport(
-		uid, itemID, supEntry, day,
-		guildSupportMaxNum, errNotInGuild, errOperationNotAllow, errGuildSupportTooLarge, errLackMaterial,
+		uid, targetOrItemID, day,
+		guildSupportMaxNum, errNotInGuild, errOperationNotAllow, errGuildSupportTooLarge, errGuildSupportRepeat, errLackMaterial,
 	)
 	if res.Code != errOK {
 		return errRsp(res.Code)
@@ -217,8 +229,8 @@ func (h *GuildHandler) handleSupport(uid int32, body []byte) []byte {
 	h.store.GuildRead(func(w *storage.GuildWorld) {
 		if g := w.GuildOf(uid); g != nil {
 			guildName = g.Name
-			for _, i := range supportWires(g) {
-				if i.GuildPlayer != nil && i.GuildPlayer.UID == uid {
+			for _, i := range supportWires(g, uid) {
+				if i.GuildPlayer != nil && i.GuildPlayer.UID == res.TargetUID {
 					info = i
 					break
 				}
@@ -227,7 +239,7 @@ func (h *GuildHandler) handleSupport(uid int32, body []byte) []byte {
 		}
 	})
 	if info != nil && info.GuildPlayer != nil {
-		info.GuildPlayer.ChatInfo = h.chatInfo(uid, guildName)
+		info.GuildPlayer.ChatInfo = h.chatInfo(info.GuildPlayer.UID, guildName)
 	}
 	h.fillChats(pairs)
 	b := pb.NewWireBuf(512)

@@ -15,10 +15,10 @@ package storage
 // 行里 itemid=1009 的 costnum。81 个关卡只落 7 个 costID（66202001..66202007），
 // 对应 15/18/21/24/27/30/33（query_config 逐行核对，见报告 §2）。
 //
-// 本文件只做「配表 -> 数值」，不做折扣：客户端面板上的活动半价
-// （PromotionInfoManager.GetAllActivePowerDatas）与 halfenergy 半价道具
-// （Utility.lua:9537-9551）都是客户端展示层机制，服务端当前无对应数据源，
-// 保持旧行为（按基础值扣），差异在报告「未验证/风险」中登记。
+// 基础体力按配表真源读取；定向减能凭证（1060）由本文件的
+// ResolveChoiceEnergyCharge / resolveCounterfeitHalfEnergyLocked 统一按
+// CounterfeitcopiesData_Xls.halfenergy* 与 SystemconfigData_Xls[99900225] /
+// PromotionconfigData_Xls(template==13) 权威折算。
 
 import (
 	"log"
@@ -28,10 +28,19 @@ import (
 )
 
 const (
+	// BattleTypeMain 是客户端 EnumBattle.main（Utility.lua:15 = 1，主线普通/困难/支线）。
+	BattleTypeMain int32 = 1
+
+	// BattleTypeMaze 是客户端 EnumBattle.maze（Utility.lua:15 = 2，区域探索）。
+	BattleTypeMaze int32 = 2
+
 	// BattleTypeCounterfeit 是客户端 EnumBattle.counterfeit（Utility.lua:15 = 4），
 	// 与 network 包 battleTypeCounterfeit 同值；storage 不能反向 import network，
 	// 故在此独立定义，改值时两处必须同步。
 	BattleTypeCounterfeit int32 = 4
+
+	// BattleTypeSpire 是客户端 EnumBattle.spire（Utility.lua:15 = 5，热熔裂缝 / 三色塔）。
+	BattleTypeSpire int32 = 5
 
 	// BattleTypeMaterial 是客户端 EnumBattle.material（Utility.lua:15 = 3，数据采集 / 觉醒材料本），
 	// 与 network 包 battleTypeMaterial 同值。MaterialData_Xls[10110] 与
@@ -90,6 +99,11 @@ func BaseEnergyCost(sectionID, battleType int32) int32 {
 		}
 		return LegacyBaseEnergyCost
 	}
+	if battleType == BattleTypeSpire {
+		if cost, ok := spireBaseEnergyCost(sectionID); ok {
+			return cost
+		}
+	}
 	if eq, ok := eventQuestOf(sectionID); ok && eq != nil && eq.BattleID > 0 {
 		useNoTime := false
 		if mgr := config.GetConfigManager(); mgr != nil {
@@ -133,6 +147,17 @@ func BaseEnergyCost(sectionID, battleType int32) int32 {
 			sectionID, battleType, LegacyBaseEnergyCost)
 		return LegacyBaseEnergyCost
 	}
+	if battleType != BattleTypeMain && hasMaterialConfig(sectionID) {
+		if cost, ok := materialBaseEnergyCost(sectionID); ok {
+			return cost
+		}
+		log.Printf("[PVE] 数据采集基础能源配表缺失 section=%d battleType=%d（保持旧 %d），请检查 MaterialData_Xls/ItemcostData_Xls",
+			sectionID, battleType, LegacyBaseEnergyCost)
+		return LegacyBaseEnergyCost
+	}
+	if cost, ok := sectionBaseEnergyCost(sectionID); ok {
+		return cost
+	}
 	if hasMaterialConfig(sectionID) {
 		if cost, ok := materialBaseEnergyCost(sectionID); ok {
 			return cost
@@ -141,11 +166,68 @@ func BaseEnergyCost(sectionID, battleType int32) int32 {
 			sectionID, battleType, LegacyBaseEnergyCost)
 		return LegacyBaseEnergyCost
 	}
-	if battleType == BattleTypeCounterfeit {
-		log.Printf("[PVE] 目标歼灭基础能源配表缺失 section=%d battleType=%d（保持旧 %d），请检查 CounterfeitcopiesData_Xls/ItemcostData_Xls",
-			sectionID, battleType, LegacyBaseEnergyCost)
-	}
 	return LegacyBaseEnergyCost
+}
+
+// BattleEnergyCharge 描述单次战斗/轮次的权威体力与减能凭证结算方案。
+type BattleEnergyCharge struct {
+	BasePower    int32 // 折前基础体力
+	PowerCost    int32 // 折后实际体力（未用凭证时等于 BasePower）
+	UseVoucher   bool  // 本次是否真正触发减能凭证（1060）
+	VoucherID    int32 // 凭证货币 ID（CounterfeitcopiesData.halfenergyid[0]，当前 1060）
+	VoucherCount int32 // 单次消耗凭证数（CounterfeitcopiesData.halfenergyid[1]，当前 1）
+}
+
+// ResolveChoiceEnergyCharge 为 2002 ChoiceSection 预检解析本次进战的权威体力与减能凭证方案。
+func (s *Store) ResolveChoiceEnergyCharge(uid, sectionID, battleType int32, wantVoucher bool, multipleReward int32) BattleEnergyCharge {
+	now := time.Now().Unix()
+	if s == nil {
+		base := BaseEnergyCost(sectionID, battleType)
+		return BattleEnergyCharge{BasePower: base, PowerCost: base}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	base := s.battleEnergyCostLocked(uid, sectionID, battleType, now)
+	return s.resolveCounterfeitHalfEnergyLocked(uid, sectionID, battleType, base, wantVoucher, multipleReward, now)
+}
+
+// resolveCounterfeitHalfEnergyLocked 依据原版配表与客户端规则裁决单次目标歼灭是否生效减能凭证：
+//   - 仅限目标歼灭（battleType == BattleTypeCounterfeit）；
+//   - 基础体力 > 0 且非多倍奖励（multipleReward <= 1）；
+//   - 全局开关 99900225==1 且当前无生效中的体力减免活动（PromotionconfigData template==13）；
+//   - 关卡配表 halfenergy==1 且 halfenergyid/halfenergynum 合法；
+//   - 玩家当前持有足额凭证货币（currencyBalanceAtLocked >= voucherCount）。
+//
+// 任一条件不满足则回退全价体力且 UseVoucher=false。Caller must hold s.mu (read or write).
+func (s *Store) resolveCounterfeitHalfEnergyLocked(
+	uid, sectionID, battleType, basePower int32,
+	wantVoucher bool,
+	multipleReward int32,
+	now int64,
+) BattleEnergyCharge {
+	charge := BattleEnergyCharge{
+		BasePower: basePower,
+		PowerCost: basePower,
+	}
+	if !wantVoucher || basePower <= 0 || multipleReward > 1 || battleType != BattleTypeCounterfeit {
+		return charge
+	}
+	cfg := config.GetConfigManager()
+	if cfg == nil || !cfg.IsHalfEnergyVoucherEnabledAt(time.Unix(now, 0)) {
+		return charge
+	}
+	itemID, itemCount, rateBps, ok := cfg.CounterfeitHalfEnergySpec(sectionID)
+	if !ok {
+		return charge
+	}
+	if s == nil || uid <= 0 || s.currencyBalanceAtLocked(uid, itemID, now) < int64(itemCount) {
+		return charge
+	}
+	charge.PowerCost = config.ApplyHalfEnergyDiscount(basePower, rateBps)
+	charge.UseVoucher = true
+	charge.VoucherID = itemID
+	charge.VoucherCount = itemCount
+	return charge
 }
 
 // BattleEnergyCost 返回针对玩家当前状态的关卡基础体力消耗（2002 预检与 2003 实扣共用同一口径）。
@@ -159,6 +241,11 @@ func (s *Store) BattleEnergyCost(uid, sectionID, battleType int32) int32 {
 }
 
 func (s *Store) battleEnergyCostLocked(uid, sectionID, battleType int32, now int64) int32 {
+	if battleType == BattleTypeSpire {
+		if cost, ok := spireBaseEnergyCost(sectionID); ok {
+			return cost
+		}
+	}
 	if battleType != BattleTypeDarkArea {
 		if eq, ok := eventQuestOf(sectionID); ok && eq != nil && eq.BattleID > 0 {
 			useNoTime, _ := s.eventQuestUseNoTimeLocked(uid, sectionID, now)
@@ -227,6 +314,68 @@ func darkAreaBaseEnergyCost(sectionID int32) (int32, bool) {
 		return 0, false
 	}
 	row, ok := itemCostRowOf(da.EnterCost[0])
+	if !ok || row == nil {
+		return 0, false
+	}
+	for _, e := range row.MoneyCost {
+		if e.ItemID == energyCoinItemID {
+			if e.CostNum < 0 {
+				return 0, true
+			}
+			return e.CostNum, true
+		}
+	}
+	return 0, true
+}
+
+// spireBaseEnergyCost 解析热熔裂缝 / 三色塔（battleType=5）的体力消耗：
+// SpireData_Xls.enterCost[0] -> ItemcostData_Xls.moneyCost[1009]（配表 66204001..05 均为 0）。
+func spireBaseEnergyCost(sectionID int32) (int32, bool) {
+	mgr := config.GetConfigManager()
+	if mgr == nil {
+		return 0, false
+	}
+	sp, ok := mgr.GetSpireData(sectionID)
+	if !ok || sp == nil {
+		return 0, false
+	}
+	if len(sp.EnterCost) == 0 || sp.EnterCost[0] <= 0 {
+		return 0, true
+	}
+	row, ok := itemCostRowOf(sp.EnterCost[0])
+	if !ok || row == nil {
+		return 0, false
+	}
+	for _, e := range row.MoneyCost {
+		if e.ItemID == energyCoinItemID {
+			if e.CostNum < 0 {
+				return 0, true
+			}
+			return e.CostNum, true
+		}
+	}
+	return 0, true
+}
+
+// sectionBaseEnergyCost 解析主线/困难/支线关卡（SectionData_Xls.mapCost）的体力消耗：
+// 对齐客户端 Utility.SectionCost（work/device_lua_all/Utility.lua:9479-9489）：
+// mapCost==0 -> 0；mapCost==66201000 -> 8（普通）；mapCost==66201001 -> 12（困难）。
+func sectionBaseEnergyCost(sectionID int32) (int32, bool) {
+	mgr := config.GetConfigManager()
+	if mgr == nil {
+		return 0, false
+	}
+	sec, ok := mgr.GetSection(sectionID)
+	if !ok || sec == nil {
+		return 0, false
+	}
+	if sec.MapCost == 0 {
+		return 0, true
+	}
+	if sec.MapCost < 0 {
+		return 0, true
+	}
+	row, ok := itemCostRowOf(sec.MapCost)
 	if !ok || row == nil {
 		return 0, false
 	}

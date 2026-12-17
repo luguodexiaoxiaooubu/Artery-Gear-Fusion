@@ -325,19 +325,11 @@ func (e *CombatEngine) calibRemoveHolderAllyMaxHPAuraLocked(holder *CombatFighte
 		if ally == nil || len(ally.Buffs) == 0 {
 			continue
 		}
-		changed := false
-		kept := ally.Buffs[:0]
-		for _, b := range ally.Buffs {
-			if b != nil && len(b.Label) >= len(calibAllyMaxHPLabelPrefix) &&
+		if e.removeFighterBuffsLocked(ally, "calib_maxhp_aura_clear", func(b *CombatBuff) bool {
+			return len(b.Label) >= len(calibAllyMaxHPLabelPrefix) &&
 				b.Label[:len(calibAllyMaxHPLabelPrefix)] == calibAllyMaxHPLabelPrefix &&
-				b.SourceSide == holder.Side && b.SourcePos == holder.Position {
-				changed = true
-				continue
-			}
-			kept = append(kept, b)
-		}
-		ally.Buffs = kept
-		if changed {
+				b.SourceSide == holder.Side && b.SourcePos == holder.Position
+		}) > 0 {
 			calibClampFighterHPToMax(ally)
 		}
 	}
@@ -356,22 +348,17 @@ func (e *CombatEngine) calibSyncAllyMaxHPAurasLocked() {
 			if f == nil || len(f.Buffs) == 0 {
 				continue
 			}
-			changed := false
-			kept := f.Buffs[:0]
-			for _, b := range f.Buffs {
-				if b != nil && len(b.Label) >= len(calibAllyMaxHPLabelPrefix) &&
+			if e.removeFighterBuffsLocked(f, "calib_maxhp_aura_prune", func(b *CombatBuff) bool {
+				if len(b.Label) >= len(calibAllyMaxHPLabelPrefix) &&
 					b.Label[:len(calibAllyMaxHPLabelPrefix)] == calibAllyMaxHPLabelPrefix {
 					src := e.fighterLocked(b.SourceSide, b.SourcePos)
 					if e.passivesDisabled || src == nil || src.IsDead || src == f ||
 						skillFullFighterHoldsSkillLocked(src, 115000007, 15900304) == nil {
-						changed = true
-						continue
+						return true
 					}
 				}
-				kept = append(kept, b)
-			}
-			f.Buffs = kept
-			if changed {
+				return false
+			}) > 0 {
 				calibClampFighterHPToMax(f)
 			}
 		}

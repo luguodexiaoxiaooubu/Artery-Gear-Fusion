@@ -183,7 +183,7 @@ func (e *CombatEngine) t78NamedKillEnergyLocked(killer *CombatFighter, acting *C
 		}
 		var added int32
 		for i := 0; i < kills; i++ {
-			if clause.Chance < 100 && !t35CounterRoll(clause.Chance) {
+			if clause.Chance < 100 && !e.rollT35CounterPercentLocked(killer, clause.Chance, "t78:killenergy:"+itoa32(sk.OverviewID), uint16(i)) {
 				continue
 			}
 			if n := e.t35AddCPLocked(killer, clause.Gain); n > 0 {

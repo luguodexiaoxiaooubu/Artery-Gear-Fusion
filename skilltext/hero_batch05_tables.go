@@ -26,96 +26,33 @@ func lookupLevel[T any](level int32, table []T) (T, bool) {
 	return table[level-1], true
 }
 
-type h05RatePair struct{ atk, maxHP float64 }
-type h05RateTriple struct{ atk, maxHP, def float64 }
-
 var (
-	h05SPClariceS1Rates     = []float64{106, 111.3, 111.3, 121.9, 121.9, 143.1}
-	h05SPClariceS1DownProbs = []int32{35, 35, 40, 40, 50, 50}
-	h05SPClariceS3Rates     = []float64{159, 170.0, 174.9, 174.9, 190.8, 206.7}
-
-	h05ValeriaS1Table = []h05RateTriple{
-		{53, 4.2, 50}, {55.7, 4.5, 52.5}, {55.7, 4.5, 52.5},
-		{58.3, 4.7, 55}, {58.3, 4.7, 55}, {63.6, 5.1, 60}, {68.9, 5.5, 65},
-	}
-	h05ValeriaS1DefDownProbs = []int32{35, 35, 40, 40, 50, 50, 50}
+	h05SPClariceS1DownProbs  = []int32{35, 35, 40, 40, 50, 50}
 	h05ValeriaS2Probs        = []int32{50, 55, 65, 75}
-	h05ValeriaS3Table        = []h05RateTriple{
-		{74.2, 6.6, 50}, {77.9, 7.0, 52.5}, {77.9, 7.0, 52.5}, {77.9, 7.0, 52.5},
-		{85.3, 7.6, 57.5}, {85.3, 7.6, 57.5}, {96.5, 8.6, 65},
-	}
-	h05ValeriaS3MarkProbs = []int32{75, 75, 85, 85, 85, 100, 100}
-
-	h05AkasiaS1Table = []h05RatePair{
-		{100.7, 4.0}, {105.7, 4.2}, {105.7, 4.2}, {115.8, 4.6}, {115.8, 4.6}, {135.9, 5.4},
-	}
-	h05AkasiaS1StunProbs = []int32{20, 20, 25, 25, 35, 35}
-	h05AkasiaS2MaxHPPcts = []float64{10, 10, 15, 15, 20, 20}
-	h05AkasiaS2SharePcts = []float64{8, 10, 10, 13, 13, 16}
-	h05AkasiaS3Rates     = []float64{84.8, 89, 89, 89, 89, 101.8}
-
-	h05ClariceS1Rates        = []float64{116.6, 122.4, 122.4, 134.1, 134.1, 151.6}
 	h05ClariceS1PushPcts     = []float64{8, 8, 11, 11, 15, 15}
 	h05ClariceS2PushPcts     = []float64{40, 45, 55, 55, 65, 80}
 	h05ClariceS3CounterRates = []float64{137.8, 151.5, 151.5, 151.5, 151.5, 179.1}
 	h05ClariceS3PushPcts     = []float64{20, 20, 25, 25, 35, 35}
-
-	h05PrishiaS1Table = []h05RatePair{
-		{53, 6.4}, {55.7, 6.7}, {55.7, 6.7}, {61.0, 7.3}, {61.0, 7.3}, {68.9, 8.3},
-	}
-	h05PrishiaS1AtkDownProbs = []int32{25, 25, 30, 30, 35, 35}
-	h05PrishiaS3Table        = []h05RatePair{
-		{84.8, 12.7}, {89.0, 13.4}, {89.0, 13.4}, {97.5, 14.6}, {97.5, 14.6}, {110.2, 16.5},
-	}
 )
 
 // ---------- SP克拉丽丝 ----------
 
-func H05SPClariceS1Rate(level int32) (float64, bool) { return lookupLevel(level, h05SPClariceS1Rates) }
 func H05SPClariceS1DowntimeProb(level int32) (int32, bool) {
 	return lookupLevel(level, h05SPClariceS1DownProbs)
 }
-func H05SPClariceS3Rate(level int32) (float64, bool) { return lookupLevel(level, h05SPClariceS3Rates) }
 
 // ---------- 瓦蕾莉亚 ----------
 
-func H05ValeriaS1Rates(level int32) (atk, maxHP, def float64, ok bool) {
-	r, ok := lookupLevel(level, h05ValeriaS1Table)
-	return r.atk, r.maxHP, r.def, ok
-}
-func H05ValeriaS1DefDownProb(level int32) (int32, bool) {
-	return lookupLevel(level, h05ValeriaS1DefDownProbs)
-}
 func H05ValeriaS2Prob(level int32) (int32, bool) { return lookupLevel(level, h05ValeriaS2Probs) }
-func H05ValeriaS3Rates(level int32) (atk, maxHP, def float64, ok bool) {
-	r, ok := lookupLevel(level, h05ValeriaS3Table)
-	return r.atk, r.maxHP, r.def, ok
-}
-func H05ValeriaS3MarkProb(level int32) (int32, bool) {
-	return lookupLevel(level, h05ValeriaS3MarkProbs)
-}
 
 // ---------- 艾卡西亚 ----------
 
-func H05AkasiaS1Rates(level int32) (atk, maxHP float64, ok bool) {
-	r, ok := lookupLevel(level, h05AkasiaS1Table)
-	return r.atk, r.maxHP, ok
-}
-func H05AkasiaS1StunProb(level int32) (int32, bool) { return lookupLevel(level, h05AkasiaS1StunProbs) }
-func H05AkasiaS2MaxHPPct(level int32) (float64, bool) {
-	return lookupLevel(level, h05AkasiaS2MaxHPPcts)
-}
-func H05AkasiaS2SharePct(level int32) (float64, bool) {
-	return lookupLevel(level, h05AkasiaS2SharePcts)
-}
-func H05AkasiaS3Rate(level int32) (float64, bool) { return lookupLevel(level, h05AkasiaS3Rates) }
 func H05AkasiaS3HitDownProb(level int32) (int32, bool) {
 	return lookupLevel(level, h05SPClariceS1DownProbs)
 }
 
 // ---------- 克拉丽斯 ----------
 
-func H05ClariceS1Rate(level int32) (float64, bool) { return lookupLevel(level, h05ClariceS1Rates) }
 func H05ClariceS1PushPct(level int32) (float64, bool) {
 	return lookupLevel(level, h05ClariceS1PushPcts)
 }
@@ -130,14 +67,6 @@ func H05ClariceS3CounterPushPct(level int32) (float64, bool) {
 }
 
 // ---------- 普莉西亚 ----------
-
-func H05PrishiaS1Rates(level int32) (atk, maxHP float64, ok bool) {
-	r, ok := lookupLevel(level, h05PrishiaS1Table)
-	return r.atk, r.maxHP, ok
-}
-func H05PrishiaS1AtkDownProb(level int32) (int32, bool) {
-	return lookupLevel(level, h05PrishiaS1AtkDownProbs)
-}
 
 // H05PrishiaS2ShieldAmount 能量档位护罩量（L1..L6 × 档0/1/2）。
 func H05PrishiaS2ShieldAmount(level int32, tier int) (int32, bool) {
@@ -156,11 +85,6 @@ func H05PrishiaS2Refund(tier int) (int32, bool) {
 		return 0, false
 	}
 	return int32(tier + 2), true
-}
-
-func H05PrishiaS3Rates(level int32) (atk, maxHP float64, ok bool) {
-	r, ok := lookupLevel(level, h05PrishiaS3Table)
-	return r.atk, r.maxHP, ok
 }
 
 // H05PrishiaS3TierProb 能量门档位概率（档0:≥20 攻击下降；档1:≥40 攻击下降；档2:≥60 攻击下降+暴伤下降）。

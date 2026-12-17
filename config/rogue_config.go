@@ -4,6 +4,12 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
+)
+
+var (
+	rogueSkillGroupMaxTiersMu sync.RWMutex
+	rogueSkillGroupMaxTiers   = make(map[int32]int32)
 )
 
 // ============================================================================
@@ -328,24 +334,53 @@ func (m *ConfigManager) loadRogueLuaTablesLocked(actualDir string) (loaded bool,
 	// 8. RogueskillgroupData_Xls
 	skillGroups := make(map[int32]*RogueSkillGroupConfig, 72)
 	skillGroupIDs := make([]int32, 0, 72)
+	parsedMaxTiers := make(map[int32]int32, 72)
 	if err := scanLuaXlsRows(paths["RogueskillgroupData_Xls.lua"], func(id int32, kv map[string]string) {
+		changeAvail := parseLuaInt32(kv["changeAvailable"])
+		star := parseLuaInt32(kv["star"])
 		skillGroups[id] = &RogueSkillGroupConfig{
 			ID:              id,
 			Group:           parseLuaInt32(kv["group"]),
 			Icon:            parseLuaString(kv["icon"]),
-			ChangeAvailable: parseLuaInt32(kv["changeAvailable"]),
-			Star:            parseLuaInt32(kv["star"]),
+			ChangeAvailable: changeAvail,
+			Star:            star,
 			EventLink:       parseLuaInt32(kv["eventLink"]),
 			GetCost:         parseLuaInt32(kv["getCost"]),
 			UpdateCost:      parseLuaInt32(kv["updateCost"]),
 			ChangeCost:      parseLuaInt32(kv["changeCost"]),
 			CodexShow:       parseLuaInt32(kv["codexShow"]),
 		}
+		// 严格按配表实际存在的 info1..info3 列确定 MaxTier：
+		// 40301..40304 虽为 3★ 但仅配置 info0..info2（无 info3），MaxTier=2；
+		// 其余 3★ 有 info3 -> MaxTier=3，2★ -> MaxTier=2，1★ -> MaxTier=1。
+		var maxTier int32
+		if parseLuaString(kv["info3"]) != "" {
+			maxTier = 3
+		} else if parseLuaString(kv["info2"]) != "" {
+			maxTier = 2
+		} else if parseLuaString(kv["info1"]) != "" {
+			maxTier = 1
+		}
+		if maxTier <= 0 {
+			if changeAvail == 1 {
+				if star >= 3 {
+					maxTier = 3
+				} else {
+					maxTier = 2
+				}
+			} else {
+				maxTier = 1
+			}
+		}
+		parsedMaxTiers[id] = maxTier
 		skillGroupIDs = append(skillGroupIDs, id)
 	}); err != nil {
 		return false, fmt.Errorf("parse RogueskillgroupData_Xls.lua: %w", err)
 	}
 	sort.Slice(skillGroupIDs, func(i, j int) bool { return skillGroupIDs[i] < skillGroupIDs[j] })
+	rogueSkillGroupMaxTiersMu.Lock()
+	rogueSkillGroupMaxTiers = parsedMaxTiers
+	rogueSkillGroupMaxTiersMu.Unlock()
 
 	// 9. RogueuniqueincreaseData_Xls
 	uniqueIncreases := make(map[int32]*RogueUniqueIncreaseConfig, 40)
@@ -618,6 +653,28 @@ func (m *ConfigManager) RogueSkillGroup(id int32) (*RogueSkillGroupConfig, bool)
 	defer m.mu.RUnlock()
 	c, ok := m.rogueSkillGroups[id]
 	return c, ok
+}
+
+// RogueSkillGroupMaxTier 返回指定祝福在 RogueskillgroupData_Xls 中由 info1..info3 决定的最大强化分支档位。
+// 40301..40304 无 info3 返回 2；其余 3★ 返回 3，2★ 返回 2，1★ 返回 1。
+func (m *ConfigManager) RogueSkillGroupMaxTier(id int32) int32 {
+	sg, ok := m.RogueSkillGroup(id)
+	if !ok || sg == nil {
+		return 0
+	}
+	rogueSkillGroupMaxTiersMu.RLock()
+	mt, has := rogueSkillGroupMaxTiers[id]
+	rogueSkillGroupMaxTiersMu.RUnlock()
+	if has && mt > 0 {
+		return mt
+	}
+	if sg.ChangeAvailable == 1 {
+		if sg.Star >= 3 {
+			return 3
+		}
+		return 2
+	}
+	return 1
 }
 
 func (m *ConfigManager) RogueAllSkillGroups() []*RogueSkillGroupConfig {

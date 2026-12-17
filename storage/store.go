@@ -6,6 +6,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,9 +61,8 @@ type Store struct {
 	playerStones map[int32]map[int32]int32      // uid -> 强化石 id -> 数量
 	// 一键穿戴预设（CmdID 4040/4041/4039）：uid -> 预设id -> 预设。老快照无此键 → nil，冷启动兼容。
 	playerEquipPreinstalls map[int32]map[int32]*model.EquipPreinstall
-	// 已发放或已载入的最大装备 updateTime（毫秒）。仅允许通过 sync/atomic
-	// 读取、CAS 分配和取最大值合并，禁止普通读写。
-	lastEquipUpdateTime int64
+	// 已发放或已载入的最大装备 updateTime（毫秒）。使用 atomic.Int64 保证无锁单调递增与并发安全。
+	lastEquipUpdateTime atomic.Int64
 	// t5：存量装备主属性一次性归一是否已执行（存档载入早于配表初始化，
 	// 加载期归一无效，故由 EnsureEquipMainAttrsNormalized 在配表可用后补一次全量修复）。
 	equipMainAttrSwept bool
@@ -73,16 +75,20 @@ type Store struct {
 	// weaponId/levelId/levelUnlockId；默认初始化绝不赠送（nil/空 map 保持空）。
 	playerArmorGirlWeapons     map[int32]map[int32]*model.ArmorGirlWeapon // uid -> agGUID -> ArmorGirlWeapon
 	nextSuperCatBallID         int32
-	lastSuperCatBallUpdateTime int64
+	lastSuperCatBallUpdateTime atomic.Int64
 	// rankSeedReset 是 Task-Fix-01 一次性迁移标记（持久化）：历史种子值 rank==1
 	// 是否已归 0。见 storage/armorgirl_rank.go ArmorGirlRankSeedReset。
 	rankSeedReset bool
 	// starterLockNormalized 是一次性迁移标记（持久化）：历史 t61 遗留的初始战姬
 	// 默认锁（10000001/10000011）是否已清洗。已清洗后不再覆盖玩家主动上锁。
 	starterLockNormalized bool
-	// CmdID 4001 战姬升级：战姬侧独立计数器（不持久化，启动后按存档内
-	// 既有 UpdateTime 播种），避免与装备侧互相干扰。
-	lastArmorGirlUpdateTime int64
+	// schemaVersion 是全局库一次性启动迁移的单调版本号（持久化至 kv_meta "schema_version"）。
+	schemaVersion int32
+	// deferredConfigRepairUIDs 记录 Load() 发生在 ConfigManager 就绪前时延后的待配表修复 uid。
+	deferredConfigRepairUIDs map[int32]struct{}
+	// CmdID 4001 战姬升级：战姬侧独立严格递增水位（已持久化至 kv_meta last_armor_girl_update_time，
+	// 老档缺键时在 Load 中幂等播种，热路径无锁 CAS 推进），避免与装备侧互相干扰。
+	lastArmorGirlUpdateTime atomic.Int64
 	battleSessions          map[string]*model.BattleSession // sessionID -> BattleSession
 	// lastWonBattle 记录本进程内每次 6021 战斗胜利：uid -> sectionID -> battleID。
 	// 供 2003 SettleAccounts 的 premature-win 守卫使用（内存态，重启即失；
@@ -105,7 +111,7 @@ type Store struct {
 	playerTasks        map[int32]map[int32]*model.PlayerTaskProgress  // uid -> taskID -> 进度
 	playerMails        map[int32][]*model.PlayerMail                  // uid -> 邮件列表（按 ID 升序）
 	playerHandbook     map[int32]map[int32]*model.PlayerHandbookGroup // uid -> handbookID -> 解锁记录
-	lastItemUpdateTime int64                                          // 道具 updateTime 严格递增计数器
+	lastItemUpdateTime atomic.Int64                                   // 道具 updateTime 严格递增原子水位
 	// GM 邮件全局实例号。它不是持久水位：进程内单调递增，首次使用时扫描
 	// 现存全部邮件并以 Unix 秒为下界，避免删除邮件后立刻复用旧实例号。
 	nextGMMailID int32
@@ -232,6 +238,20 @@ type Store struct {
 	// can release s.mu during SQLite disk I/O and detect concurrent per-uid writes.
 	playerWriteEpoch map[int32]uint64
 
+	// agUIDSource, when non-nil (staged purchase sub-Store), delegates allocAGUID()
+	// directly to the live parent Store's atomic counter so AG minting never causes
+	// cross-player false retries on nextAGUID.
+	agUIDSource *Store
+
+	// atomicShardTxDiskHook is an optional test-only callback fired right before
+	// lock-free SQLite disk I/O in runAtomicPlayerShardTx.
+	atomicShardTxDiskHook func(attempt int, uid int32)
+
+	// ST-16: 世界 Boss 历史/首杀记录与全服群发邮件状态直接作为 Store 值字段持有
+	// （零值安全，兼容 &Store{} 单测构造，彻底去除全局 weak.Pointer 注册表）。
+	wbGlobal      wbGlobalState
+	broadcastMail broadcastMailState
+
 	// O(1) reverse index cache for per-UID shard assembly (uidIndexMu strictly nested
 	// inside Store.mu; invalidated atomically via uidIndexDirty on global index mutations).
 	uidIndexDirty   atomic.Bool
@@ -256,22 +276,235 @@ func (s *Store) LockUID(uid int32) func() {
 	return mu.Unlock
 }
 
+// SchemaVersion returns the current persisted storage migration schema version.
+func (s *Store) SchemaVersion() int32 {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.schemaVersion
+}
+
+// MarkSchemaVersionCurrent advances the store's schema version monotonically to
+// CurrentStorageSchemaVersion and schedules global metadata persistence.
+func (s *Store) MarkSchemaVersionCurrent() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.schemaVersion >= CurrentStorageSchemaVersion {
+		return
+	}
+	s.schemaVersion = CurrentStorageSchemaVersion
+	s.saveGlobalLocked()
+}
+
+// recordDeferredConfigRepairLocked queues uid for post-Load config-dependent repair.
+// Caller must hold s.mu write lock.
+func (s *Store) recordDeferredConfigRepairLocked(uid int32) {
+	if uid <= 0 {
+		return
+	}
+	if s.deferredConfigRepairUIDs == nil {
+		s.deferredConfigRepairUIDs = make(map[int32]struct{})
+	}
+	s.deferredConfigRepairUIDs[uid] = struct{}{}
+}
+
 var (
 	globalStore *Store
 	once        sync.Once
 )
 
+// AccountLoginSnapshot is a lock-free value copy of the account fields needed during login.
+type AccountLoginSnapshot struct {
+	AccountID  string
+	ChannelID  string
+	SDKType    int32
+	Status     int32
+	BanEndTime int64
+}
+
+// PlayerLoginSnapshot is a lock-free value copy of player metadata needed during login/register.
+type PlayerLoginSnapshot struct {
+	UID       int32
+	AccountID string
+	Name      string
+	Level     int32
+	CreatedAt int64
+}
+
+// GetOrCreateAccountSnapshot atomically retrieves or creates an account under s.mu
+// and returns a value copy so callers never read or mutate live *model.Account pointers outside the lock.
+func (s *Store) GetOrCreateAccountSnapshot(accountID, channelID string, sdkType int32) AccountLoginSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	acc, exists := s.accounts[accountID]
+	if exists && acc != nil {
+		acc.LastLoginAt = now
+		return AccountLoginSnapshot{
+			AccountID:  acc.AccountID,
+			ChannelID:  acc.ChannelID,
+			SDKType:    acc.SDKType,
+			Status:     acc.Status,
+			BanEndTime: acc.BanEndTime,
+		}
+	}
+
+	acc = &model.Account{
+		AccountID:         accountID,
+		ChannelID:         channelID,
+		SDKType:           sdkType,
+		Status:            0,
+		RoleState:         0, // New
+		PrologueCompleted: false,
+		UnlockedPlots:     []int32{},
+		UnlockedDicts:     []int32{},
+		CreatedAt:         now,
+		LastLoginAt:       now,
+	}
+	s.accounts[accountID] = acc
+	s.saveGlobalLocked()
+	return AccountLoginSnapshot{
+		AccountID:  acc.AccountID,
+		ChannelID:  acc.ChannelID,
+		SDKType:    acc.SDKType,
+		Status:     acc.Status,
+		BanEndTime: acc.BanEndTime,
+	}
+}
+
+// GetPlayerLoginSnapshotByAccount returns a value snapshot of the player bound to accountID.
+func (s *Store) GetPlayerLoginSnapshotByAccount(accountID string) (PlayerLoginSnapshot, bool) {
+	if s == nil || accountID == "" {
+		return PlayerLoginSnapshot{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	uid, ok := s.playerByAccount[accountID]
+	if !ok {
+		return PlayerLoginSnapshot{}, false
+	}
+	p, ok := s.players[uid]
+	if !ok || p == nil {
+		return PlayerLoginSnapshot{}, false
+	}
+	return PlayerLoginSnapshot{
+		UID:       p.UID,
+		AccountID: p.AccountID,
+		Name:      p.Name,
+		Level:     p.Level,
+		CreatedAt: p.CreatedAt,
+	}, true
+}
+
+// GetPlayerLoginSnapshot returns a value snapshot of the player with the given uid.
+func (s *Store) GetPlayerLoginSnapshot(uid int32) (PlayerLoginSnapshot, bool) {
+	if s == nil || uid <= 0 {
+		return PlayerLoginSnapshot{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	p, ok := s.players[uid]
+	if !ok || p == nil {
+		return PlayerLoginSnapshot{}, false
+	}
+	return PlayerLoginSnapshot{
+		UID:       p.UID,
+		AccountID: p.AccountID,
+		Name:      p.Name,
+		Level:     p.Level,
+		CreatedAt: p.CreatedAt,
+	}, true
+}
+
+// AccountIdentityByUID returns the canonical account ID and channel ID for uid under s.mu.
+func (s *Store) AccountIdentityByUID(uid int32) (accountID, channelID string, ok bool) {
+	if s == nil || uid <= 0 {
+		return "", "", false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	p, exists := s.players[uid]
+	if !exists || p == nil || p.AccountID == "" {
+		return "", "", false
+	}
+	accountID = p.AccountID
+	if acc := s.accounts[accountID]; acc != nil {
+		channelID = acc.ChannelID
+	}
+	return accountID, channelID, true
+}
+
+// IsAccountBanned reports whether accountID currently has an active ban in Store.
+func (s *Store) IsAccountBanned(accountID string, now int64) bool {
+	if s == nil || accountID == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	acc, ok := s.accounts[accountID]
+	if !ok || acc == nil {
+		return false
+	}
+	return acc.Status == 1 && acc.BanEndTime > now
+}
+
+func isOnlineStrictEnv() bool {
+	raw := strings.TrimSpace(os.Getenv("AGF_ONLINE_STRICT"))
+	if raw == "" {
+		return false
+	}
+	v, err := strconv.ParseBool(raw)
+	return err == nil && v
+}
+
+func isSeedTestPlayerEnabled() bool {
+	if isOnlineStrictEnv() {
+		return false
+	}
+	raw := strings.TrimSpace(os.Getenv("AGF_SEED_TEST_PLAYER"))
+	if raw == "" {
+		return false
+	}
+	v, err := strconv.ParseBool(raw)
+	return err == nil && v
+}
+
+// InitFreshStore restores persisted data into s. Empty databases stay zero-account
+// by default (ST-22); the legacy existing_test_player is only seeded when
+// AGF_SEED_TEST_PLAYER=1 is explicitly configured.
+func (s *Store) InitFreshStore() {
+	if s == nil {
+		return
+	}
+	if err := s.Load(); err != nil {
+		log.Printf("[STORE] snapshot load failed (starting fresh): %v", err)
+	}
+	s.mu.RLock()
+	empty := len(s.accounts) == 0
+	s.mu.RUnlock()
+	if empty && isSeedTestPlayerEnabled() {
+		log.Printf("[STORE][SEC] AGF_SEED_TEST_PLAYER=1 enabled: seeding legacy existing_test_player on empty store")
+		if _, _, err := s.CreatePlayer("existing_test_player", "老指挥官妮欧", 17000001, "test"); err != nil {
+			log.Printf("[STORE] failed to seed existing_test_player: %v", err)
+		}
+	}
+}
+
 // GetStore returns the singleton in-memory store
 func GetStore() *Store {
 	once.Do(func() {
 		globalStore = NewStore()
-		// Restore persisted accounts first; only seed the test player on fresh start.
-		if err := globalStore.Load(); err != nil {
-			log.Printf("[STORE] snapshot load failed (starting fresh): %v", err)
-		}
-		if len(globalStore.accounts) == 0 {
-			globalStore.CreatePlayer("existing_test_player", "老指挥官妮欧", 17000001, "test")
-		}
+		globalStore.InitFreshStore()
 	})
 	return globalStore
 }
@@ -327,6 +560,9 @@ func (s *Store) storeNextAGUID(v int32) {
 }
 
 func (s *Store) allocAGUID() int32 {
+	if s.agUIDSource != nil {
+		return s.agUIDSource.allocAGUID()
+	}
 	for {
 		cur := atomic.LoadInt32(&s.nextAGUID)
 		if cur <= 0 {
@@ -337,6 +573,43 @@ func (s *Store) allocAGUID() int32 {
 		}
 		if atomic.CompareAndSwapInt32(&s.nextAGUID, cur, cur+1) {
 			return cur
+		}
+	}
+}
+
+// raiseAtomicWatermark atomically raises target to at least watermark via CAS.
+// Non-positive values (e.g. legacy snapshots missing the field) are ignored.
+// Returns true iff target was actually advanced.
+func raiseAtomicWatermark(target *atomic.Int64, watermark int64) bool {
+	if target == nil || watermark <= 0 {
+		return false
+	}
+	for {
+		cur := target.Load()
+		if watermark <= cur {
+			return false
+		}
+		if target.CompareAndSwap(cur, watermark) {
+			return true
+		}
+	}
+}
+
+// nextAtomicWatermark atomically allocates a strictly increasing millisecond watermark
+// that is at least max(time.Now().UnixMilli(), minFloor).
+func nextAtomicWatermark(target *atomic.Int64, minFloor int64) int64 {
+	floor := time.Now().UnixMilli()
+	if floor < minFloor {
+		floor = minFloor
+	}
+	for {
+		last := target.Load()
+		next := floor
+		if next <= last {
+			next = last + 1
+		}
+		if target.CompareAndSwap(last, next) {
+			return next
 		}
 	}
 }

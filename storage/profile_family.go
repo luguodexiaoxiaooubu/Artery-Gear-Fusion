@@ -7,6 +7,7 @@ package storage
 import (
 	"errors"
 	"math"
+	"sort"
 	"time"
 	"unicode/utf8"
 
@@ -21,6 +22,7 @@ var (
 	ErrProfileBadParam       = errors.New("profile: bad param")
 	ErrProfileNotOwned       = errors.New("profile: id not owned")
 	ErrProfileMissing        = errors.New("profile: entry not found")
+	ErrProfileLocked         = errors.New("profile: slot locked")
 	ErrProfileDuplicate      = errors.New("profile: already claimed")
 	ErrProfileNoStock        = errors.New("profile: insufficient items")
 	ErrProfileNoTable        = errors.New("profile: no table row")
@@ -353,47 +355,134 @@ func findDIYLocked(s *Store, uid, id int32) *model.DIYGroup {
 	return nil
 }
 
-// GetDIYGroupFashionID 返回玩家指定 DIY 展示组当前的 FashionID（未找到返回 0）。
-func (s *Store) GetDIYGroupFashionID(uid, id int32) int32 {
+// ensureDIYGroupsLocked idempotently lazy-seeds DIY groups 1..5 for legacy saves
+// and synchronizes each group's authoritative IsLock against unlockedShowSlotsLocked.
+// Caller must hold s.mu write lock.
+func (s *Store) ensureDIYGroupsLocked(uid int32) bool {
+	if s == nil || uid <= 0 {
+		return false
+	}
+	if s.playerDIYGroups == nil {
+		s.playerDIYGroups = make(map[int32][]*model.DIYGroup)
+	}
+	unlocked := int32(s.unlockedShowSlotsLocked(uid))
+	existing := make(map[int32]*model.DIYGroup, len(s.playerDIYGroups[uid]))
+	for _, g := range s.playerDIYGroups[uid] {
+		if g != nil && g.ID >= 1 && g.ID <= 5 && existing[g.ID] == nil {
+			existing[g.ID] = g
+		}
+	}
+	changed := len(s.playerDIYGroups[uid]) != 5
+	groups := make([]*model.DIYGroup, 0, 5)
+	for i := int32(1); i <= 5; i++ {
+		g := existing[i]
+		wantLock := i > unlocked
+		if g == nil {
+			g = &model.DIYGroup{
+				ID:     i,
+				Type:   1,
+				IsLock: wantLock,
+			}
+			if i == 1 {
+				g.ArmorGirlID = 10000001
+				g.FashionID = 100000010
+			}
+			changed = true
+		} else {
+			if g.IsLock != wantLock {
+				g.IsLock = wantLock
+				changed = true
+			}
+			if g.Type == 0 {
+				g.Type = 1
+				changed = true
+			}
+		}
+		groups = append(groups, g)
+	}
+	if !changed {
+		for idx, g := range s.playerDIYGroups[uid] {
+			if g != groups[idx] {
+				changed = true
+				break
+			}
+		}
+	}
+	s.playerDIYGroups[uid] = groups
+	return changed
+}
+
+// GetDIYGroup 返回玩家指定 DIY 展示组的浅拷贝（未找到返回 nil, false）。
+func (s *Store) GetDIYGroup(uid, id int32) (*model.DIYGroup, bool) {
 	if s == nil || uid <= 0 || id <= 0 {
-		return 0
+		return nil, false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if cur := findDIYLocked(s, uid, id); cur != nil {
-		return cur.FashionID
+		cp := *cur
+		return &cp, true
 	}
-	return 0
+	return nil, false
 }
 
 // UpsertDIYGroup implements 10113 (groups are fixed 1-5; unknown id rejected).
+// Lazy-seeds missing DIY groups on legacy saves, enforces unlockedShowSlotsLocked,
+// and never trusts client-supplied g.GetIsLock().
 func (s *Store) UpsertDIYGroup(uid int32, g *pb.DIYGroup) (*model.DIYGroup, error) {
 	if g == nil || g.GetId() <= 0 {
 		return nil, ErrProfileBadParam
+	}
+	if g.GetId() > 5 {
+		return nil, ErrProfileMissing
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, err := s.profilePlayerLocked(uid); err != nil {
 		return nil, err
 	}
+	s.ensureDIYGroupsLocked(uid)
+	unlocked := int32(s.unlockedShowSlotsLocked(uid))
+	if g.GetId() > unlocked {
+		return nil, ErrProfileLocked
+	}
 	cur := findDIYLocked(s, uid, g.GetId())
 	if cur == nil {
 		return nil, ErrProfileMissing
 	}
-	cur.Type, cur.IsLock, cur.Live2D = g.GetType(), g.GetIsLock(), g.GetLive2D()
-	cur.ArmorGirlID, cur.FashionID = g.GetArmorGirlId(), g.GetFashionId()
-	cur.BackgroundID, cur.CGID, cur.X, cur.Y = g.GetBackgroundId(), g.GetCgId(), g.GetX(), g.GetY()
+	typ := g.GetType()
+	if typ == 0 {
+		typ = 1
+	}
+	cur.Type = typ
+	cur.IsLock = false
+	if typ == 2 {
+		cur.Live2D, cur.ArmorGirlID, cur.FashionID, cur.BackgroundID = false, 0, 0, 0
+		cur.CGID, cur.X, cur.Y = g.GetCgId(), g.GetX(), g.GetY()
+	} else {
+		cur.Live2D = g.GetLive2D()
+		cur.ArmorGirlID, cur.FashionID, cur.BackgroundID = g.GetArmorGirlId(), g.GetFashionId(), g.GetBackgroundId()
+		cur.CGID, cur.X, cur.Y = 0, 0, 0
+	}
 	s.savePlayerLocked(uid)
-	return cur, nil
+	cp := *cur
+	return &cp, nil
 }
 
-// SetShowDIYGroup implements 10114 (missing group -> error; never nil-derefs).
+// SetShowDIYGroup implements 10114 (missing/locked group -> error; never nil-derefs).
 func (s *Store) SetShowDIYGroup(uid, id int32) (*model.DIYGroup, error) {
+	if id <= 0 || id > 5 {
+		return nil, ErrProfileMissing
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, err := s.profilePlayerLocked(uid)
 	if err != nil {
 		return nil, err
+	}
+	s.ensureDIYGroupsLocked(uid)
+	if id > int32(s.unlockedShowSlotsLocked(uid)) {
+		return nil, ErrProfileLocked
 	}
 	g := findDIYLocked(s, uid, id)
 	if g == nil {
@@ -401,11 +490,22 @@ func (s *Store) SetShowDIYGroup(uid, id int32) (*model.DIYGroup, error) {
 	}
 	p.ShowDIYGroupID = id
 	s.savePlayerLocked(uid)
-	return g, nil
+	cp := *g
+	return &cp, nil
 }
 
 // DIYToPb is the handler-level converter (exported for gateway/tests).
 func DIYToPb(m *model.DIYGroup) *pb.DIYGroup { return diyToPb(m) }
+
+// ClearPlayerDIYGroupsForTest clears uid's DIY group list to simulate a legacy save missing player_diy_groups.
+func (s *Store) ClearPlayerDIYGroupsForTest(uid int32) {
+	if s == nil || uid <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.playerDIYGroups, uid)
+}
 
 // powerBuyCountLocked reads the per-type purchase counter (caller holds lock).
 func (s *Store) powerBuyCountLocked(uid, typeID int32) int32 {
@@ -891,4 +991,24 @@ func (s *Store) RecordRedPoint(uid int32, ids []int32) {
 		}
 	}
 	s.savePlayerLocked(uid)
+}
+
+// RedPointReadIDs returns a sorted copy of recorded read red-point IDs for uid.
+// When the player has no recorded entries (including legacy saves without redPointReads),
+// it returns a non-nil empty slice.
+func (s *Store) RedPointReadIDs(uid int32) []int32 {
+	if s == nil {
+		return []int32{}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	reads := s.redPointReads[uid]
+	out := make([]int32, 0, len(reads))
+	for id := range reads {
+		if id > 0 {
+			out = append(out, id)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
 }

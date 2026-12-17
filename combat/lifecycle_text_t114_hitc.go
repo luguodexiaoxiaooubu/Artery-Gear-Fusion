@@ -145,14 +145,9 @@ func t114SyncOverMarkLocked(e *CombatEngine, victim *CombatFighter, tier int) {
 	if e == nil || victim == nil || victim.IsDead {
 		return
 	}
-	kept := victim.Buffs[:0]
-	for _, b := range victim.Buffs {
-		if b != nil && (b.Label == "t114:overcharge" || b.StateID == t114OverMarkPP || b.StateID == t114OverMarkP || b.StateID == t114OverMarkBase) {
-			continue
-		}
-		kept = append(kept, b)
-	}
-	victim.Buffs = kept
+	e.removeFighterBuffsLocked(victim, "t114_overcharge_sync", func(b *CombatBuff) bool {
+		return b.Label == "t114:overcharge" || b.StateID == t114OverMarkPP || b.StateID == t114OverMarkP || b.StateID == t114OverMarkBase
+	})
 	var state int32
 	switch tier {
 	case 3:
@@ -371,15 +366,15 @@ func (e *CombatEngine) b26NamedCounterLegacyLocked(victim, attacker *CombatFight
 		}
 		rate = rate * (1.0 + lostPct*step)
 	}
-	dmg, dmgType := e.b26CounterDamageLocked(victim, attacker, rate, forcedCrit)
-	if dmg < 1 {
-		dmg = 1
-	}
-	e.t60Actions = append(e.t60Actions, t60Action{
-		Stageparam: 3, ActorSide: victim.Side, ActorPos: victim.Position,
-		TargetSide: attacker.Side, TargetPos: attacker.Position,
-		DamageValue: dmg, DmgType: dmgType, FinalHp: attacker.HP, FinalShield: attacker.Shield,
-		SkillSumID: sk.SumID, SkillBranchID: sk.BranchID, SkillOvID: sk.OverviewID,
+	e.queueSingleHitActionLocked(singleHitActionSpec{
+		Stageparam:    3,
+		Actor:         victim,
+		Target:        attacker,
+		Skill:         sk,
+		Rate:          rate,
+		Kind:          oathAttackCounter,
+		HasForcedCrit: forcedCrit,
+		ForcedCrit:    forcedCrit,
 	})
 }
 
@@ -398,13 +393,6 @@ func (e *CombatEngine) b26QueueNamedCounterLocked(victim, attacker *CombatFighte
 	} else {
 		e.b26NamedCounterWeaponLocked(victim, attacker, sk, forcedCrit)
 	}
-}
-
-func (e *CombatEngine) b26CounterDamageLocked(victim, attacker *CombatFighter, rate float64, forcedCrit bool) (int32, int32) {
-	if forcedCrit {
-		return e.singleHitDamageWithCritLocked(victim, attacker, victim.EffectiveAtk(), rate, true)
-	}
-	return e.singleHitDamageLocked(victim, attacker, victim.EffectiveAtk(), rate)
 }
 
 var b26WeaponLostCap = regexp.MustCompile(`每损失\s*(\d+)\s*%\s*生命值[，,]\s*伤害提高\s*([0-9]+(?:\.[0-9]+)?)\s*%\s*[，,]\s*最多提高\s*(\d+)\s*%`)
@@ -443,12 +431,15 @@ func (e *CombatEngine) b26NamedCounterWeaponLocked(victim, attacker *CombatFight
 		rate += 0.085 * float64(e.takeKnutCounterStacksLocked(victim))
 	}
 	rate *= 1 + bonusPct/100.0
-	dmg, dmgType := e.b26CounterDamageLocked(victim, attacker, rate, forcedCrit)
-	e.t60Actions = append(e.t60Actions, t60Action{
-		Stageparam: 3, ActorSide: victim.Side, ActorPos: victim.Position,
-		TargetSide: attacker.Side, TargetPos: attacker.Position,
-		DamageValue: dmg, DmgType: dmgType, FinalHp: attacker.HP, FinalShield: attacker.Shield,
-		SkillSumID: sk.SumID, SkillBranchID: sk.BranchID, SkillOvID: sk.OverviewID,
+	e.queueSingleHitActionLocked(singleHitActionSpec{
+		Stageparam:    3,
+		Actor:         victim,
+		Target:        attacker,
+		Skill:         sk,
+		Rate:          rate,
+		Kind:          oathAttackCounter,
+		HasForcedCrit: forcedCrit,
+		ForcedCrit:    forcedCrit,
 	})
 }
 

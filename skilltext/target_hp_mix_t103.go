@@ -32,7 +32,7 @@ import (
 type TargetHPBasis int
 
 const (
-	TargetHPBasisNone    TargetHPBasis = iota
+	_                    TargetHPBasis = iota
 	TargetHPBasisMax                   // 目标最大生命值
 	TargetHPBasisLost                  // 目标已损失生命值
 	TargetHPBasisCurrent               // 目标当前生命值
@@ -95,11 +95,6 @@ func TargetHPMixedFor(ovID, level int32) TargetHPMixed {
 	r := thParse(ovID, level)
 	thCache.Store(k, r)
 	return r
-}
-
-// ResetTargetHPMixedCacheForTest 清空缓存（仅供测试在切换文案后重新解析）。
-func ResetTargetHPMixedCacheForTest() {
-	thCache.Range(func(k, _ any) bool { thCache.Delete(k); return true })
 }
 
 // thSegmentAt 返回 sent 里包含 needle 的那一小段（按 ，,；;。 切）。

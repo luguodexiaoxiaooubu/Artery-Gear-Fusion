@@ -5,6 +5,7 @@ package pb
 import (
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -12,6 +13,24 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
+
+func marshalProtoOrLog(op string, m proto.Message) []byte {
+	b, err := proto.Marshal(m)
+	if err != nil {
+		log.Printf("[PB] %s (%T) marshal error: %v", op, m, err)
+		return nil
+	}
+	return b
+}
+
+func marshalProtoPartialOrLog(op string, m proto.Message) []byte {
+	b, err := protoMarshalPartial.Marshal(m)
+	if err != nil {
+		log.Printf("[PB] %s (%T) marshal error: %v", op, m, err)
+		return nil
+	}
+	return b
+}
 
 // 10011 只允许推这五种货币。
 //
@@ -132,6 +151,7 @@ type PlayerChangeInfo struct {
 	HeadIconFrames    []int32
 	NameCards         []int32
 	CommanderBGs      []int32
+	GuildBuff         []*GuildBuff
 }
 
 var lastSyncUpdateMS int64
@@ -241,7 +261,7 @@ func MarshalPlayerChangeInfo(m *PlayerChangeInfo) ([]byte, error) {
 	out := &PlayerChangeInfo_S2C{
 		LevelInfo: m.LevelInfo, ArmorGirlInfo: m.ArmorGirls, Equips: m.Equips, PowerInfo: m.Power,
 		ArmorGirlFashion: m.ArmorGirlFashions, HeadIcon: m.HeadIcons, HeadIconFrame: m.HeadIconFrames,
-		NameCard: m.NameCards, CommanderBG: m.CommanderBGs,
+		NameCard: m.NameCards, CommanderBG: m.CommanderBGs, GuildBuff: m.GuildBuff,
 	}
 	timeOf := func(value string) string {
 		if value != "" {
@@ -287,10 +307,14 @@ func MarshalPlayerChangeInfo(m *PlayerChangeInfo) ([]byte, error) {
 // CmdPlayerChangeInfo CmdID 10011：玩家信息变动推送。
 const CmdPlayerChangeInfo int32 = 10011
 
+// TryMarshalFunctionPush 构造 10023 Function_S2C_Push 并返回编码错误。
+func TryMarshalFunctionPush(openIDs []int32) ([]byte, error) {
+	return proto.Marshal(&Function_S2C_Push{Id: openIDs})
+}
+
 // MarshalFunctionPush 构造 10023 Function_S2C_Push（委托 PlayerAndMall.pb.go，repeated int32 id = 1 unpacked varint）。
 func MarshalFunctionPush(openIDs []int32) []byte {
-	raw, _ := proto.Marshal(&Function_S2C_Push{Id: openIDs})
-	return raw
+	return marshalProtoOrLog("MarshalFunctionPush", &Function_S2C_Push{Id: openIDs})
 }
 
 // BuildArmorGirlFashionDelta constructs a single ArmorGirlFashion entry for 10011 incremental push.
@@ -321,5 +345,6 @@ func HasPlayerChangeDelta(pc *PlayerChangeInfo) bool {
 		len(pc.HeadIcons) > 0 ||
 		len(pc.HeadIconFrames) > 0 ||
 		len(pc.NameCards) > 0 ||
-		len(pc.CommanderBGs) > 0
+		len(pc.CommanderBGs) > 0 ||
+		len(pc.GuildBuff) > 0
 }

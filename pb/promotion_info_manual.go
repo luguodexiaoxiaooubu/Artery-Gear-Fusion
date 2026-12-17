@@ -92,8 +92,7 @@ func promotionInfoFromProto(p *PromotionInfo) *PromotionInfoWire {
 // 关键约束：Tag 1~5 与 Tag 8 为标量字段，即使为 0（如 template=0 表示 PromotionType_OTHER，
 // startTime=0）也必须编码进 wire 载荷。
 func MarshalPromotionInfo(info *PromotionInfoWire) []byte {
-	b, _ := proto.Marshal(promotionInfoToProto(info))
-	return b
+	return marshalProtoOrLog("MarshalPromotionInfo", promotionInfoToProto(info))
 }
 
 // MarshalPromotionInfoPush 编码 19002 PromotionInfoPush。
@@ -112,8 +111,7 @@ func MarshalPromotionInfoPush(push *PromotionInfoPushWire) []byte {
 		msg.CdnUrl = PromotionCdnUrls
 		msg.CdnVersion = proto.Int32(PromotionCdnVersion)
 	}
-	b, _ := proto.Marshal(&msg)
-	return b
+	return marshalProtoOrLog("MarshalPromotionInfoPush", &msg)
 }
 
 // UnmarshalPromotionInfoPush 解码 19002 PromotionInfoPush（测试与校验用）。
@@ -163,6 +161,5 @@ func MarshalSignPromotionPush(days []SignPromotionDay) []byte {
 			Id: proto.Int32(d.PromoID),
 		})
 	}
-	b, _ := proto.Marshal(&msg)
-	return b
+	return marshalProtoOrLog("MarshalSignPromotionPush", &msg)
 }

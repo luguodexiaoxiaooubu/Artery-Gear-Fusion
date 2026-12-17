@@ -2,7 +2,6 @@ package storage
 
 import (
 	"strconv"
-	"time"
 
 	"server/model"
 )
@@ -16,11 +15,78 @@ func appendUnique(slice []int32, val int32) []int32 {
 	return append(slice, val)
 }
 
+func cloneArmorGirlDeep(ag *model.ArmorGirl) *model.ArmorGirl {
+	if ag == nil {
+		return nil
+	}
+	cp := *ag
+	if ag.Skills != nil {
+		skills := make([]*model.ArmorGirlSkill, 0, len(ag.Skills))
+		for _, sk := range ag.Skills {
+			if sk == nil {
+				continue
+			}
+			scp := *sk
+			skills = append(skills, &scp)
+		}
+		cp.Skills = skills
+	}
+	if ag.Equips != nil {
+		eq := make([]int32, len(ag.Equips))
+		copy(eq, ag.Equips)
+		cp.Equips = eq
+	}
+	if ag.FavorRemouldAttrs != nil {
+		fr := make([]*model.FavorProp, 0, len(ag.FavorRemouldAttrs))
+		for _, f := range ag.FavorRemouldAttrs {
+			if f == nil {
+				continue
+			}
+			fcp := *f
+			if f.TableID != nil {
+				tid := make([]int32, len(f.TableID))
+				copy(tid, f.TableID)
+				fcp.TableID = tid
+			}
+			if f.IsLock != nil {
+				lk := make([]bool, len(f.IsLock))
+				copy(lk, f.IsLock)
+				fcp.IsLock = lk
+			}
+			fr = append(fr, &fcp)
+		}
+		cp.FavorRemouldAttrs = fr
+	}
+	return &cp
+}
+
 // GetPlayerArmorGirls returns armor girls of a player
 func (s *Store) GetPlayerArmorGirls(uid int32) []*model.ArmorGirl {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.playerArmorGirls[uid]
+}
+
+// SnapshotPlayerArmorGirls returns a deep-copied snapshot slice of a player's armor girls
+// under s.mu.RLock() so callers can read or sort freely without aliasing live Store state.
+func (s *Store) SnapshotPlayerArmorGirls(uid int32) []*model.ArmorGirl {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	list := s.playerArmorGirls[uid]
+	if list == nil {
+		return nil
+	}
+	out := make([]*model.ArmorGirl, 0, len(list))
+	for _, ag := range list {
+		if ag == nil {
+			continue
+		}
+		out = append(out, cloneArmorGirlDeep(ag))
+	}
+	return out
 }
 
 // ExpeditionWiresDeps 是 14019 回包 armorGirls 装配所需的一致快照。
@@ -50,61 +116,13 @@ func (s *Store) SnapshotExpeditionWiresDeps(uid int32, guids []int32) Expedition
 		if ag == nil {
 			continue
 		}
-		cp := *ag
-		if ag.Skills != nil {
-			skills := make([]*model.ArmorGirlSkill, 0, len(ag.Skills))
-			for _, sk := range ag.Skills {
-				if sk == nil {
-					continue
-				}
-				scp := *sk
-				skills = append(skills, &scp)
-			}
-			cp.Skills = skills
-		}
-		if ag.Equips != nil {
-			eq := make([]int32, len(ag.Equips))
-			copy(eq, ag.Equips)
-			cp.Equips = eq
-		}
-		if ag.FavorRemouldAttrs != nil {
-			fr := make([]*model.FavorProp, 0, len(ag.FavorRemouldAttrs))
-			for _, f := range ag.FavorRemouldAttrs {
-				if f == nil {
-					continue
-				}
-				fcp := *f
-				if f.TableID != nil {
-					tid := make([]int32, len(f.TableID))
-					copy(tid, f.TableID)
-					fcp.TableID = tid
-				}
-				if f.IsLock != nil {
-					lk := make([]bool, len(f.IsLock))
-					copy(lk, f.IsLock)
-					fcp.IsLock = lk
-				}
-				fr = append(fr, &fcp)
-			}
-			cp.FavorRemouldAttrs = fr
-		}
-		deps.Girls = append(deps.Girls, &cp)
+		deps.Girls = append(deps.Girls, cloneArmorGirlDeep(ag))
 	}
 	for _, e := range s.playerEquips[uid] {
 		if e == nil {
 			continue
 		}
-		cp := *e
-		if e.MainAttrs != nil {
-			ma := *e.MainAttrs
-			cp.MainAttrs = &ma
-		}
-		if e.ExtraAttrs != nil {
-			xa := make([]model.EquipSubAttr, len(e.ExtraAttrs))
-			copy(xa, e.ExtraAttrs)
-			cp.ExtraAttrs = xa
-		}
-		deps.Equips = append(deps.Equips, &cp)
+		deps.Equips = append(deps.Equips, clonePlayerEquipDeep(e))
 	}
 	for _, guid := range guids {
 		deps.Worn[guid] = WornEquipIDsFrom(deps.Equips, guid)
@@ -155,40 +173,54 @@ func (s *Store) AddPlayerGuides(uid int32, guideIDs []int32) {
 // 同毫秒连续升级也必须递增，否则客户端静默丢弃。与装备侧计数器完全独立。
 const armorGirlUpdateTimeBase int64 = 1700000000000
 
-// NextArmorGirlUpdateTime 返回本次升级使用的 updateTime（毫秒字符串）。
-//
-// 计数器不落盘：进程重启后首次调用会扫描存档内既有战姬 UpdateTime 播种，
-// 因此仍然严格大于客户端手里的旧值。
-func (s *Store) NextArmorGirlUpdateTime() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.nextArmorGirlUpdateTimeLocked()
+// armorGirlUpdateTimeWatermark returns the current atomic ArmorGirl updateTime watermark.
+func (s *Store) armorGirlUpdateTimeWatermark() int64 {
+	return s.lastArmorGirlUpdateTime.Load()
 }
 
-// nextArmorGirlUpdateTimeLocked 与 NextArmorGirlUpdateTime 同一计数器，
-// 调用方必须已持有 s.mu 写锁（战斗结算 AgExp 循环内调用，t25）。
-func (s *Store) nextArmorGirlUpdateTimeLocked() string {
-	now := time.Now().UnixMilli()
-	if now < armorGirlUpdateTimeBase {
-		now = armorGirlUpdateTimeBase
+// raiseArmorGirlUpdateTimeWatermark atomically raises the ArmorGirl updateTime watermark.
+func (s *Store) raiseArmorGirlUpdateTimeWatermark(watermark int64) bool {
+	return raiseAtomicWatermark(&s.lastArmorGirlUpdateTime, watermark)
+}
+
+func (s *Store) seedArmorGirlUpdateTimeLocked() {
+	if s.lastArmorGirlUpdateTime.Load() > 0 {
+		return
 	}
-	if s.lastArmorGirlUpdateTime == 0 {
-		for _, list := range s.playerArmorGirls {
-			for _, ag := range list {
-				if ag == nil {
-					continue
-				}
-				if n, err := strconv.ParseInt(ag.UpdateTime, 10, 64); err == nil && n > s.lastArmorGirlUpdateTime {
-					s.lastArmorGirlUpdateTime = n
-				}
+	var maxExisting int64
+	for _, list := range s.playerArmorGirls {
+		for _, ag := range list {
+			if ag == nil {
+				continue
+			}
+			if n := parseUpdateTimeInt64(ag.UpdateTime); n > maxExisting {
+				maxExisting = n
 			}
 		}
 	}
-	if now <= s.lastArmorGirlUpdateTime {
-		now = s.lastArmorGirlUpdateTime + 1
+	raiseAtomicWatermark(&s.lastArmorGirlUpdateTime, maxExisting)
+}
+
+// NextArmorGirlUpdateTime 返回本次战姬更新使用的 updateTime（毫秒字符串），严格递增。
+//
+// 仅在水位尚未播种（== 0）时短持 RLock 扫描存量战姬懒播种，之后全程无锁 CAS 推进，
+// 不再抢占 s.mu.Lock()；同时随 kv_meta 持久化并在老档加载时幂等播种。
+func (s *Store) NextArmorGirlUpdateTime() string {
+	if s.lastArmorGirlUpdateTime.Load() == 0 {
+		s.mu.RLock()
+		s.seedArmorGirlUpdateTimeLocked()
+		s.mu.RUnlock()
 	}
-	s.lastArmorGirlUpdateTime = now
-	return strconv.FormatInt(now, 10)
+	return strconv.FormatInt(nextAtomicWatermark(&s.lastArmorGirlUpdateTime, armorGirlUpdateTimeBase), 10)
+}
+
+// nextArmorGirlUpdateTimeLocked 与 NextArmorGirlUpdateTime 同一原子计数器，
+// 调用方必须已持有 s.mu（读或写锁均可）。
+func (s *Store) nextArmorGirlUpdateTimeLocked() string {
+	if s.lastArmorGirlUpdateTime.Load() == 0 {
+		s.seedArmorGirlUpdateTimeLocked()
+	}
+	return strconv.FormatInt(nextAtomicWatermark(&s.lastArmorGirlUpdateTime, armorGirlUpdateTimeBase), 10)
 }
 
 // bumpArmorGirlUpdateTimeLocked 把一只战姬的 updateTime 抬到计数器下一值（需持锁）。
@@ -289,6 +321,9 @@ func (s *Store) checkArmorGirlDropLocked(
 		return armorGirlDropWearsEquip
 	}
 	if s.armorGirlHomeRoomIDLocked(uid, id) > 0 {
+		return armorGirlDropInvalid
+	}
+	if s.isArmorGirlInPVPDefendLocked(uid, id) {
 		return armorGirlDropInvalid
 	}
 	seen[id] = true
@@ -429,4 +464,5 @@ func (s *Store) clearFormationRefsLocked(uid int32, removed, removedTables map[i
 		}
 	}
 	s.clearHomeRoomRefsLocked(uid, removed)
+	s.clearPVPDefendRefsLocked(uid, removed)
 }

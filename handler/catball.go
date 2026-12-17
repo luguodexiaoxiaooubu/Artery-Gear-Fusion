@@ -16,10 +16,10 @@ package handler
 //   - 320007 CatBallSkipCouponSettle → :660-665，Success 即刷新。
 //   - 320005 CatBallSettleAccounts → MapUIControl.lua:249-263，仅判 errorCode，
 //     Success 即断开 battle socket 并弹 UICatBallSettlement。
-//   - 320004 CatBallChoiceSection 在 client_dump 里没有注册回调（DataManager.lua
-//     的 allCallBackFun 只有 ChoiceSection=2002），因此服务端按 2002
-//     ChoiceSection_S2C 作为 trailing push 下发进图指令，与既有 2003/10011、
-//     2007/2008 的 trailingPushes 机制一致。
+//   - 320004 CatBallChoiceSection → DataManager.lua:688,7263-7283 已注册
+//     OnCatBallChoiceSectionCallBack（按 ChoiceSection_S2C 解析主回包并调
+//     SetBattleServer + MapHelper.BuildAndLoad()），服务端仅回主包 320004，
+//     不再尾推重复的 2002。
 // ============================================================================
 
 import (
@@ -27,6 +27,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 	"server/config"
+	"server/model"
 	"server/pb"
 	"server/storage"
 )
@@ -49,10 +50,16 @@ func CatBallErrorCode(err error) int32 {
 	switch err {
 	case nil:
 		return int32(pb.Err_Success)
-	case storage.ErrCatBallNoGroup, storage.ErrCatBallNoProblem:
+	case storage.ErrCatBallNoGroup, storage.ErrCatBallNoProblem, storage.ErrCatBallNoActiveBattle:
 		return int32(pb.Err_ParamError)
 	case storage.ErrCatBallNotOpen:
 		return int32(pb.Err_CatBallNotOpen) // 31004
+	case storage.ErrCatBallMaintenance:
+		return int32(31006) // I18nData_Xls_3.lua:19150 Neterrormsg_msg_31006="猫球难题正在维护"（ErrorDefine.proto 未定义常量）
+	case storage.ErrCatBallAlreadyInLevel:
+		return int32(pb.ErrorEnum_ErrorEnum_CatBallAlreadyInLevel) // 31007
+	case storage.ErrCatBallNotCleared:
+		return int32(pb.Err_NotPassCurProblem) // 31008
 	case storage.ErrCatBallPowerShort:
 		return int32(pb.ErrorEnum_ErrorEnum_NoPower) // 5013
 	case storage.ErrCatBallCostShort:
@@ -163,7 +170,16 @@ func (h *CatBallHandler) HandleSettleAccounts(uid int32, req *pb.CatBallSettleAc
 		return resp, nil
 	}
 	if res != nil {
+		var records []model.BattleDamageRecord
+		if res.SectionID != 0 {
+			records = h.store.ConsumeBattleDamageRecords(uid, res.SectionID)
+		}
+		if len(records) == 0 {
+			records = h.store.ConsumeBattleDamageRecords(uid, 0)
+		}
+		resp.DemageInfo = mapBattleDamageInfos(records, -1, true)
 		resp.IsWin = proto.Bool(res.IsWin)
+		resp.IsQuit = proto.Bool(res.IsQuit)
 		resp.CoinCount = proto.Int32(res.CoinCount)
 		resp.Reward = res.Rewards
 		resp.ShowId = proto.Int32(res.ShowID)
@@ -181,6 +197,12 @@ func (h *CatBallHandler) HandleSettleAccounts(uid int32, req *pb.CatBallSettleAc
 func (h *CatBallHandler) HandleGetCatEquipAG(uid int32, req *pb.GetCatEquipAG) (*pb.GetCatEquipAG_S2C, error) {
 	tpl, ok := h.cfg.GetCatballStrength(req.GetStrengthId())
 	if !ok || tpl == nil {
+		return &pb.GetCatEquipAG_S2C{
+			EquipId:   proto.Int32(req.GetEquipId()),
+			ErrorCode: proto.Int32(int32(pb.Err_ParamError)),
+		}, nil
+	}
+	if req.GetEquipId() != 0 && !storage.CatBallEquipAllowedForStrength(tpl, req.GetEquipId()) {
 		return &pb.GetCatEquipAG_S2C{
 			EquipId:   proto.Int32(req.GetEquipId()),
 			ErrorCode: proto.Int32(int32(pb.Err_ParamError)),

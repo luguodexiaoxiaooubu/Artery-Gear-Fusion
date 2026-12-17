@@ -123,14 +123,9 @@ func (e *CombatEngine) t114BattleStartLocked() {
 			if t114HolderSkill(holder, t114OverchargeIDs) == nil {
 				continue
 			}
-			kept := holder.Buffs[:0]
-			for _, b := range holder.Buffs {
-				if b != nil && b.Label == "t114:overcharge" {
-					continue
-				}
-				kept = append(kept, b)
-			}
-			holder.Buffs = kept
+			e.removeFighterBuffsLocked(holder, "t114_overcharge_start", func(b *CombatBuff) bool {
+				return b.Label == "t114:overcharge"
+			})
 			if holder.T114Stamps == nil {
 				holder.T114Stamps = map[int32]int32{}
 			}
@@ -218,6 +213,9 @@ func (e *CombatEngine) t114DownCDOneLocked(f *CombatFighter, sk *CombatSkill) {
 			n = v
 		}
 	}
+	if e == nil || e.passivesDisabled || f == nil || f.IsDead || e.fighterHasPassiveLockLocked(f) {
+		return
+	}
 	if !t114StampOK(f, t114StampDownCD, 1, e.Round) {
 		return
 	}
@@ -227,6 +225,12 @@ func (e *CombatEngine) t114DownCDOneLocked(f *CombatFighter, sk *CombatSkill) {
 	sk.CurrentCD -= n
 	if sk.CurrentCD < 0 {
 		sk.CurrentCD = 0
+	}
+	f.SkillListPb = BuildSkillListPb(f, e.Players, e.Enemies)
+	if res := e.currentCastResultLocked(); res != nil {
+		e.t47PushCDUpdateLocked(f, sk, res)
+	} else if entry := buildCdlistEntry(f, sk, e.Players, e.Enemies); entry != nil {
+		e.pendingExtraCooldowns = append(e.pendingExtraCooldowns, entry)
 	}
 	t114StampSet(f, t114StampDownCD, e.Round)
 }

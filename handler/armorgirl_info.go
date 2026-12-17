@@ -15,12 +15,17 @@ func buildPlayerArmorGirlAttrDeps(store *storage.Store, uid int32, ag *model.Arm
 		return game.AttrDeps{}
 	}
 	wornWeapon, _ := store.GetArmorGirlWeapon(uid, ag.GUID)
+	var inPVP int32
+	if store.IsArmorGirlInPVPDefend(uid, ag.GUID) {
+		inPVP = 1
+	}
 	return game.AttrDeps{
 		WornEquipIDs:    store.WornEquipIDs(uid, ag.GUID),
-		PlayerEquips:    store.GetPlayerEquips(uid),
+		PlayerEquips:    store.SnapshotPlayerEquips(uid),
 		SuperCatBall:    store.GetSuperCatBallByAgID(uid, ag.GUID),
 		ExclusiveWeapon: game.WeaponPanelBonus(ag.TableID, wornWeapon),
 		HomeRoomID:      store.ArmorGirlHomeRoomID(uid, ag.GUID),
+		InPVP:           inPVP,
 	}
 }
 
@@ -44,6 +49,7 @@ type armorGirlBatchDeps struct {
 	weaponsByAG   map[int32]*model.ArmorGirlWeapon
 	superCatByAG  map[int32]*model.SuperCatBall
 	homeRoomByAG  map[int32]int32
+	inPVPByAG     map[int32]bool
 }
 
 var emptyWornEquipIDs = []int32{}
@@ -104,7 +110,7 @@ func snapshotArmorGirlBatchDeps(store *storage.Store, uid int32, preloadedEquips
 		return out
 	}
 	if out.equips == nil {
-		out.equips = store.GetPlayerEquips(uid)
+		out.equips = store.SnapshotPlayerEquips(uid)
 	}
 	if len(out.equips) > 0 {
 		out.equipByID, out.wornIDsByAG = indexBatchEquips(out.equips)
@@ -127,6 +133,7 @@ func snapshotArmorGirlBatchDeps(store *storage.Store, uid int32, preloadedEquips
 		}
 	}
 	out.homeRoomByAG = store.ArmorGirlHomeRoomMap(uid)
+	out.inPVPByAG = store.ArmorGirlInPVPMap(uid)
 	return out
 }
 
@@ -166,6 +173,10 @@ func (d *armorGirlBatchDeps) buildInfoWithWorn(ag *model.ArmorGirl, wornEquipIDs
 	if d.homeRoomByAG != nil {
 		homeRoomID = d.homeRoomByAG[ag.GUID]
 	}
+	var inPVP int32
+	if d.inPVPByAG != nil && d.inPVPByAG[ag.GUID] {
+		inPVP = 1
+	}
 	return game.BuildArmorGirlInfo(ag, game.AttrDeps{
 		WornEquipIDs:    wornEquipIDs,
 		PlayerEquips:    d.equips,
@@ -173,5 +184,6 @@ func (d *armorGirlBatchDeps) buildInfoWithWorn(ag *model.ArmorGirl, wornEquipIDs
 		SuperCatBall:    scb,
 		ExclusiveWeapon: game.WeaponPanelBonus(ag.TableID, weapon),
 		HomeRoomID:      homeRoomID,
+		InPVP:           inPVP,
 	})
 }

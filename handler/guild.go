@@ -85,6 +85,7 @@ const (
 	errAlreadyFull            = int32(pb.ErrorEnum_ErrorEnum_AlreadyFull)
 	errAlreadySign            = int32(pb.ErrorEnum_ErrorEnum_AlreadySign)
 	errGuildSupportTooLarge   = int32(pb.ErrorEnum_ErrorEnum_GuildSupportTooLarge)
+	errGuildSupportRepeat     = int32(pb.ErrorEnum_ErrorEnum_GuildSupportRepeat)
 	errGuildBuildRepeat       = int32(pb.ErrorEnum_ErrorEnum_GuildBuildRepeat)
 	errNoGold                 = int32(pb.ErrorEnum_ErrorEnum_NoGold)
 	errLackMaterial           = int32(pb.ErrorEnum_ErrorEnum_ArmorGirlLackOfMaterial)
@@ -135,10 +136,8 @@ const (
 	guildDefaultMaxNum  = 15
 	guildMaxNumPerLevel = 2
 	guildUpLevelExpBase = 1200
-	// guildCreateMinLevel 是建会玩家等级门槛。**真值未知**：t91 已核实
-	// GuildconfigData 中没有任何一行给出「30 级」这类门槛（2004/2005/2006 均为 10，
-	// 语义未确证），因此这里保持 1（等价无门槛）直到策划确认，绝不猜造。
-	guildCreateMinLevel  = 1
+	// guildCreateMinLevel 对齐 FunctionopenData_Xls[2].conditionParam = 30（同盟功能 30 级解锁）。
+	guildCreateMinLevel  = 30
 	guildPageSize        = 6 // 随机/搜索列表分页大小（客户端一页 6 格）
 	guildTaskCount       = 5 // 每日公会任务占位条数
 	guildTaskScheduleMax = 5 // 单任务进度上限
@@ -173,18 +172,36 @@ type guildWirePair struct {
 
 // ---- 时间辅助 ----
 
-func guildNow() int64 { return time.Now().Unix() }
+var guildNowFunc = time.Now
 
-// guildDayKey 返回北京时间的日键 yyyymmdd（落盘用，跨相机重启仍可比）。
+// SetGuildNowFuncForTest 允许单测注入公会时钟，返回恢复函数。
+func SetGuildNowFuncForTest(fn func() time.Time) func() {
+	prev := guildNowFunc
+	if fn != nil {
+		guildNowFunc = fn
+	} else {
+		guildNowFunc = time.Now
+	}
+	return func() { guildNowFunc = prev }
+}
+
+func guildNow() int64 {
+	if guildNowFunc != nil {
+		return guildNowFunc().Unix()
+	}
+	return time.Now().Unix()
+}
+
+// guildDayKey 返回按北京时间 05:00（COMMON_REFRESH_HOUR=5）日切的业务日键 yyyymmdd。
 func guildDayKey(t int64) int32 {
-	tm := config.UnixCST(t)
+	tm := config.UnixCST(t).Add(-5 * time.Hour)
 	return int32(tm.Year()*10000 + int(tm.Month())*100 + tm.Day())
 }
 
-// guildDayStart 返回北京时间当天 00:00 的 Unix 秒（每日重置口径）。
+// guildDayStart 返回北京时间当天 05:00 的 Unix 秒（对齐 Utility.lua:335 COMMON_REFRESH_HOUR=5 与 Help_content_101203 desc2）。
 func guildDayStart(t int64) int64 {
-	tm := config.UnixCST(t)
-	return time.Date(tm.Year(), tm.Month(), tm.Day(), 0, 0, 0, 0, config.CSTLocation()).Unix()
+	tm := config.UnixCST(t).Add(-5 * time.Hour)
+	return time.Date(tm.Year(), tm.Month(), tm.Day(), 5, 0, 0, 0, config.CSTLocation()).Unix()
 }
 
 // ---- 线格式骨架 ----
@@ -366,11 +383,18 @@ func ensureGuildDaily(g *model.GuildRecord, now int64) {
 		if m.CbRefreshTime < day {
 			m.CbVal = 0
 			m.CbRefreshTime = day
+			m.NowSupportNum = 0
+			m.TodaySupportInit = 0
 		}
 		// 建筑列表每日刷新（GUILDPLAYER.buildRefreshTime 是 int32 秒）。
 		if int64(m.BuildRefreshTime) < day {
 			m.BuildIDs = nil
 			m.BuildRefreshTime = int32(day)
+		}
+	}
+	for reqUID, st := range g.Supports {
+		if st == nil || (st.RefreshTime > 0 && st.RefreshTime < day) {
+			delete(g.Supports, reqUID)
 		}
 	}
 }
@@ -382,7 +406,8 @@ func ensureGuildTasks(g *model.GuildRecord, now int64) {
 		g.Tasks = map[int32]*model.GuildTaskState{}
 	}
 	day := guildDayStart(now)
-	weekStart := day - int64((config.UnixCST(now).Weekday()+6)%7)*86400
+	bizTime := config.UnixCST(now).Add(-5 * time.Hour)
+	weekStart := day - int64((bizTime.Weekday()+6)%7)*86400
 	rows := config.AllGuildTasks()
 	if len(rows) > 0 {
 		// 若存在旧占位 1..5 且没有真实 1001，迁回真实配表任务。
@@ -426,22 +451,45 @@ func ensureGuildTasks(g *model.GuildRecord, now int64) {
 	g.TaskRefreshTime = day
 }
 
-// taskStateToWire 把单条公会任务状态转为 GUILDTASKINFO 线格式载体（17034/17029/17028 共用）。
+// taskStateForMember 返回任务对指定成员 uid 的状态：
+// 0=未达标 1=已完成可领取 2=本成员已领取（老存档 ClaimedBy==nil 且 State==2 兼容视为已领）。
+func taskStateForMember(t *model.GuildTaskState, uid int32) int32 {
+	if t == nil {
+		return 0
+	}
+	if uid > 0 && t.ClaimedBy != nil && t.ClaimedBy[uid] {
+		return 2
+	}
+	if len(t.ClaimedBy) == 0 && t.State == 2 {
+		return 2
+	}
+	if t.State >= 1 || (t.MaxSchedule > 0 && t.CurSchedule >= t.MaxSchedule) {
+		return 1
+	}
+	return 0
+}
+
+// taskStateToWire 把单条公会任务状态转为 GUILDTASKINFO 线格式载体（17028 推送用）。
 func taskStateToWire(t *model.GuildTaskState) *pb.GuildTaskInfoWire {
+	return taskStateToWireForMember(t, 0)
+}
+
+// taskStateToWireForMember 按成员视角把单条公会任务状态转为 GUILDTASKINFO 线格式载体（17034/17029 共用）。
+func taskStateToWireForMember(t *model.GuildTaskState, uid int32) *pb.GuildTaskInfoWire {
 	if t == nil {
 		return nil
 	}
 	return &pb.GuildTaskInfoWire{
 		TaskID:      t.TaskID,
-		State:       t.State,
+		State:       taskStateForMember(t, uid),
 		CurSchedule: t.CurSchedule,
 		MaxSchedule: t.MaxSchedule,
 		RefreshTime: t.RefreshTime,
 	}
 }
 
-// taskWires 把公会任务转成线格式（按 taskId 升序）。
-func taskWires(g *model.GuildRecord) []*pb.GuildTaskInfoWire {
+// taskWiresForMember 按成员视角把公会任务转成线格式（按 taskId 升序）。
+func taskWiresForMember(g *model.GuildRecord, uid int32) []*pb.GuildTaskInfoWire {
 	if g == nil || len(g.Tasks) == 0 {
 		return nil
 	}
@@ -452,15 +500,36 @@ func taskWires(g *model.GuildRecord) []*pb.GuildTaskInfoWire {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	out := make([]*pb.GuildTaskInfoWire, 0, len(ids))
 	for _, id := range ids {
-		if tw := taskStateToWire(g.Tasks[id]); tw != nil {
+		if tw := taskStateToWireForMember(g.Tasks[id], uid); tw != nil {
 			out = append(out, tw)
 		}
 	}
 	return out
 }
 
-// supportWires 把全公会助战状态转成线格式（按 uid 升序；每名成员一条）。
-func supportWires(g *model.GuildRecord) []*pb.GuildSupportInfoWire {
+// supportStateForViewer 按客户端 UIGuildBuildCtrl.lua 口径计算指定观察者的状态位：
+//   - 3: 自己的支援请求
+//   - 1: 请求已满（完成）
+//   - 2: 本观察者今日已支援过该请求
+//   - 0: 可支援
+func supportStateForViewer(reqUID int32, st *model.GuildSupportState, viewerUID int32) int32 {
+	if st == nil {
+		return 0
+	}
+	if viewerUID > 0 && reqUID == viewerUID {
+		return 3
+	}
+	if st.SupportMaxNum > 0 && st.SupportNum >= st.SupportMaxNum {
+		return 1
+	}
+	if viewerUID > 0 && st.Supporters != nil && st.Supporters[viewerUID] {
+		return 2
+	}
+	return 0
+}
+
+// supportWires 把全公会助战状态按观察者 viewerUID 视角转成线格式（按 uid 升序；每名成员一条）。
+func supportWires(g *model.GuildRecord, viewerUID int32) []*pb.GuildSupportInfoWire {
 	if g == nil || len(g.Supports) == 0 {
 		return nil
 	}
@@ -470,26 +539,26 @@ func supportWires(g *model.GuildRecord) []*pb.GuildSupportInfoWire {
 	}
 	sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
 	out := make([]*pb.GuildSupportInfoWire, 0, len(uids))
-	for _, uid := range uids {
-		st := g.Supports[uid]
+	for _, reqUID := range uids {
+		st := g.Supports[reqUID]
 		if st == nil {
 			continue
 		}
 		var pw *pb.GuildPlayerWire
-		if m, ok := g.Members[uid]; ok {
+		if m, ok := g.Members[reqUID]; ok {
 			pw = memberToWire(m)
 		} else {
-			pw = &pb.GuildPlayerWire{UID: uid, GuildID: g.ID}
+			pw = &pb.GuildPlayerWire{UID: reqUID, GuildID: g.ID}
 		}
 		out = append(out, &pb.GuildSupportInfoWire{
-			ID:               st.ItemID,
+			ID:               reqUID,
 			GuildID:          g.ID,
 			GuildPlayer:      pw,
 			SupportExclID:    st.ExclID,
 			SingleSupportNum: st.SingleSupportNum,
 			SupportNum:       st.SupportNum,
 			SupportMaxNum:    st.SupportMaxNum,
-			State:            st.State,
+			State:            supportStateForViewer(reqUID, st, viewerUID),
 			ReceivedNum:      st.ReceivedNum,
 		})
 	}

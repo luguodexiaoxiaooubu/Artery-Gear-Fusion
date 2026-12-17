@@ -123,3 +123,27 @@ type SkillFWLiveStatusMeta struct {
 	Tag         string
 	CreatedCast uint64
 }
+
+// SkillFWCastState cast 路径所需状态能力（写门 + 只读视图 + 费用归属绑定 + 支援池）。
+type SkillFWCastState interface {
+	SkillFWStateWriter
+	SkillFWUnitReader
+	SkillFWNoteCastActor(castID uint64, actor SkillFWActorRef)
+	SkillFWSupportEnergy() int32
+}
+
+// SkillFWSettlementState 结算路径所需状态能力（写门 + 只读视图 + 时钟推进）。
+type SkillFWSettlementState interface {
+	SkillFWStateWriter
+	SkillFWUnitReader
+	SkillFWTickLifecycle(phase SkillFWLifecyclePhase, scope []SkillFWActorRef) SkillFWLifecycleOutcome
+}
+
+// SkillFWCastEconomy cast 级代价与 effect 级规则收益（数据来源归 definition/integration）。
+type SkillFWCastEconomy struct {
+	Cost []SkillFWCommitLine
+	Gain []SkillFWCommitLine
+}
+
+// SkillFWEconomySource 按技能取经济口径；未注入即拒绝（不补默认费用）。
+type SkillFWEconomySource func(key SkillFWSkillKey, level int32) (SkillFWCastEconomy, []SkillFWIssue)

@@ -113,8 +113,7 @@ func cardHistoryToProto(h CardHistoryMsg) *History {
 
 // MarshalCardHistoryMsg 编码 HISTORY{currency=1, reward=2, time=3}。
 func MarshalCardHistoryMsg(h CardHistoryMsg) []byte {
-	b, _ := proto.Marshal(cardHistoryToProto(h))
-	return b
+	return marshalProtoOrLog("MarshalCardHistoryMsg", cardHistoryToProto(h))
 }
 
 // CardPoolResultEntry 对应 Card_pb.Result{times1, agId2[], selected3, five4}。

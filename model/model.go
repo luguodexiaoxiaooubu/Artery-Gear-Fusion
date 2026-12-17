@@ -511,6 +511,42 @@ const (
 	BattleSessionSettled  BattleSessionState = 4
 )
 
+// MapSkillCDCarryover persists a single skill slot's cooldown across walk-map encounters.
+type MapSkillCDCarryover struct {
+	Slot       int32 `json:"slot"`
+	OverviewID int32 `json:"overview_id"`
+	CurrentCD  int32 `json:"current_cd"`
+}
+
+// MapUnitCarryover persists a single player unit's HP/CP/death/weary/CD state across walk-map encounters.
+type MapUnitCarryover struct {
+	Position            int32                 `json:"position"`
+	TableID             int32                 `json:"table_id"`
+	GUID                int32                 `json:"guid"`
+	HP                  int32                 `json:"hp"`
+	MaxHP               int32                 `json:"max_hp"`
+	CP                  int32                 `json:"cp"`
+	IsDead              bool                  `json:"is_dead,omitempty"`
+	Weary               int32                 `json:"weary,omitempty"`
+	HasRejectionBuff    bool                  `json:"has_rejection_buff,omitempty"`
+	HasStartedFirstTurn bool                  `json:"has_started_first_turn,omitempty"`
+	T103HPSynced        int32                 `json:"t103_hp_synced,omitempty"`
+	SkillCDs            []MapSkillCDCarryover `json:"skill_cds,omitempty"`
+}
+
+// MapCarryoverState persists squad carryover on BattleSession so disconnect/reconnect/5001 relogin
+// mid-map preserves damaged HP, dead units, skill cooldowns, weary/rejection, and support energy.
+type MapCarryoverState struct {
+	SectionID        int32                       `json:"section_id"`
+	PlaySessionID    string                      `json:"play_session_id"`
+	BattleType       int32                       `json:"battle_type"`
+	RejectionEnabled bool                        `json:"rejection_enabled,omitempty"`
+	SupportEnabled   bool                        `json:"support_enabled,omitempty"`
+	SupportPt        int32                       `json:"support_pt,omitempty"`
+	SupportMax       int32                       `json:"support_max,omitempty"`
+	Units            map[int32]*MapUnitCarryover `json:"units,omitempty"`
+}
+
 // BattleSession represents distributed battle session
 type BattleSession struct {
 	SessionID  string `json:"session_id"`
@@ -520,12 +556,17 @@ type BattleSession struct {
 	BattleType int32  `json:"battle_type"`
 	// MultipleReward 是 2002 ChoiceSection 接受并绑定到本游玩实例的服务端奖励倍数。
 	// 仅在线专武副本 group 7 使用；0/缺键（旧存档、直进图、其它玩法）按单倍处理。
-	MultipleReward int32              `json:"multiple_reward,omitempty"`
+	MultipleReward int32 `json:"multiple_reward,omitempty"`
+	// UsePowerItem 是 2002 ChoiceSection.isUseCoupon 校验通过并绑定到本游玩实例的
+	// 「定向减能凭证（1060）」启用标记；供 6001 EnterSection_S2C.usePowerItem 回显与
+	// 2003 胜利结算折减体力并原子扣除 1060。旧存档缺键自动为 false。
+	UsePowerItem   bool               `json:"use_power_item,omitempty"`
 	Type1          int32              `json:"type1,omitempty"`
 	Type2          int32              `json:"type2,omitempty"`
 	Type3          int32              `json:"type3,omitempty"`
 	IsTrial        bool               `json:"is_trial,omitempty"`
 	TrialCustomIDs []int32            `json:"trial_custom_ids,omitempty"`
+	MapCarryover   *MapCarryoverState `json:"map_carryover,omitempty"`
 	BattleHost     string             `json:"battle_host"`
 	BattlePort     int32              `json:"battle_port"`
 	State          BattleSessionState `json:"state"`
@@ -810,6 +851,9 @@ type MOHSession struct {
 	BuyPowerTimes   int32 `json:"buy_power_times,omitempty"`
 	BuyPowerItemID  int32 `json:"buy_power_item_id,omitempty"`
 	BuyPowerItemNum int32 `json:"buy_power_item_num,omitempty"`
+	// UsePowerItem 记录本次代理作战是否在 2002 启用「定向减能凭证（1060）」。
+	// 供 6001 EnterSection_S2C.usePowerItem（含第 2+ 轮续打）回显与每轮结算折减扣除。
+	UsePowerItem bool `json:"use_power_item,omitempty"`
 	// PlaySessionID 是服务端 6013 已绑定的当前游玩实例。
 	//
 	// 与 InstanceID 分工：InstanceID 标识整次 MOH；PlaySessionID 标识当前这场
@@ -841,6 +885,7 @@ type MOHFinalReport struct {
 	SealedAt      int64  `json:"sealed_at"`
 	Stopped       string `json:"stopped"`
 	OfflineNum    int32  `json:"offline_num"`
+	UsePowerItem  bool   `json:"use_power_item,omitempty"`
 	RspBytes      []byte `json:"rsp_bytes"`
 }
 

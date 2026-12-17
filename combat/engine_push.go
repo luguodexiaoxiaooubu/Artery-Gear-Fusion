@@ -10,6 +10,41 @@ import (
 	"server/pb"
 )
 
+// cloneSkillListPb deep-clones a fighter's cached SkillListPb slice so callers
+// (e.g. RTA side projection) never mutate or race on engine-owned SkillInfoDataBag pointers.
+func cloneSkillListPb(in []*pb.SkillInfoDataBag) []*pb.SkillInfoDataBag {
+	if in == nil {
+		return nil
+	}
+	out := make([]*pb.SkillInfoDataBag, len(in))
+	for i, sk := range in {
+		if sk != nil {
+			out[i] = proto.Clone(sk).(*pb.SkillInfoDataBag)
+		}
+	}
+	return out
+}
+
+// displayMaxHP returns the authoritative MaxHP displayed to the client.
+// In Rogue runs (where derived MaxHP blessings/cores keep base f.MaxHP intact
+// while scaling f.HP from EffectiveMaxHP), expose EffectiveMaxHP; elsewhere
+// preserve base f.MaxHP unless f.HP exceeds it so Hp <= Maxhp always holds.
+func (e *CombatEngine) displayMaxHP(f *CombatFighter) int32 {
+	if f == nil {
+		return 0
+	}
+	m := f.MaxHP
+	if e != nil && e.rogueMod != nil {
+		if eff := f.EffectiveMaxHP(); eff > m {
+			m = eff
+		}
+	}
+	if f.HP > m {
+		m = f.HP
+	}
+	return m
+}
+
 // BuildBattleStartPush constructs MsgID: 6014
 func (e *CombatEngine) BuildBattleStartPush() *pb.BattleStart_S2C_Push {
 	e.mu.RLock()
@@ -29,11 +64,11 @@ func (e *CombatEngine) BuildBattleStartPush() *pb.BattleStart_S2C_Push {
 				Showid:       proto.Int32(p.ShowID),
 				Pos:          proto.Int32(p.Position),
 				Hp:           proto.Int32(p.HP),
-				Maxhp:        proto.Int32(p.MaxHP),
+				Maxhp:        proto.Int32(e.displayMaxHP(p)),
 				Cp:           proto.Int32(p.CP),
 				Shield:       proto.Int32(p.Shield),
 				Proceeding:   proto.Float32(displayProceeding(disp, p)),
-				Skilllist:    p.SkillListPb,
+				Skilllist:    cloneSkillListPb(p.SkillListPb),
 				Level:        proto.Int32(p.Level),
 				Isag:         proto.Bool(true),
 				Iselite:      proto.Bool(false),
@@ -54,11 +89,11 @@ func (e *CombatEngine) BuildBattleStartPush() *pb.BattleStart_S2C_Push {
 				Showid:       proto.Int32(em.ShowID),
 				Pos:          proto.Int32(em.Position),
 				Hp:           proto.Int32(em.HP),
-				Maxhp:        proto.Int32(em.MaxHP),
+				Maxhp:        proto.Int32(e.displayMaxHP(em)),
 				Cp:           proto.Int32(em.CP),
 				Shield:       proto.Int32(em.Shield),
 				Proceeding:   proto.Float32(displayProceeding(disp, em)),
-				Skilllist:    em.SkillListPb,
+				Skilllist:    cloneSkillListPb(em.SkillListPb),
 				Level:        proto.Int32(em.Level),
 				Isag:         proto.Bool(em.skillsFromPlayerSquad),
 				Iselite:      proto.Bool(e.BattleID == 23000201),
@@ -217,7 +252,7 @@ func (e *CombatEngine) totalMaxHPLocked(units map[int32]*CombatFighter) int32 {
 		if u == nil {
 			continue // nil guard only; dead units MUST stay in the sum
 		}
-		total += u.MaxHP
+		total += e.displayMaxHP(u)
 	}
 	return total
 }
@@ -299,8 +334,8 @@ func sortedFighters(m map[int32]*CombatFighter) []*CombatFighter {
 
 // BuildRoundStartPush constructs MsgID: 6015
 func (e *CombatEngine) BuildRoundStartPush() *pb.RoundStart_S2C_Push {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
+	e.mu.Lock()
+	defer e.mu.Unlock()
 
 	actor := e.CurrentActor
 	if actor == nil {
@@ -404,6 +439,11 @@ func (e *CombatEngine) BuildRoundStartPush() *pb.RoundStart_S2C_Push {
 	}
 	hasResult := e.checkVictoryLocked() || e.allPlayersDeadLocked()
 
+	boundaryDeaths := e.drainBoundaryDeathListLocked()
+	boundaryPatches := e.drainBoundaryPatchListLocked()
+	e.pruneBoundaryPatchedMorphStagesLocked(boundaryPatches)
+	prepareEffects := dedupeNonActorCPSyncEffects(e.reconcilePendingSilentHPSyncLocked(e.pendingEffects))
+
 	// t20：preparebelist(6)/preparebslist(7) 在服务端 pb 里缺失，用 unknown-field 注入补齐；
 	// 客户端 CombatDataManager.ReciveRoundStartPush（CombatDataManager.lua:160-161）逐字段还原这两个列表。
 	startBag := &pb.CombatActionDataBag{
@@ -414,7 +454,7 @@ func (e *CombatEngine) BuildRoundStartPush() *pb.RoundStart_S2C_Push {
 			Showid: proto.Int32(actor.ShowID),
 			Pos:    proto.Int32(actor.Position),
 			Hp:     proto.Int32(actor.HP),
-			Maxhp:  proto.Int32(actor.MaxHP),
+			Maxhp:  proto.Int32(e.displayMaxHP(actor)),
 			Cp:     proto.Int32(actor.CP),
 			Shield: proto.Int32(actor.Shield),
 			// B8：与 roleproceedlist / 6018 alivelist 用同一个行动条投影。
@@ -423,7 +463,7 @@ func (e *CombatEngine) BuildRoundStartPush() *pb.RoundStart_S2C_Push {
 			// 但同一单位的「原始进度」与「投影进度」混发会让行动条在
 			// 6016/6018 之间出现两种坐标系，故统一成投影。
 			Proceeding:   proto.Float32(displayProceeding(disp, actor)),
-			Skilllist:    actor.SkillListPb,
+			Skilllist:    cloneSkillListPb(actor.SkillListPb),
 			Level:        proto.Int32(actor.Level),
 			Isag:         proto.Bool(actor.Side == e.playerSide || actor.skillsFromPlayerSquad),
 			Iselite:      proto.Bool(false),
@@ -436,8 +476,8 @@ func (e *CombatEngine) BuildRoundStartPush() *pb.RoundStart_S2C_Push {
 		Skipround:       proto.Int32(skipRound),
 		Hasresult:       proto.Bool(hasResult),
 		Resultparam:     proto.String(""),
-		Deathlist:       e.drainBoundaryDeathListLocked(),
-		Patchlist:       e.drainBoundaryPatchListLocked(),
+		Deathlist:       boundaryDeaths,
+		Patchlist:       boundaryPatches,
 		Cdlist:          []*pb.SkillInfoDataBag{},
 		Battleid:        proto.Int32(e.BattleID),
 		Waveindex:       proto.Int32(e.Wave),
@@ -446,10 +486,10 @@ func (e *CombatEngine) BuildRoundStartPush() *pb.RoundStart_S2C_Push {
 		Supportpt:       proto.Int32(e.supportPt),
 		Supportready:    proto.Int32(e.supportReadyLocked()),
 		Sideroundnum:    proto.Int32(e.Round),
-		Combatdicelist:  e.wbFieldRuleCombatDiceListLocked(),
+		Combatdicelist:  e.combatDiceListLocked(),
 		Reinlist:        []*pb.CombatUnitDataBag{},
 	}
-	attachBuffEffects(startBag, fActionPrepareBE, e.pendingEffects)
+	attachBuffEffects(startBag, fActionPrepareBE, prepareEffects)
 	attachBuffStates(startBag, fActionPrepareBS, e.buffStateBagsLocked(true))
 	return &pb.RoundStart_S2C_Push{
 		CombatActionDataBag: startBag,
@@ -486,23 +526,21 @@ func (e *CombatEngine) drainBoundaryDeathListLocked() []*pb.CombatDeathDataBag {
 }
 
 // queueNonActorCPSyncLocked 通过 51999019（beInfluence=11023）同步非行动者 CP 至客户端，
-// 若当前队列尾段已存在同目标同数值的 51999019 条目则跳过防重复。
+// 若当前队列已存在同目标的 51999019 条目则就地刷新至最新 CP 防重复堆积。
 func (e *CombatEngine) queueNonActorCPSyncLocked(f *CombatFighter) {
 	if e == nil || f == nil || f.BaseCP <= 0 {
 		return
 	}
 	side := string(f.Side)
-	list := e.pendingEffects
+	list := &e.pendingEffects
 	if e.inStage {
-		list = e.stagePostEffects
+		list = &e.stagePostEffects
 	}
-	for i := len(list) - 1; i >= 0; i-- {
-		w := list[i]
+	for i := len(*list) - 1; i >= 0; i-- {
+		w := &(*list)[i]
 		if w.Side == side && w.Pos == f.Position && w.EffectID == b17SayaCPEffectID {
-			if w.Param2 == float32(f.CP) {
-				return
-			}
-			break
+			w.Param2 = float32(f.CP)
+			return
 		}
 	}
 	e.queueBuffEffectLocked(buffEffectWire{
@@ -511,6 +549,40 @@ func (e *CombatEngine) queueNonActorCPSyncLocked(f *CombatFighter) {
 		EffectID: b17SayaCPEffectID,
 		Param2:   float32(f.CP),
 	})
+}
+
+// dedupeNonActorCPSyncEffects 合并同一批次内同一单位重复的 51999019（beInfluence=11023 绝对 CP 设置）
+// 同步条目，仅保留该单位最后一次写入的最新 CP 值（避免 t47AddEnergyLocked 与直写路径重复下发）。
+func dedupeNonActorCPSyncEffects(effects []buffEffectWire) []buffEffectWire {
+	if len(effects) <= 1 {
+		return effects
+	}
+	lastIdx := make(map[pushUnitKey]int, 4)
+	dup := false
+	for i, w := range effects {
+		if w.EffectID != b17SayaCPEffectID {
+			continue
+		}
+		k := pushUnitKey{side: w.Side, pos: w.Pos}
+		if _, seen := lastIdx[k]; seen {
+			dup = true
+		}
+		lastIdx[k] = i
+	}
+	if !dup {
+		return effects
+	}
+	out := make([]buffEffectWire, 0, len(effects))
+	for i, w := range effects {
+		if w.EffectID == b17SayaCPEffectID {
+			k := pushUnitKey{side: w.Side, pos: w.Pos}
+			if lastIdx[k] != i {
+				continue
+			}
+		}
+		out = append(out, w)
+	}
+	return out
 }
 
 // cpOfLocked 返回指定阵营/位置的当前充能值（callers 必须持锁）。
@@ -591,6 +663,10 @@ func fighterByPos(m map[int32]*CombatFighter, agID int32) *CombatFighter {
 // list 都做 `for i = 1, #list`，显式空表可避免依赖 protobuf 实现对未上报 repeated
 // 字段的默认值行为。
 func (e *CombatEngine) emptyRoundSkillBagLocked() *pb.CombatRoundDataBag {
+	roundSide := e.playerSide
+	if e.CurrentActor != nil && e.CurrentActor.Side != "" {
+		roundSide = e.CurrentActor.Side
+	}
 	return &pb.CombatRoundDataBag{
 		Roundnum:       proto.Int32(e.Round),
 		Mainskillindex: proto.Int32(1),
@@ -606,7 +682,7 @@ func (e *CombatEngine) emptyRoundSkillBagLocked() *pb.CombatRoundDataBag {
 		Assistsup2:     proto.Int32(0),
 		Battleid:       proto.Int32(e.BattleID),
 		Waveindex:      proto.Int32(e.Wave),
-		Roundside:      proto.String(string(e.playerSide)),
+		Roundside:      proto.String(string(roundSide)),
 	}
 }
 
@@ -755,6 +831,8 @@ func (e *CombatEngine) buildRoundSkillPushLocked() *pb.RoundSkill_S2C_Push {
 	// t48 P1：CombatStageDataBag 的 prebe(8)/prebs(9)/postbe(10)/postbs(11)。
 	// 服务端 pb 无这四列 → unknown-field 注入（Msg.proto:650-669 字段号逐字核对）。
 	postEffects := e.stagePostEffectsWithNoSegHealsLocked(res, e.stagePostEffects)
+	postEffects = e.reconcileSilentHPSyncEffectsLocked(res, postEffects)
+	postEffects = dedupeNonActorCPSyncEffects(postEffects)
 	if !e.isProloguePresentationSuppressedLocked() {
 		attachBuffEffects(stage, fStagePreBE, e.stagePreEffects)
 		attachBuffStates(stage, fStagePreBS, e.stagePreStates)
@@ -767,7 +845,7 @@ func (e *CombatEngine) buildRoundSkillPushLocked() *pb.RoundSkill_S2C_Push {
 	}
 	// 同一 6018 包里，postbs 已经首播的施加事件不得在 roundendbs 再次标 new。
 	// 只按完整事件身份去重：不同来源/目标/叠层或后续新施加仍是合法首播。
-	stageAppliances := e.stageStateAppliances
+	stageAppliances := mergeBuffAppliances(nil, e.stageStateAppliances)
 	e.stageStateAppliances = nil
 	e.stagePreEffects = nil
 	e.stagePreStates = nil
@@ -776,11 +854,13 @@ func (e *CombatEngine) buildRoundSkillPushLocked() *pb.RoundSkill_S2C_Push {
 
 	// t20：roundendbe(8)/roundendbs(9) 服务端 pb 缺失，unknown-field 注入；
 	// 客户端 CombatDataManager.lua:283 收 6018 时还原 roundendbs / roundendbe。
+	// BUG-MIRROR-01/02：Hasresult 与修罗退出舞台抑制须对双侧全灭对称（保留 res.AllEnemiesDead 的 PVE 语义）。
+	battleOver := res.AllEnemiesDead || e.allPlayersDeadLocked()
 	roundBag := &pb.CombatRoundDataBag{
 		Roundnum:       proto.Int32(e.Round),
 		Mainskillindex: proto.Int32(res.SkillIdx),
 		Fightlist:      []*pb.CombatStageDataBag{stage},
-		Hasresult:      proto.Bool(res.AllEnemiesDead),
+		Hasresult:      proto.Bool(battleOver),
 		Resultparam:    proto.String(""),
 		Cdlist:         res.CooldownUpdates,
 		Alivelist:      aliveList,
@@ -795,50 +875,65 @@ func (e *CombatEngine) buildRoundSkillPushLocked() *pb.RoundSkill_S2C_Push {
 		Assistsup2: proto.Int32(0),
 		Roundside:  proto.String(string(res.ActorSide)),
 	}
-	// t60：同一 6018 包内追加 COUNTER/ADDITION stage；顺序固定 MAIN→COUNTER→ADDITION。
-	for _, st := range e.t60TakeStagesSettledLocked(res) {
-		roundBag.Fightlist = append(roundBag.Fightlist, st)
-	}
 	// 追加舞台跨帧护栏：pendingExtraStages 可能在上一次 6018 已发出之后才产生
 	// （回合末 DOT 致死触发的追击/协战等）。打包前逐个复核 wave/演员真实存活态，
 	// 杜绝把「客户端已删除的死演员」重新下发（StageReset nil 解引用 → 永久卡战斗）。
 	// 只拦演员已死/已换波且本舞台 Deathlist 未声明该演员死亡的条目；本段结算致死
 	// （Deathlist 含演员自身）仍保留，客户端要播完最后一击再死。
-	if len(e.pendingExtraStages) > 0 {
-		keptExtra := make([]*pb.CombatStageDataBag, 0, len(e.pendingExtraStages))
-		for _, st := range e.pendingExtraStages {
-			if st == nil {
-				continue
+	//
+	// BUG-WIRE-01：pendingExtraStages 已在 ExecuteSkill 内更早结算（t1），必须在
+	// t60TakeStagesSettledLocked（t2，打包时才真实扣血）之前合入 Fightlist，
+	// 否则同 Stageparam 下 t60(t2) 会排在 extra(t1) 之前导致客户端血条倒流，且 t60 击杀
+	// 也会误杀早已合法完成的 extra 舞台。t60 结算后再兜底排空一次以承接 t60 死亡触发。
+	drainPendingExtra := func() {
+		if len(e.pendingExtraStages) > 0 {
+			keptExtra := make([]*pb.CombatStageDataBag, 0, len(e.pendingExtraStages))
+			for _, st := range e.pendingExtraStages {
+				if st == nil {
+					continue
+				}
+				if st.GetWaveindex() > 0 && st.GetWaveindex() != e.Wave {
+					log.Printf("[COMBAT] 6018 拦截跨帧死演员 stage=%d battleId=%d wave=%d->%d side=%s pos=%d ov=%d",
+						st.GetStageparam(), e.BattleID, st.GetWaveindex(), e.Wave, st.GetActside(), st.GetActpos(), st.GetSkillovid())
+					continue
+				}
+				if st.GetSupportparam() == 0 && st.GetActpos() > 0 && st.GetActpos() <= 6 &&
+					!stageDeathDeclares(st.GetDeathlist(), st.GetActside(), st.GetActpos()) &&
+					e.pushFighterGoneLocked(st.GetActside(), st.GetActpos()) {
+					log.Printf("[COMBAT] 6018 拦截跨帧死演员 stage=%d battleId=%d side=%s pos=%d ov=%d sum=%d branch=%d wave=%d",
+						st.GetStageparam(), e.BattleID, st.GetActside(), st.GetActpos(), st.GetSkillovid(), st.GetSkillsumid(), st.GetSkillbranchid(), e.Wave)
+					continue
+				}
+				// #20：攻击型追击/反击段目标全灭校验 —— 所有目标均已死/不可渲染且均非本段
+				// 击杀时，客户端没有任何可演出的受击对象，整段安全丢弃；旧实现只校验出手者，
+				// 带着客户端已 Kill() 的死目标下发表现为「触发追击的一瞬间敌人模型整片消失」。
+				if e.pendingAttackStageTargetsAllGoneLocked(st) {
+					log.Printf("[COMBAT] 6018 拦截目标全灭追击段 stage=%d battleId=%d side=%s pos=%d ov=%d sum=%d branch=%d targets=%d",
+						st.GetStageparam(), e.BattleID, st.GetActside(), st.GetActpos(), st.GetSkillovid(), st.GetSkillsumid(), st.GetSkillbranchid(), len(st.GetTargetlist()))
+					continue
+				}
+				keptExtra = append(keptExtra, st)
 			}
-			if st.GetWaveindex() > 0 && st.GetWaveindex() != e.Wave {
-				log.Printf("[COMBAT] 6018 拦截跨帧死演员 stage=%d battleId=%d wave=%d->%d side=%s pos=%d ov=%d",
-					st.GetStageparam(), e.BattleID, st.GetWaveindex(), e.Wave, st.GetActside(), st.GetActpos(), st.GetSkillovid())
-				continue
-			}
-			if st.GetSupportparam() == 0 && st.GetActpos() > 0 && st.GetActpos() <= 6 &&
-				!stageDeathDeclares(st.GetDeathlist(), st.GetActside(), st.GetActpos()) &&
-				e.pushFighterGoneLocked(st.GetActside(), st.GetActpos()) {
-				log.Printf("[COMBAT] 6018 拦截跨帧死演员 stage=%d battleId=%d side=%s pos=%d ov=%d sum=%d branch=%d wave=%d",
-					st.GetStageparam(), e.BattleID, st.GetActside(), st.GetActpos(), st.GetSkillovid(), st.GetSkillsumid(), st.GetSkillbranchid(), e.Wave)
-				continue
-			}
-			// #20：攻击型追击/反击段目标全灭校验 —— 所有目标均已死/不可渲染且均非本段
-			// 击杀时，客户端没有任何可演出的受击对象，整段安全丢弃；旧实现只校验出手者，
-			// 带着客户端已 Kill() 的死目标下发表现为「触发追击的一瞬间敌人模型整片消失」。
-			if e.pendingAttackStageTargetsAllGoneLocked(st) {
-				log.Printf("[COMBAT] 6018 拦截目标全灭追击段 stage=%d battleId=%d side=%s pos=%d ov=%d sum=%d branch=%d targets=%d",
-					st.GetStageparam(), e.BattleID, st.GetActside(), st.GetActpos(), st.GetSkillovid(), st.GetSkillsumid(), st.GetSkillbranchid(), len(st.GetTargetlist()))
-				continue
-			}
-			keptExtra = append(keptExtra, st)
+			roundBag.Fightlist = append(roundBag.Fightlist, keptExtra...)
+			e.pendingExtraStages = nil
 		}
-		roundBag.Fightlist = append(roundBag.Fightlist, keptExtra...)
+		if len(e.pendingExtraCooldowns) > 0 {
+			roundBag.Cdlist = append(roundBag.Cdlist, e.pendingExtraCooldowns...)
+			e.pendingExtraCooldowns = nil
+		}
+		if len(e.extraStageAppliances) > 0 {
+			stageAppliances = mergeBuffAppliances(stageAppliances, e.extraStageAppliances)
+			e.extraStageAppliances = nil
+		}
 	}
-	roundBag.Cdlist = append(roundBag.Cdlist, e.pendingExtraCooldowns...)
-	e.pendingExtraStages = nil
-	e.pendingExtraCooldowns = nil
-	e.extraStageAppliances = nil
-	if !res.AllEnemiesDead && !e.pendingStrikeAllDead {
+	drainPendingExtra()
+	// t60：同一 6018 包内追加 COUNTER/ADDITION stage；放在先结算的 pendingExtraStages 之后。
+	for _, st := range e.t60TakeStagesSettledLocked(res) {
+		roundBag.Fightlist = append(roundBag.Fightlist, st)
+	}
+	drainPendingExtra()
+	battleOver = res.AllEnemiesDead || e.allPlayersDeadLocked()
+	if !battleOver && !e.pendingStrikeAllDead {
 		if exitStages := e.heroBatch06ShuraModeExitStagesForPushLocked(res); len(exitStages) > 0 {
 			roundBag.Fightlist = append(roundBag.Fightlist, exitStages...)
 		}
@@ -860,8 +955,10 @@ func (e *CombatEngine) buildRoundSkillPushLocked() *pb.RoundSkill_S2C_Push {
 	// changeTarget 形态切换可能在 MAIN 或同回合 t60(COUNTER/ADDITION) 触发，
 	// 必须在 t60 结算完后再合并去重，确保 6018.patchlist 下发包尾最新血量/形态/life。
 	roundBag.Patchlist = e.drainSkillPatchBagsLocked(aliveList)
-	// t64：辅助段若打死最后一个敌人，最终结算标志必须跟着引擎状态走。
-	roundBag.Hasresult = proto.Bool(res.AllEnemiesDead)
+	// t64 / BUG-MIRROR-01：辅助段若打死任一方最后存活角色，最终结算标志必须跟着引擎状态走。
+	battleOver = res.AllEnemiesDead || e.allPlayersDeadLocked()
+	roundBag.Hasresult = proto.Bool(battleOver)
+	roundBag.Maincp = proto.Int32(e.cpOfLocked(res.ActorSide, res.ActorPos))
 	// 浮空/设备入场不占回合，但必须先于本回合玩家 MAIN 演出：takePendingSupportStageLocked
 	// 将 21/31 标为 PREPARE，并追加到这里的同一 CombatRoundDataBag。客户端在 STANDBY
 	// 优先消费 PREPARE，结束后继续同一包的 MAIN（CombatMainController.lua:1277-1288）。
@@ -887,9 +984,21 @@ func (e *CombatEngine) buildRoundSkillPushLocked() *pb.RoundSkill_S2C_Push {
 		}
 	}
 	e.reconcileRoundFightlistLocked(roundBag)
+	// A-02：客户端 CombatMainController.lua 仅在 MAIN(1)/APPEND(2) 下消费
+	// APPEND(2)/COUNTER(3)/ADDITION(4) 队列；若本包主舞台为 SPSKILL(5) 且存在
+	// 存活的 {2,3,4} 追加/反击/协战段，将主舞台提升为 MAIN(1)，避免吞掉反击/追击演出。
+	promoteSPSkillMainIfReactionsPresent(roundBag)
+	// A-03：将 t60/支援/追加段在 785 行之后写入 e.stageStateAppliances 的已首播键一并并入
+	// stageAppliances 并清空，彻底杜绝同一 6018 包内 postbs 与 roundendbs 双标 buffisnew=true。
+	stageAppliances = mergeBuffAppliances(stageAppliances, e.stageStateAppliances)
+	e.stageStateAppliances = nil
 	// roundendbe / roundendbs 放在状态终局变更之后拼装，保证退出修罗模式时已移除的 50046310 不再写入包尾状态。
-	attachBuffEffects(roundBag, fRoundEndBE, e.pendingEffects)
+	attachBuffEffects(roundBag, fRoundEndBE, dedupeNonActorCPSyncEffects(e.pendingEffects))
 	attachBuffStates(roundBag, fRoundEndBS, e.buffStateBagsForLocked(true, stageAppliances))
+	// BUG-WIRE-01：客户端强制按 PREPARE(6)->MAIN(1)->APPEND(2)->COUNTER(3)->ADDITION(4)->SPSKILL(5)
+	// 分桶回放（CombatDataManager.lua:238-282）。当晚结算的 COUNTER(3) 排到早结算的 ADDITION(4)
+	// 之前时，按客户端回放顺序反推多段 FinalHp/FinalShield 与段内 HP BuffEffect，保证血条单调且包尾对齐引擎。
+	e.reconcileStagePlaybackFinalStateLocked(roundBag)
 	// B8：本包已消费掉入场登记 —— 召唤只属于产生它的那一段演出，
 	// 下一段不能重复「重新入场」（客户端 DelayDisplayPatch 会再 Kill 一次）。
 	e.clearSpawnedLocked()
@@ -1454,6 +1563,7 @@ func (e *CombatEngine) reconcileRoundFightlistLocked(roundBag *pb.CombatRoundDat
 		}
 		e.backfillStageDisplayIDsLocked(st)
 		if idx == 0 {
+			dedupeStageTargetlist(st)
 			ensureStageMainTarget(st)
 			clearRevived(st.GetAlivelist())
 			st.Deathlist = dedupeDeaths(st.GetDeathlist())
@@ -1532,6 +1642,7 @@ func (e *CombatEngine) reconcileRoundFightlistLocked(roundBag *pb.CombatRoundDat
 			}
 			st.Targetlist = keptTargets
 		}
+		dedupeStageTargetlist(st)
 		ensureStageMainTarget(st)
 
 		keptDeaths := dedupeDeaths(st.GetDeathlist())
@@ -1574,6 +1685,572 @@ func (e *CombatEngine) reconcileRoundFightlistLocked(roundBag *pb.CombatRoundDat
 	}
 }
 
+func buffEffectHPMutationKind(effID int32) (isHP bool, isHeal bool) {
+	if effID <= 0 {
+		return false, false
+	}
+	mgr := config.GetConfigManager()
+	if mgr == nil {
+		return false, false
+	}
+	ecfg, ok := mgr.GetBuffEffect(effID)
+	if !ok || ecfg == nil {
+		return false, false
+	}
+	// Matches work/device_lua_all/CombatActorBase.lua:1415-1446 TriggerBuffEffect -> BuffRefreshHpbar.
+	switch ecfg.Influence {
+	case 2, 4, 10001, 11013, 11025:
+		return true, false
+	case 3, 5:
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+// reconcileStagePlaybackFinalStateLocked reconciles FinalHp / FinalShield (and stage Prebe/Postbe
+// HP/Shield BuffEffectDatabags) across multi-stage 6018 packets whenever client bucketed playback
+// order (PREPARE(6) -> MAIN(1) -> APPEND(2) -> COUNTER(3) -> ADDITION(4) -> SPSKILL(5),
+// CombatDataManager.lua:238-282 & CombatMainController.lua:1269-1331) reorders a later-settled
+// stage (e.g. COUNTER(3)) ahead of an earlier-settled stage (e.g. ADDITION(4)).
+//
+// Invariants:
+//   - Single-stage packets (len(Fightlist) <= 1) and units touched by only 1 stage are untouched
+//     so single-stage skill bugs are never masked.
+//   - Units already matching live engine (f.HP, f.Shield) after playback are untouched (no-op).
+//   - Units overwritten by Patchlist or Roundendbe HP/Shield effects respect those authoritative
+//     round-end writers.
+//   - All displayed FinalValue / Param1 damage/heal numbers are preserved verbatim; intermediate
+//     FinalHp/FinalShield snapshots are reconstructed backwards from live (f.HP, f.Shield) so
+//     client HP/Shield progression stays monotonic and lands on exact engine state.
+func (e *CombatEngine) reconcileStagePlaybackFinalStateLocked(roundBag *pb.CombatRoundDataBag) {
+	if e == nil || roundBag == nil || len(roundBag.Fightlist) <= 1 {
+		return
+	}
+	n := len(roundBag.Fightlist)
+	order := make([]int, 0, n)
+	for i := 1; i < n; i++ {
+		if st := roundBag.Fightlist[i]; st != nil && st.GetStageparam() == 6 {
+			order = append(order, i)
+		}
+	}
+	order = append(order, 0)
+	rest := make([]int, 0, n-1)
+	for i := 1; i < n; i++ {
+		if st := roundBag.Fightlist[i]; st != nil && st.GetStageparam() != 6 {
+			rest = append(rest, i)
+		}
+	}
+	sort.SliceStable(rest, func(a, b int) bool {
+		ra := stagePlaybackRank(roundBag.Fightlist[rest[a]].GetStageparam())
+		rb := stagePlaybackRank(roundBag.Fightlist[rest[b]].GetStageparam())
+		if ra != rb {
+			return ra < rb
+		}
+		return rest[a] < rest[b]
+	})
+	order = append(order, rest...)
+
+	patched := make(map[pushUnitKey]bool, len(roundBag.GetPatchlist()))
+	for _, u := range roundBag.GetPatchlist() {
+		if u != nil {
+			patched[pushUnitKey{side: u.GetSide(), pos: u.GetPos()}] = true
+		}
+	}
+	roundEndHP := make(map[pushUnitKey]bool)
+	roundEndShield := make(map[pushUnitKey]bool)
+	for _, ef := range roundBag.GetRoundendbe() {
+		if ef == nil {
+			continue
+		}
+		k := pushUnitKey{side: ef.GetSide(), pos: ef.GetPos()}
+		if ef.GetBuffeffectid() == PseudoBuffEffectShield {
+			roundEndShield[k] = true
+			continue
+		}
+		if isHP, _ := buffEffectHPMutationKind(ef.GetBuffeffectid()); isHP {
+			roundEndHP[k] = true
+			roundEndShield[k] = true
+		}
+	}
+
+	const (
+		mutTarget = iota
+		mutEffectHP
+		mutShieldOnly
+	)
+	type wireMutation struct {
+		kind   int
+		isHeal bool
+		val    int32
+		tg     *pb.TargetUnitDataBag
+		ef     *pb.BuffEffectDatabag
+	}
+	type unitTrack struct {
+		muts           []wireMutation
+		stages         map[int]struct{}
+		hasHPWrite     bool
+		hasShieldWrite bool
+		wireHP         int32
+		wireShield     int32
+		maxOrigHP      int32
+		maxOrigShield  int32
+	}
+	tracks := make(map[pushUnitKey]*unitTrack)
+	ensureTrack := func(k pushUnitKey) *unitTrack {
+		tr := tracks[k]
+		if tr == nil {
+			tr = &unitTrack{stages: make(map[int]struct{})}
+			tracks[k] = tr
+		}
+		return tr
+	}
+	recordEffect := func(ordIdx int, ef *pb.BuffEffectDatabag) {
+		if ef == nil {
+			return
+		}
+		k := pushUnitKey{side: ef.GetSide(), pos: ef.GetPos()}
+		if ef.GetBuffeffectid() == PseudoBuffEffectShield {
+			tr := ensureTrack(k)
+			sh := int32(ef.GetParameter1())
+			tr.stages[ordIdx] = struct{}{}
+			tr.muts = append(tr.muts, wireMutation{kind: mutShieldOnly, ef: ef})
+			tr.hasShieldWrite = true
+			tr.wireShield = sh
+			if sh > tr.maxOrigShield {
+				tr.maxOrigShield = sh
+			}
+			return
+		}
+		if isHP, isHeal := buffEffectHPMutationKind(ef.GetBuffeffectid()); isHP {
+			tr := ensureTrack(k)
+			hp := int32(ef.GetParameter2())
+			sh := int32(ef.GetParameter3())
+			tr.stages[ordIdx] = struct{}{}
+			tr.muts = append(tr.muts, wireMutation{
+				kind:   mutEffectHP,
+				isHeal: isHeal,
+				val:    int32(ef.GetParameter1()),
+				ef:     ef,
+			})
+			tr.hasHPWrite = true
+			tr.hasShieldWrite = true
+			tr.wireHP = hp
+			tr.wireShield = sh
+			if hp > tr.maxOrigHP {
+				tr.maxOrigHP = hp
+			}
+			if sh > tr.maxOrigShield {
+				tr.maxOrigShield = sh
+			}
+		}
+	}
+
+	for ordIdx, idx := range order {
+		st := roundBag.Fightlist[idx]
+		if st == nil {
+			continue
+		}
+		for _, ef := range st.GetPrebe() {
+			recordEffect(ordIdx, ef)
+		}
+		for _, tg := range st.GetTargetlist() {
+			if tg == nil {
+				continue
+			}
+			k := pushUnitKey{side: tg.GetNumSide(), pos: tg.GetPosIndex()}
+			tr := ensureTrack(k)
+			hp := tg.GetFinalHp()
+			sh := tg.GetFinalShield()
+			tr.stages[ordIdx] = struct{}{}
+			tr.muts = append(tr.muts, wireMutation{
+				kind:   mutTarget,
+				isHeal: tg.GetDmgType() == 5,
+				val:    tg.GetFinalValue(),
+				tg:     tg,
+			})
+			tr.hasHPWrite = true
+			tr.hasShieldWrite = true
+			tr.wireHP = hp
+			tr.wireShield = sh
+			if hp > tr.maxOrigHP {
+				tr.maxOrigHP = hp
+			}
+			if sh > tr.maxOrigShield {
+				tr.maxOrigShield = sh
+			}
+		}
+		for _, u := range st.GetAlivelist() {
+			if u != nil {
+				delete(tracks, pushUnitKey{side: u.GetSide(), pos: u.GetPos()})
+			}
+		}
+		for _, ef := range st.GetPostbe() {
+			recordEffect(ordIdx, ef)
+		}
+		for _, d := range st.GetDeathlist() {
+			if d != nil {
+				delete(tracks, pushUnitKey{side: d.GetSide(), pos: d.GetPos()})
+			}
+		}
+	}
+
+	for k, tr := range tracks {
+		if len(tr.stages) < 2 || patched[k] {
+			continue
+		}
+		f := e.fighterBySidePosLocked(UnitSide(k.side), k.pos)
+		if f == nil || f.IsDead {
+			continue
+		}
+		hpMismatch := !roundEndHP[k] && tr.hasHPWrite && tr.wireHP != f.HP
+		shieldMismatch := !roundEndShield[k] && tr.hasShieldWrite && tr.wireShield != f.Shield
+		if !hpMismatch && !shieldMismatch {
+			continue
+		}
+		if !hpMismatch && shieldMismatch {
+			// Only final shield drifted across reordered stages; anchor the last shield writer.
+			for i := len(tr.muts) - 1; i >= 0; i-- {
+				m := tr.muts[i]
+				switch m.kind {
+				case mutShieldOnly:
+					m.ef.Parameter1 = proto.Float32(float32(f.Shield))
+				case mutTarget:
+					m.tg.FinalShield = proto.Int32(f.Shield)
+				case mutEffectHP:
+					m.ef.Parameter3 = proto.Float32(float32(f.Shield))
+				}
+				break
+			}
+			continue
+		}
+
+		maxSeenHP := f.MaxHP
+		if effMax := f.EffectiveMaxHP(); effMax > maxSeenHP {
+			maxSeenHP = effMax
+		}
+		if f.HP > maxSeenHP {
+			maxSeenHP = f.HP
+		}
+		if tr.maxOrigHP > maxSeenHP {
+			maxSeenHP = tr.maxOrigHP
+		}
+		maxSeenShield := f.Shield
+		if tr.maxOrigShield > maxSeenShield {
+			maxSeenShield = tr.maxOrigShield
+		}
+
+		curHP := f.HP
+		curShield := f.Shield
+		crossedShieldGrant := false
+		for i := len(tr.muts) - 1; i >= 0; i-- {
+			m := tr.muts[i]
+			if m.kind == mutShieldOnly {
+				if i == len(tr.muts)-1 && !roundEndShield[k] {
+					m.ef.Parameter1 = proto.Float32(float32(curShield))
+				} else {
+					crossedShieldGrant = true
+				}
+				continue
+			}
+			switch m.kind {
+			case mutTarget:
+				m.tg.FinalHp = proto.Int32(curHP)
+				if !roundEndShield[k] && !crossedShieldGrant {
+					m.tg.FinalShield = proto.Int32(curShield)
+				}
+			case mutEffectHP:
+				m.ef.Parameter2 = proto.Float32(float32(curHP))
+				if !roundEndShield[k] && !crossedShieldGrant {
+					m.ef.Parameter3 = proto.Float32(float32(curShield))
+				}
+			}
+			v := m.val
+			if v <= 0 {
+				continue
+			}
+			if m.isHeal {
+				curHP -= v
+				if curHP < 1 {
+					curHP = 1
+				}
+				continue
+			}
+			if curShield == 0 {
+				hpUndo := v
+				if room := maxSeenHP - curHP; hpUndo > room {
+					hpUndo = room
+				}
+				if hpUndo < 0 {
+					hpUndo = 0
+				}
+				curHP += hpUndo
+				if rem := v - hpUndo; rem > 0 && !crossedShieldGrant {
+					curShield += rem
+					if curShield > maxSeenShield {
+						curShield = maxSeenShield
+					}
+				}
+			} else if !crossedShieldGrant {
+				curShield += v
+				if curShield > maxSeenShield {
+					curShield = maxSeenShield
+				}
+			}
+		}
+	}
+
+	// CP playback reconciliation: when a reaction stage (COUNTER/ADDITION/SPSKILL) is built before a
+	// main-stage hit reaction drains/updates that same fighter's CP (e.g. Fidy Defense Mode counter
+	// built at CP=100 while t67OnHitLocked in MAIN.Postbe drains CP to 90), the later stage's Actorcp
+	// would otherwise rewind client CP back to 100. Anchor the final CP writer in client playback order
+	// to live f.CP so client CP never rewinds across reordered multi-stage packets.
+	type cpWriter struct {
+		st *pb.CombatStageDataBag
+		ef *pb.BuffEffectDatabag
+		cp int32
+	}
+	lastCP := make(map[pushUnitKey]cpWriter)
+	mgr := config.GetConfigManager()
+	isCPEffect := func(ef *pb.BuffEffectDatabag) bool {
+		if ef == nil || ef.GetBuffeffectid() <= 0 {
+			return false
+		}
+		if ef.GetBuffeffectid() == b17SayaCPEffectID {
+			return true
+		}
+		if mgr != nil {
+			if cfg, ok := mgr.GetBuffEffect(ef.GetBuffeffectid()); ok && cfg != nil && cfg.Influence == 11023 {
+				return true
+			}
+		}
+		return false
+	}
+	for _, stIdx := range order {
+		st := roundBag.Fightlist[stIdx]
+		if st == nil {
+			continue
+		}
+		for _, ef := range st.GetPrebe() {
+			if isCPEffect(ef) {
+				k := pushUnitKey{side: ef.GetSide(), pos: ef.GetPos()}
+				lastCP[k] = cpWriter{ef: ef, cp: int32(ef.GetParameter2())}
+			}
+		}
+		if st.GetSupportparam() == 0 && st.GetActpos() > 0 && st.GetActpos() <= 6 {
+			k := pushUnitKey{side: st.GetActside(), pos: st.GetActpos()}
+			lastCP[k] = cpWriter{st: st, cp: st.GetActorcp()}
+		}
+		for _, ef := range st.GetPostbe() {
+			if isCPEffect(ef) {
+				k := pushUnitKey{side: ef.GetSide(), pos: ef.GetPos()}
+				lastCP[k] = cpWriter{ef: ef, cp: int32(ef.GetParameter2())}
+			}
+		}
+	}
+	for _, ef := range roundBag.GetRoundendbe() {
+		if isCPEffect(ef) {
+			k := pushUnitKey{side: ef.GetSide(), pos: ef.GetPos()}
+			lastCP[k] = cpWriter{ef: ef, cp: int32(ef.GetParameter2())}
+		}
+	}
+	for k, w := range lastCP {
+		if patched[k] {
+			continue
+		}
+		f := e.fighterBySidePosLocked(UnitSide(k.side), k.pos)
+		if f == nil || f.IsDead || f.BaseCP <= 0 {
+			continue
+		}
+		if w.cp == f.CP {
+			continue
+		}
+		if w.st != nil {
+			w.st.Actorcp = proto.Int32(f.CP)
+		} else if w.ef != nil {
+			w.ef.Parameter2 = proto.Float32(float32(f.CP))
+		}
+	}
+}
+
+func mergeBuffAppliances(dst, src map[BuffApplicationKey]struct{}) map[BuffApplicationKey]struct{} {
+	if len(src) == 0 {
+		return dst
+	}
+	if dst == nil {
+		dst = make(map[BuffApplicationKey]struct{}, len(src))
+	}
+	for k := range src {
+		dst[k] = struct{}{}
+	}
+	return dst
+}
+
+// promoteSPSkillMainIfReactionsPresent promotes a leading non-support stageparam=5
+// (SPSKILL) main stage (Fightlist[0] with Supportparam==0) to MAIN(1) whenever no
+// MAIN(1) stage already exists and surviving APPEND(2)/COUNTER(3)/ADDITION(4) stages
+// follow in the same 6018 packet, matching client StageChecker playback transitions.
+// Never promotes trailing support SPSKILL(5) stages (e.g. recall/exit) or overwrites
+// an existing MAIN(1) stage (client stores combatfightdata[MAIN] as a scalar).
+func promoteSPSkillMainIfReactionsPresent(roundBag *pb.CombatRoundDataBag) {
+	if roundBag == nil || len(roundBag.Fightlist) <= 1 {
+		return
+	}
+	for _, st := range roundBag.Fightlist {
+		if st != nil && st.GetStageparam() == 1 {
+			return
+		}
+	}
+	first := roundBag.Fightlist[0]
+	if first == nil || first.GetStageparam() != 5 || first.GetSupportparam() != 0 {
+		return
+	}
+	for _, st := range roundBag.Fightlist[1:] {
+		if st == nil {
+			continue
+		}
+		if sp := st.GetStageparam(); sp == 2 || sp == 3 || sp == 4 {
+			first.Stageparam = proto.Int32(1)
+			return
+		}
+	}
+}
+
+// dedupeStageTargetlist prevents client ResetHitTarget overwrites when the same
+// (NumSide, PosIndex) receives multiple non-heal hits or mixed damage+heal entries
+// within a single stage:
+//   - Mixed damage (DmgType!=5) + heal (DmgType=5) on the same unit: keep damage in
+//     Targetlist and route the heal via stage.Postbe (beInfluence=3, genericHealBuffEffectID).
+//   - Duplicate non-heal entries (e.g. AOE direct hit + ShareEcho or multi-hit aux) on
+//     the same unit: merge FinalValue, keep final FinalHp/FinalShield, OR MainTarget,
+//     preserve non-default OrigenIndex, and prefer real damage DmgType over aux/dodge.
+//   - Pure heal-only multi-entries (e.g. 15012902 B0 + bonus heal, locked by TestT179H3Wire6018)
+//     are preserved verbatim.
+func dedupeStageTargetlist(st *pb.CombatStageDataBag) {
+	if st == nil || len(st.Targetlist) <= 1 {
+		return
+	}
+	nonHealCount := make(map[pushUnitKey]int, len(st.Targetlist))
+	healCount := make(map[pushUnitKey]int, len(st.Targetlist))
+	lastHp := make(map[pushUnitKey]int32, len(st.Targetlist))
+	lastShield := make(map[pushUnitKey]int32, len(st.Targetlist))
+	needWork := false
+	for _, t := range st.Targetlist {
+		if t == nil {
+			continue
+		}
+		k := pushUnitKey{side: t.GetNumSide(), pos: t.GetPosIndex()}
+		lastHp[k] = t.GetFinalHp()
+		lastShield[k] = t.GetFinalShield()
+		if t.GetDmgType() == 5 {
+			healCount[k]++
+		} else {
+			nonHealCount[k]++
+		}
+		if nonHealCount[k] > 1 || (nonHealCount[k] > 0 && healCount[k] > 0) {
+			needWork = true
+		}
+	}
+	if !needWork {
+		return
+	}
+
+	appendPostbeHeal := func(heal *pb.TargetUnitDataBag, finalHp, finalShield int32) {
+		if heal == nil || heal.GetFinalValue() <= 0 {
+			return
+		}
+		side := heal.GetNumSide()
+		pos := heal.GetPosIndex()
+		p1 := float32(heal.GetFinalValue())
+		p2 := float32(finalHp)
+		p3 := float32(finalShield)
+		for _, pe := range st.Postbe {
+			if pe != nil && pe.GetSide() == side && pe.GetPos() == pos &&
+				pe.GetBuffeffectid() == genericHealBuffEffectID &&
+				pe.GetParameter1() == p1 && pe.GetParameter2() == p2 {
+				return
+			}
+		}
+		st.Postbe = append(st.Postbe, &pb.BuffEffectDatabag{
+			Side:         proto.String(side),
+			Pos:          proto.Int32(pos),
+			Buffeffectid: proto.Int32(genericHealBuffEffectID),
+			Parameter1:   proto.Float32(p1),
+			Parameter2:   proto.Float32(p2),
+			Parameter3:   proto.Float32(p3),
+		})
+	}
+
+	out := make([]*pb.TargetUnitDataBag, 0, len(st.Targetlist))
+	nonHealIdx := make(map[pushUnitKey]int, len(st.Targetlist))
+	pendingMain := make(map[pushUnitKey]bool)
+	for _, cur := range st.Targetlist {
+		if cur == nil {
+			continue
+		}
+		k := pushUnitKey{side: cur.GetNumSide(), pos: cur.GetPosIndex()}
+		if cur.GetDmgType() == 5 {
+			if nonHealCount[k] > 0 {
+				appendPostbeHeal(cur, lastHp[k], lastShield[k])
+				if cur.GetMainTarget() {
+					if idx, ok := nonHealIdx[k]; ok {
+						out[idx].MainTarget = proto.Bool(true)
+					} else {
+						pendingMain[k] = true
+					}
+				}
+				continue
+			}
+			out = append(out, cur)
+			continue
+		}
+		idx, exists := nonHealIdx[k]
+		if !exists {
+			if pendingMain[k] {
+				cur.MainTarget = proto.Bool(true)
+			}
+			nonHealIdx[k] = len(out)
+			out = append(out, cur)
+			continue
+		}
+		prev := out[idx]
+		prev.FinalValue = proto.Int32(prev.GetFinalValue() + cur.GetFinalValue())
+		prev.FinalHp = proto.Int32(cur.GetFinalHp())
+		prev.FinalShield = proto.Int32(cur.GetFinalShield())
+		if cur.GetMainTarget() {
+			prev.MainTarget = proto.Bool(true)
+		}
+		if prev.GetOrigenIndex() == prev.GetPosIndex() && cur.GetOrigenIndex() > 0 && cur.GetOrigenIndex() != cur.GetPosIndex() {
+			prev.OrigenIndex = proto.Int32(cur.GetOrigenIndex())
+		}
+		if isNonDamageTargetType(prev.GetDmgType()) && !isNonDamageTargetType(cur.GetDmgType()) {
+			prev.DmgType = proto.Int32(cur.GetDmgType())
+		}
+	}
+	st.Targetlist = out
+}
+
+// LiveUnitSyncSnapshot 返回指定阵营/站位单位的只读实时快照（供 6001 RTA 断线重连同步
+// Showid/Skilllist/Showbufflist/HP/CP/Shield/IsDead，线程安全）。
+func (e *CombatEngine) LiveUnitSyncSnapshot(isFirstSide bool, pos int32) (*pb.CombatUnitDataBag, bool, bool) {
+	if e == nil {
+		return nil, false, false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	var f *CombatFighter
+	if isFirstSide {
+		f = e.Players[pos]
+	} else {
+		f = e.Enemies[pos]
+	}
+	if f == nil {
+		return nil, false, false
+	}
+	disp := e.proceedDisplayLocked()
+	return e.unitBagLocked(f, disp), f.IsDead, true
+}
+
 // unitBagLocked 构造一个单位的完整 CombatUnitDataBag（6014/6016/6018 同口径）。
 //
 // CombatUnitDataBag 的 17 个字段全是 required，少一个 proto.Marshal 就会失败，
@@ -1591,11 +2268,11 @@ func (e *CombatEngine) unitBagLocked(f *CombatFighter, disp map[string]float32) 
 		Showid:       proto.Int32(f.ShowID),
 		Pos:          proto.Int32(f.Position),
 		Hp:           proto.Int32(f.HP),
-		Maxhp:        proto.Int32(f.MaxHP),
+		Maxhp:        proto.Int32(e.displayMaxHP(f)),
 		Cp:           proto.Int32(f.CP),
 		Shield:       proto.Int32(f.Shield),
 		Proceeding:   proto.Float32(displayProceeding(disp, f)),
-		Skilllist:    f.SkillListPb,
+		Skilllist:    cloneSkillListPb(f.SkillListPb),
 		Level:        proto.Int32(f.Level),
 		Isag:         proto.Bool(f.Side == e.playerSide || f.skillsFromPlayerSquad),
 		Iselite:      proto.Bool(f.Side != e.playerSide && e.BattleID == 23000201),
@@ -1673,9 +2350,234 @@ func (e *CombatEngine) fighterByKeyLocked(key string) *CombatFighter {
 const (
 	// genericHealBuffEffectID 对应 BuffeffectData_Xls[51999998]（beInfluence=3, beAddEffect=7000102）。
 	genericHealBuffEffectID int32 = 51999998
+	// genericHPCostBuffEffectID 对应 BuffeffectData_Xls[51999003]（beInfluence=2, beAddEffect=0, beFloatText=nil, soundID=0）。
+	// 客户端 CombatActorBase.lua:1415-1417 TriggerBuffEffect -> BuffRefreshHpbar(true, p1, p2, p3)
+	// 同步 self.hp/self.shield 并显示扣血数，不附带虚假异常特效/飘字。
+	genericHPCostBuffEffectID int32 = 51999003
+	// genericSilentHPSyncBuffEffectID 对应 BuffeffectData_Xls[51999004]（beInfluence=3, beAddEffect=0, beFloatText=nil, soundID=0）。
+	// 客户端 CombatActorBase.lua:1418-1419 -> BuffRefreshHpbar(false, 0, hp, shield)，
+	// CombatRoleUIBase.lua:421-424 PrintHitNum 对 hitnum<=0 立即返回且无 PlaySpineHit，
+	// 实现静默血条/护盾同步（如 MaxHP 军衔光环随来源阵亡撤销后的 HP 钳位），零虚假受击动作与飘字。
+	genericSilentHPSyncBuffEffectID int32 = 51999004
 	// margotS2HealBuffEffectBase 对应 BuffeffectData_Xls[51006220..51006225]（Lv1..Lv6，beInfluence=3）。
 	margotS2HealBuffEffectBase int32 = 51006220
 )
+
+// queueSilentHPSyncWireLocked 以 51999004 (beInfluence=3, Param1=0) 静默同步存活单位的 HP/护盾条。
+// 若当前队列已存在同单位的 51999004，就地刷新至最新 HP/Shield 避免重复堆积。
+func (e *CombatEngine) queueSilentHPSyncWireLocked(f *CombatFighter) {
+	if e == nil || f == nil || f.IsDead {
+		return
+	}
+	side := string(f.Side)
+	list := &e.pendingEffects
+	if e.inStage {
+		list = &e.stagePostEffects
+	}
+	for i := len(*list) - 1; i >= 0; i-- {
+		w := &(*list)[i]
+		if w.Side == side && w.Pos == f.Position && w.EffectID == genericSilentHPSyncBuffEffectID {
+			w.Param1 = 0
+			w.Param2 = float32(f.HP)
+			w.Param3 = float32(f.Shield)
+			return
+		}
+	}
+	e.queueBuffEffectLocked(buffEffectWire{
+		Side:     side,
+		Pos:      f.Position,
+		EffectID: genericSilentHPSyncBuffEffectID,
+		Param1:   0,
+		Param2:   float32(f.HP),
+		Param3:   float32(f.Shield),
+	})
+}
+
+// reconcileSilentHPSyncEffectsLocked 收敛 AOE 结算途中（如军衔光环持有者阵亡触发
+// recalcRankAuraLocked）产生的 51999004 静默血量同步（B14）：
+//   - 单位已死：丢弃，避免对死单位下发旧血量；
+//   - 单位已被同段后续 TargetHit 或 HP 变更 Postbe 精准落到最新 (f.HP, f.Shield)：丢弃冗余条目，
+//     杜绝旧的 51999004 把后续已受击目标的血条倒流回受击前数值；
+//   - 单位未受击或受击后又被光环钳位导致最终血量/护盾不同：将刷新后的 51999004 置于 postEffects 末尾。
+func (e *CombatEngine) reconcileSilentHPSyncEffectsLocked(res *SkillExecutionResult, postEffects []buffEffectWire) []buffEffectWire {
+	if e == nil || len(postEffects) == 0 {
+		return postEffects
+	}
+	hasSilent := false
+	for _, w := range postEffects {
+		if w.EffectID == genericSilentHPSyncBuffEffectID {
+			hasSilent = true
+			break
+		}
+	}
+	if !hasSilent {
+		return postEffects
+	}
+
+	type unitFinal struct {
+		hp, shield int32
+		has        bool
+	}
+	lastHit := make(map[pushUnitKey]unitFinal)
+	if res != nil {
+		for _, h := range res.TargetHits {
+			k := pushUnitKey{side: string(h.Side), pos: h.PosIndex}
+			lastHit[k] = unitFinal{hp: h.FinalHp, shield: h.FinalShield, has: true}
+		}
+	}
+
+	nonSilent := make([]buffEffectWire, 0, len(postEffects))
+	silentKeys := make([]pushUnitKey, 0, 4)
+	silentSeen := make(map[pushUnitKey]bool, 4)
+	lastPostbeHP := make(map[pushUnitKey]unitFinal)
+	mgr := config.GetConfigManager()
+	for _, w := range postEffects {
+		k := pushUnitKey{side: w.Side, pos: w.Pos}
+		if w.EffectID == genericSilentHPSyncBuffEffectID {
+			if !silentSeen[k] {
+				silentSeen[k] = true
+				silentKeys = append(silentKeys, k)
+			}
+			continue
+		}
+		nonSilent = append(nonSilent, w)
+		if w.EffectID > 0 && mgr != nil {
+			if ecfg, ok := mgr.GetBuffEffect(w.EffectID); ok && ecfg != nil {
+				if ecfg.Influence == BuffInfluenceHPLoss || ecfg.Influence == BuffInfluenceHPLossAlt ||
+					ecfg.Influence == BuffInfluenceHPGain || ecfg.Influence == BuffInfluenceHPGainAlt {
+					lastPostbeHP[k] = unitFinal{hp: int32(w.Param2), shield: int32(w.Param3), has: true}
+				}
+			}
+		}
+	}
+
+	for _, k := range silentKeys {
+		f := e.fighterBySidePosLocked(UnitSide(k.side), k.pos)
+		if f == nil || f.IsDead {
+			continue
+		}
+		if pbState := lastPostbeHP[k]; pbState.has {
+			if pbState.hp == f.HP && pbState.shield == f.Shield {
+				continue
+			}
+		} else if hitState := lastHit[k]; hitState.has {
+			if hitState.hp == f.HP && hitState.shield == f.Shield {
+				continue
+			}
+		}
+		nonSilent = append(nonSilent, buffEffectWire{
+			Side:     k.side,
+			Pos:      k.pos,
+			EffectID: genericSilentHPSyncBuffEffectID,
+			Param1:   0,
+			Param2:   float32(f.HP),
+			Param3:   float32(f.Shield),
+		})
+	}
+	return nonSilent
+}
+
+// reconcilePendingSilentHPSyncLocked 在 6016 打包前刷新/剔除已死单位的 51999004 静默血量同步。
+func (e *CombatEngine) reconcilePendingSilentHPSyncLocked(effects []buffEffectWire) []buffEffectWire {
+	if e == nil || len(effects) == 0 {
+		return effects
+	}
+	hasSilent := false
+	for _, w := range effects {
+		if w.EffectID == genericSilentHPSyncBuffEffectID {
+			hasSilent = true
+			break
+		}
+	}
+	if !hasSilent {
+		return effects
+	}
+	out := make([]buffEffectWire, 0, len(effects))
+	for _, w := range effects {
+		if w.EffectID != genericSilentHPSyncBuffEffectID {
+			out = append(out, w)
+			continue
+		}
+		f := e.fighterBySidePosLocked(UnitSide(w.Side), w.Pos)
+		if f == nil || f.IsDead {
+			continue
+		}
+		w.Param1 = 0
+		w.Param2 = float32(f.HP)
+		w.Param3 = float32(f.Shield)
+		out = append(out, w)
+	}
+	return out
+}
+
+// pruneBoundaryPatchedMorphStagesLocked 清理已被 6016.Patchlist 完整下发新形态的跨帧纯变身舞台
+// （B23：避免回合末变身既经 6016.Patchlist 重建、又在下一帧 6018 重播一次变身或被死演员拦截）。
+func (e *CombatEngine) pruneBoundaryPatchedMorphStagesLocked(patches []*pb.CombatUnitDataBag) {
+	if e == nil || len(patches) == 0 || len(e.pendingExtraStages) == 0 {
+		return
+	}
+	patched := make(map[pushUnitKey]bool, len(patches))
+	for _, u := range patches {
+		if u != nil {
+			patched[pushUnitKey{side: u.GetSide(), pos: u.GetPos()}] = true
+		}
+	}
+	mgr := config.GetConfigManager()
+	kept := e.pendingExtraStages[:0]
+	for _, st := range e.pendingExtraStages {
+		if st == nil {
+			continue
+		}
+		k := pushUnitKey{side: st.GetActside(), pos: st.GetActpos()}
+		if patched[k] && len(st.GetTargetlist()) == 0 && mgr != nil {
+			if sumCfg, ok := mgr.GetSkillSum(st.GetSkillsumid()); ok && sumCfg != nil &&
+				(sumCfg.SkillType == SkillTypeTransform || sumCfg.SkillType == SkillTypeTransformMulti) {
+				continue
+			}
+		}
+		kept = append(kept, st)
+	}
+	if len(kept) == 0 {
+		e.pendingExtraStages = nil
+	} else {
+		e.pendingExtraStages = kept
+	}
+}
+
+// queueHPCostWireLocked 为回合开始或段内后置生命消耗（hp_cost）排发 51999003 (beInfluence=2)
+// 血条同步效果：段内走 stage.Postbe，段外（回合开始）走 pendingEffects -> 6016.Preparebelist。
+func (e *CombatEngine) queueHPCostWireLocked(f *CombatFighter, cost int32) {
+	if e == nil || f == nil || cost <= 0 {
+		return
+	}
+	e.queueBuffEffectLocked(buffEffectWire{
+		Side:     string(f.Side),
+		Pos:      f.Position,
+		EffectID: genericHPCostBuffEffectID,
+		Param1:   float32(cost),
+		Param2:   float32(f.HP),
+		Param3:   float32(f.Shield),
+	})
+}
+
+// queuePreStageHPCostWireLocked 为施法前置生命消耗（CommitCast / t260 / t245）排发 51999003，
+// 走 stage.Prebe 保证客户端按「先扣费 → 再伤害/吸血治疗」时序刷新血条，避免 Postbe 倒流。
+func (e *CombatEngine) queuePreStageHPCostWireLocked(f *CombatFighter, cost int32) {
+	if e == nil || f == nil || cost <= 0 || e.isProloguePresentationSuppressedLocked() {
+		return
+	}
+	if !IsValidBuffEffectID(genericHPCostBuffEffectID) {
+		return
+	}
+	e.stagePreEffects = append(e.stagePreEffects, buffEffectWire{
+		Side:     string(f.Side),
+		Pos:      f.Position,
+		EffectID: genericHPCostBuffEffectID,
+		Param1:   float32(cost),
+		Param2:   float32(f.HP),
+		Param3:   float32(f.Shield),
+	})
+}
 
 func noSegHealBuffEffectID(ovID int32, skillLv int32) int32 {
 	if ovID == 15000602 || ovID == 15000604 {

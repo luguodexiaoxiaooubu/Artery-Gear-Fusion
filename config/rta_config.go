@@ -16,24 +16,90 @@ package config
 // ============================================================================
 
 import (
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"sort"
 )
 
+// RTASeasonRewardEntry 是 RealtimearenaseasonData_Xls.seasonRewardGrade1..8 的单条奖励。
+type RTASeasonRewardEntry struct {
+	ItemID    int32 `json:"itemid"`
+	RewardNum int32 `json:"rewardnum"`
+}
+
+// RTASeasonRewardList 兼容数组 [{"itemid":1079,"rewardnum":50}]、空对象 {} 与 null。
+type RTASeasonRewardList []RTASeasonRewardEntry
+
+// UnmarshalJSON 实现 json.Unmarshaler。
+func (l *RTASeasonRewardList) UnmarshalJSON(b []byte) error {
+	*l = nil
+	if len(b) == 0 || string(b) == "null" || string(b) == "{}" {
+		return nil
+	}
+	var arr []RTASeasonRewardEntry
+	if err := json.Unmarshal(b, &arr); err == nil {
+		*l = arr
+		return nil
+	}
+	return nil
+}
+
 // RTASeasonConfig 是 RealtimearenaseasonData_Xls 单行（RTA 赛季）。
 type RTASeasonConfig struct {
-	ID           int32  `json:"id"`
-	SeasonName   string `json:"seasonName"`
-	SeasonType   int32  `json:"seasonType"`
-	SeasonVer    int32  `json:"seasonVer"`
-	SeasonBg     int32  `json:"seasonBg"`
-	SeasonStart  int32  `json:"seasonStart"`
-	SeasonEnd    int32  `json:"seasonEnd"`
-	Settlement   int32  `json:"seasonSettlement"`
-	BattleFrenzy int32  `json:"battleFrenzy"`
-	PreBanSwitch int32  `json:"preBanSwitch"`
-	PreBanNum    int32  `json:"preBanNum"`
+	ID                 int32               `json:"id"`
+	SeasonName         string              `json:"seasonName"`
+	SeasonType         int32               `json:"seasonType"`
+	SeasonVer          int32               `json:"seasonVer"`
+	SeasonBg           int32               `json:"seasonBg"`
+	SeasonStart        int32               `json:"seasonStart"`
+	SeasonEnd          int32               `json:"seasonEnd"`
+	Settlement         int32               `json:"seasonSettlement"`
+	BattleFrenzy       int32               `json:"battleFrenzy"`
+	PreBanSwitch       int32               `json:"preBanSwitch"`
+	PreBanNum          int32               `json:"preBanNum"`
+	SeasonRewardGrade1 RTASeasonRewardList `json:"seasonRewardGrade1"`
+	SeasonRewardGrade2 RTASeasonRewardList `json:"seasonRewardGrade2"`
+	SeasonRewardGrade3 RTASeasonRewardList `json:"seasonRewardGrade3"`
+	SeasonRewardGrade4 RTASeasonRewardList `json:"seasonRewardGrade4"`
+	SeasonRewardGrade5 RTASeasonRewardList `json:"seasonRewardGrade5"`
+	SeasonRewardGrade6 RTASeasonRewardList `json:"seasonRewardGrade6"`
+	SeasonRewardGrade7 RTASeasonRewardList `json:"seasonRewardGrade7"`
+	SeasonRewardGrade8 RTASeasonRewardList `json:"seasonRewardGrade8"`
+}
+
+// GradeRewards 返回指定 RTA 段位（1..8）对应的赛季结算奖励列表（对齐 UIRTASeasonRankingCtrl.lua:158）。
+func (s *RTASeasonConfig) GradeRewards(grade int32) []RTASeasonRewardEntry {
+	if s == nil {
+		return nil
+	}
+	var src RTASeasonRewardList
+	switch grade {
+	case 1:
+		src = s.SeasonRewardGrade1
+	case 2:
+		src = s.SeasonRewardGrade2
+	case 3:
+		src = s.SeasonRewardGrade3
+	case 4:
+		src = s.SeasonRewardGrade4
+	case 5:
+		src = s.SeasonRewardGrade5
+	case 6:
+		src = s.SeasonRewardGrade6
+	case 7:
+		src = s.SeasonRewardGrade7
+	case 8:
+		src = s.SeasonRewardGrade8
+	default:
+		return nil
+	}
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]RTASeasonRewardEntry, len(src))
+	copy(out, src)
+	return out
 }
 
 // LoadRTASeasonTable 加载 RTA 赛季表并预计算派生索引。
@@ -48,11 +114,13 @@ func (m *ConfigManager) LoadRTASeasonTable(actualDir string) error {
 
 func (m *ConfigManager) loadRTASeasonTableLocked(actualDir string) error {
 	seasons := map[int32]*RTASeasonConfig{}
-	if err := loadJSONMap(filepath.Join(actualDir, "RealtimearenaseasonData_Xls.json"), &seasons); err != nil {
+	if err := loadOptionalJSONMap(filepath.Join(actualDir, "RealtimearenaseasonData_Xls.json"), &seasons); err != nil {
 		return fmt.Errorf("failed to load RealtimearenaseasonData: %w", err)
 	}
 	if len(seasons) == 0 {
-		return fmt.Errorf("RealtimearenaseasonData is empty")
+		m.rtaSeasons = seasons
+		m.rtaLatestSeasonID = 0
+		return nil
 	}
 	ids := make([]int32, 0, len(seasons))
 	for id := range seasons {

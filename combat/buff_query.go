@@ -98,7 +98,7 @@ func (e *CombatEngine) requestedActiveSkillUnderLock(f *CombatFighter, skillID i
 			}
 		}
 	}
-	if sk != nil && !sk.IsPassive && sk.SkillPos > 1 && fighterHasSkillLock(f) {
+	if sk != nil && !sk.IsPassive && ((sk.SkillPos > 1 && fighterHasSkillLock(f)) || (f != nil && f.RogueBasicOnly && isNonBasicSkill(sk))) {
 		return nil, true
 	}
 	return sk, false
@@ -183,7 +183,7 @@ func corrosionStackCount(f *CombatFighter) int32 {
 }
 
 func isElectricBuffState(stateID int32) bool {
-	if stateID == buffStateElectric {
+	if stateID == buffStateElectric || stateID == rogueStateElectricInfectDot {
 		return true
 	}
 	meta, ok := cachedBuffStateMeta(config.GetConfigManager(), stateID)
@@ -191,7 +191,7 @@ func isElectricBuffState(stateID int32) bool {
 }
 
 func isBurnBuffState(stateID int32) bool {
-	if stateID == buffStateBurn {
+	if stateID == buffStateBurn || stateID == rogueStateBurnUnchanging {
 		return true
 	}
 	meta, ok := cachedBuffStateMeta(config.GetConfigManager(), stateID)
@@ -606,6 +606,13 @@ func (f *CombatFighter) EffectiveMaxHP() int32 {
 //     CritRatePassivePermyriad 与 superCatCritPermyriad 均为万分比，直接同刻度加和。
 //
 // t7 之前暴击判定直接裸读 actor.Crit，buff 的暴击修正在实战中完全不生效。
+const (
+	// SystemconfigData_Xls[99900103].data1 = 1000 (100% -> 10000 bp)
+	MaxEffectiveCritPermyriad int32 = 10000
+	// SystemconfigData_Xls[99900104].data1 = 3500 (350% -> 3500 permille)
+	MaxEffectiveCritMulPermille int32 = 3500
+)
+
 func (f *CombatFighter) EffectiveCrit() int32 {
 	if f == nil {
 		return 0
@@ -617,6 +624,9 @@ func (f *CombatFighter) EffectiveCrit() int32 {
 		res += f.CritRatePassivePermyriad
 	}
 	res += superCatCritPermyriad(f)
+	if res > MaxEffectiveCritPermyriad {
+		res = MaxEffectiveCritPermyriad
+	}
 	return res
 }
 
@@ -676,6 +686,9 @@ func (f *CombatFighter) EffectiveCritMul() int32 {
 	// 最多叠加 N 次」）。层数与百分比都由各自原文解析，与攻/防两侧共用同一层计数。
 	if f.T226DownCritDmgPct > 0 && f.T226DownStatStacks > 0 {
 		base = int32(math.Round(float64(base) * (1.0 + f.T226DownCritDmgPct*float64(f.T226DownStatStacks))))
+	}
+	if base > MaxEffectiveCritMulPermille {
+		base = MaxEffectiveCritMulPermille
 	}
 	return base
 }
@@ -899,10 +912,16 @@ func IsGuardInfluence(inf int32) bool { return inf == 5053 || inf == BuffInfluen
 // IsActionBarFreezeInfluence 5112：行动条无法自然增加。
 func IsActionBarFreezeInfluence(inf int32) bool { return inf == BuffInfluenceActionBarFreeze }
 
-// IsVoidExtraTurnInfluence 5115 禁制结界 / 5116「无效敌方获得的追加回合效果」：
-// 两者都拦截 queueExtraTurnLocked 入队。
+// IsVoidExtraTurnInfluence 5115 禁制结界（禁自身）与 5116 绝对秩序（禁敌方）。
+// 具体极性分流：5115 仅阻持状态者自身（FighterForbidsExtraTurn），
+// 5116（I18nData_Xls.lua:11919「无效敌方获得的追加回合效果」）仅阻对侧单位（OpponentVoidsExtraTurnLocked）。
 func IsVoidExtraTurnInfluence(inf int32) bool {
 	return inf == BuffInfluenceForbidExtraTurn || inf == BuffInfluenceVoidExtraTurn
+}
+
+// IsOpponentVoidExtraTurnInfluence 5116〈绝对秩序〉：自身持有时使敌方无法获得追加回合。
+func IsOpponentVoidExtraTurnInfluence(inf int32) bool {
+	return inf == BuffInfluenceVoidExtraTurn
 }
 
 // fighterHasActionBarFreeze 判断单位是否处于「行动条无法自然增加」状态（t17/5112）。
@@ -946,11 +965,13 @@ func (e *CombatEngine) applyElementDamageReduceLocked(attacker, target *CombatFi
 // buffDefPierceLocked 结算 20001 子域 50999509「所有攻击无视目标20%的防御」（t17）：
 // 攻击者身上任一 Duration>0、influence==20001 且 buffItemShow==50999509 的状态使目标
 // eDef 缩 20%（只缩防御项，与 1002/1218 贯穿同口径）；多行不叠加、不硬编码全局效果。
+// 已被 exclusiveWeaponPiercedDef 消费的 40102144（贯穿模块）以及由 15011303/11-14 原生消费的
+// 50113311 在此跳过，防止 computeHitEffectiveDefLocked 双重穿防（0.8*0.8=0.64）。
 func (e *CombatEngine) buffDefPierceLocked(attacker *CombatFighter, eDef int32) int32 {
 	if attacker == nil || eDef <= 0 || len(attacker.Buffs) == 0 {
 		return eDef
 	}
-	nativeModule := t11314OwnsActivePierceModule(attacker)
+	native11303 := t11303PiercePctFor(attacker) > 0
 	mgr := config.GetConfigManager()
 	if mgr == nil {
 		return eDef
@@ -959,7 +980,10 @@ func (e *CombatEngine) buffDefPierceLocked(attacker *CombatFighter, eDef int32) 
 		if b == nil || b.Duration <= 0 {
 			continue
 		}
-		if nativeModule && (b.StateID == t11303PierceModuleState || b.StateID == pierceModuleStateID) {
+		if b.StateID == pierceModuleStateID {
+			continue
+		}
+		if native11303 && b.StateID == t11303PierceModuleState {
 			continue
 		}
 		meta, ok := cachedBuffStateMeta(mgr, b.StateID)
@@ -1105,13 +1129,16 @@ func (e *CombatEngine) consumeDamageReductionChargeLocked(f *CombatFighter) bool
 	if f == nil {
 		return false
 	}
-	for i, b := range f.Buffs {
+	for _, b := range f.Buffs {
 		if b == nil || b.Uses <= 0 || !isDamageReductionState(b.StateID) {
 			continue
 		}
 		b.Uses--
 		if b.Uses <= 0 {
-			f.Buffs = append(f.Buffs[:i], f.Buffs[i+1:]...)
+			targetBuff := b
+			e.removeFighterBuffsLocked(f, "consume_damage_reduction", func(cur *CombatBuff) bool {
+				return cur == targetBuff
+			})
 		}
 		return true
 	}
@@ -1135,6 +1162,15 @@ func (e *CombatEngine) buffStateInfluenceLocked(f *CombatFighter, match func(int
 			return b.StateID, true
 		}
 		if mgr != nil {
+			// B1：先按真实 BuffstateData 主键精确判定；只有该 ID 不在 BuffstateData 中时，
+			// 才兼容夹具直接传入 itemshow（如 50999602）。避免真实状态行 50016310（bsInfluence=20001）
+			// 被同号 buffItemShow 的 50999021（bsInfluence=5002 急救）误匹配导致无限自救。
+			if meta, ok := cachedBuffStateMeta(mgr, b.StateID); ok {
+				if match(meta.influence) {
+					return meta.influence, true
+				}
+				continue
+			}
 			// 兼容夹具直接传入 itemshow（如 50999602）
 			if ids := cachedBuffStateIDsForItemShow(mgr, b.StateID); len(ids) > 0 {
 				for _, id := range ids {
@@ -1144,9 +1180,6 @@ func (e *CombatEngine) buffStateInfluenceLocked(f *CombatFighter, match func(int
 						}
 					}
 				}
-			}
-			if meta, ok := cachedBuffStateMeta(mgr, b.StateID); ok && match(meta.influence) {
-				return meta.influence, true
 			}
 		}
 	}
@@ -1183,7 +1216,10 @@ func (e *CombatEngine) consumeGuaranteedDodgeLocked(f *CombatFighter) bool {
 	if f == nil || idx < 0 || int(idx) >= len(f.Buffs) {
 		return false
 	}
-	f.Buffs = append(f.Buffs[:idx], f.Buffs[idx+1:]...)
+	targetBuff := f.Buffs[idx]
+	e.removeFighterBuffsLocked(f, "consume_guaranteed_dodge", func(cur *CombatBuff) bool {
+		return cur == targetBuff
+	})
 	return true
 }
 
@@ -1335,9 +1371,9 @@ func (e *CombatEngine) applyEmpathyReflectLocked(res *SkillExecutionResult, dama
 		if amt <= 0 {
 			continue
 		}
-		// 免疫：无敌 → 本次反噬无效，不下发 hit。
+		// 免疫：无敌 / 次数无敌(5051) → 本次反噬无效，不下发 hit。
 		// t71：设备型支援免伤立场同判（共感反噬也是真实伤害）。
-		if _, inv := e.buffStateInfluenceLocked(holder, IsInvincibleInfluence); inv || e.supportDamageImmuneLocked(holder) {
+		if e.damageNullifiedLocked(holder) || e.supportDamageImmuneLocked(holder) {
 			continue
 		}
 		// 减伤：50999511 仍生效（无「无视减伤」证据）。
@@ -1349,15 +1385,7 @@ func (e *CombatEngine) applyEmpathyReflectLocked(res *SkillExecutionResult, dama
 		}
 		total := amt
 		hpBefore := holder.HP
-		if holder.Shield > 0 {
-			absorb := amt
-			if absorb > holder.Shield {
-				absorb = holder.Shield
-			}
-			holder.Shield -= absorb
-			amt -= absorb
-			e.clipShieldBuffsLocked(holder)
-		}
+		_, amt = e.absorbShieldLocked(holder, amt, "empathy")
 		holder.HP -= amt
 		if holder.HP < 0 {
 			holder.HP = 0
@@ -1368,6 +1396,9 @@ func (e *CombatEngine) applyEmpathyReflectLocked(res *SkillExecutionResult, dama
 			// t12：共感反噬死亡点收敛到唯一实现（kill_count_t12.go）；未进入本分支即 !IsDead。
 			counted := e.registerKillLocked(holder, true)
 			holderDead = e.finishDeathLocked(holder, true, counted)
+		}
+		if hpBefore-holder.HP > 0 {
+			e.removeDowntimeOnDamageLocked(holder)
 		}
 		// 上报：dmgtype=6（与反伤同属「非主链额外伤害」，客户端按既有分支显示）。
 		res.TargetHits = append(res.TargetHits, TargetHit{
@@ -1438,18 +1469,38 @@ const (
 	EffectHitAccResScale int32 = 10
 )
 
-// EffectHitPermille 返回「技能或状态效果命中」的最终概率（万分比），已钳制在 87% 以内。
-// caster/target 为 nil 时按 0 处理；结果落在 [0, 8700]。
+// EffectHitPermille 返回「技能或状态效果命中」的最终概率（万分比）。
+// 普通单位上限为 EffectHitCapPermille (8700 = 87%，保留 13% 固定抵抗)；
+// 佩戴 1217 侵染武装两件套（SuitBuffUnfix）在非演习玩法下无视 13% 固定抵抗上限，
+// 上限放开至 EffectHitBasePermille (10000 = 100%，仍受目标状态抵抗扣减)。
 func EffectHitPermille(caster, target *CombatFighter) int32 {
+	return EffectHitPermilleInEngine(nil, caster, target)
+}
+
+// EffectHitPermilleInEngine 按当前战斗类型求值最终效果命中率（万分比）：
+// 演习类玩法中 1217 侵染武装不生效（Help_content_100601「在各类演习玩法中不会生效」）。
+func EffectHitPermilleInEngine(e *CombatEngine, caster, target *CombatFighter) int32 {
 	permille := EffectHitBasePermille
 	if caster != nil {
-		permille += caster.EffectiveAcc() * EffectHitAccResScale
+		acc := caster.EffectiveAcc()
+		if e != nil {
+			acc += e.heroAuditAccBonusPermilleLocked(caster)
+		}
+		permille += acc * EffectHitAccResScale
 	}
 	if target != nil {
-		permille -= target.EffectiveRes() * EffectHitAccResScale
+		res := target.EffectiveRes()
+		if e != nil {
+			res += e.heroAuditResBonusPermilleLocked(target)
+		}
+		permille -= res * EffectHitAccResScale
 	}
-	if permille > EffectHitCapPermille {
-		permille = EffectHitCapPermille
+	capPermille := EffectHitCapPermille
+	if t68HasInfiltrator(caster) && (e == nil || !e.isExerciseBattle()) {
+		capPermille = EffectHitBasePermille
+	}
+	if permille > capPermille {
+		permille = capPermille
 	}
 	if permille < 0 {
 		permille = 0
@@ -1502,7 +1553,7 @@ func SetEffectHitRollForTest(fn func(permille int32) bool) func() {
 // effectHitRollForTest reports a test-owned override without invoking the
 // compatibility global roller. Core live code calls this before battle RNG.
 func effectHitRollForTest(permille int32) (bool, bool) {
-	if !effectHitRollerCustom {
+	if !isEffectHitRollerCustom() {
 		return false, false
 	}
 	return effectHitRoller(permille), true

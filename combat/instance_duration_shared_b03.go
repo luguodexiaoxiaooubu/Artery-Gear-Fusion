@@ -195,7 +195,9 @@ func (e *CombatEngine) ensureSameCastStateInstancesLocked(f *CombatFighter, req 
 		}
 		for deficit := want - 1; deficit > 0; deficit-- {
 			e.buffApplySeq++
-			f.Buffs = append(f.Buffs, cloneSameCastInstance(fresh, req.Dur, e.buffApplySeq))
+			inst := cloneSameCastInstance(fresh, req.Dur, e.buffApplySeq)
+			f.Buffs = append(f.Buffs, inst)
+			e.logBuffEventLocked("clone", f, inst, req.Reason)
 			cloned++
 		}
 		if cloned > 0 {
@@ -235,13 +237,16 @@ func (e *CombatEngine) ensureSameCastStateInstancesLocked(f *CombatFighter, req 
 		}
 		e.buffApplySeq++
 		refreshSameCastInstance(b, fresh, req.Dur, e.buffApplySeq)
+		e.logBuffEventLocked("refresh", f, b, req.Reason)
 		refreshed++
 		deficit--
 	}
 	// ② 旧条目不够才克隆本次样本（独立 Seq）。
 	for ; deficit > 0; deficit-- {
 		e.buffApplySeq++
-		f.Buffs = append(f.Buffs, cloneSameCastInstance(fresh, req.Dur, e.buffApplySeq))
+		inst := cloneSameCastInstance(fresh, req.Dur, e.buffApplySeq)
+		f.Buffs = append(f.Buffs, inst)
+		e.logBuffEventLocked("clone", f, inst, req.Reason)
 		cloned++
 	}
 	if refreshed > 0 || cloned > 0 {

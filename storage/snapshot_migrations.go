@@ -5,10 +5,24 @@ package storage
 import (
 	"fmt"
 	"log"
+	"sort"
+	"strconv"
 	"time"
 
+	"server/config"
 	"server/model"
 )
+
+func parseUpdateTimeInt64(raw string) int64 {
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
 
 // normalizeIDWatermarksLocked raises every persistent allocator above both its
 // saved counter and every ID observed in the merged global/shard snapshots.
@@ -31,6 +45,13 @@ func (s *Store) normalizeIDWatermarksLocked(snaps ...*storeSnapshot) bool {
 		}
 	}
 
+	var maxEquipUT, maxItemUT, maxSuperCatUT, maxAGUT int64
+	raiseMax := func(dst *int64, v int64) {
+		if v > *dst {
+			*dst = v
+		}
+	}
+
 	for _, snap := range snaps {
 		if snap == nil {
 			continue
@@ -42,12 +63,30 @@ func (s *Store) normalizeIDWatermarksLocked(snaps ...*storeSnapshot) bool {
 			for _, ag := range list {
 				if ag != nil {
 					raiseAfterID(&nextAGUID, ag.GUID)
+					raiseMax(&maxAGUT, parseUpdateTimeInt64(ag.UpdateTime))
+				}
+			}
+		}
+		for _, list := range snap.PlayerEquips {
+			for _, e := range list {
+				if e != nil {
+					raiseMax(&maxEquipUT, parseUpdateTimeInt64(e.UpdateTime))
+				}
+			}
+		}
+		for _, bucket := range snap.PlayerItems {
+			for _, it := range bucket {
+				if it != nil {
+					raiseMax(&maxItemUT, parseUpdateTimeInt64(it.UpdateTime))
 				}
 			}
 		}
 		for _, bucket := range snap.PlayerSuperCatBalls {
-			for id := range bucket {
+			for id, scb := range bucket {
 				raiseAfterID(&nextSuperCatBallID, id)
+				if scb != nil {
+					raiseMax(&maxSuperCatUT, parseUpdateTimeInt64(scb.UpdateTime))
+				}
 			}
 		}
 		for guildID := range snap.Guilds {
@@ -58,6 +97,38 @@ func (s *Store) normalizeIDWatermarksLocked(snaps ...*storeSnapshot) bool {
 		raiseAllocator(&nextTempUID, snap.NextTempUID)
 		raiseAllocator(&nextSuperCatBallID, snap.NextSuperCatBallID)
 		raiseAllocator(&nextGuildID, snap.NextGuildID)
+		raiseMax(&maxEquipUT, snap.LastEquipUpdateTime)
+		raiseMax(&maxItemUT, snap.LastItemUpdateTime)
+		raiseMax(&maxSuperCatUT, snap.LastSuperCatBallUpdateTime)
+		raiseMax(&maxAGUT, snap.LastArmorGirlUpdateTime)
+	}
+	for _, list := range s.playerArmorGirls {
+		for _, ag := range list {
+			if ag != nil {
+				raiseMax(&maxAGUT, parseUpdateTimeInt64(ag.UpdateTime))
+			}
+		}
+	}
+	for _, list := range s.playerEquips {
+		for _, e := range list {
+			if e != nil {
+				raiseMax(&maxEquipUT, parseUpdateTimeInt64(e.UpdateTime))
+			}
+		}
+	}
+	for _, bucket := range s.playerItems {
+		for _, it := range bucket {
+			if it != nil {
+				raiseMax(&maxItemUT, parseUpdateTimeInt64(it.UpdateTime))
+			}
+		}
+	}
+	for _, bucket := range s.playerSuperCatBalls {
+		for _, scb := range bucket {
+			if scb != nil {
+				raiseMax(&maxSuperCatUT, parseUpdateTimeInt64(scb.UpdateTime))
+			}
+		}
 	}
 	for _, session := range s.tempSessions {
 		if session != nil {
@@ -84,6 +155,14 @@ func (s *Store) normalizeIDWatermarksLocked(snaps ...*storeSnapshot) bool {
 	s.storeNextTempUID(nextTempUID)
 	s.storeNextSuperCatBallID(nextSuperCatBallID)
 	s.storeNextGuildID(nextGuildID)
+
+	equipChanged := s.raiseEquipUpdateTimeWatermark(maxEquipUT)
+	itemChanged := s.raiseItemUpdateTimeWatermark(maxItemUT)
+	superCatChanged := s.raiseSuperCatBallUpdateTimeWatermark(maxSuperCatUT)
+	agChanged := s.raiseArmorGirlUpdateTimeWatermark(maxAGUT)
+	if equipChanged || itemChanged || superCatChanged || agChanged {
+		changed = true
+	}
 	return changed
 }
 
@@ -133,7 +212,6 @@ func (s *Store) applyStarterLockNormalizedLocked() {
 		return
 	}
 	var fixed int
-	var anyChanged bool
 	for uid, list := range s.playerArmorGirls {
 		p := s.players[uid]
 		if p != nil && p.StarterLockNormalized {
@@ -151,22 +229,17 @@ func (s *Store) applyStarterLockNormalizedLocked() {
 			uidChanged = true
 		}
 		if uidChanged {
-			anyChanged = true
 			s.markPlayerDirtyLocked(uid)
 		}
 	}
 	for uid, p := range s.players {
 		if p != nil && !p.StarterLockNormalized {
 			p.StarterLockNormalized = true
-			anyChanged = true
 			s.markPlayerDirtyLocked(uid)
 		}
 	}
 	s.starterLockNormalized = true
 	s.saveGlobalLocked()
-	if anyChanged {
-		s.saveLocked()
-	}
 	if fixed > 0 {
 		log.Printf("[STORE] 初始战姬锁定状态一次性迁移完成：修正 %d 只遗留种子战姬，累计 %d",
 			fixed, ArmorGirlLockNormalizeCount())
@@ -201,15 +274,87 @@ func (s *Store) migrateLegacyStonesLocked() {
 			bucket = make(map[int32]*model.PlayerItem)
 			s.playerItems[uid] = bucket
 		}
+		uidChanged := false
 		for id, n := range stones {
 			if n <= 0 {
 				delete(stones, id)
+				uidChanged = true
 				continue
 			}
 			if _, dup := bucket[id]; !dup {
 				bucket[id] = &model.PlayerItem{ID: id, Count: n, UpdateTime: nowMS}
 			}
 			delete(stones, id)
+			uidChanged = true
+		}
+		if uidChanged {
+			s.markPlayerDirtyLocked(uid)
 		}
 	}
+}
+
+// RunDeferredPostLoadConfigRepairs executes config-dependent normalizations that were
+// deferred during Store.Load() because ConfigManager was not loaded yet. Only UIDs
+// queued during Load are scanned, only actually mutated UIDs are marked dirty and
+// scheduled for incremental persistence, and the queue is cleared afterwards.
+func (s *Store) RunDeferredPostLoadConfigRepairs(cfg *config.ConfigManager) int {
+	if s == nil {
+		return 0
+	}
+	if cfg == nil {
+		cfg = config.PeekLoadedConfigManager()
+	}
+	if cfg == nil || !cfg.IsLoaded() {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.deferredConfigRepairUIDs) == 0 {
+		return 0
+	}
+	uids := make([]int32, 0, len(s.deferredConfigRepairUIDs))
+	for uid := range s.deferredConfigRepairUIDs {
+		uids = append(uids, uid)
+	}
+	sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
+	fixedUIDs := 0
+	for _, uid := range uids {
+		uidChanged := false
+		for _, e := range s.playerEquips[uid] {
+			if NormalizeEquipSuitID(e, cfg) {
+				uidChanged = true
+			}
+			if NormalizeEquipMainAttrs(e, cfg) {
+				uidChanged = true
+			}
+			if NormalizeEquipExtraQuality(e, cfg) {
+				uidChanged = true
+			}
+			if normalizeEquipSubAttrLocksWithConfig(e, cfg) {
+				uidChanged = true
+			}
+		}
+		if p := s.players[uid]; p != nil {
+			if normalizePlayerLevelExpWithConfigLocked(p, cfg) {
+				uidChanged = true
+			}
+			if p.PendingRemouldEquip != nil && normalizeEquipSubAttrLocksWithConfig(p.PendingRemouldEquip, cfg) {
+				uidChanged = true
+			}
+		}
+		if _, hasPrestige := s.playerPrestiges[uid]; hasPrestige {
+			// PowerLimitBonus is derived (json:"-"), so syncing memory does not dirty the shard.
+			s.syncPlayerPowerBonusLocked(uid)
+		}
+		if uidChanged {
+			fixedUIDs++
+			s.markPlayerDirtyLocked(uid)
+		}
+	}
+	s.deferredConfigRepairUIDs = make(map[int32]struct{})
+	if fixedUIDs > 0 {
+		s.saveDirtyLocked()
+		log.Printf("[STORE] 延迟配表修复完成：修正 %d 个玩家分片", fixedUIDs)
+	}
+	return fixedUIDs
 }

@@ -44,6 +44,31 @@ type PVPEnemy struct {
 	BattleID    int32  `json:"battle_id,omitempty"`
 	Repeats     int32  `json:"repeats,omitempty"`
 	RefreshTime int32  `json:"refresh_time,omitempty"`
+	Beaten      bool   `json:"beaten,omitempty"`
+}
+
+// PVPOppRecord 记录对同一实战对手的当日挑战次数或两次刷新之间的失败次数（desc18/desc19）。
+type PVPOppRecord struct {
+	OpponentID int32 `json:"opponent_id"`
+	Count      int32 `json:"count"`
+}
+
+// PVPNpcCooldown 记录训练模式 NPC 的冷却截止时间（Unix 秒）。
+type PVPNpcCooldown struct {
+	RobotID   int32 `json:"robot_id"`
+	CoolUntil int64 `json:"cool_until"`
+}
+
+// PVPHistoryFormationSlot 保存对战历史上某一方的单个战姬快照（供 13007 HistoryAg.Formation 展示）。
+type PVPHistoryFormationSlot struct {
+	Position   int32 `json:"position"`
+	TableID    int32 `json:"table_id"`
+	Level      int32 `json:"level"`
+	Star       int32 `json:"star"`
+	Combat     int32 `json:"combat"`
+	AwakeLevel int32 `json:"awake_level,omitempty"`
+	Rank       int32 `json:"rank,omitempty"`
+	ShowID     int32 `json:"show_id,omitempty"`
 }
 
 // PVPHistory 是一条对战历史（对应 HISTORYAG / OFFLINEHISTORY）。
@@ -57,6 +82,18 @@ type PVPHistory struct {
 	Appraise         int32  `json:"appraise,omitempty"`
 	BattleHistoryID  string `json:"battle_history_id,omitempty"`
 	Time             int32  `json:"time,omitempty"`
+	// 以下字段支撑防守记录与复仇战（desc12-16）；omitempty 兼容旧存档。
+	OpponentUID       int32                      `json:"opponent_uid,omitempty"`
+	IsAttack          bool                       `json:"is_attack,omitempty"`
+	HasDirection      bool                       `json:"has_direction,omitempty"`
+	OpponentLevel     int32                      `json:"opponent_level,omitempty"`
+	OpponentIcon      int32                      `json:"opponent_icon,omitempty"`
+	OpponentHead      int32                      `json:"opponent_head,omitempty"`
+	OpponentScore     int32                      `json:"opponent_score,omitempty"`
+	OpponentGuild     string                     `json:"opponent_guild,omitempty"`
+	OpponentCombat    int32                      `json:"opponent_combat,omitempty"`
+	OfflineRead       bool                       `json:"offline_read,omitempty"`
+	OpponentFormation []*PVPHistoryFormationSlot `json:"opponent_formation,omitempty"`
 }
 
 // PVPStats 是周/最佳统计（对应 WEEKSTATISTICS / BESTSTATISTICS）。
@@ -103,6 +140,19 @@ type PVPState struct {
 	// ClaimedRankIDs 记录本赛季已领过的 ArenaData_Xls 行 id（范围 1..34，排除起始段 35）。
 	RankClaimSeason int32   `json:"rank_claim_season,omitempty"`
 	ClaimedRankIDs  []int32 `json:"claimed_rank_ids,omitempty"`
+	// 以下字段支撑演习规则（desc7-22）：连胜、每日 05:00 次数重置、独立训练 NPC 池与冷却、
+	// 同对手 2 败不扣分/每日 3 次上限及复仇目标绑定。全部使用标量或值切片，保证浅拷贝快照无竞态。
+	CurrentStreak         int32            `json:"current_streak,omitempty"`
+	BestStreak            int32            `json:"best_streak,omitempty"`
+	ChallengeResetDay     int32            `json:"challenge_reset_day,omitempty"`
+	NpcList               []*PVPEnemy      `json:"npc_list,omitempty"`
+	NpcCooldowns          []PVPNpcCooldown `json:"npc_cooldowns,omitempty"`
+	OppDailyAttacks       []PVPOppRecord   `json:"opp_daily_attacks,omitempty"`
+	OppRefreshLosses      []PVPOppRecord   `json:"opp_refresh_losses,omitempty"`
+	ActiveBattleTargetID  int32            `json:"active_battle_target_id,omitempty"`
+	ActiveBattleIsRevenge bool             `json:"active_battle_is_revenge,omitempty"`
+	ActiveBattleHistoryID string           `json:"active_battle_history_id,omitempty"`
+	ActiveBattleAuto      bool             `json:"active_battle_auto,omitempty"`
 }
 
 // ---------------------------------------------------------------------------

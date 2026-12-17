@@ -23,6 +23,7 @@ type httpCall struct {
 	// rHost 记录本次 HTTP 请求的 Host 头（例如 192.168.1.19:40080），
 	// 用于在未配置 AGF_PUBLIC_HOST 时回填同源可达的战斗 TCP / CDN 地址。
 	rHost             string
+	rRemoteAddr       string
 	useLocalHTTPProxy bool
 	// req 是解码后的请求（切分前为 DecodeHTTPRequest 的返回值 req）。
 	req *HTTPRequestBody

@@ -134,18 +134,15 @@ func (e *CombatEngine) t35QueueTextCounterLocked(counterUnit, attacker *CombatFi
 	if t35CounterQueuedFor(e, counterUnit) {
 		return false
 	}
-	dmg, _ := e.singleHitDamageLocked(counterUnit, attacker, counterUnit.EffectiveAtk(), 1.0)
-	if dmg < 1 {
-		dmg = 1
-	}
-	sumID, branchID, ovID := t60BasicSkillIDs(counterUnit)
-	e.t60Actions = append(e.t60Actions, t60Action{
-		Stageparam: 3, ActorSide: counterUnit.Side, ActorPos: counterUnit.Position,
-		TargetSide: attacker.Side, TargetPos: attacker.Position,
-		DamageValue: dmg, FinalHp: attacker.HP, FinalShield: attacker.Shield,
-		SkillSumID: sumID, SkillBranchID: branchID, SkillOvID: ovID,
+	e.queueSingleHitActionLocked(singleHitActionSpec{
+		Stageparam:       3,
+		Actor:            counterUnit,
+		Target:           attacker,
+		Skill:            t60UsableBasicSkill(counterUnit),
+		Rate:             1.0,
+		Kind:             oathAttackCounter,
+		NotifySpecialHit: true,
 	})
-	e.t114OnSpecialHitLocked(attacker, 3)
 	e.T35TextCounterCount++
 	return true
 }
@@ -177,7 +174,7 @@ func (e *CombatEngine) t35OnAttackedCounterLocked(victim, attacker *CombatFighte
 				continue
 			}
 			if p, ok := t35TextRateAllyAttackedIn(sk.OverviewID, sk.SkillLevel); ok {
-				if t35CounterRoll(p) {
+				if e.rollT35CounterPercentLocked(holder, p, "t35:counter:ally:"+itoa32(sk.OverviewID), uint16(holder.Position)) {
 					if e.t35QueueTextCounterLocked(holder, attacker) {
 						t275LogOnce("t35:counter:ally:"+itoa32(sk.OverviewID),
 							"[Combat] t35 原文概率反击(友军被攻击) skill=%d lv=%d p=%d holder=pos%d",
@@ -197,7 +194,7 @@ func (e *CombatEngine) t35OnAttackedCounterLocked(victim, attacker *CombatFighte
 		if !ok {
 			continue
 		}
-		if !t35CounterRoll(p) {
+		if !e.rollT35CounterPercentLocked(victim, p, "t35:counter:other:"+itoa32(sk.OverviewID), uint16(victim.Position)) {
 			continue
 		}
 		for _, ally := range e.t296AliveAllies(victim, true) {

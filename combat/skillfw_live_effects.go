@@ -158,11 +158,54 @@ func (e *CombatEngine) skillFWCastHitLocked(ctx *skillFWLiveCastContext) []Skill
 	}
 	e.skillFullResetCastTransientLocked()
 	cast := e.newSkillFWCastHitStateLocked(ctx)
+	anyCleanHit := false
 	for _, target := range cast.damageTargets {
 		ts := e.skillFWCastHitComputeDamageLocked(ctx, cast, target)
+		if !ts.dodgeHit && !ts.deflected {
+			anyCleanHit = true
+		}
 		e.skillFWCastHitAbsorbShieldLocked(ctx, cast, ts)
 		e.skillFWCastHitResolveFatalLocked(ctx, cast, ts)
 		e.skillFWCastHitReactionsLocked(ctx, cast, ts)
+	}
+	// t67/CM-3：全部目标的偏斜与必闪均结算完毕后再执行一次技能后置状态/偷取/宕机，
+	// 防止 AOE 中前置目标先触发 postTargets 把尚未判偏斜的后续目标误带入。
+	if !e.damageOnlyCast && anyCleanHit {
+		postTargets := ctx.targets
+		if len(cast.dodgedTargets) > 0 || len(cast.deflectedTargets) > 0 {
+			postTargets = make([]*CombatFighter, 0, len(ctx.targets))
+			for _, tgt := range ctx.targets {
+				if tgt != nil && !cast.dodgedTargets[tgt] && !cast.deflectedTargets[tgt] {
+					postTargets = append(postTargets, tgt)
+				}
+			}
+		}
+		if len(postTargets) > 0 {
+			shieldsBefore := make([]int32, len(postTargets))
+			for i, tgt := range postTargets {
+				if tgt != nil {
+					shieldsBefore[i] = tgt.Shield
+				}
+			}
+			e.t67PostSkillEffectsLocked(ctx.actor, ctx.sk, postTargets)
+			e.heroB04StealLocked(ctx.actor, ctx.sk, postTargets, ctx.res)
+			if ctx.sk.OverviewID == h05AkasiaS3 || ctx.sk.OverviewID == h05AkasiaS3Awaken {
+				e.H05AkasiaS3HitDownLocked(ctx.actor, postTargets, ctx.sk.OverviewID, ctx.sk.SkillLevel)
+			}
+			if ctx.sk.OverviewID == h05SPClariceS1 {
+				for _, tgt := range postTargets {
+					e.H05SPClariceS1DowntimeLocked(ctx.actor, tgt, ctx.sk.SkillLevel)
+				}
+			}
+			for i, tgt := range postTargets {
+				if tgt != nil && tgt.Shield != shieldsBefore[i] {
+					e.queueStageShieldSyncFallbackLocked(tgt)
+				}
+			}
+		}
+		if ctx.sk.OverviewID == h05ClariceS3 && !cast.isExtraAction {
+			e.H05ClariceS3PostCastLocked(ctx.actor, ctx.sk.SkillLevel)
+		}
 	}
 	ctx.directKills, ctx.damageDealtTotal = cast.directKills, cast.damageDealtTotal
 	ctx.castCritOccurred, ctx.castCrit = cast.castCritOccurred, cast.castCrit
@@ -176,6 +219,15 @@ func (e *CombatEngine) newSkillFWCastHitStateLocked(ctx *skillFWLiveCastContext)
 	targetPos, isExtraAction := ctx.targetPos, ctx.isExtraAction
 	rates, amount := ctx.rates, ctx.amount
 	segSumEff, t125RatePct := ctx.segSumEff, ctx.t125RatePct
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-ENG-03 (server half):
+	// Normalize single-branch SkillsSeg weights when sum(positive rates) deviates from 1.0
+	// (e.g. 15002802/04 Σ=1.05, 15402503 Σ=0.90) while keeping multi-sum totals (Σ>=2.0) intact.
+	if normRates, normSum, didNorm := holdEngineNormalizeSegmentRates(rates, segSumEff); didNorm {
+		rates = normRates
+		segSumEff = normSum
+		ctx.rates = normRates
+		ctx.segSumEff = normSum
+	}
 	supportSkill, healSkill, targets := ctx.supportSkill, ctx.healSkill, ctx.targets
 	_ = isExtraAction
 	// 伤害计算：逐段 basePower * 技能总倍率 * 段百分比 * 段暴击 * 目标 Def 减免，
@@ -293,7 +345,12 @@ func (e *CombatEngine) newSkillFWCastHitStateLocked(ctx *skillFWLiveCastContext)
 	// 该乘区与同技能的自身增幅（0.5%/损失）、反击率（35%/7%）、30% 治疗相互独立。
 	// 乘区在逐目标/逐段结算处统一施加（见下方 segF），这样 t179 的主/附目标覆盖
 	// （targetMul 整体替换 skillMul）也不会把它吃掉；满血/无 holder 时恒为 1.0。
-	allyDmgAmp := e.t87AllyDamageAmpLocked(actor)
+	// HERO-P1-04a: SP 蕾拉 Rank6「除自身外的己方目标主动攻击时」仅限己方回合主动攻击（含自身追击），
+	// 排除反击（executingCounter）、援助（executingAssist）及非自身回合额外行动。
+	allyDmgAmp := 1.0
+	if !e.executingCounter && !e.executingAssist && (!isExtraAction || e.CurrentActor == nil || e.CurrentActor == actor) {
+		allyDmgAmp = e.t87AllyDamageAmpLocked(actor)
+	}
 	// t179：主目标 / 主目标外两套原文倍率（15000901 / 15000904，逐目标覆盖乘区）。
 	//
 	// 主目标判定必须与文件末尾 MainTarget 字段**同源**（t175 M8 强制项）：两者都用
@@ -369,7 +426,7 @@ func (e *CombatEngine) skillFWCastHitComputeDamageLocked(ctx *skillFWLiveCastCon
 	eDefBase, eDef, ignoreDamageReduction := e.computeHitEffectiveDefLocked(actor, target, sk, healSkill, cast.amount)
 	ts.eDefBase, ts.eDef = eDefBase, eDef
 
-	elemRel, mitigation, guardMul, dmgType, markedHit, inv, deflected, dodgeInf := e.computeHitElementAndDeflectLocked(ctx, actor, target, sk, ts, eDef, healSkill, ignoreDamageReduction)
+	elemRel, mitigation, guardMul, dmgType, markedHit, inv, deflected, dodgeInf := e.computeHitElementAndDeflectLocked(ctx, actor, target, sk, ts, eDef, healSkill, ignoreDamageReduction, cast.amount)
 
 	critMul := 1.0
 	if !healSkill && !ts.dodgeHit {
@@ -409,6 +466,9 @@ func (e *CombatEngine) computeHitEffectiveDefLocked(actor, target *CombatFighter
 		if addDefP := e.skillFullPreAttackAllyDefPermilleLocked(target, actor, sk, amount != 1); addDefP > 0 {
 			eDefBase = int32(math.Round(float64(eDefBase) * (1.0 + float64(addDefP)/1000.0)))
 		}
+		if graceDefMul := e.heroAuditGraceAoEDefMulLocked(target, actor, amount != 1); graceDefMul > 1.0 {
+			eDefBase = int32(math.Round(float64(eDefBase) * graceDefMul))
+		}
 	}
 	eDef = eDefBase
 	if sk != nil {
@@ -429,12 +489,19 @@ func (e *CombatEngine) computeHitEffectiveDefLocked(actor, target *CombatFighter
 		}
 		eDef = e.wbFieldRulePiercedDefLocked(actor, sk, amount, eDef)
 		eDef = e.wbEnragePiercedDefLocked(actor, eDef)
+		e.rogueConsume40304PreHitLocked(actor, target)
+		eDef = e.rogue40304PiercedDefLocked(actor, target, eDef)
 	}
 	target.T114PiercedPending = !healSkill && eDef < eDefBase
 	return eDefBase, eDef, ignoreDamageReduction
 }
 
 func (e *CombatEngine) resolveHitElementRelationLocked(ctx *skillFWLiveCastContext, actor, target *CombatFighter, sk *CombatSkill) int {
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-04: bsInfluence=5011 ("不受克制关系影响")
+	// neutralizes elemental counter/disadvantage when carried by either attacker or defender.
+	if holdEngineHasInfluence5011IgnoreElement(actor) || holdEngineHasInfluence5011IgnoreElement(target) {
+		return 0
+	}
 	elemRel := elementRelationFor(actor, target)
 	overrideElement := func(element int32) int {
 		attackActor := *actor
@@ -451,7 +518,7 @@ func (e *CombatEngine) resolveHitElementRelationLocked(ctx *skillFWLiveCastConte
 	if element, ok := b02L05CounterElement(sk, target); ok {
 		return overrideElement(element)
 	}
-	if e.skillFullForceAdvantageElementLocked(actor, target, sk) && !t320IgnoresElementCounter(target) && !skillAllPart04IgnoresElementCounter(target) && !enemyPassiveIgnoresElementCounter(target) && !superCatIgnoresElementCounter(actor, target) {
+	if (e.skillFullForceAdvantageElementLocked(actor, target, sk) || holdEngineHasInfluence20004ForceAdvantage(actor)) && !t320IgnoresElementCounter(target) && !skillAllPart04IgnoresElementCounter(target) && !enemyPassiveIgnoresElementCounter(target) && !superCatIgnoresElementCounter(actor, target) {
 		return 1
 	}
 	if element, ok := b03L02CounterElement(sk, target); ok {
@@ -463,12 +530,9 @@ func (e *CombatEngine) resolveHitElementRelationLocked(ctx *skillFWLiveCastConte
 	return elemRel
 }
 
-func (e *CombatEngine) computeHitElementAndDeflectLocked(ctx *skillFWLiveCastContext, actor, target *CombatFighter, sk *CombatSkill, ts *skillFWCastHitTargetState, eDef int32, healSkill, ignoreDamageReduction bool) (elemRel int, mitigation, guardMul float64, dmgType int32, markedHit, inv, deflected bool, dodgeInf int32) {
+func (e *CombatEngine) computeHitElementAndDeflectLocked(ctx *skillFWLiveCastContext, actor, target *CombatFighter, sk *CombatSkill, ts *skillFWCastHitTargetState, eDef int32, healSkill, ignoreDamageReduction bool, amount int32) (elemRel int, mitigation, guardMul float64, dmgType int32, markedHit, inv, deflected bool, dodgeInf int32) {
 	elemRel = e.resolveHitElementRelationLocked(ctx, actor, target, sk)
-	mitigation = 1.0 - float64(eDef)/(float64(eDef)+500.0)
-	if mitigation < 0 {
-		mitigation = 0
-	}
+	mitigation = DefenseMitigation(float64(eDef))
 	if healSkill {
 		mitigation = 1.0
 	}
@@ -499,12 +563,16 @@ func (e *CombatEngine) computeHitElementAndDeflectLocked(ctx *skillFWLiveCastCon
 	mitigation *= t61PeelMultiplier(actor, target)
 	if !ignoreDamageReduction {
 		guardMul = e.t67GuardDamageMultiplier(target)
+		// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-04: bsInfluence=5999 防卫模式 (50999023)
+		// applies -15% team mitigation without double-stacking when t67GuardDamageMultiplier is active.
+		guardMul *= e.holdEngineGuard5999DamageMulLocked(target, guardMul)
 		mitigation *= guardMul
 		mitigation *= t114OverchargeDRMul(target)
 	}
 	mitigation *= e.t320GroupDamageMul(target, sk)
 	if !ignoreDamageReduction {
 		mitigation *= e.t311BanReviveDRMul(target)
+		mitigation *= t261HiddenDamageMultiplier(target, sk, amount)
 		if !e.passivesDisabled {
 			mitigation *= 1 - float64(HeroBatch01LydiaCoolingReduction(target))/100
 		}
@@ -523,7 +591,7 @@ func (e *CombatEngine) computeHitElementAndDeflectLocked(ctx *skillFWLiveCastCon
 			if elemRel == 1 {
 				mitigation *= elementAdvantageMultiplier()
 			}
-			evasion := effectiveFlatAttrFighter(0, target, config.BuffAttrEvasion, 0) + superCatEvasionPermille(target) + e.skillFullEvasionDeltaLocked(target, actor, sk) + e.wbFieldRuleEvasionDeltaLocked(target)
+			evasion := effectiveFlatAttrFighter(0, target, config.BuffAttrEvasion, 0) + superCatEvasionPermille(target) + e.skillFullEvasionDeltaLocked(target, actor, sk) + e.wbFieldRuleEvasionDeltaLocked(target) + e.arenaFieldRuleEvasionDeltaLocked(target)
 			hitRate := fighterAttackHitRateBuffPermille(actor) + superCatHitRatePermille(actor) + oathHitRatePermille(actor) + e.skillFullHitRateDeltaLocked(actor, target, sk)
 			if evasion == 0 && hitRate == 0 {
 				if elemRel == -1 && e.skillFWLive.rollPrimaryDeflectionLocked(target, ElementDeflectChancePercent*10, false) {
@@ -544,6 +612,7 @@ func (e *CombatEngine) computeHitElementAndDeflectLocked(ctx *skillFWLiveCastCon
 		}
 		if deflected {
 			dmgType = DmgTypeDodge
+			mitigation *= e.arenaFieldRuleDeflectDamageMulLocked()
 		}
 	}
 	return
@@ -553,10 +622,7 @@ func (e *CombatEngine) computeHitCritAndThumpLocked(ctx *skillFWLiveCastContext,
 	critMul := 1.0
 	eCrit := effectiveHitCritBasisPoints(actor, target, elemRel)
 	if !deflected && !actor.CritForbidden && !ctx.castCannotCrit && !heroBatch06CastForbidsCrit(sk) && !e.skillFullCannotCritLocked(actor, sk) && (ctx.castMustCrit || (!e.passivesDisabled && HeroBatch01LydiaMustCrit(actor)) || (eCrit > 0 && e.skillFWLive.rollPrimaryCriticalLocked(target, eCrit))) {
-		critMul = float64(actor.EffectiveCritMul()) / 1000.0
-		if critMul <= 1.0 {
-			critMul = 1.5
-		}
+		critMul = BaseCritMultiplier(actor, nil)
 		critMul = exclusiveWeaponCritMul(actor, sk, critMul)
 		if bonus := e.b03CastCritBonusLocked(actor, sk); bonus > 0 {
 			critMul *= 1.0 + bonus
@@ -574,12 +640,10 @@ func (e *CombatEngine) computeHitCritAndThumpLocked(ctx *skillFWLiveCastContext,
 				critMul = 1.01
 			}
 		}
-		if critMit := superCatCritMitPermille(target) + oathCritMitPermille(target); critMit > 0 {
-			critMul -= float64(critMit) / 1000.0
-			if critMul < 1.0 {
-				critMul = 1.0
-			}
+		if bonus := e.heroAuditMadokaS3CritMulBonusLocked(actor, sk); bonus > 0 {
+			critMul += bonus
 		}
+		critMul = ApplyCritMitigation(critMul, target)
 		dmgType = 3
 		cast.castCritOccurred = true
 	}
@@ -612,6 +676,8 @@ func (e *CombatEngine) computeHitOffenseAndSegmentsLocked(ctx *skillFWLiveCastCo
 	var rogueFlatBonus int32
 	if !healSkill && !supportSkill {
 		laterAmp *= e.skillFullDamageAmpLocked(actor, target, sk, amount != 1)
+		laterAmp *= heroAuditDuelOutgoingMul(actor, target)
+		laterAmp *= heroAuditDuelNonAGVulnMul(target)
 		oathIsGroup := amount == -1 || amount > 1
 		oathIsSingle := amount == 1
 		laterAmp *= oathOffenseDamageMultiplier(actor, target, sk, oathIsSingle, oathIsGroup, e.oathAttackKindLocked(cast.isExtraAction))
@@ -619,6 +685,9 @@ func (e *CombatEngine) computeHitOffenseAndSegmentsLocked(ctx *skillFWLiveCastCo
 		laterAmp *= rMul
 		laterAmp *= e.wbFieldRuleDamageAmpLocked(actor, sk, amount, cast.isExtraAction)
 		laterAmp *= e.wbEnrageDamageAmpLocked(actor)
+		// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-04: bsInfluence=5 (狂暴/极度狂暴) damage amp.
+		laterAmp *= holdEngineEnrageDamageAmpLocked(actor)
+		laterAmp *= e.arenaFieldRuleDamageAmpLocked(actor, target, sk, amount, cast.isExtraAction)
 		rogueFlatBonus = rFlat
 	}
 	targetMul = skillMul
@@ -641,6 +710,9 @@ func (e *CombatEngine) computeHitOffenseAndSegmentsLocked(ctx *skillFWLiveCastCo
 	targetMul *= e.b02ShuraTargetMultiplierLocked(actor, sk, target, !healSkill && !supportSkill)
 	targetMul *= b02L06TargetDamageMul(sk, target)
 	tBasePower := basePower
+	if !healSkill && !supportSkill && target.T114PiercedPending {
+		tBasePower *= e.arenaFieldRulePiercedAtkMulLocked()
+	}
 	tTargetMul := targetMul
 	if !phase3bImmuneToMaxHPDmgLocked(e, target) && !phase3bS03IgnoresMaxHpBonusDamage(e, target) {
 		if bp, mul, ok := targetHPBasePowerWith(actor, target, sk, ctx.segSumEff); ok {
@@ -667,7 +739,7 @@ func (e *CombatEngine) computeHitOffenseAndSegmentsLocked(ctx *skillFWLiveCastCo
 			tTargetMul *= mul
 			perLossApplied = true
 		}
-		if !perLossApplied && !healSkill && !supportSkill && !b02TargetLostHPSkills[sk.OverviewID] && sk.OverviewID != 15004301 && sk.OverviewID != 15006603 {
+		if !perLossApplied && !healSkill && !supportSkill && !b02TargetLostHPSkills[sk.OverviewID] && sk.OverviewID != 15004301 && sk.OverviewID != 15006403 && sk.OverviewID != 15006404 && sk.OverviewID != 15006603 && sk.OverviewID != 15401401 {
 			if mul := t115PerLossForSkill(sk, target); mul > 1.0 {
 				tTargetMul *= mul
 			}
@@ -680,27 +752,44 @@ func (e *CombatEngine) computeHitOffenseAndSegmentsLocked(ctx *skillFWLiveCastCo
 	b02LowHPMul := b02L04LowHpDamageMultiplier(sk, target)
 	b3L03Mul := b3L03SelfLostHPMul(actor, sk) * b3L03TargetLostHPMul(target, sk) * b3L03GaugeAmpMul(actor, sk) * b3L03CritExtraDmgMul(sk, dmgType)
 
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-ENG-03 (server half):
+	// Skip 0-weight dummy segments (appending 0 instead of clamping to 1) and place the
+	// rounding residual on the last positive-weight segment.
+	lastPosIdx := -1
+	for i, rate := range rates {
+		if rate > 0 {
+			lastPosIdx = i
+		}
+	}
 	totalF := 0.0
 	segValues = make([]int32, 0, len(rates))
 	for i, rate := range rates {
+		if rate <= 0 {
+			segValues = append(segValues, 0)
+			continue
+		}
 		segF := tBasePower * tTargetMul * rate * critMul * mitigation * allyDmgAmp * laterAmp * b02LowHPMul * b3L03Mul
 		totalF += segF
 		var v int32
-		if i == len(rates)-1 {
-			v = int32(totalF) - reported
+		if i == lastPosIdx {
+			v = FinalizeMitigatedDamage(totalF, RoundTrunc, false) - reported
+			if v < 1 {
+				v = 1
+			}
 		} else {
-			v = int32(segF)
-		}
-		if v < 1 {
-			v = 1
+			v = FinalizeMitigatedDamage(segF, RoundTrunc, true)
 		}
 		segValues = append(segValues, v)
 		reported += v
 	}
 	dmg = reported
 	rawDmg = dmg
-	dmg = exclusiveWeaponExtraDamage(actor, cast.isExtraAction, supportSkill, dmg)
-	dmg = t103ExtraAttackBonus(actor, cast.isExtraAction, supportSkill, dmg)
+	if nd := e.exclusiveWeaponExtraDamageLocked(actor, cast.isExtraAction, supportSkill, dmg); nd != dmg {
+		scaleHitDamage(&dmg, &reported, &segValues, nd)
+	}
+	if nd := e.t103ExtraAttackBonusLocked(actor, cast.isExtraAction, supportSkill, dmg); nd != dmg {
+		scaleHitDamage(&dmg, &reported, &segValues, nd)
+	}
 	if cast.supportNextSkillDmgBonus > 0 && !supportSkill && !healSkill {
 		scaleHitDamage(&dmg, &reported, &segValues, int32(math.Round(float64(dmg)*(1.0+cast.supportNextSkillDmgBonus))))
 	}
@@ -719,7 +808,9 @@ func (e *CombatEngine) computeHitOffenseAndSegmentsLocked(ctx *skillFWLiveCastCo
 		}
 		dmg = e.superCatApplyOffenseBonus(actor, target, sk, dmg, amount != 1)
 		dmg += e.skillFullAllyFlatBonusDamageLocked(actor, target, sk)
-		dmg += rogueFlatBonus
+		if rogueFlatBonus > 0 {
+			scaleHitDamage(&dmg, &reported, &segValues, dmg+rogueFlatBonus)
+		}
 	}
 	if dmg < 1 {
 		dmg = 1
@@ -731,13 +822,19 @@ func (e *CombatEngine) computeHitOffenseAndSegmentsLocked(ctx *skillFWLiveCastCo
 func (e *CombatEngine) applyCastHitHealLocked(cast *skillFWCastHitCastState, target *CombatFighter, eDef int32, mitigation float64, critMuls []float64, markedHit bool, dmg, reported int32, segValues []int32) (int32, int32, []int32, int32) {
 	actor, sk, res, rates := cast.actor, cast.sk, cast.res, cast.rates
 	dmgType := int32(5)
+	healDoneApplied := false
 	if ratioAmount, ok := HealAmountForSkill(actor, target, sk); ok {
 		dmg = ratioAmount
 		reported, segValues = t179HealSegValues(ratioAmount, rates)
+		healDoneApplied = true
 	}
 	if h3Amount, ok := t16H3ApplyMainLocked(actor, target, sk, res); ok {
 		dmg = h3Amount
 		reported, segValues = t179HealSegValues(h3Amount, rates)
+		healDoneApplied = false
+	}
+	if !healDoneApplied {
+		dmg = applyHealDoneModifiers(actor, dmg)
 	}
 	if _, banned := e.buffStateInfluenceLocked(target, IsBanHealInfluence); banned {
 		dmg = 0
@@ -761,13 +858,13 @@ func (e *CombatEngine) applyCastHitDefensiveMitigationLocked(cast *skillFWCastHi
 	amount, supportSkill := cast.amount, cast.supportSkill
 
 	reduction := e.superCatMaxIncomingDR(target, sk, dmgType == DmgTypeCrit, amount != 1, ignoreDamageReduction, 0.0)
-	if !ignoreDamageReduction {
-		if rdr := e.rogueIncomingDRLocked(target, actor); rdr > reduction {
-			reduction = rdr
-		}
-	}
 	if reduction > 0 && !ignoreDamageReduction {
 		dmg = max(int32(float64(dmg)*(1.0-reduction)), 1)
+	}
+	if !ignoreDamageReduction {
+		if rdr := e.rogueIncomingDRLocked(target, actor); rdr > 0 {
+			scaleHitDamage(&dmg, &reported, &segValues, max(int32(float64(dmg)*(1.0-rdr)), 1))
+		}
 	}
 	ts.dmgReduced = dmg
 	// 51300003: 自身受到攻击时有概率赋予自身护盾（每 2 回合 1 次）。
@@ -789,7 +886,7 @@ func (e *CombatEngine) applyCastHitDefensiveMitigationLocked(cast *skillFWCastHi
 		e.skillAllPart04OnGuardianDodgeLocked(target, dodgeInf, res)
 	}
 	if dmg > 0 && !ignoreDamageReduction && e.targetHasDamageReductionBuff(target) {
-		dmg = max(int32(float64(dmg)*800.0/1000.0), 1)
+		dmg = ApplyFlatDamageReduction800(dmg, true)
 		e.consumeDamageReductionChargeLocked(target)
 	}
 	if dmg > 0 {
@@ -826,6 +923,9 @@ func (e *CombatEngine) applyCastHitDefensiveMitigationLocked(cast *skillFWCastHi
 		}
 	}
 	if dmg > 0 {
+		// HERO-P1-09: 在 t299ReductionPctLocked 与受击反应前写入当次命中暴击态，
+		// 供 SP 北斗式神融合暴击减伤（t299 取最大池）与 15901018 反射暴击加成消费。
+		e.t296LastHitCrit = (dmgType == DmgTypeCrit)
 		if pct, _ := e.t299ReductionPctLocked(target, actor, amount != 1); !ignoreDamageReduction && pct > 0 {
 			scaleHitDamage(&dmg, &reported, &segValues, max(int32(int64(dmg)*int64(100-pct)/100), 0))
 		}
@@ -840,11 +940,6 @@ func (e *CombatEngine) applyCastHitDefensiveMitigationLocked(cast *skillFWCastHi
 		}
 	}
 	if dmg > 0 {
-		if !supportSkill && target != nil && target.ID == 10000009 {
-			if nd := b02ShuraReduceIncomingLocked(dmg, target); nd != dmg {
-				scaleHitDamage(&dmg, &reported, &segValues, nd)
-			}
-		}
 		if capped, applied := e.t54CapIncomingHitLocked(target, dmg); applied {
 			scaleHitDamage(&dmg, &reported, &segValues, capped)
 		}
@@ -875,19 +970,9 @@ func (e *CombatEngine) skillFWCastHitAbsorbShieldLocked(_ *skillFWLiveCastContex
 	}
 	target := ts.target
 	dmg := ts.dmg
-	// 护盾吸收：破盾余量进 HP（客户端 CombatActorBase.onHit 同口径）
-	if dmg > 0 && target.Shield > 0 {
-		absorb := dmg
-		if absorb > target.Shield {
-			absorb = target.Shield
-		}
-		target.Shield -= absorb
-		ts.shieldAbsorb = absorb
-		dmg -= absorb
-		// t13/B4：吸收量要同步回护盾 buff 的记账值（TickValue），否则
-		// buff 到期重算时会按未扣减的旧值把已打掉的盾量复活。
-		e.clipShieldBuffsLocked(target)
-	}
+	// 护盾吸收：破盾余量进 HP（客户端 CombatActorBase.onHit 同口径），统一经 absorbShieldLocked
+	// 裁剪护盾 buff 记账值并输出 [SHIELD] 轨迹。
+	ts.shieldAbsorb, dmg = e.absorbShieldLocked(target, dmg, "main_hit")
 	if dmg > 0 && dmg >= target.HP && !cast.supportSkill && e.skillFullAllyLethalPreventLocked(target, cast.actor, cast.sk, dmg) {
 		if target.HP > 1 {
 			dmg = target.HP - 1
@@ -948,8 +1033,8 @@ func (e *CombatEngine) skillFWCastHitResolveFatalLocked(_ *skillFWLiveCastContex
 			if !dup {
 				res.DeadUnits = append(res.DeadUnits, DeadUnit{Side: target.Side, Pos: target.Position})
 			}
-			// t62：密刺幻影敌方死亡推进自身行动条（存活 1013 装备者）。
-			e.applyExclusiveWeaponDeathPushLocked(target)
+			// HERO-P0-01: 15001311..14 密刺幻影敌方死亡推条已由 finishDeathLocked -> t114OnAnyUnitDownLocked
+			// 单次结算（+20%/+25%），不再重复调用 applyExclusiveWeaponDeathPushLocked。
 		}
 	}
 }
@@ -960,6 +1045,8 @@ func (e *CombatEngine) skillFWCastHitReactionsLocked(ctx *skillFWLiveCastContext
 	target := ts.target
 	syncExtraTriggered := false
 	preObsHp, preObsShield := target.HP, target.Shield
+	hitsLenBefore := len(res.TargetHits)
+	leadingSentinelsBefore := countLeadingDeadTargetSentinels(res.TargetHits)
 	if !cast.healSkill {
 		if ts.empathyBase > 0 {
 			if !T351KeepsDowntime(actor, sk) && !l03KeepsDowntime(sk) {
@@ -970,6 +1057,8 @@ func (e *CombatEngine) skillFWCastHitReactionsLocked(ctx *skillFWLiveCastContext
 		}
 		if ts.deflected {
 			e.t311OnDeflectedLocked(target, actor)
+			e.t82OnDeflectedVictimLocked(target, actor)
+			e.skillAllPart04OnGuardianDodgeLocked(target, 0, res)
 			e.b3L03OnDeflectedCritStackLocked(actor)
 			e.wbFieldRuleOnDeflectedLocked(target)
 			cast.deflectedTargets[target] = true
@@ -995,38 +1084,17 @@ func (e *CombatEngine) skillFWCastHitReactionsLocked(ctx *skillFWLiveCastContext
 			SupportSkill: cast.supportSkill, HealSkill: cast.healSkill})
 		syncExtraTriggered = len(e.pendingExtraStages) > extraLenBefore
 		if !ts.dodgeHit {
+			stHA := e.heroAuditStateLocked()
+			prevDefl := stHA.lastHitDeflected
+			stHA.lastHitDeflected = ts.deflected
 			e.skillFullPostHitLocked(actor, target, sk, ts.dmg, ts.dmgType == 3, res)
+			stHA.lastHitDeflected = prevDefl
 			e.superCatAfterHitTargetLocked(actor, target, sk, ts.dmgType == 3, cast.amount != 1, cast.isExtraAction)
+			// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-04: bsInfluence=20103 (250606010..16) carrier post-hit.
+			e.holdEngineApplyCatBall20103PostHitLocked(actor, target)
 			if e.executingCounter && !ts.deflected && ts.landedDamage {
 				e.wbFieldRuleOnCounterHitLocked(actor, target)
 			}
-		}
-	}
-	// t67：技能后置状态/防卫开门/加速/除罩（在伤害段之后；Phase1B P1-5 剔除必闪目标）。
-	if !e.damageOnlyCast && !ts.dodgeHit {
-		postTargets := ctx.targets
-		if len(cast.dodgedTargets) > 0 {
-			postTargets = make([]*CombatFighter, 0, len(ctx.targets))
-			for _, tgt := range ctx.targets {
-				if tgt != nil && !cast.dodgedTargets[tgt] {
-					postTargets = append(postTargets, tgt)
-				}
-			}
-		}
-		if len(postTargets) > 0 {
-			e.t67PostSkillEffectsLocked(actor, sk, postTargets)
-			e.heroB04StealLocked(actor, sk, postTargets, res)
-			if sk.OverviewID == h05AkasiaS3 || sk.OverviewID == h05AkasiaS3Awaken {
-				e.H05AkasiaS3HitDownLocked(actor, postTargets, sk.OverviewID, sk.SkillLevel)
-			}
-			if sk.OverviewID == h05SPClariceS1 {
-				for _, tgt := range postTargets {
-					e.H05SPClariceS1DowntimeLocked(actor, tgt, sk.SkillLevel)
-				}
-			}
-		}
-		if sk.OverviewID == h05ClariceS3 && !cast.isExtraAction {
-			e.H05ClariceS3PostCastLocked(actor, sk.SkillLevel)
 		}
 	}
 	// t13 反伤/反射结算
@@ -1078,14 +1146,14 @@ func (e *CombatEngine) skillFWCastHitReactionsLocked(ctx *skillFWLiveCastContext
 		e.applyVeraTauntActionBarLocked(target, actor)
 	}
 	if !cast.healSkill && !cast.supportSkill {
-		e.rogueOnHitTakenLocked(target, actor, ts.dmg, cast.amount != 1, ts.dmgType == DmgTypeCrit, ts.dodgeHit)
+		e.rogueOnHitTakenWithDetailsLocked(target, actor, ts.dmg, ts.shieldAbsorb, cast.amount != 1, ts.dmgType == DmgTypeCrit, ts.dodgeHit, ts.deflected, res)
 	}
 	mainTarget := cast.amount == 1 || target.Position == cast.targetPos
 	finalHp, finalShield := hpAfter, shieldAfter
 	if ts.transformedOnFatal {
 		finalHp, finalShield = 0, 0
 	}
-	res.TargetHits = append(res.TargetHits, TargetHit{
+	dmgHit := TargetHit{
 		PosIndex:    target.Position,
 		DmgType:     ts.dmgType,
 		DamageValue: ts.reported,
@@ -1097,9 +1165,41 @@ func (e *CombatEngine) skillFWCastHitReactionsLocked(ctx *skillFWLiveCastContext
 		Side:        target.Side,
 		IsDead:      target.IsDead,
 		Dodged:      ts.dodgeHit,
-	})
+	}
+	// B22 + R2：受击观察者（如暗区 8F 15902005 t249OnHitHealLocked）可能在 skillFWHitObserversLocked 内
+	// 向 res.TargetHits 追加后置治疗/反击命中；必须把主伤害 TargetHit 插入在观察者追加条目之前，
+	// 保持时间序 [damage(preObsHp), heal(healedHp)]，确保 dedupeStageTargetlist 生成的 Postbe 51999998
+	// 携带治疗后 FinalHp 而非被倒序伤害覆盖成治疗前 HP。
+	// 同时兼容 enemyCatballChaseGuardPostHit 在头部前置的死目标哨兵（PosIndex==0 && MainTarget && DamageValue==0 && SegCount==0）：
+	// 按新增头部哨兵数偏移插入点，严禁把哨兵挤离索引 0。
+	insertIdx := hitsLenBefore
+	if prepended := countLeadingDeadTargetSentinels(res.TargetHits) - leadingSentinelsBefore; prepended > 0 {
+		insertIdx += prepended
+	}
+	for insertIdx < len(res.TargetHits) && isDeadTargetSentinelHit(res.TargetHits[insertIdx]) {
+		insertIdx++
+	}
+	if insertIdx < len(res.TargetHits) {
+		res.TargetHits = append(res.TargetHits, TargetHit{})
+		copy(res.TargetHits[insertIdx+1:], res.TargetHits[insertIdx:])
+		res.TargetHits[insertIdx] = dmgHit
+	} else {
+		res.TargetHits = append(res.TargetHits, dmgHit)
+	}
 	// 半血剧情触发器
 	e.checkStoryTrigger(target)
+}
+
+func isDeadTargetSentinelHit(h TargetHit) bool {
+	return h.PosIndex == 0 && h.MainTarget && h.DamageValue == 0 && h.SegCount == 0
+}
+
+func countLeadingDeadTargetSentinels(hits []TargetHit) int {
+	n := 0
+	for n < len(hits) && isDeadTargetSentinelHit(hits[n]) {
+		n++
+	}
+	return n
 }
 
 // queueStageShieldSyncFallbackLocked 兜底确保 stage.postbe 末尾存在与 target.Shield
@@ -1278,10 +1378,18 @@ func (e *CombatEngine) skillFWCastApplyLocked(ctx *skillFWLiveCastContext) []Ski
 		// B03-G05（t21）：15007514「并延长目标全部技能冷却时间 1 回合」——复用 t113 的真实 CD 延长通道
 		// （解析器不成立时本函数兜底，两条路径互斥）。
 		e.b03W05ExtendTargetCDLocked(sk, effTargets, res)
+		// HERO-P1-07: SP 小孔雀 S3（15018503/05/07/08）在伤害与 100% 吸血团疗之后、技能干扰之前驱散命中敌方 2 增益（偏斜/闪避目标已从 effTargets 剔除）。
+		e.heroAuditPavlisPreApplyDispelLocked(actor, sk, effTargets)
 		if !(isExtraAction && sk != nil && (sk.OverviewID == h05ClariceS3 || b03L04OwnsEndowSelfBuffPayload(sk))) {
+			// HERO-P1-22 (I18nData_Xls_1.lua:3503-3508): 沙耶香觉醒 S1（15401504）自身处于增益状态时，
+			// 本次 S1 过程自身状态命中 +50% (+500‰)。
+			stHA := e.heroAuditStateLocked()
+			prevSayakaAcc := stHA.sayaka15401504AccOn
+			stHA.sayaka15401504AccOn = sk != nil && sk.OverviewID == 15401504 && t216HasBuffState(actor)
 			if n := e.applyActiveSkillBuffsWithHitsLocked(actor, sk, effTargets, res); n > 0 {
 				l03StunLanded = l03HasStunOnlyPayload(sk.OverviewID, sk.SkillLevel)
 			}
+			stHA.sayaka15401504AccOn = prevSayakaAcc
 		}
 	} else if allTargetsEvaded {
 		// All enemy targets dodged/deflected: skip enemy target buffs/dispels (and target fallback),
@@ -1290,6 +1398,11 @@ func (e *CombatEngine) skillFWCastApplyLocked(ctx *skillFWLiveCastContext) []Ski
 			e.applyActiveSkillBuffsWithHitsExLocked(actor, sk, nil, res, true)
 		}
 	}
+
+	// A-06: Arena Weather 40 post-attack gauge & Weather 60/100 turn-end settlement
+	// (placed after ApplyStep so Weather 40 observes debuffs applied by this attack, and
+	// before refreshStagePostStatesLocked so Weather 60's 3rd-turn evasion buff enters postbs).
+	e.arenaFieldRulePostActionLocked(ctx)
 
 	// 段后的 buff 状态（buffisnew=true，客户端据此重播新图标）。
 	// 同时登记本次 postbs 已首播的施加事件，供同包 roundendbs 去重。

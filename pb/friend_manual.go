@@ -103,32 +103,28 @@ func MarshalFriendInfo(w *FriendInfoWire) []byte {
 	if f == nil {
 		return nil
 	}
-	b, _ := proto.Marshal(f)
-	return b
+	return marshalProtoOrLog("MarshalFriendInfo", f)
 }
 
 // MarshalFriendErrorRsp 编码只有 {errorCode=1} 的回包
 // （9001/9002/9004/9005/9006/9008/9012/9017 通用）。
 func MarshalFriendErrorRsp(code int32) []byte {
-	b, _ := proto.Marshal(&Friends_S2C{ErrorCode: proto.Int32(code)})
-	return b
+	return marshalProtoOrLog("MarshalFriendErrorRsp", &Friends_S2C{ErrorCode: proto.Int32(code)})
 }
 
 // MarshalFriendListRsp 编码 {errorCode=1, friends=2} 回包（9009/9010）。
 func MarshalFriendListRsp(code int32, list []*FriendInfoWire) []byte {
-	b, _ := proto.Marshal(&RecommendFriend_S2C{
+	return marshalProtoOrLog("MarshalFriendListRsp", &RecommendFriend_S2C{
 		ErrorCode: proto.Int32(code),
 		Friends:   friendInfoSliceToProto(list),
 	})
-	return b
 }
 
 // MarshalFriendPush 编码 {friends=1} 推送（9013/9014/9015/9016 通用）。
 func MarshalFriendPush(list []*FriendInfoWire) []byte {
-	b, _ := proto.Marshal(&FriendsPush{
+	return marshalProtoOrLog("MarshalFriendPush", &FriendsPush{
 		Friends: friendInfoSliceToProto(list),
 	})
-	return b
 }
 
 // ParseUIDReq 解码 {uid=1} 请求（9002/9005/9006/9008/9012 通用）。

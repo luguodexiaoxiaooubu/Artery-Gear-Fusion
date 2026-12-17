@@ -14,9 +14,11 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -32,35 +34,75 @@ type FunctionOpenConfig struct {
 }
 
 var (
-	functionOpenOnce sync.Once
-	functionOpenRows map[int32]*FunctionOpenConfig
+	functionOpenMu     sync.RWMutex
+	functionOpenKey    string
+	functionOpenEpoch  uint64
+	functionOpenLoaded bool
+	functionOpenRows   map[int32]*FunctionOpenConfig
 )
 
-// GetFunctionOpenTable 返回 FunctionopenData_Xls（只读，按 id 索引）。
-// 表缺失时返回空表并记录一次 warning（不致命：override 仍可解锁指定功能）。
-func GetFunctionOpenTable() map[int32]*FunctionOpenConfig {
-	functionOpenOnce.Do(loadFunctionOpenTable)
-	return functionOpenRows
+func functionOpenCacheKey() string {
+	cwd, err := os.Getwd()
+	if err != nil {
+		cwd = ""
+	}
+	return cwd + "\x00" + strings.Join(configDirCandidates(""), "\x00")
 }
 
-func loadFunctionOpenTable() {
-	functionOpenRows = map[int32]*FunctionOpenConfig{}
+// GetFunctionOpenTable 返回 FunctionopenData_Xls（只读，按 id 索引）。
+// 按当前目录候选键与全局重载代次缓存，当 AGF_CONFIG_DIR / 工作目录切换或热重载时自动刷新。
+// 表缺失时回落内置 Lua 真源表并记录一次日志（不致命：override 仍可解锁指定功能）。
+func GetFunctionOpenTable() map[int32]*FunctionOpenConfig {
+	key := functionOpenCacheKey()
+	epoch := currentGlobalConfigReloadEpoch()
+
+	functionOpenMu.RLock()
+	if functionOpenLoaded && functionOpenKey == key && functionOpenEpoch == epoch {
+		rows := functionOpenRows
+		functionOpenMu.RUnlock()
+		return rows
+	}
+	functionOpenMu.RUnlock()
+
+	functionOpenMu.Lock()
+	defer functionOpenMu.Unlock()
+	if functionOpenLoaded && functionOpenKey == key && functionOpenEpoch == epoch {
+		return functionOpenRows
+	}
+	rows := loadFunctionOpenTable()
+	functionOpenRows = rows
+	functionOpenKey = key
+	functionOpenEpoch = epoch
+	functionOpenLoaded = true
+	return rows
+}
+
+func loadFunctionOpenTable() map[int32]*FunctionOpenConfig {
+	out := map[int32]*FunctionOpenConfig{}
 	// 复用统一配表目录探测（支持 AGF_CONFIG_DIR / AGF_DATA_DIR / exeDir/data/config / CWD），不做 client_dump 运行时回退。
 	for _, d := range configDirCandidates("") {
 		p := filepath.Join(d, "FunctionopenData_Xls.json")
 		rows := map[int32]*FunctionOpenConfig{}
-		if err := loadJSONMap(p, &rows); err == nil && len(rows) > 0 {
-			functionOpenRows = rows
+		err := loadJSONMap(p, &rows)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			log.Printf("[CONFIG] FunctionopenData_Xls 解析失败: path=%s err=%v", p, err)
+			return out
+		}
+		if len(rows) > 0 {
 			log.Printf("[CONFIG] FunctionopenData loaded: %s rows=%d", p, len(rows))
-			return
+			return rows
 		}
 	}
 	for _, row := range SystemsFunctionOpenRows() {
 		if row != nil && row.ID > 0 {
-			functionOpenRows[row.ID] = row
+			out[row.ID] = row
 		}
 	}
-	log.Printf("[CONFIG] FunctionopenData loaded from embedded Lua table: rows=%d", len(functionOpenRows))
+	log.Printf("[CONFIG] FunctionopenData loaded from embedded Lua table: rows=%d", len(out))
+	return out
 }
 
 // LoadFunctionOpenOverride 读取一个 override JSON（形如 [7]）。

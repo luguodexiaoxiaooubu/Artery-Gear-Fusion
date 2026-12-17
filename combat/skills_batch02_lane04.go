@@ -264,7 +264,7 @@ func (e *CombatEngine) b02L04EricaS1DispelLocked(actor *CombatFighter, sk *Comba
 		if t == nil || t.IsDead || t.Side == actor.Side {
 			continue
 		}
-		if !probabilityRoller(prob) {
+		if !e.rollActiveBuffProbabilityLocked(t, prob, "b02L04:15002701:dispel", uint16(t.Position)) {
 			continue
 		}
 		if removed := e.ExecuteDispelLocked(t, 1, int(count)); len(removed) > 0 {

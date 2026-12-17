@@ -99,19 +99,22 @@ type wave2T1EngineState struct {
 	turn5tCount    map[SkillFWActorRef]int32
 }
 
-var wave2T1EngineStates sync.Map // *CombatEngine -> *wave2T1EngineState
-
 func wave2T1StateForEngine(e *CombatEngine) *wave2T1EngineState {
-	if v, ok := wave2T1EngineStates.Load(e); ok {
-		return v.(*wave2T1EngineState)
+	if e == nil {
+		return nil
+	}
+	if st := e.wave2T1State.Load(); st != nil {
+		return st
 	}
 	st := &wave2T1EngineState{
 		katieAtkStacks: make(map[SkillFWActorRef]int32),
 		last5tTurn:     make(map[SkillFWActorRef]uint64),
 		turn5tCount:    make(map[SkillFWActorRef]int32),
 	}
-	actual, _ := wave2T1EngineStates.LoadOrStore(e, st)
-	return actual.(*wave2T1EngineState)
+	if e.wave2T1State.CompareAndSwap(nil, st) {
+		return st
+	}
+	return e.wave2T1State.Load()
 }
 
 // wave2T1ShockDetonateRule, wave2T1DealtEnemyDamage, wave2T1PickTwoDistinct migrated to skillall_batch_b_20261127.go.

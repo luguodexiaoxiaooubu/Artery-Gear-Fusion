@@ -162,8 +162,7 @@ func (h *RTAHandler) handleRTAMatch(uid int32) DomainReply {
 	if h.liveCoord() != nil {
 		return h.liveHandleRTAMatch(uid)
 	}
-	p, ok := h.store.GetPlayer(uid)
-	if !ok || p == nil {
+	if !h.store.HasPlayer(uid) {
 		return DomainReply{Rsp: pb.BuildRTAMatchS2C(int32(pb.Err_ParamError), 0)}
 	}
 	pool := h.rtaShadowPool(uid)
@@ -553,22 +552,25 @@ func (h *RTAHandler) AbandonStaleRoom(uid int32) {
 
 // ---- 300017 Reconnect ----
 
-// handleRTAReconnect：断线重连。status=0 表示可继续（客户端 OnRTAReconnectCallBack
-// 只在 status==0 时按 CurrentStatus 回主界面），time 是剩余秒数。
+// handleRTAReconnect：断线重连。
+// 客户端 DataManager.lua:6924 仅在 status==0 时回主界面；房间活跃时必须回 status=1 且
+// time=当前服务端 Unix 时间戳 now，配合 300004 room.timeout=now+rtaPhaseTimeoutS，
+// 让 UIRTABanPickCtrl.lua:1208-1210 算出 room.timeout - reconnect.time == 精确剩余秒数。
 func (h *RTAHandler) handleRTAReconnect(uid int32) DomainReply {
 	if h.liveCoord() != nil {
 		return h.liveHandleRTAReconnect(uid)
 	}
+	now := time.Now().Unix()
 	rta, _ := h.rtaSnapshot(uid)
-	remain := int32(0)
-	if rta != nil && rta.InRoom && rta.RoomID != 0 && rta.RoomStatus < rtaPhaseEnd {
-		remain = rtaPhaseTimeoutS
+	if rta == nil || !rta.InRoom || rta.RoomID == 0 || rta.RoomStatus >= rtaPhaseEnd {
+		log.Printf("[RTA] 300017 uid=%d reconnect inactive -> status=0", uid)
+		return DomainReply{Rsp: pb.BuildRTAReconnectS2C(0, 0)}
 	}
-	reply := DomainReply{Rsp: pb.BuildRTAReconnectS2C(0, remain)}
-	if remain > 0 {
-		reply.Pushes = append(reply.Pushes, DomainPush{CmdID: int32(pb.CmdEnum_CmdEnum_RTARoomPush), Body: h.buildRoomPush(uid, rta)})
+	reply := DomainReply{
+		Rsp:    pb.BuildRTAReconnectS2C(1, int32(now)),
+		Pushes: []DomainPush{{CmdID: int32(pb.CmdEnum_CmdEnum_RTARoomPush), Body: h.buildRoomPushAt(uid, rta, now)}},
 	}
-	log.Printf("[RTA] 300017 uid=%d reconnect remain=%d", uid, remain)
+	log.Printf("[RTA] 300017 uid=%d reconnect active status=1 now=%d", uid, now)
 	return reply
 }
 
@@ -684,9 +686,9 @@ func (h *RTAHandler) handleRTAPreliminary(uid int32, body []byte) DomainReply {
 		return h.liveHandleRTAPreliminary(uid, body)
 	}
 	pick, err := pb.RTAPreliminaryReq(body)
-	if err != nil || pick == nil {
-		log.Printf("[RTA] 300018 解码失败 uid=%d err=%v", uid, err)
-		return DomainReply{Rsp: pb.BuildRTAPreliminaryPush(0, nil)}
+	if err != nil || pick == nil || pick.TableID <= 0 {
+		log.Printf("[RTA] 300018 解码失败或非法预选 uid=%d err=%v", uid, err)
+		return DomainReply{}
 	}
 	position := int32(1)
 	if rta, _ := h.rtaSnapshot(uid); rta != nil {
@@ -721,6 +723,10 @@ func (h *RTAHandler) buildMatchPush(uid int32, rta *model.RTAState) []byte {
 // buildRoomPush 构造 300004：蓝方=本人（先手），红方=影子；两方 pickList/banList 都要给，
 // 否则 BAN_2 / TRIM 面板取不到对方数据（客户端 nil 索引崩溃）。
 func (h *RTAHandler) buildRoomPush(uid int32, rta *model.RTAState) []byte {
+	return h.buildRoomPushAt(uid, rta, time.Now().Unix())
+}
+
+func (h *RTAHandler) buildRoomPushAt(uid int32, rta *model.RTAState, now int64) []byte {
 	if rta == nil {
 		return nil
 	}
@@ -754,17 +760,22 @@ func (h *RTAHandler) buildRoomPush(uid int32, rta *model.RTAState) []byte {
 			IsDone:      pickDone,
 		})
 	}
-	return pb.BuildRTARoomPush(rta.RoomID, rta.RoomStatus, rta.BanList, players, rtaPhaseTimeoutS)
+	return pb.BuildRTARoomPush(rta.RoomID, rta.RoomStatus, rta.BanList, players, int32(now)+rtaPhaseTimeoutS)
 }
 
 // rtaPlayerLog 把本人存档编成 PLAYERLOGINFO（字段号与 RTAPLAYER 不同，见 RTA.proto:172）。
 func (h *RTAHandler) rtaPlayerLog(uid int32, rta *model.RTAState) *pb.RTAPlayerLog {
-	p, ok := h.store.GetPlayer(uid)
-	if !ok || p == nil {
+	var name string
+	var headFrame, icon int32
+	if !h.store.WithPlayerRLocked(uid, func(p *model.Player) {
+		name = p.Name
+		headFrame = p.HeadFrame
+		icon = p.Icon
+	}) {
 		return nil
 	}
 	host, _ := rtaBattleEndpoint(uid)
-	out := &pb.RTAPlayerLog{Server: host, Name: p.Name, Head: p.HeadFrame, Icon: p.Icon, UID: uid}
+	out := &pb.RTAPlayerLog{Server: host, Name: name, Head: headFrame, Icon: icon, UID: uid}
 	if rta != nil {
 		out.Rank = rta.Rank
 		out.Score = rta.Score
@@ -778,11 +789,21 @@ func (h *RTAHandler) rtaFormations(uid int32, order []int32) []*pb.RTAAgFormatio
 	if len(order) == 0 {
 		return nil
 	}
+	ags := h.store.SnapshotPlayerArmorGirls(uid)
+	if len(ags) == 0 {
+		return nil
+	}
+	agByGUID := make(map[int32]*model.ArmorGirl, len(ags))
+	for _, ag := range ags {
+		if ag != nil && ag.GUID > 0 {
+			agByGUID[ag.GUID] = ag
+		}
+	}
 	agDeps := snapshotArmorGirlBatchDeps(h.store, uid, nil)
 	out := make([]*pb.RTAAgFormation, 0, len(order))
 	for i, agID := range order {
-		ag, ok := h.store.FindPlayerArmorGirl(uid, agID)
-		if !ok || ag == nil {
+		ag := agByGUID[agID]
+		if ag == nil {
 			continue
 		}
 		info := agDeps.buildInfo(ag)
@@ -798,13 +819,7 @@ func (h *RTAHandler) rtaFormations(uid int32, order []int32) []*pb.RTAAgFormatio
 
 // rtaShadowPool 用玩家真实机库生成影子候选池（星级→等级→GUID 排序，取前 10）。
 func (h *RTAHandler) rtaShadowPool(uid int32) []model.RTAPick {
-	ags := h.store.GetPlayerArmorGirls(uid)
-	sorted := make([]*model.ArmorGirl, 0, len(ags))
-	for _, ag := range ags {
-		if ag != nil {
-			sorted = append(sorted, ag)
-		}
-	}
+	sorted := h.store.SnapshotPlayerArmorGirls(uid)
 	sort.SliceStable(sorted, func(i, j int) bool {
 		if sorted[i].Star != sorted[j].Star {
 			return sorted[i].Star > sorted[j].Star
@@ -863,13 +878,7 @@ func (h *RTAHandler) botPickNext(rta *model.RTAState) {
 // 必须在 WithCombat 之外调用：闭包内任何加锁读都会与已持有的写锁同 goroutine 重入自锁
 // （t45 已记录同类事故；ExpeditionWiresDeps 是既有的一致快照范式）。
 func (h *RTAHandler) rtaGarageGUIDByStrength(uid int32) []int32 {
-	ags := h.store.GetPlayerArmorGirls(uid)
-	sorted := make([]*model.ArmorGirl, 0, len(ags))
-	for _, ag := range ags {
-		if ag != nil {
-			sorted = append(sorted, ag)
-		}
-	}
+	sorted := h.store.SnapshotPlayerArmorGirls(uid)
 	sort.SliceStable(sorted, func(i, j int) bool {
 		if sorted[i].Star != sorted[j].Star {
 			return sorted[i].Star > sorted[j].Star

@@ -153,7 +153,9 @@ func (e *CombatEngine) applyCritCooldownReductionLocked(res *SkillExecutionResul
 		return
 	}
 	changed := make(map[int32]bool, len(actor.Skills))
-	for _, slot := range actor.Skills {
+	slots := skillFWLiveFighterSlots(actor)
+	for _, sIdx := range slots {
+		slot := actor.Skills[sIdx]
 		if slot == nil || slot.IsPassive || slot.CurrentCD <= 0 {
 			continue
 		}
@@ -167,7 +169,8 @@ func (e *CombatEngine) applyCritCooldownReductionLocked(res *SkillExecutionResul
 		return
 	}
 	actor.SkillListPb = BuildSkillListPb(actor, e.Players, e.Enemies)
-	for _, slot := range actor.Skills {
+	for _, sIdx := range slots {
+		slot := actor.Skills[sIdx]
 		if slot == nil || slot.IsPassive || !changed[slot.OverviewID] {
 			continue
 		}

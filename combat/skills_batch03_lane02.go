@@ -374,10 +374,16 @@ func (e *CombatEngine) b03L02ChihayaHPCostLocked(actor *CombatFighter, sk *Comba
 	if cost <= 0 {
 		return 0
 	}
+	hpBefore := actor.HP
 	actor.HP -= cost
 	if actor.HP < 1 {
 		actor.HP = 1
 	}
+	damageTrace{
+		Engine: e, Source: "hp_cost", Actor: actor, Target: actor, Skill: sk,
+		HpBefore: hpBefore, HpAfter: actor.HP,
+	}.emit()
+	e.queueHPCostWireLocked(actor, hpBefore-actor.HP)
 	log.Printf("[Combat] b03l02 自耗生命 actor=%s skill=%d lv=%d pct=%.1f cost=%d hp=%d",
 		actor.Name, sk.OverviewID, sk.SkillLevel, pct, cost, actor.HP)
 	return cost
@@ -446,22 +452,15 @@ func (e *CombatEngine) b03L02ApplyElectricLocked(actor, rc *CombatFighter, sp Ac
 	if e == nil || actor == nil || rc == nil || rc.IsDead || sp.StateID <= 0 || sp.Duration <= 0 {
 		return false
 	}
-	if e.t68FixedResistBlocks(actor, rc) {
-		e.queueBuffEffectLocked(buffEffectWire{Side: string(rc.Side), Pos: rc.Position, EffectID: PseudoBuffEffectResist})
-		return false
-	}
-	if debuffResisted(actor, rc, sp) {
-		e.queueBuffEffectLocked(buffEffectWire{Side: string(rc.Side), Pos: rc.Position, EffectID: PseudoBuffEffectResist})
-		return false
-	}
-	spec := BuffSpecFromConfig(sp.StateID, sp.Duration)
-	if spec == nil {
-		return false
-	}
-	spec.WithSourceAtkSnapshot(actor.EffectiveAtk())
-	spec.SourceSide, spec.SourcePos = actor.Side, actor.Position
-	spec.Label = label
-	return e.applyBuffLocked(rc.Side, rc.Position, spec)
+	return e.applyStateWithResistGateLocked(actor, rc, sp.StateID, sp.Probability, sp.Duration, stateApplyOptions{
+		ItemShowID:         sp.ItemShowID,
+		Cause:              label + ":resist",
+		Ordinal:            uint16(rc.Position),
+		Label:              label,
+		LegacyHostile:      true,
+		QueueResistFloat:   true,
+		IncludeAtkSnapshot: true,
+	})
 }
 
 // b03L02TopUpElectricLocked 把目标身上电击实例补齐到 want 个（静默追加，不重发飘字）。t26 桥接旧实现已移除，转调共享原语。
@@ -498,7 +497,7 @@ func (e *CombatEngine) b03L02KaxiS1ElectricLocked(actor *CombatFighter, sk *Comb
 		if t == nil || t.IsDead {
 			continue
 		}
-		if sp.Probability < 100 && !probabilityRoller(sp.Probability) {
+		if sp.Probability < 100 && !e.rollActiveBuffProbabilityLocked(t, sp.Probability, "b03l02:kaxiS1:prob", uint16(t.Position)) {
 			// 首发未过：仍按字面检查预存电击。
 			if b03L02HasElectric(t, sp.StateID) {
 				before := b03L02CountState(t, sp.StateID)

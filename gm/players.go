@@ -35,19 +35,24 @@ type gmRewardGrantRequest struct {
 }
 
 type gmMailSendRequest struct {
-	UID         int32                 `json:"uid"`
-	All         bool                  `json:"all"`
-	Title       string                `json:"title"`
-	Body        string                `json:"body"`
-	Items       []gmRewardItemRequest `json:"items"`
-	Reason      string                `json:"reason"`
-	RequestID   string                `json:"requestId"`
-	Confirm     string                `json:"confirm"`
-	ExpiresDays *int32                `json:"expiresDays,omitempty"`
+	UID                  int32                 `json:"uid"`
+	All                  bool                  `json:"all"`
+	Title                string                `json:"title"`
+	Body                 string                `json:"body"`
+	Items                []gmRewardItemRequest `json:"items"`
+	Reason               string                `json:"reason"`
+	RequestID            string                `json:"requestId"`
+	Confirm              string                `json:"confirm"`
+	ExpiresDays          *int32                `json:"expiresDays,omitempty"`
+	RetroactiveDays      *int32                `json:"retroactiveDays,omitempty"`
+	RetroactiveWindowSec *int64                `json:"retroactiveWindowSec,omitempty"`
+	DisableRetroactive   bool                  `json:"disableRetroactive,omitempty"`
+	CampaignNote         string                `json:"campaignNote,omitempty"`
 }
 
 func (s *Server) registerPlayers(mux *http.ServeMux) {
 	mux.HandleFunc("/api/players", s.handlePlayersSearch)
+	mux.HandleFunc("/api/players/reclaim", s.handlePlayerReclaim)
 	mux.HandleFunc("/api/players/", s.handlePlayerDetail)
 	mux.HandleFunc("/api/rewards/grant", s.handleRewardGrant)
 	mux.HandleFunc("/api/mail/send", s.handleMailSend)
@@ -114,6 +119,7 @@ func (s *Server) handlePlayerDetail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	armorGirls := make([]gmPlayerArmorGirlView, 0, len(detail.ArmorGirls))
+	agNameByGUID := make(map[int32]string, len(detail.ArmorGirls))
 	for _, girl := range detail.ArmorGirls {
 		view := gmPlayerArmorGirlView{
 			GMPlayerArmorGirl: girl,
@@ -126,8 +132,10 @@ func (s *Server) handlePlayerDetail(w http.ResponseWriter, r *http.Request) {
 				view.CareerName = config.GMRewardCareerName(agCfg.Career)
 			}
 		}
+		agNameByGUID[girl.GUID] = view.Name
 		armorGirls = append(armorGirls, view)
 	}
+	equips := s.buildPlayerEquipViews(detail.Equips, agNameByGUID)
 
 	gacha := make([]gmPlayerGachaView, 0, len(detail.Gacha))
 	for _, entry := range detail.Gacha {
@@ -159,20 +167,46 @@ func (s *Server) handlePlayerDetail(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	guildID, guildName := lookupPlayerGuild(s.store, int32(uid64))
+	onlineMap := s.onlinePlayerMap()
+	var onlineSession *OnlinePlayerSession
+	online := false
+	statusLabel := "离线"
+	if sess, isOnline := onlineMap[int32(uid64)]; isOnline {
+		online = true
+		cp := sess
+		onlineSession = &cp
+		statusLabel = onlineStatusLabel(sess.InBattle, sess.BattleKind, sess.BattleID)
+	}
+
 	writeJSON(w, http.StatusOK, struct {
-		Player     storage.GMPlayerProfile `json:"player"`
-		Items      []gmPlayerItemView      `json:"items"`
-		ArmorGirls []gmPlayerArmorGirlView `json:"armorGirls"`
-		Gacha      []gmPlayerGachaView     `json:"gacha"`
-		Chapters   []gmPlayerChapterView   `json:"chapters"`
-		MailCount  int                     `json:"mailCount"`
+		Player        storage.GMPlayerProfile `json:"player"`
+		Items         []gmPlayerItemView      `json:"items"`
+		Equips        []gmPlayerEquipView     `json:"equips"`
+		ArmorGirls    []gmPlayerArmorGirlView `json:"armorGirls"`
+		Gacha         []gmPlayerGachaView     `json:"gacha"`
+		Chapters      []gmPlayerChapterView   `json:"chapters"`
+		MailCount     int                     `json:"mailCount"`
+		Online        bool                    `json:"online"`
+		StatusLabel   string                  `json:"statusLabel"`
+		OnlineSession *OnlinePlayerSession    `json:"onlineSession,omitempty"`
+		GuildID       int32                   `json:"guildId,omitempty"`
+		GuildName     string                  `json:"guildName,omitempty"`
+		KickSupported bool                    `json:"kickSupported"`
 	}{
-		Player:     detail.Player,
-		Items:      items,
-		ArmorGirls: armorGirls,
-		Gacha:      gacha,
-		Chapters:   chapters,
-		MailCount:  detail.MailCount,
+		Player:        detail.Player,
+		Items:         items,
+		Equips:        equips,
+		ArmorGirls:    armorGirls,
+		Gacha:         gacha,
+		Chapters:      chapters,
+		MailCount:     detail.MailCount,
+		Online:        online,
+		StatusLabel:   statusLabel,
+		OnlineSession: onlineSession,
+		GuildID:       guildID,
+		GuildName:     guildName,
+		KickSupported: s != nil && s.options.KickPlayer != nil,
 	})
 }
 
@@ -319,6 +353,32 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("expiresDays 必须在 1..%d", gmMaxExpireDays))
 		return
 	}
+	var retroactiveWindowSec int64
+	if request.RetroactiveWindowSec != nil {
+		if *request.RetroactiveWindowSec < 0 || *request.RetroactiveWindowSec > int64(gmMaxExpireDays)*86400 {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("retroactiveWindowSec 必须在 0..%d", int64(gmMaxExpireDays)*86400))
+			return
+		}
+		retroactiveWindowSec = *request.RetroactiveWindowSec
+	} else if request.RetroactiveDays != nil {
+		if *request.RetroactiveDays < 0 || *request.RetroactiveDays > gmMaxExpireDays {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("retroactiveDays 必须在 0..%d", gmMaxExpireDays))
+			return
+		}
+		if *request.RetroactiveDays == 0 {
+			request.DisableRetroactive = true
+		} else {
+			retroactiveWindowSec = int64(*request.RetroactiveDays) * 86400
+		}
+	}
+	if request.DisableRetroactive {
+		retroactiveWindowSec = 0
+	}
+	campaignNote := strings.TrimSpace(request.CampaignNote)
+	if len(campaignNote) > gmMaxCampaignNoteLen {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("campaignNote 不得超过 %d 字节", gmMaxCampaignNoteLen))
+		return
+	}
 	items, err := normalizeHTTPItems(request.Items)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -336,13 +396,20 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 
 	const action = "mail.send"
 	details := map[string]any{
-		"all":         request.All,
-		"targetUid":   request.UID,
-		"requestId":   requestID,
-		"reason":      reason,
-		"title":       title,
-		"items":       items,
-		"expiresDays": expiresDays,
+		"all":                request.All,
+		"targetUid":          request.UID,
+		"requestId":          requestID,
+		"reason":             reason,
+		"title":              title,
+		"items":              items,
+		"expiresDays":        expiresDays,
+		"disableRetroactive": request.DisableRetroactive,
+	}
+	if retroactiveWindowSec > 0 {
+		details["retroactiveWindowSec"] = retroactiveWindowSec
+	}
+	if campaignNote != "" {
+		details["campaignNote"] = campaignNote
 	}
 	if err := s.auditAction(action, request.UID, "attempt", details); err != nil {
 		writeError(w, http.StatusInternalServerError, "审计写入失败")
@@ -372,7 +439,21 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 	if !request.All && request.UID > 0 {
 		unlockUID = s.store.LockUID(request.UID)
 	}
-	result, replayed, sendErr := s.store.SendGMMail(sendRequest, s.cfg, backup)
+	var result BroadcastMailSendOutcome
+	var replayed bool
+	var sendErr error
+	if request.All {
+		result, replayed, sendErr = s.sendBroadcastMail(BroadcastMailSendParams{
+			SendRequest:          sendRequest,
+			RetroactiveWindowSec: retroactiveWindowSec,
+			DisableRetroactive:   request.DisableRetroactive,
+			Note:                 campaignNote,
+		}, backup)
+	} else {
+		var baseRes storage.GMMailSendResult
+		baseRes, replayed, sendErr = s.store.SendGMMail(sendRequest, s.cfg, backup)
+		result = BroadcastMailSendOutcome{GMMailSendResult: baseRes}
+	}
 	if unlockUID != nil {
 		unlockUID()
 	}
@@ -390,6 +471,9 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 	details["recipients"] = result.Recipients
 	details["mailId"] = result.MailID
 	details["replayed"] = replayed
+	if result.CampaignID != "" {
+		details["campaignId"] = result.CampaignID
+	}
 	if result.BackupDir != "" {
 		details["backupDir"] = result.BackupDir
 	}
@@ -397,31 +481,47 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "审计写入失败")
 		return
 	}
-	delivery := DeliveryResult{State: "unavailable", ClientApplied: "unknown"}
 	notifyUID := request.UID
 	if request.All {
 		notifyUID = 0
 	}
-	switch {
-	case s.options.NotifyMailResult != nil:
-		delivery = s.options.NotifyMailResult(context.WithoutCancel(r.Context()), notifyUID)
-	case s.options.NotifyMail != nil:
-		s.options.NotifyMail(context.WithoutCancel(r.Context()), notifyUID)
-		delivery = DeliveryResult{State: "legacy", ClientApplied: "unknown"}
-	}
+	delivery := s.notifyMailDelivered(r.Context(), notifyUID)
 	writeJSON(w, http.StatusOK, struct {
 		Accepted   bool           `json:"accepted"`
 		Replayed   bool           `json:"replayed"`
 		Recipients int            `json:"recipients"`
 		MailID     int32          `json:"mailId"`
+		CampaignID string         `json:"campaignId,omitempty"`
 		Delivery   DeliveryResult `json:"delivery"`
 	}{
 		Accepted:   true,
 		Replayed:   replayed,
 		Recipients: result.Recipients,
 		MailID:     result.MailID,
+		CampaignID: result.CampaignID,
 		Delivery:   delivery,
 	})
+}
+
+func (s *Server) notifyMailDelivered(ctx context.Context, uid int32) DeliveryResult {
+	delivery := DeliveryResult{State: "unavailable", ClientApplied: "unknown"}
+	if s == nil {
+		return delivery
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	notifyCtx := context.WithoutCancel(ctx)
+	switch {
+	case s.options.NotifyMailResult != nil:
+		return s.options.NotifyMailResult(notifyCtx, uid)
+	case s.options.NotifyMail != nil:
+		// Deprecated legacy callback retained for backward compatibility.
+		s.options.NotifyMail(notifyCtx, uid)
+		return DeliveryResult{State: "legacy", ClientApplied: "unknown"}
+	default:
+		return delivery
+	}
 }
 
 func normalizeHTTPItems(items []gmRewardItemRequest) ([]storage.GMReward, error) {

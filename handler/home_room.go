@@ -21,8 +21,12 @@ func (h *HomeHandler) HandleSetRoomArmorGirl(uid int32, body []byte) []byte {
 	}
 	var out []byte
 	_, err := h.store.WithHomeState(uid, func(st *storage.HomeState, p *model.Player) error {
-		h.ensureHomeSeeded(st)
+		h.ensureHomeSeededForPlayer(uid, st, p)
 		h.store.PruneMissingRoomArmorGirlsLocked(uid, st)
+		if cfgRow, ok := h.cfg.GetHomeRoom(req.RoomID); !ok || cfgRow == nil || cfgRow.Type != 1 {
+			out = pb.MarshalSetRoomArmorGirlRsp(int32(pb.Err_ParamError), nil)
+			return errAbort
+		}
 		room := st.FindRoom(req.RoomID)
 		if room == nil {
 			out = pb.MarshalSetRoomArmorGirlRsp(int32(pb.Err_ParamError), nil)
@@ -32,6 +36,15 @@ func (h *HomeHandler) HandleSetRoomArmorGirl(uid int32, body []byte) []byte {
 			out = pb.MarshalSetRoomArmorGirlRsp(int32(pb.Err_ParamError), nil)
 			return errAbort
 		}
+		// 拒绝重复角色 ID（客户端单房间不可重复驻留同一战姬）。
+		keep := make(map[int32]bool, len(req.ArmorGirl))
+		for _, id := range req.ArmorGirl {
+			if id <= 0 || keep[id] {
+				out = pb.MarshalSetRoomArmorGirlRsp(int32(pb.Err_ParamError), nil)
+				return errAbort
+			}
+			keep[id] = true
+		}
 		// t11/batch4：房间角色归属校验。列表同时承载普通 AG 实例 GUID 与
 		// 已拥有支援战姬的 SupportagData.id（客户端「支援战姬」页签发来的就是后者）；
 		// 未拥有的 id（含任意数字冒充）仍整包拒绝。
@@ -39,11 +52,14 @@ func (h *HomeHandler) HandleSetRoomArmorGirl(uid int32, body []byte) []byte {
 			out = pb.MarshalSetRoomArmorGirlRsp(int32(pb.Err_ParamError), nil)
 			return errAbort
 		}
-		// 同一战姬不能同时出现在两个房间：先从其它房间摘除。
-		keep := make(map[int32]bool, len(req.ArmorGirl))
+		// FL-2：远征进行中的战姬不可放入母舰房间（HelpData 101002 探索舰 desc9）。
 		for _, id := range req.ArmorGirl {
-			keep[id] = true
+			if st.IsArmorGirlInActiveExpedition(id) {
+				out = pb.MarshalSetRoomArmorGirlRsp(int32(pb.ErrorEnum_ErrorEnum_ARMOR_GIRL_IN_EXPEDITION), nil)
+				return errAbort
+			}
 		}
+		// 同一战姬不能同时出现在两个房间：先从其它房间摘除。
 		for _, other := range st.MasterShip.Rooms {
 			if other == nil || other.ID == room.ID {
 				continue
@@ -57,6 +73,7 @@ func (h *HomeHandler) HandleSetRoomArmorGirl(uid int32, body []byte) []byte {
 			other.ArmorGirl = filtered
 		}
 		room.ArmorGirl = append([]int32(nil), req.ArmorGirl...)
+		log.Printf("[HOME][FLEET] 14008 uid=%d set room=%d armorGirls=%v", uid, room.ID, room.ArmorGirl)
 		// 客户端 HomeDataManager.RefreshRoomList(msg.room) 先清零全员 homeRoomId 再遍历 msg.room 恢复，
 		// 因此必须返回全部房间列表，避免其他房间的驻留战姬 homeRoomId 被误清为 0 或跨房挪人不同步。
 		rooms := make([]*pb.RoomInfoWire, 0, len(st.MasterShip.Rooms))
@@ -95,7 +112,7 @@ func (h *HomeHandler) HandleRoomAck(uid int32, cmd pb.CmdEnum, body []byte) []by
 		}
 		var room *storage.RoomState
 		_, werr := h.store.WithHomeState(uid, func(st *storage.HomeState, p *model.Player) error {
-			h.ensureHomeSeeded(st)
+			h.ensureHomeSeededForPlayer(uid, st, p)
 			room = st.FindRoom(1)
 			return nil
 		})
@@ -133,20 +150,41 @@ func (h *HomeHandler) HandleRoomAck(uid int32, cmd pb.CmdEnum, body []byte) []by
 			return pb.MarshalRoomAckRsp(int32(pb.Err_ParamError), nil)
 		}
 		return h.roomAckApply(uid, cmd, func(st *storage.HomeState, p *model.Player) (*storage.RoomState, int32) {
-			room := st.FindRoom(req.RoomID)
-			if room == nil {
+			cfgRow, ok := h.cfg.GetHomeRoom(req.RoomID)
+			if !ok || cfgRow == nil || cfgRow.Type != 1 {
 				return nil, int32(pb.Err_ParamError)
 			}
-			// t11：14010 解锁房间扣解锁费（HomeroomData.unlockCost，当前行口径）。
-			// fail-closed：扣费失败不变更容量。
-			if cfgRow, ok := h.cfg.GetHomeRoom(room.ID); ok {
+			// 已解锁房间拒绝重复解锁，防止重复扣除 UnlockCost。
+			if st.FindRoom(req.RoomID) != nil {
+				return nil, int32(pb.Err_Locked)
+			}
+			storage.RepairMasterShipUnlockLocked(st, h.cfg)
+			reqLv, lvOK := requiredHomeShipLevelForRoom(h.cfg, cfgRow)
+			if !lvOK || !st.MasterShip.Unlock || st.MasterShip.Level < reqLv {
+				return nil, int32(pb.Err_Locked)
+			}
+			// 14010 解锁房间扣解锁费（HomeroomData.unlockCost；0 费如电梯间无需扣费）。
+			// fail-closed：非零费用配表缺失或余额不足时不变更房间列表。
+			if cfgRow.UnlockCost > 0 {
 				if !h.store.DeductHomeCostLocked(uid, p, homeItemCost(cfgRow.UnlockCost)) {
 					return nil, int32(pb.Err_Insufficient)
 				}
-				if cfgRow.RoomPeople > 0 {
-					room.MaxArmorGirlCount = cfgRow.RoomPeople
-				}
 			}
+			room := &storage.RoomState{
+				ID:                cfgRow.ID,
+				MaxArmorGirlCount: cfgRow.RoomPeople,
+			}
+			if len(cfgRow.DefaultFurnitureSuitID) > 0 {
+				room.Suit = cfgRow.DefaultFurnitureSuitID[0]
+			}
+			st.MasterShip.Rooms = append(st.MasterShip.Rooms, room)
+			if cfgRow.Type == 1 && room.Suit > 0 && !containsInt32(st.MasterShip.FurnishSuit, room.Suit) {
+				st.MasterShip.FurnishSuit = append(st.MasterShip.FurnishSuit, room.Suit)
+			}
+			st.SortRoomsByID()
+			storage.RecalcHomeComfortLocked(st, h.cfg)
+			log.Printf("[HOME][FLEET] 14010 uid=%d unlock room=%d reqShipLv=%d costId=%d maxAG=%d suit=%d",
+				uid, room.ID, reqLv, cfgRow.UnlockCost, room.MaxArmorGirlCount, room.Suit)
 			return room, 0
 		})
 	case pb.Cmd_UnlockRoomPoint:
@@ -176,13 +214,35 @@ func (h *HomeHandler) HandleRoomAck(uid int32, cmd pb.CmdEnum, body []byte) []by
 	return pb.MarshalRoomAckRsp(int32(pb.Err_ParamError), nil)
 }
 
+// requiredHomeShipLevelForRoom 返回解锁房间 cfgRow 所需的最低母舰等级（依 HomeshiplevelData_Xls.upgraderoomidlist）。
+// 仅可入住房间（type == 1）可经由母舰升级/14010 解锁；电梯间（type == 2）由客户端本地自动加载，不参与解锁。
+func requiredHomeShipLevelForRoom(cfg *config.ConfigManager, cfgRow *config.HomeRoomConfig) (int32, bool) {
+	if cfg == nil || cfgRow == nil || cfgRow.ID <= 0 || cfgRow.Type != 1 {
+		return 0, false
+	}
+	maxLv := cfg.HomeShipMaxLevel()
+	for lv := int32(1); lv <= maxLv; lv++ {
+		row, ok := cfg.GetHomeShipLevel(lv)
+		if !ok || row == nil {
+			continue
+		}
+		if containsInt32(row.Upgraderoomidlist, cfgRow.ID) {
+			if row.Level > 0 {
+				return row.Level, true
+			}
+			return lv, true
+		}
+	}
+	return 0, false
+}
+
 // roomAckApply 是 14009/14010/14011 共用的「校验后回 room」骨架。
 // apply 返回码：0=成功（回 room），其余为错误码（回空 room）。
 func (h *HomeHandler) roomAckApply(uid int32, cmd pb.CmdEnum,
 	apply func(*storage.HomeState, *model.Player) (*storage.RoomState, int32)) []byte {
 	var out []byte
 	_, err := h.store.WithHomeState(uid, func(st *storage.HomeState, p *model.Player) error {
-		h.ensureHomeSeeded(st)
+		h.ensureHomeSeededForPlayer(uid, st, p)
 		room, code := apply(st, p)
 		if code != 0 {
 			out = pb.MarshalRoomAckRsp(code, nil)
@@ -212,7 +272,7 @@ func (h *HomeHandler) HandleUpgradeHome(uid int32, body []byte) []byte {
 	}
 	var out []byte
 	_, err := h.store.WithHomeState(uid, func(st *storage.HomeState, p *model.Player) error {
-		h.ensureHomeSeeded(st)
+		h.ensureHomeSeededForPlayer(uid, st, p)
 		storage.RepairMasterShipUnlockLocked(st, h.cfg)
 		ms := &st.MasterShip
 		curLevel := ms.Level
@@ -267,26 +327,38 @@ func (h *HomeHandler) HandleUpgradeHome(uid int32, body []byte) []byte {
 			out = pb.MarshalUpgradeHomeRsp(int32(pb.Err_Insufficient), masterWire(ms))
 			return errAbort
 		}
+		oldLevel := ms.Level
 		ms.Level = nextCfg.Level
 		ms.Unlock = true
-		// 按 HomeDataManager.RefreshComfortable 原版口径重算舒适度（top comfortLimitNum 个套装之和，绝不误钳制为 1..5）。
-		storage.RecalcHomeComfortLocked(st, h.cfg)
-		// 开放本级新增房间（房间本体已在播种时建好，这里只补配置里的战姬容量）。
+		// 开放本级新增房间（房间本体已在播种时建好，若老档缺失则按配表补齐默认套装与容量）。
 		for _, roomID := range nextCfg.Upgraderoomidlist {
 			room := st.FindRoom(roomID)
-			if room == nil {
-				if rc, rok := h.cfg.GetHomeRoom(roomID); rok {
-					room = &storage.RoomState{ID: rc.ID, MaxArmorGirlCount: rc.RoomPeople}
-					st.MasterShip.Rooms = append(st.MasterShip.Rooms, room)
+			rc, rok := h.cfg.GetHomeRoom(roomID)
+			if room == nil && rok && rc != nil {
+				room = &storage.RoomState{ID: rc.ID, MaxArmorGirlCount: rc.RoomPeople}
+				if len(rc.DefaultFurnitureSuitID) > 0 {
+					room.Suit = rc.DefaultFurnitureSuitID[0]
 				}
+				st.MasterShip.Rooms = append(st.MasterShip.Rooms, room)
 			}
-			if room != nil {
-				if rc, rok := h.cfg.GetHomeRoom(room.ID); rok && rc.RoomPeople > 0 {
+			if room != nil && rok && rc != nil {
+				if rc.RoomPeople > 0 {
 					room.MaxArmorGirlCount = rc.RoomPeople
+				}
+				if room.Suit == 0 && len(rc.DefaultFurnitureSuitID) > 0 {
+					room.Suit = rc.DefaultFurnitureSuitID[0]
+				}
+				if room.Suit > 0 && !containsInt32(st.MasterShip.FurnishSuit, room.Suit) {
+					st.MasterShip.FurnishSuit = append(st.MasterShip.FurnishSuit, room.Suit)
 				}
 			}
 		}
 		st.SortRoomsByID()
+		// 在房间与默认套装补齐后，按 HomeDataManager.RefreshComfortable 原版口径重算舒适度
+		// （top comfortLimitNum 个套装之和，绝不误钳制为 1..5）。
+		comfort := storage.RecalcHomeComfortLocked(st, h.cfg)
+		log.Printf("[HOME][FLEET] 14013 uid=%d masterShip upgrade lv=%d->%d comfort=%d unlockRooms=%v",
+			uid, oldLevel, ms.Level, comfort, nextCfg.Upgraderoomidlist)
 		out = pb.MarshalUpgradeHomeRsp(int32(pb.Err_Success), masterWire(ms))
 		return nil
 	})
@@ -311,8 +383,12 @@ func (h *HomeHandler) HandleSetRoomFurnishSuit(uid int32, body []byte) []byte {
 	}
 	var out []byte
 	_, err := h.store.WithHomeState(uid, func(st *storage.HomeState, p *model.Player) error {
-		h.ensureHomeSeeded(st)
+		h.ensureHomeSeededForPlayer(uid, st, p)
 		h.store.PruneMissingRoomArmorGirlsLocked(uid, st)
+		if cfgRow, ok := h.cfg.GetHomeRoom(req.RoomID); !ok || cfgRow == nil || cfgRow.Type != 1 {
+			out = pb.MarshalSetRoomFurnishSuitRsp(int32(pb.Err_ParamError), roomWire(nil))
+			return errAbort
+		}
 		room := st.FindRoom(req.RoomID)
 		if room == nil {
 			out = pb.MarshalSetRoomFurnishSuitRsp(int32(pb.Err_ParamError), roomWire(nil))
@@ -337,7 +413,8 @@ func (h *HomeHandler) HandleSetRoomFurnishSuit(uid int32, body []byte) []byte {
 			return errAbort
 		}
 		room.Suit = req.SuitID
-		storage.RecalcHomeComfortLocked(st, h.cfg)
+		comfort := storage.RecalcHomeComfortLocked(st, h.cfg)
+		log.Printf("[HOME][FLEET] 14015 uid=%d set room=%d suit=%d comfort=%d", uid, room.ID, room.Suit, comfort)
 		out = pb.MarshalSetRoomFurnishSuitRsp(int32(pb.Err_Success), roomWire(room))
 		return nil
 	})

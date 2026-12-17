@@ -58,13 +58,32 @@
     setupRequired: false,
     currentPage: "overview",
     overviewTimer: null,
+    overviewPollIntervalMs: OVERVIEW_POLL_INTERVAL_MS,
     overviewLoading: false,
     overviewLastSuccessAt: null,
+    runtimeMetrics: null,
+    runtimeCmdSort: "latency",
     overviewHistory: {
       online: [],
       heapBytes: [],
       goroutines: []
     },
+    playersSubView: "directory",
+    playerOnlineOnly: false,
+    playerOnlineMap: new Map(),
+    selectedPlayerMeta: null,
+    onlinePlayers: {
+      list: [],
+      totalOnline: 0,
+      inBattleCount: 0,
+      kickSupported: false,
+      query: "",
+      stateFilter: "all",
+      loading: false,
+      timer: null,
+      autoRefresh: true
+    },
+    kickTarget: null,
     playerSearchSequence: 0,
     playerFilterTimer: null,
     playerDirectory: {
@@ -72,6 +91,7 @@
       offset: 0,
       limit: PLAYER_PAGE_SIZE,
       total: 0,
+      onlineCount: 0,
       players: [],
       loading: false,
       loaded: false
@@ -84,9 +104,17 @@
     playerDetailData: null,
     playerSort: {
       items: { key: "id", dir: "asc" },
+      equips: { key: "id", dir: "desc" },
       girls: { key: "level", dir: "desc" },
       gacha: { key: "draws", dir: "desc" }
     },
+    reclaimSelection: {
+      uid: null,
+      items: new Set(),
+      equips: new Set(),
+      girls: new Set()
+    },
+    reclaimDialogContext: null,
     theme: "dark",
     receipts: [],
     operationsLoading: false,
@@ -156,6 +184,13 @@
     mailPending: null,
     mailSubmitting: false,
     mailDialogRequest: null,
+    mailCampaigns: {
+      list: [],
+      statusFilter: "all",
+      loading: false,
+      supported: true
+    },
+    revokeTarget: null,
     saveTransfer: {
       pickingPlayer: false,
       target: null,
@@ -169,6 +204,37 @@
       previewRevision: 0,
       previewValid: false,
       previewPayload: null
+    },
+    logsTab: "categories",
+    logCategories: [],
+    logTail: {
+      category: "",
+      lines: 200,
+      keyword: "",
+      autoRefreshMs: 0,
+      timer: null,
+      loading: false,
+      data: []
+    },
+    userLogs: [],
+    userLogsEnabled: true,
+    userLogsTotalAll: 0,
+    userLogTail: {
+      uid: 0,
+      playerName: "",
+      lines: 200,
+      keyword: "",
+      query: "",
+      onlineOnly: false,
+      autoRefreshMs: 0,
+      timer: null,
+      loading: false,
+      data: []
+    },
+    auditHistory: {
+      entries: [],
+      actions: [],
+      loading: false
     },
     eventSource: null,
     eventsCount: 0,
@@ -822,13 +888,16 @@
     bindNavigationEvents();
     bindKeyboardShortcuts();
     bindOverviewEvents();
+    bindOnlinePlayersEvents();
     bindPlayerEvents();
     bindSaveTransferEvents();
     bindItemPickers();
     bindRewardEvents();
     bindEquipGrantEvents();
     bindMailEvents();
+    bindMailCampaignEvents();
     bindOperationsEvents();
+    bindLogsCenterEvents();
     bindEventStreamEvents();
     renderPlayerCurrencyIcons();
     void restoreSession();
@@ -1175,6 +1244,24 @@
           return;
         }
       }
+      if (event.key === "Escape") {
+        const openDialog = document.querySelector("dialog[open]");
+        if (openDialog && typeof openDialog.close === "function") {
+          event.preventDefault();
+          openDialog.close("cancel");
+          return;
+        }
+        const drawer = byId("receipt-drawer");
+        if (drawer && !drawer.classList.contains("is-collapsed")) {
+          event.preventDefault();
+          setReceiptDrawerOpen(false);
+          return;
+        }
+        if (isEditableTarget(event.target) && typeof event.target.blur === "function") {
+          event.target.blur();
+          return;
+        }
+      }
       if (event.ctrlKey || event.metaKey || event.altKey) {
         return;
       }
@@ -1190,14 +1277,28 @@
         return;
       }
       if (event.key === "/") {
-        const searchMap = {
-          players: "player-query",
-          "equip-grant": "equip-template-search",
-          mail: "mail-item-search",
-          operations: "operations-search",
-          events: "event-keyword-filter"
-        };
-        const inputId = searchMap[state.currentPage];
+        let inputId = "";
+        if (state.currentPage === "overview") {
+          inputId = "global-quick-search";
+        } else if (state.currentPage === "players") {
+          inputId = state.playersSubView === "online" ? "online-players-search" : "player-query";
+        } else if (state.currentPage === "equip-grant") {
+          inputId = "equip-template-search";
+        } else if (state.currentPage === "mail") {
+          inputId = "mail-item-search";
+        } else if (state.currentPage === "operations") {
+          inputId = "operations-search";
+        } else if (state.currentPage === "events") {
+          if (state.logsTab === "categories") {
+            inputId = "log-tail-keyword";
+          } else if (state.logsTab === "users") {
+            inputId = "user-log-tail-keyword";
+          } else if (state.logsTab === "audit") {
+            inputId = "audit-keyword-filter";
+          } else {
+            inputId = "event-keyword-filter";
+          }
+        }
         const input = inputId ? byId(inputId) : null;
         if (input && !input.disabled) {
           event.preventDefault();
@@ -1463,10 +1564,21 @@
     state.eventsPaused = false;
     state.eventsBuffer = [];
     stopOverviewPolling();
+    stopOnlinePlayersPolling();
+    stopLogTailPolling();
+    stopUserLogTailPolling();
     stopOperationsClock();
     disconnectEventStream();
     setSaveTransferPlayerPicking(false);
     byId("save-transfer-dialog").close();
+    const kickDlg = byId("kick-player-dialog");
+    if (kickDlg && kickDlg.open) {
+      kickDlg.close();
+    }
+    const revokeDlg = byId("revoke-campaign-dialog");
+    if (revokeDlg && revokeDlg.open) {
+      revokeDlg.close();
+    }
     setHidden("app-view", true);
     setHidden("login-view", false);
     setCredentialMode(false);
@@ -1483,6 +1595,9 @@
     state.setupRequired = true;
     state.sessionExpiring = false;
     stopOverviewPolling();
+    stopOnlinePlayersPolling();
+    stopLogTailPolling();
+    stopUserLogTailPolling();
     stopOperationsClock();
     disconnectEventStream();
     setHidden("app-view", true);
@@ -1540,16 +1655,28 @@
     });
 
     document.addEventListener("visibilitychange", () => {
-      if (!state.authenticated || state.currentPage !== "overview") {
+      if (!state.authenticated) {
         return;
       }
       if (document.hidden) {
         stopOverviewPolling();
+        stopOnlinePlayersPolling();
+        stopLogTailPolling();
+        stopUserLogTailPolling();
         return;
       }
-      startOverviewPolling();
-      if (!state.overviewLoading) {
-        void loadOverview({ quiet: true });
+      if (state.currentPage === "overview") {
+        startOverviewPolling();
+        if (!state.overviewLoading) {
+          void loadOverview({ quiet: true });
+        }
+      } else if (state.currentPage === "players" && state.playersSubView === "online") {
+        startOnlinePlayersPolling();
+        void loadOnlinePlayers({ quiet: true });
+      } else if (state.currentPage === "events" && state.logsTab === "categories") {
+        startLogTailPolling();
+      } else if (state.currentPage === "events" && state.logsTab === "users") {
+        startUserLogTailPolling();
       }
     });
   }
@@ -1577,6 +1704,8 @@
 
     if (state.currentPage === "events" && page !== "events") {
       disconnectEventStream();
+      stopLogTailPolling();
+      stopUserLogTailPolling();
     }
     if (state.currentPage === "overview" && page !== "overview") {
       stopOverviewPolling();
@@ -1586,6 +1715,7 @@
     }
     if (state.currentPage === "players" && page !== "players") {
       cancelPlayerFilterTimer();
+      stopOnlinePlayersPolling();
       setSaveTransferPlayerPicking(false);
     }
 
@@ -1633,7 +1763,10 @@
     } else if (page === "players") {
       cancelPlayerFilterTimer();
       ensurePickerCatalog(state.pickers.get("reward"));
-      if (!state.playerDirectory.loaded && !state.playerDirectory.loading) {
+      if (state.playersSubView === "online") {
+        void loadOnlinePlayers();
+        startOnlinePlayersPolling();
+      } else if (!state.playerDirectory.loaded && !state.playerDirectory.loading) {
         byId("player-query").value = "";
         void loadPlayerDirectory({ query: "", offset: 0 });
       }
@@ -1646,12 +1779,23 @@
     } else if (page === "mail") {
       ensurePickerCatalog(state.pickers.get("mail"));
       updateMailTargetUi();
+      void loadMailCampaigns({ quiet: true });
     } else if (page === "operations") {
       void loadOperations();
       startOperationsClock();
     } else if (page === "events") {
-      syncEventLevelPills();
-      connectEventStream();
+      if (state.logsTab === "categories") {
+        void loadLogCategories({ autoLoadTail: true });
+        startLogTailPolling();
+      } else if (state.logsTab === "users") {
+        void loadUserLogs({ autoLoadTail: true });
+        startUserLogTailPolling();
+      } else if (state.logsTab === "audit") {
+        void loadAuditHistory();
+      } else {
+        syncEventLevelPills();
+        connectEventStream();
+      }
     }
   }
 
@@ -1662,10 +1806,14 @@
       if (state.currentPage === "overview") {
         await loadOverview();
       } else if (state.currentPage === "players") {
-        cancelPlayerFilterTimer();
-        await loadPlayerDirectory();
-        if (state.selectedPlayer) {
-          await loadPlayer(state.selectedPlayer.uid, { quiet: true });
+        if (state.playersSubView === "online") {
+          await loadOnlinePlayers();
+        } else {
+          cancelPlayerFilterTimer();
+          await loadPlayerDirectory();
+          if (state.selectedPlayer) {
+            await loadPlayer(state.selectedPlayer.uid, { quiet: true });
+          }
         }
       } else if (state.currentPage === "equip-grant") {
         await loadEquipOptions({ force: true });
@@ -1675,9 +1823,17 @@
       } else if (state.currentPage === "operations") {
         await loadOperations();
       } else if (state.currentPage === "events") {
-        connectEventStream();
+        if (state.logsTab === "categories") {
+          await loadLogCategories({ autoLoadTail: true });
+        } else if (state.logsTab === "users") {
+          await loadUserLogs({ autoLoadTail: true });
+        } else if (state.logsTab === "audit") {
+          await loadAuditHistory();
+        } else {
+          connectEventStream();
+        }
       } else if (state.currentPage === "mail") {
-        showToast("邮件表单没有可自动刷新的数据。", "info");
+        await loadMailCampaigns();
       }
     } finally {
       setButtonBusy(button, false);
@@ -1697,8 +1853,67 @@
     const openEventsBtn = byId("overview-open-events-button");
     if (openEventsBtn) {
       openEventsBtn.addEventListener("click", () => {
+        setLogsTab("categories", { load: false });
         navigateTo("events");
       });
+    }
+    const jumpOnline = () => {
+      setPlayersSubView("online", { load: false });
+      navigateTo("players");
+    };
+    const metricOnlineJump = byId("overview-metric-online-jump");
+    if (metricOnlineJump) {
+      metricOnlineJump.addEventListener("click", jumpOnline);
+    }
+    const openOnlineBtn = byId("overview-open-online-button");
+    if (openOnlineBtn) {
+      openOnlineBtn.addEventListener("click", jumpOnline);
+    }
+    const pollSelect = byId("overview-poll-interval");
+    if (pollSelect) {
+      try {
+        const savedMs = Number(window.localStorage.getItem("agf_gm_overview_poll_ms"));
+        if ([0, 5000, 15000, 30000].includes(savedMs)) {
+          state.overviewPollIntervalMs = savedMs;
+          pollSelect.value = String(savedMs);
+        }
+      } catch (_err) {
+        // Ignore storage restrictions.
+      }
+      pollSelect.addEventListener("change", () => {
+        const nextMs = Number(pollSelect.value);
+        state.overviewPollIntervalMs = [0, 5000, 15000, 30000].includes(nextMs)
+          ? nextMs
+          : OVERVIEW_POLL_INTERVAL_MS;
+        try {
+          window.localStorage.setItem("agf_gm_overview_poll_ms", String(state.overviewPollIntervalMs));
+        } catch (_err) {
+          // Ignore storage restrictions.
+        }
+        startOverviewPolling();
+        showToast(
+          state.overviewPollIntervalMs === 0
+            ? "总览自动刷新已暂停"
+            : `总览自动刷新已设为每 ${state.overviewPollIntervalMs / 1000} 秒`,
+          "info"
+        );
+      });
+    }
+    const sortLatencyBtn = byId("rt-cmd-sort-latency");
+    const sortCountBtn = byId("rt-cmd-sort-count");
+    if (sortLatencyBtn && sortCountBtn) {
+      const setCmdSort = (mode) => {
+        state.runtimeCmdSort = mode === "count" ? "count" : "latency";
+        sortLatencyBtn.classList.toggle("is-active", state.runtimeCmdSort === "latency");
+        sortLatencyBtn.setAttribute("aria-pressed", String(state.runtimeCmdSort === "latency"));
+        sortCountBtn.classList.toggle("is-active", state.runtimeCmdSort === "count");
+        sortCountBtn.setAttribute("aria-pressed", String(state.runtimeCmdSort === "count"));
+        if (state.runtimeMetrics) {
+          renderRuntimeMetrics(state.runtimeMetrics);
+        }
+      };
+      sortLatencyBtn.addEventListener("click", () => setCmdSort("latency"));
+      sortCountBtn.addEventListener("click", () => setCmdSort("count"));
     }
   }
 
@@ -1840,7 +2055,7 @@
 
   function startOverviewPolling() {
     stopOverviewPolling();
-    if (document.hidden) {
+    if (document.hidden || !state.overviewPollIntervalMs || state.overviewPollIntervalMs <= 0) {
       return;
     }
     state.overviewTimer = window.setInterval(() => {
@@ -1851,7 +2066,7 @@
       ) {
         void loadOverview({ quiet: true });
       }
-    }, OVERVIEW_POLL_INTERVAL_MS);
+    }, state.overviewPollIntervalMs);
   }
 
   function stopOverviewPolling() {
@@ -1884,6 +2099,7 @@
   }
 
   function renderRuntimeMetrics(metrics) {
+    state.runtimeMetrics = metrics || null;
     const metaNode = byId("runtime-metrics-meta");
     const memSummary = byId("rt-mem-summary");
     const memDetail = byId("rt-mem-detail");
@@ -1913,7 +2129,8 @@
 
     const limitLabel = Number(mem.goMemLimitBytes) > 0 ? formatBytes(mem.goMemLimitBytes) : "不限";
     memSummary.textContent = `${formatBytes(mem.heapAllocBytes)} / ${limitLabel}`;
-    memDetail.textContent = `Sys ${formatBytes(mem.sysBytes)} · Inuse ${formatBytes(mem.heapInuseBytes)} · Idle ${formatBytes(mem.heapIdleBytes)}`;
+    const heapSysText = Number(mem.heapSysBytes) > 0 ? `HeapSys ${formatBytes(mem.heapSysBytes)} · ` : "";
+    memDetail.textContent = `${heapSysText}Sys ${formatBytes(mem.sysBytes)} · Inuse ${formatBytes(mem.heapInuseBytes)} · Idle ${formatBytes(mem.heapIdleBytes)}`;
 
     const lastPauseMs = Number(mem.lastGCPauseNs) > 0 ? (Number(mem.lastGCPauseNs) / 1e6).toFixed(2) : "0.00";
     const totalPauseMs = Number(mem.totalGCPauseNs) > 0 ? (Number(mem.totalGCPauseNs) / 1e6).toFixed(1) : "0.0";
@@ -1924,7 +2141,69 @@
     httpDetail.textContent = `错误 ${formatNumber(net.httpErrors)} · 限流 ${formatNumber(net.httpRateLimited)} · 阈值 ${formatNumber(net.slowHttpThresholdMs)}ms`;
 
     tcpSummary.textContent = `${formatNumber(net.tcpTotal)} 次 · 连接 ${formatNumber(net.tcpActiveConns)}`;
-    tcpDetail.textContent = `慢 ${formatNumber(net.tcpSlow)} · 拒连 ${formatNumber(net.tcpRejectedConns)} · 空闲断开 ${formatNumber(net.tcpIdleTimeouts)} · 阈值 ${formatNumber(net.slowTcpThresholdMs)}ms`;
+    tcpDetail.textContent = `错误 ${formatNumber(net.tcpErrors)} · 慢 ${formatNumber(net.tcpSlow)} · 拒连 ${formatNumber(net.tcpRejectedConns)} · 空闲断开 ${formatNumber(net.tcpIdleTimeouts)} · 阈值 ${formatNumber(net.slowTcpThresholdMs)}ms`;
+
+    if (metrics.endpoints && typeof metrics.endpoints === "object") {
+      const tcpAddr = metrics.endpoints.tcpAddr || ":40007";
+      const httpAddr = metrics.endpoints.httpAddr || ":40080";
+      const gmAddr = metrics.endpoints.gmAddr || "127.0.0.1:40090";
+      const epText = byId("overview-endpoints-text");
+      if (epText) {
+        epText.textContent = `TCP ${tcpAddr} · HTTP ${httpAddr} · GM ${gmAddr}`;
+      }
+      const sideGame = byId("sidebar-endpoints-game");
+      if (sideGame) {
+        sideGame.textContent = `TCP ${tcpAddr} · HTTP ${httpAddr}`;
+      }
+      const sideGM = byId("sidebar-endpoints-gm");
+      if (sideGM) {
+        sideGM.textContent = `GM ${gmAddr}`;
+      }
+    }
+
+    if (metrics.battleBreakdown && typeof metrics.battleBreakdown === "object") {
+      const bd = metrics.battleBreakdown;
+      const bdNode = byId("metric-battles-breakdown");
+      if (bdNode) {
+        const parts = [
+          `PVE ${formatNumber(bd.pve || 0)}`,
+          `RTA ${formatNumber(bd.rta || 0)}`,
+          `代理 ${formatNumber(bd.moh || 0)}`
+        ];
+        if (Number(bd.other) > 0) {
+          parts.push(`其它 ${formatNumber(bd.other)}`);
+        }
+        bdNode.textContent = parts.join(" · ");
+      }
+    }
+
+    if (metrics.storageDisk && typeof metrics.storageDisk === "object") {
+      const disk = metrics.storageDisk;
+      const globalNode = byId("storage-global-db");
+      const globalName = byId("storage-global-db-name");
+      const shardsNode = byId("storage-shards-summary");
+      const shardsBytes = byId("storage-shards-bytes");
+      const totalNode = byId("storage-disk-total");
+      const backupsNode = byId("storage-backups-summary");
+      if (globalNode) {
+        globalNode.textContent = formatBytes(disk.globalDbBytes || 0);
+      }
+      if (globalName) {
+        globalName.textContent = disk.globalDbName || "agf_save.db";
+      }
+      if (shardsNode) {
+        shardsNode.textContent = `${formatNumber(disk.shardCount || 0)} 个分片`;
+      }
+      if (shardsBytes) {
+        shardsBytes.textContent = `分片总大小 ${formatBytes(disk.shardTotalBytes || 0)}`;
+      }
+      if (totalNode) {
+        totalNode.textContent = formatBytes(disk.totalSaveBytes || 0);
+      }
+      if (backupsNode) {
+        backupsNode.textContent = `${formatNumber(disk.backupCount || 0)} 份备份 · ${formatBytes(disk.backupTotalBytes || 0)}`;
+      }
+    }
 
     clearNode(extraStrip);
     const extraEntries =
@@ -1943,12 +2222,16 @@
       extraStrip.hidden = true;
     }
 
+    const byLatency = Array.isArray(net.topByLatency) ? net.topByLatency : [];
+    const byCount = Array.isArray(net.topByCount) ? net.topByCount : [];
     const rows =
-      Array.isArray(net.topByLatency) && net.topByLatency.length > 0
-        ? net.topByLatency
-        : Array.isArray(net.topByCount)
-          ? net.topByCount
-          : [];
+      state.runtimeCmdSort === "count"
+        ? byCount.length > 0
+          ? byCount
+          : byLatency
+        : byLatency.length > 0
+          ? byLatency
+          : byCount;
     clearNode(tbody);
     if (rows.length === 0) {
       empty.hidden = false;
@@ -1980,6 +2263,72 @@
     });
   }
 
+  function renderOverviewOnlinePreview(onlineResp) {
+    const tbody = byId("overview-online-body");
+    const empty = byId("overview-online-empty");
+    const badge = byId("overview-online-badge");
+    const battleBadge = byId("overview-online-battle-badge");
+    if (!tbody || !empty) {
+      return;
+    }
+    const list = onlineResp && Array.isArray(onlineResp.players) ? onlineResp.players : [];
+    const totalOnline = Number(onlineResp && onlineResp.totalOnline) || list.length;
+    const inBattle = Number(onlineResp && onlineResp.inBattleCount) || 0;
+    if (badge) {
+      badge.textContent = `${formatNumber(totalOnline)} 在线`;
+    }
+    if (battleBadge) {
+      battleBadge.textContent = `${formatNumber(inBattle)} 战斗中`;
+    }
+    const tabCount = byId("players-online-tab-count");
+    if (tabCount) {
+      tabCount.textContent = formatNumber(totalOnline);
+    }
+    clearNode(tbody);
+    if (list.length === 0) {
+      empty.hidden = false;
+      return;
+    }
+    empty.hidden = true;
+    list.slice(0, 8).forEach((p) => {
+      const tr = document.createElement("tr");
+      const nick = hasDisplayValue(p.nickname) ? String(p.nickname) : "未命名指挥官";
+      const statusCell = document.createElement("td");
+      statusCell.appendChild(
+        createNode(
+          "span",
+          `status-pill ${p.inBattle ? "status-warning" : "status-positive"} status-with-dot`,
+          p.statusLabel || (p.inBattle ? "战斗中" : "大厅")
+        )
+      );
+      const actionsCell = document.createElement("td");
+      const actionsWrap = createNode("div", "online-row-actions");
+      const inspectBtn = createNode("button", "button button-quiet button-xs", "查看");
+      inspectBtn.type = "button";
+      inspectBtn.addEventListener("click", () => {
+        jumpToInspectPlayer(p.uid);
+      });
+      const mailBtn = createNode("button", "button button-quiet button-xs", "发信");
+      mailBtn.type = "button";
+      mailBtn.addEventListener("click", () => {
+        jumpToMailPlayer(p.uid);
+      });
+      actionsWrap.append(inspectBtn, mailBtn);
+      actionsCell.appendChild(actionsWrap);
+
+      tr.append(
+        createNode("td", "mono", String(p.uid)),
+        createNode("td", "", nick),
+        createNode("td", "mono", `Lv.${displayValue(p.level)}`),
+        createNode("td", "mono", p.remoteAddr || "—"),
+        createNode("td", "mono", formatDurationShort(p.onlineSeconds)),
+        statusCell,
+        actionsCell
+      );
+      tbody.appendChild(tr);
+    });
+  }
+
   async function loadOverview(options = {}) {
     if (state.overviewLoading || !state.authenticated) {
       return;
@@ -1989,9 +2338,10 @@
     refreshButton.disabled = true;
     refreshButton.setAttribute("aria-busy", "true");
     try {
-      const [overview, runtimeMetrics] = await Promise.all([
+      const [overview, runtimeMetrics, onlineResp] = await Promise.all([
         requestJSON("/api/overview"),
-        requestJSON("/api/runtime/metrics").catch(() => null)
+        requestJSON("/api/runtime/metrics").catch(() => null),
+        requestJSON("/api/online-players").catch(() => null)
       ]);
       const data = overview && typeof overview === "object" ? overview : {};
       updateServerVersionBadge(data);
@@ -2024,11 +2374,16 @@
       if (runtimeMetrics) {
         renderRuntimeMetrics(runtimeMetrics);
       }
+      if (onlineResp) {
+        renderOverviewOnlinePreview(onlineResp);
+      }
+      setStatus("overview-health-pill", "服务正常", "positive");
       state.overviewLastSuccessAt = new Date();
       const updated = byId("overview-updated");
       updated.classList.remove("freshness-stale");
       updated.textContent = `更新于 ${shortClock(state.overviewLastSuccessAt)}`;
     } catch (error) {
+      setStatus("overview-health-pill", "连接异常", "danger");
       const updated = byId("overview-updated");
       updated.classList.add("freshness-stale");
       updated.textContent = state.overviewLastSuccessAt
@@ -2257,16 +2612,168 @@
       });
     }
 
+    const jumpLogsBtn = byId("player-jump-logs-button");
+    if (jumpLogsBtn) {
+      jumpLogsBtn.addEventListener("click", () => {
+        const uid = selectedPlayerUid();
+        if (uid === null) {
+          return;
+        }
+        openUserLogViewer(uid);
+      });
+    }
+
     const openTransferBtn = byId("player-open-transfer-button");
     if (openTransferBtn) {
       openTransferBtn.addEventListener("click", () => {
         openSaveTransferDialog(state.selectedPlayer);
       });
     }
+
+    const onlineOnlyBtn = byId("player-online-only-toggle");
+    if (onlineOnlyBtn) {
+      onlineOnlyBtn.addEventListener("click", () => {
+        state.playerOnlineOnly = !state.playerOnlineOnly;
+        onlineOnlyBtn.setAttribute("aria-pressed", String(state.playerOnlineOnly));
+        void loadPlayerDirectory({ offset: 0 });
+      });
+    }
+
+    const copyJsonBtn = byId("player-copy-json-button");
+    if (copyJsonBtn) {
+      copyJsonBtn.addEventListener("click", async () => {
+        const player = state.selectedPlayer;
+        if (!player) {
+          return;
+        }
+        const meta = state.selectedPlayerMeta || {};
+        const detail = state.playerDetailData || {};
+        const summary = {
+          uid: player.uid,
+          nickname: player.nickname,
+          account: player.account,
+          level: player.level,
+          power: player.power,
+          gold: player.gold,
+          diamond: player.diamond,
+          vDiamond: player.vDiamond,
+          guildId: meta.guildId || 0,
+          guildName: meta.guildName || "",
+          online: Boolean(meta.online),
+          statusLabel: meta.statusLabel || "离线",
+          armorGirlCount: Array.isArray(detail.armorGirls) ? detail.armorGirls.length : 0,
+          itemCount: Array.isArray(detail.items) ? detail.items.length : 0,
+          mailCount: meta.mailCount || 0
+        };
+        const ok = await copyTextWithFallback(JSON.stringify(summary, null, 2));
+        showToast(ok ? `已复制 UID ${player.uid} 摘要 JSON` : "复制受限，请重试", ok ? "success" : "info");
+      });
+    }
+
+    const playerKickBtn = byId("player-kick-button");
+    if (playerKickBtn) {
+      playerKickBtn.addEventListener("click", () => {
+        const player = state.selectedPlayer;
+        const meta = state.selectedPlayerMeta;
+        if (!player || !meta || !meta.online) {
+          showToast("当前玩家未在线", "info");
+          return;
+        }
+        openKickPlayerDialog({
+          uid: player.uid,
+          nickname: player.nickname,
+          remoteAddr: meta.onlineSession ? meta.onlineSession.remoteAddr : "",
+          statusLabel: meta.statusLabel || "在线"
+        });
+      });
+    }
+
+    document.querySelectorAll("[data-quick-grant-id][data-quick-grant-count]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const itemId = Number(btn.dataset.quickGrantId);
+        const count = Number(btn.dataset.quickGrantCount);
+        const label = btn.dataset.quickGrantLabel || `ID ${itemId}`;
+        void executeQuickResourceGrant(itemId, count, label, btn);
+      });
+    });
+
+    const quickAmountInput = byId("player-quick-grant-amount");
+    const quickSelect = byId("player-quick-grant-select");
+    const quickStepForId = (id) => {
+      if (id === 1001) return 10000;
+      if (id === 1002 || id === 1003) return 100;
+      if (id === 1009) return 50;
+      return 10;
+    };
+    const adjustQuickAmount = (deltaDir) => {
+      if (!quickAmountInput) return;
+      const itemId = Number(quickSelect ? quickSelect.value : 1001);
+      const step = quickStepForId(itemId);
+      const current = Math.max(1, Math.floor(Number(quickAmountInput.value) || 0));
+      const next = Math.max(1, Math.min(1000000, current + deltaDir * step));
+      quickAmountInput.value = String(next);
+    };
+    const decBtn = byId("player-quick-grant-dec");
+    if (decBtn) {
+      decBtn.addEventListener("click", () => adjustQuickAmount(-1));
+    }
+    const incBtn = byId("player-quick-grant-inc");
+    if (incBtn) {
+      incBtn.addEventListener("click", () => adjustQuickAmount(1));
+    }
+    const quickSubmitBtn = byId("player-quick-grant-submit");
+    if (quickSubmitBtn) {
+      quickSubmitBtn.addEventListener("click", () => {
+        const itemId = Number(quickSelect ? quickSelect.value : 0);
+        const count = Math.floor(Number(quickAmountInput ? quickAmountInput.value : 0));
+        const label =
+          quickSelect && quickSelect.selectedOptions && quickSelect.selectedOptions[0]
+            ? quickSelect.selectedOptions[0].textContent
+            : `ID ${itemId}`;
+        void executeQuickResourceGrant(itemId, count, label, quickSubmitBtn);
+      });
+    }
+    bindPlayerReclaimEvents();
+  }
+
+  async function executeQuickResourceGrant(itemId, count, label, triggerBtn) {
+    const uid = selectedPlayerUid();
+    if (uid === null) {
+      showToast("请先选择一位玩家", "error");
+      return;
+    }
+    if (!Number.isSafeInteger(itemId) || itemId <= 0 || !Number.isSafeInteger(count) || count <= 0 || count > 1000000) {
+      showToast("补给数量必须是 1 至 1,000,000 的整数", "error");
+      return;
+    }
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+    }
+    try {
+      const requestId = `qg-${generateRequestId()}`;
+      const res = await requestJSON("/api/rewards/grant", {
+        method: "POST",
+        body: {
+          uid,
+          items: [{ id: itemId, count }],
+          reason: `GM 玩家详情快捷补给（${label} × ${count}）`,
+          requestId
+        }
+      });
+      const deliveryText = describeRewardDelivery(res && res.delivery);
+      showToast(`已向 UID ${uid} 发放 ${label} × ${formatNumber(count)}（${deliveryText}）`, "success");
+      await loadPlayer(uid, { quiet: true });
+    } catch (error) {
+      showToast(`快捷补给失败：${apiErrorMessage(error)}`, "error");
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+      }
+    }
   }
 
   function setPlayerDetailTab(tab) {
-    const allowed = ["all", "items", "girls", "gacha", "chapters"];
+    const allowed = ["all", "items", "equips", "girls", "gacha", "chapters"];
     const next = allowed.includes(tab) ? tab : "all";
     state.playerDetailTab = next;
     document.querySelectorAll("[data-player-tab]").forEach((button) => {
@@ -2327,6 +2834,9 @@
       offset: String(offset),
       limit: String(PLAYER_PAGE_SIZE)
     });
+    if (state.playerOnlineOnly) {
+      params.set("onlineOnly", "1");
+    }
 
     try {
       const response = await requestJSON(`/api/players?${params.toString()}`);
@@ -2345,16 +2855,26 @@
       const total = Number.isSafeInteger(responseTotal) && responseTotal >= 0
         ? responseTotal
         : response.players.length;
+      const onlineCount = Number(response.onlineCount);
 
       directory.query = query;
       directory.offset = appliedOffset;
       directory.limit = PLAYER_PAGE_SIZE;
       directory.total = total;
+      directory.onlineCount = Number.isSafeInteger(onlineCount) && onlineCount >= 0 ? onlineCount : 0;
       directory.players = response.players;
       directory.loaded = true;
       const totalBadge = byId("player-directory-total");
       if (totalBadge) {
         totalBadge.textContent = formatNumber(total);
+      }
+      const onlineOnlyCount = byId("player-online-only-count");
+      if (onlineOnlyCount) {
+        onlineOnlyCount.textContent = formatNumber(directory.onlineCount);
+      }
+      const tabCount = byId("players-online-tab-count");
+      if (tabCount && Number.isSafeInteger(onlineCount) && onlineCount >= 0) {
+        tabCount.textContent = formatNumber(onlineCount);
       }
       renderPlayerResults(response.players, { query, total });
       if (!state.saveTransfer.pickingPlayer && state.selectedPlayerUid === null && response.players.length > 0 && !query) {
@@ -2482,7 +3002,18 @@
         ? String(player.nickname)
         : "未命名玩家";
       const account = hasDisplayValue(player.account) ? String(player.account) : "—";
-      main.appendChild(createNode("strong", "", nickname));
+      const headRow = createNode("span", "player-result-head-row");
+      headRow.appendChild(createNode("strong", "", nickname));
+      if (player.online) {
+        const badge = createNode(
+          "span",
+          `player-result-online-badge${player.inBattle ? " is-battle" : ""}`,
+          player.inBattle ? "战斗中" : "在线"
+        );
+        badge.title = player.statusLabel || "在线";
+        headRow.appendChild(badge);
+      }
+      main.appendChild(headRow);
       main.appendChild(createNode("span", "", `UID ${uid}`));
       const accountLine = createNode("span", "player-result-account", `账号: ${account}`);
       accountLine.title = `账号: ${account}`;
@@ -2598,7 +3129,22 @@
     const player = response.player;
     const nickname = hasDisplayValue(player.nickname) ? player.nickname : "未命名玩家";
     const items = Array.isArray(response.items) ? response.items : [];
+    const equips = Array.isArray(response.equips) ? response.equips : [];
     const armorGirls = Array.isArray(response.armorGirls) ? response.armorGirls : [];
+    const currentUid = Number(player.uid);
+    if (state.reclaimSelection.uid !== currentUid) {
+      state.reclaimSelection.uid = currentUid;
+      state.reclaimSelection.items.clear();
+      state.reclaimSelection.equips.clear();
+      state.reclaimSelection.girls.clear();
+    } else {
+      const validItems = new Set(items.map((it) => Number(it && it.id)));
+      const validEquips = new Set(equips.map((eq) => Number(eq && eq.id)));
+      const validGirls = new Set(armorGirls.map((g) => Number(g && g.guid)));
+      state.reclaimSelection.items.forEach((id) => { if (!validItems.has(id)) state.reclaimSelection.items.delete(id); });
+      state.reclaimSelection.equips.forEach((id) => { if (!validEquips.has(id)) state.reclaimSelection.equips.delete(id); });
+      state.reclaimSelection.girls.forEach((id) => { if (!validGirls.has(id)) state.reclaimSelection.girls.delete(id); });
+    }
     const energyItem = items.find((item) => Number(item && item.id) === 1009);
     const energyValue = hasDisplayValue(player.energy)
       ? player.energy
@@ -2608,8 +3154,44 @@
 
     const account = hasDisplayValue(player.account) ? String(player.account) : "—";
     byId("player-detail-heading").textContent = String(nickname);
-    byId("player-identity").textContent =
-      `UID ${displayValue(player.uid)} · 登录账号: ${account} · Lv.${displayValue(player.level)}`;
+    const identityParts = [
+      `UID ${displayValue(player.uid)}`,
+      `登录账号: ${account}`,
+      `Lv.${displayValue(player.level)}`
+    ];
+    if (response.guildName) {
+      identityParts.push(`公会: ${response.guildName}`);
+    }
+    byId("player-identity").textContent = identityParts.join(" · ");
+
+    const isOnline = Boolean(response.online);
+    const statusLabel = response.statusLabel || (isOnline ? "在线" : "离线");
+    const onlineBadge = byId("player-online-badge");
+    if (onlineBadge) {
+      const tone = isOnline
+        ? response.onlineSession && response.onlineSession.inBattle
+          ? "warning"
+          : "positive"
+        : "neutral";
+      setStatus(onlineBadge, isOnline ? `在线 · ${statusLabel}` : "离线", tone);
+      onlineBadge.title =
+        isOnline && response.onlineSession && response.onlineSession.remoteAddr
+          ? `连接 IP: ${response.onlineSession.remoteAddr}`
+          : "当前未连接 TCP 会话";
+    }
+    const kickBtn = byId("player-kick-button");
+    if (kickBtn) {
+      kickBtn.hidden = !(isOnline && response.kickSupported);
+    }
+    state.selectedPlayerMeta = {
+      online: isOnline,
+      statusLabel,
+      onlineSession: response.onlineSession || null,
+      guildId: response.guildId || 0,
+      guildName: response.guildName || "",
+      kickSupported: Boolean(response.kickSupported),
+      mailCount: response.mailCount || 0
+    };
     byId("player-gold").textContent = formatNumber(player.gold);
     byId("player-diamond").textContent = formatNumber(player.diamond);
     byId("player-vdiamond").textContent = formatNumber(player.vDiamond);
@@ -2620,6 +3202,7 @@
 
     state.playerDetailData = {
       items,
+      equips,
       armorGirls,
       gacha: Array.isArray(response.gacha) ? response.gacha : [],
       chapters: Array.isArray(response.chapters) ? response.chapters : []
@@ -2635,9 +3218,11 @@
     }
     const query = state.playerDetailFilter.trim().toLocaleLowerCase("zh-CN");
     renderPlayerItems(data.items, query);
+    renderPlayerEquips(data.equips || [], query);
     renderPlayerGirls(data.armorGirls, query);
     renderPlayerGacha(data.gacha, query);
     renderPlayerChapters(data.chapters, query);
+    updateReclaimSelectionBadges();
   }
 
   function prepareTableBody(tableBodyId, emptyId, hasRows) {
@@ -2758,6 +3343,13 @@
     byId("player-items-count").textContent = query
       ? `${sorted.length} / ${items.length} 项`
       : `${items.length} 项`;
+    const itemSelectAll = byId("player-items-select-all");
+    if (itemSelectAll) {
+      itemSelectAll.checked =
+        sorted.length > 0 &&
+        sorted.every((it) => state.reclaimSelection.items.has(Number(it && it.id)));
+      itemSelectAll.disabled = sorted.length === 0;
+    }
     sorted.forEach((item) => {
       const row = document.createElement("tr");
       const itemId = normalizeItemId(item && item.id);
@@ -2771,6 +3363,19 @@
       const iconUrl = sanitizeIconUrl(
         (item && item.iconUrl) || (cachedMeta && cachedMeta.iconUrl) || ""
       );
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.className = "reclaim-row-check";
+      chk.checked = itemId !== null && state.reclaimSelection.items.has(itemId);
+      chk.disabled = itemId === null;
+      chk.setAttribute("aria-label", `选择回收 ${name || `ID ${itemId}`}`);
+      chk.addEventListener("change", () => {
+        if (itemId === null) return;
+        if (chk.checked) state.reclaimSelection.items.add(itemId);
+        else state.reclaimSelection.items.delete(itemId);
+        updateReclaimSelectionBadges();
+      });
+
       const nameCell = buildIconNamedCell(
         name,
         itemId !== null ? `ID ${itemId}` : displayValue(item && item.id),
@@ -2788,6 +3393,7 @@
         "player-item-count-badge mono",
         formatNumber(item && item.count)
       );
+      const actionWrap = createNode("div", "reclaim-inline-actions");
       const grantBtn = createNode(
         "button",
         "button button-quiet inline-grant-btn",
@@ -2810,13 +3416,145 @@
         );
         showToast(`已将 ${name || `ID ${itemId}`} 加入发奖清单`, "success");
       });
-      appendCells(row, [nameCell, countNode, grantBtn]);
+      const reclaimBtn = createNode(
+        "button",
+        "button button-danger-quiet inline-grant-btn",
+        "回收"
+      );
+      reclaimBtn.type = "button";
+      reclaimBtn.disabled = itemId === null;
+      reclaimBtn.addEventListener("click", () => {
+        if (itemId === null) return;
+        openReclaimDialog({
+          items: [
+            {
+              id: itemId,
+              name: name || `ID ${itemId}`,
+              current: Number(item && item.count) || 0,
+              count: Number(item && item.count) || 0,
+              clearAll: true
+            }
+          ]
+        });
+      });
+      actionWrap.appendChild(grantBtn);
+      actionWrap.appendChild(reclaimBtn);
+      appendCells(row, [chk, nameCell, countNode, actionWrap]);
+      body.appendChild(row);
+    });
+  }
+
+  function renderPlayerEquips(equips, query = "") {
+    const filtered = query
+      ? equips.filter((eq) => {
+          const statusTxt = [
+            eq && eq.isLock ? "已锁定 锁" : "未锁定",
+            eq && eq.agId > 0 ? `穿戴中 ${eq.ownerName || ""} ${eq.agId}` : "未穿戴 空闲"
+          ].join(" ");
+          return `${displayValue(eq && eq.id)} ${displayValue(eq && eq.tableId)} ${(eq && eq.name) || ""} ${(eq && eq.suitName) || ""} ${(eq && eq.slotName) || ""} +${displayValue(eq && eq.enhanced)} ${displayValue(eq && eq.star)}星 ${statusTxt}`
+            .toLocaleLowerCase("zh-CN")
+            .includes(query);
+        })
+      : equips;
+    const sorted = sortPlayerRows(filtered, state.playerSort.equips, (row, key) => {
+      if (key === "tableId") return row && row.tableId;
+      if (key === "enhanced") return ((Number(row && row.star) || 0) * 1000) + (Number(row && row.enhanced) || 0);
+      return row && row.id;
+    });
+    const body = prepareTableBody(
+      "player-equips-body",
+      "player-equips-empty",
+      sorted.length > 0
+    );
+    byId("player-equips-empty").textContent =
+      query && equips.length > 0 ? "没有匹配的装备。" : "暂无装备数据。";
+    byId("player-equips-count").textContent = query
+      ? `${sorted.length} / ${equips.length} 件`
+      : `${equips.length} 件`;
+
+    const eqSelectAll = byId("player-equips-select-all");
+    if (eqSelectAll) {
+      eqSelectAll.checked =
+        sorted.length > 0 &&
+        sorted.every((eq) => state.reclaimSelection.equips.has(Number(eq && eq.id)));
+      eqSelectAll.disabled = sorted.length === 0;
+    }
+
+    sorted.forEach((eq) => {
+      const row = document.createElement("tr");
+      const eqId = Number(eq && eq.id) || 0;
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.className = "reclaim-row-check";
+      chk.checked = eqId > 0 && state.reclaimSelection.equips.has(eqId);
+      chk.disabled = eqId <= 0;
+      chk.addEventListener("change", () => {
+        if (eqId <= 0) return;
+        if (chk.checked) state.reclaimSelection.equips.add(eqId);
+        else state.reclaimSelection.equips.delete(eqId);
+        updateReclaimSelectionBadges();
+      });
+
+      const tags = [eq && eq.slotName, eq && eq.suitName].filter(Boolean);
+      const q = normalizeItemQuality((eq && eq.quality) || 3);
+      const eqCell = buildIconNamedCell(
+        (eq && eq.name) || `装备 ${displayValue(eq && eq.tableId)}`,
+        `模板 ${displayValue(eq && eq.tableId)}`,
+        tags,
+        {
+          iconUrl: sanitizeIconUrl((eq && eq.iconUrl) || ""),
+          id: Number(eq && eq.tableId) || 0,
+          quality: q,
+          category: "equipment",
+          size: "md"
+        }
+      );
+      const lvNode = createNode(
+        "span",
+        "mono",
+        `${displayValue(eq && eq.star)}★ ${eq && eq.qualityName ? `${eq.qualityName} ` : ""}+${displayValue(eq && eq.enhanced)}`
+      );
+
+      const statusWrap = createNode("div", "reclaim-status-tags");
+      if (eq && eq.agId > 0) {
+        statusWrap.appendChild(
+          createNode(
+            "span",
+            "reclaim-tag is-warn",
+            `穿戴：${eq.ownerName || `GUID ${eq.agId}`}`
+          )
+        );
+      } else {
+        statusWrap.appendChild(createNode("span", "reclaim-tag is-idle", "未穿戴"));
+      }
+      if (eq && eq.isLock) {
+        statusWrap.appendChild(createNode("span", "reclaim-tag is-lock", "已锁定"));
+      }
+
+      const guidNode = createNode("span", "mono", displayValue(eqId));
+      const reclaimBtn = createNode(
+        "button",
+        "button button-danger-quiet inline-grant-btn",
+        "回收"
+      );
+      reclaimBtn.type = "button";
+      reclaimBtn.disabled = eqId <= 0;
+      reclaimBtn.addEventListener("click", () => {
+        openReclaimDialog({ equips: [eq] });
+      });
+
+      appendCells(row, [chk, eqCell, lvNode, statusWrap, guidNode, reclaimBtn]);
       body.appendChild(row);
     });
   }
 
   function renderPlayerGirls(girls, query = "") {
+    const dupCounts = new Map();
     girls.forEach((girl) => {
+      const tid = Number(girl && girl.tableId) || 0;
+      if (tid > 0) {
+        dupCounts.set(tid, (dupCounts.get(tid) || 0) + 1);
+      }
       cacheItemMetadata(
         {
           id: girl && girl.tableId,
@@ -2833,7 +3571,16 @@
           const name = (girl && girl.name) || state.itemCache.get(String(tableId)) || "";
           const element = (girl && girl.elementName) || "";
           const career = (girl && girl.careerName) || "";
-          return `${displayValue(girl && girl.guid)} ${displayValue(tableId)} ${name} ${element} ${career} Lv.${displayValue(girl && girl.level)} ${displayValue(girl && girl.star)}星`
+          const statusWords = [
+            girl && girl.isLock ? "锁定" : "未锁",
+            girl && girl.wornEquipCount > 0 ? "穿装" : "",
+            girl && girl.inFormation ? "编队" : "",
+            girl && girl.inHome ? "母舰" : "",
+            girl && girl.inExpedition ? "远征" : "",
+            girl && girl.inPvp ? "演习" : "",
+            (dupCounts.get(Number(tableId)) || 0) > 1 ? "重复" : ""
+          ].join(" ");
+          return `${displayValue(girl && girl.guid)} ${displayValue(tableId)} ${name} ${element} ${career} Lv.${displayValue(girl && girl.level)} ${displayValue(girl && girl.star)}星 ${statusWords}`
             .toLocaleLowerCase("zh-CN")
             .includes(query);
         })
@@ -2854,17 +3601,46 @@
     byId("player-girls-count").textContent = query
       ? `${sorted.length} / ${girls.length} 名`
       : `${girls.length} 名`;
+
+    const girlSelectAll = byId("player-girls-select-all");
+    if (girlSelectAll) {
+      girlSelectAll.checked =
+        sorted.length > 0 &&
+        sorted.every((g) => state.reclaimSelection.girls.has(Number(g && g.guid)));
+      girlSelectAll.disabled = sorted.length === 0;
+    }
+
     sorted.forEach((girl) => {
       const row = document.createElement("tr");
+      const guid = Number(girl && girl.guid) || 0;
       const tableId = normalizeItemId(girl && girl.tableId);
       const cachedMeta = tableId !== null ? state.itemIconCache.get(String(tableId)) : null;
       const name =
         (girl && hasDisplayValue(girl.name) && String(girl.name)) ||
         state.itemCache.get(String(girl && girl.tableId)) ||
         "";
-      const extraTags = [girl && girl.elementName, girl && girl.careerName].filter(Boolean);
+      const dupNum = dupCounts.get(Number(girl && girl.tableId)) || 0;
+      const extraTags = [
+        girl && girl.elementName,
+        girl && girl.careerName,
+        dupNum > 1 ? `重复×${dupNum}` : ""
+      ].filter(Boolean);
       const starNum = Number(girl && girl.star) || 0;
       const girlQuality = starNum >= 5 ? 5 : starNum >= 4 ? 4 : 3;
+
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.className = "reclaim-row-check";
+      chk.checked = guid > 0 && state.reclaimSelection.girls.has(guid);
+      chk.disabled = guid <= 0 || Boolean(girl && girl.inExpedition);
+      chk.title = girl && girl.inExpedition ? "正在执行远征任务，无法直接回收" : "";
+      chk.addEventListener("change", () => {
+        if (guid <= 0) return;
+        if (chk.checked) state.reclaimSelection.girls.add(guid);
+        else state.reclaimSelection.girls.delete(guid);
+        updateReclaimSelectionBadges();
+      });
+
       const girlCell = buildIconNamedCell(
         name,
         `ID ${displayValue(girl && girl.tableId)}`,
@@ -2878,12 +3654,548 @@
           modClass: "gm-icon-44"
         }
       );
-      const guidNode = createNode("span", "mono", displayValue(girl && girl.guid));
+      const guidNode = createNode("span", "mono", displayValue(guid));
       const lvNode = createNode("span", "player-girl-lv mono", `Lv.${displayValue(girl && girl.level)}`);
       const starNode = createNode("span", "player-girl-star mono", `${displayValue(girl && girl.star)}★`);
-      appendCells(row, [girlCell, guidNode, lvNode, starNode]);
+
+      const statusWrap = createNode("div", "reclaim-status-tags");
+      if (girl && girl.isLock) statusWrap.appendChild(createNode("span", "reclaim-tag is-lock", "锁定"));
+      if (girl && girl.wornEquipCount > 0) statusWrap.appendChild(createNode("span", "reclaim-tag is-warn", `穿装×${girl.wornEquipCount}`));
+      if (girl && girl.inFormation) statusWrap.appendChild(createNode("span", "reclaim-tag is-info", "编队"));
+      if (girl && girl.inHome) statusWrap.appendChild(createNode("span", "reclaim-tag is-warn", "母舰"));
+      if (girl && girl.inExpedition) statusWrap.appendChild(createNode("span", "reclaim-tag is-danger", "远征中"));
+      if (girl && girl.inPvp) statusWrap.appendChild(createNode("span", "reclaim-tag is-warn", "演习防"));
+      if (!statusWrap.childNodes.length) statusWrap.appendChild(createNode("span", "reclaim-tag is-idle", "空闲"));
+
+      const reclaimBtn = createNode(
+        "button",
+        "button button-danger-quiet inline-grant-btn",
+        "回收"
+      );
+      reclaimBtn.type = "button";
+      reclaimBtn.disabled = guid <= 0 || Boolean(girl && girl.inExpedition);
+      reclaimBtn.addEventListener("click", () => {
+        openReclaimDialog({ girls: [girl] });
+      });
+
+      appendCells(row, [chk, girlCell, guidNode, lvNode, starNode, statusWrap, reclaimBtn]);
       body.appendChild(row);
     });
+  }
+
+  function updateReclaimSelectionBadges() {
+    const ic = state.reclaimSelection.items.size;
+    const ec = state.reclaimSelection.equips.size;
+    const gc = state.reclaimSelection.girls.size;
+
+    const itemBtn = byId("player-items-reclaim-btn");
+    const itemClr = byId("player-items-clear-sel");
+    if (itemBtn) {
+      itemBtn.textContent = `回收已选 (${ic})`;
+      itemBtn.disabled = ic === 0;
+    }
+    if (itemClr) itemClr.hidden = ic === 0;
+
+    const eqBtn = byId("player-equips-reclaim-btn");
+    const eqClr = byId("player-equips-clear-sel");
+    if (eqBtn) {
+      eqBtn.textContent = `回收已选装备 (${ec})`;
+      eqBtn.disabled = ec === 0;
+    }
+    if (eqClr) eqClr.hidden = ec === 0;
+
+    const gBtn = byId("player-girls-reclaim-btn");
+    const gClr = byId("player-girls-clear-sel");
+    if (gBtn) {
+      gBtn.textContent = `回收已选战姬 (${gc})`;
+      gBtn.disabled = gc === 0;
+    }
+    if (gClr) gClr.hidden = gc === 0;
+  }
+
+  function bindPlayerReclaimEvents() {
+    // Quick currency reclaim button next to quick grant bar
+    const quickReclaimCurrencyBtn = byId("player-quick-reclaim-currency");
+    if (quickReclaimCurrencyBtn) {
+      quickReclaimCurrencyBtn.addEventListener("click", () => {
+        const player = state.selectedPlayer;
+        if (!player) {
+          showToast("请先选择一位玩家", "error");
+          return;
+        }
+        const quickSelect = byId("player-quick-grant-select");
+        const quickAmount = byId("player-quick-grant-amount");
+        const selId = Number(quickSelect ? quickSelect.value : 1001);
+        const selCount = Math.max(1, Math.floor(Number(quickAmount ? quickAmount.value : 1000)));
+        const bagItems = (state.playerDetailData && state.playerDetailData.items) || [];
+        const bagCount = (id) => {
+          const hit = bagItems.find((it) => Number(it && it.id) === id);
+          return hit ? Number(hit.count) || 0 : 0;
+        };
+        const currencies = [
+          { id: 1001, name: "资金", current: Number(player.gold) || 0 },
+          { id: 1002, name: "锻素结晶", current: Number(player.diamond) || 0 },
+          { id: 1003, name: "锻素纯体", current: Number(player.vDiamond) || 0 },
+          { id: 1009, name: "能源", current: Number(player.power) || 0 },
+          { id: 1018, name: "常规任用许可", current: bagCount(1018) },
+          { id: 1020, name: "特殊任用许可", current: bagCount(1020) }
+        ];
+        const chosen = currencies.find((c) => c.id === selId) || currencies[0];
+        if (chosen.current <= 0) {
+          showToast(`该玩家当前「${chosen.name}」余额为 0，无需回收`, "info");
+          return;
+        }
+        openReclaimDialog({
+          items: [
+            {
+              id: chosen.id,
+              name: chosen.name,
+              current: chosen.current,
+              count: Math.min(selCount, chosen.current),
+              clearAll: false
+            }
+          ]
+        });
+      });
+    }
+
+    // Items select-all / huge-stack / clear / batch reclaim
+    const itemSelectAll = byId("player-items-select-all");
+    if (itemSelectAll) {
+      itemSelectAll.addEventListener("change", () => {
+        const items = (state.playerDetailData && state.playerDetailData.items) || [];
+        const q = state.playerDetailFilter.trim().toLocaleLowerCase("zh-CN");
+        items.forEach((it) => {
+          const id = Number(it && it.id);
+          if (!id) return;
+          const name = (it && it.name) || state.itemCache.get(String(id)) || "";
+          if (q && !`${id} ${name} ${it.count}`.toLocaleLowerCase("zh-CN").includes(q)) return;
+          if (itemSelectAll.checked) state.reclaimSelection.items.add(id);
+          else state.reclaimSelection.items.delete(id);
+        });
+        renderPlayerDetailTables();
+      });
+    }
+    const itemHugeBtn = byId("player-items-select-huge");
+    if (itemHugeBtn) {
+      itemHugeBtn.addEventListener("click", () => {
+        const items = (state.playerDetailData && state.playerDetailData.items) || [];
+        let added = 0;
+        items.forEach((it) => {
+          const id = Number(it && it.id);
+          const cnt = Number(it && it.count) || 0;
+          if (id > 0 && cnt > 9999) {
+            state.reclaimSelection.items.add(id);
+            added++;
+          }
+        });
+        renderPlayerDetailTables();
+        showToast(added > 0 ? `已勾选 ${added} 项堆叠超过 9,999 的物品` : "当前背包中没有堆叠超过 9,999 的物品", added > 0 ? "success" : "info");
+      });
+    }
+    const itemClearBtn = byId("player-items-clear-sel");
+    if (itemClearBtn) {
+      itemClearBtn.addEventListener("click", () => {
+        state.reclaimSelection.items.clear();
+        renderPlayerDetailTables();
+      });
+    }
+    const itemBatchBtn = byId("player-items-reclaim-btn");
+    if (itemBatchBtn) {
+      itemBatchBtn.addEventListener("click", () => {
+        const items = (state.playerDetailData && state.playerDetailData.items) || [];
+        const picked = items
+          .filter((it) => state.reclaimSelection.items.has(Number(it && it.id)))
+          .map((it) => ({
+            id: Number(it.id),
+            name: it.name || state.itemCache.get(String(it.id)) || `ID ${it.id}`,
+            current: Number(it.count) || 0,
+            count: Number(it.count) || 0,
+            clearAll: true
+          }));
+        if (!picked.length) return;
+        openReclaimDialog({ items: picked });
+      });
+    }
+
+    // Equips select-all / idle / clear / batch reclaim
+    const eqSelectAll = byId("player-equips-select-all");
+    if (eqSelectAll) {
+      eqSelectAll.addEventListener("change", () => {
+        const equips = (state.playerDetailData && state.playerDetailData.equips) || [];
+        const q = state.playerDetailFilter.trim().toLocaleLowerCase("zh-CN");
+        equips.forEach((eq) => {
+          const id = Number(eq && eq.id);
+          if (!id) return;
+          if (q && !`${id} ${eq.tableId} ${eq.name || ""} ${eq.suitName || ""} ${eq.slotName || ""}`.toLocaleLowerCase("zh-CN").includes(q)) return;
+          if (eqSelectAll.checked) state.reclaimSelection.equips.add(id);
+          else state.reclaimSelection.equips.delete(id);
+        });
+        renderPlayerDetailTables();
+      });
+    }
+    const eqIdleBtn = byId("player-equips-select-idle");
+    if (eqIdleBtn) {
+      eqIdleBtn.addEventListener("click", () => {
+        const equips = (state.playerDetailData && state.playerDetailData.equips) || [];
+        const q = state.playerDetailFilter.trim().toLocaleLowerCase("zh-CN");
+        let added = 0;
+        equips.forEach((eq) => {
+          const id = Number(eq && eq.id);
+          if (!id || eq.isLock || (eq.agId && eq.agId > 0)) return;
+          if (q && !`${id} ${eq.tableId} ${eq.name || ""} ${eq.suitName || ""} ${eq.slotName || ""}`.toLocaleLowerCase("zh-CN").includes(q)) return;
+          state.reclaimSelection.equips.add(id);
+          added++;
+        });
+        renderPlayerDetailTables();
+        showToast(added > 0 ? `已勾选 ${added} 件未穿戴且未锁定的装备` : "没有符合条件的未穿戴未锁定装备", added > 0 ? "success" : "info");
+      });
+    }
+    const eqClearBtn = byId("player-equips-clear-sel");
+    if (eqClearBtn) {
+      eqClearBtn.addEventListener("click", () => {
+        state.reclaimSelection.equips.clear();
+        renderPlayerDetailTables();
+      });
+    }
+    const eqBatchBtn = byId("player-equips-reclaim-btn");
+    if (eqBatchBtn) {
+      eqBatchBtn.addEventListener("click", () => {
+        const equips = (state.playerDetailData && state.playerDetailData.equips) || [];
+        const picked = equips.filter((eq) => state.reclaimSelection.equips.has(Number(eq && eq.id)));
+        if (!picked.length) return;
+        openReclaimDialog({ equips: picked });
+      });
+    }
+
+    // ArmorGirls select-all / smart duplicate Lv.1 / clear / batch reclaim
+    const girlSelectAll = byId("player-girls-select-all");
+    if (girlSelectAll) {
+      girlSelectAll.addEventListener("change", () => {
+        const girls = (state.playerDetailData && state.playerDetailData.armorGirls) || [];
+        const q = state.playerDetailFilter.trim().toLocaleLowerCase("zh-CN");
+        girls.forEach((g) => {
+          const guid = Number(g && g.guid);
+          if (!guid || g.inExpedition) return;
+          const name = (g && g.name) || state.itemCache.get(String(g.tableId)) || "";
+          if (q && !`${guid} ${g.tableId} ${name} ${g.elementName || ""} ${g.careerName || ""}`.toLocaleLowerCase("zh-CN").includes(q)) return;
+          if (girlSelectAll.checked) state.reclaimSelection.girls.add(guid);
+          else state.reclaimSelection.girls.delete(guid);
+        });
+        renderPlayerDetailTables();
+      });
+    }
+    const girlDupsBtn = byId("player-girls-select-dups");
+    if (girlDupsBtn) {
+      girlDupsBtn.addEventListener("click", () => {
+        const girls = (state.playerDetailData && state.playerDetailData.armorGirls) || [];
+        const groups = new Map();
+        girls.forEach((g) => {
+          const tid = Number(g && g.tableId) || 0;
+          if (!tid) return;
+          if (!groups.has(tid)) groups.set(tid, []);
+          groups.get(tid).push(g);
+        });
+        let added = 0;
+        groups.forEach((list) => {
+          if (list.length <= 1) return;
+          // Sort best-to-keep first: locked/busy/worn/higher level/higher star/higher rank/lower GUID.
+          const ranked = list.slice().sort((a, b) => {
+            const score = (x) =>
+              (x.isLock ? 100000 : 0) +
+              (x.inExpedition ? 50000 : 0) +
+              (x.wornEquipCount > 0 ? 20000 : 0) +
+              (x.inFormation ? 10000 : 0) +
+              (x.inHome || x.inPvp ? 5000 : 0) +
+              (Number(x.level) || 0) * 100 +
+              (Number(x.star) || 0) * 20 +
+              (Number(x.rank) || 0) * 10;
+            const diff = score(b) - score(a);
+            if (diff !== 0) return diff;
+            return (Number(a.guid) || 0) - (Number(b.guid) || 0);
+          });
+          // Always keep ranked[0], only auto-pick idle Lv.1 unlocked unequipped extras.
+          for (let i = 1; i < ranked.length; i++) {
+            const g = ranked[i];
+            if (
+              !g.isLock &&
+              !g.inExpedition &&
+              !g.inHome &&
+              !g.inPvp &&
+              !g.inFormation &&
+              !(g.wornEquipCount > 0) &&
+              (Number(g.level) || 0) <= 1
+            ) {
+              state.reclaimSelection.girls.add(Number(g.guid));
+              added++;
+            }
+          }
+        });
+        renderPlayerDetailTables();
+        showToast(
+          added > 0
+            ? `已自动勾选 ${added} 名多余的 Lv.1 空闲重复战姬（每种战姬均已保留最高练度个体）`
+            : "未发现多余的 Lv.1 未锁未穿装重复战姬",
+          added > 0 ? "success" : "info"
+        );
+      });
+    }
+    const girlClearBtn = byId("player-girls-clear-sel");
+    if (girlClearBtn) {
+      girlClearBtn.addEventListener("click", () => {
+        state.reclaimSelection.girls.clear();
+        renderPlayerDetailTables();
+      });
+    }
+    const girlBatchBtn = byId("player-girls-reclaim-btn");
+    if (girlBatchBtn) {
+      girlBatchBtn.addEventListener("click", () => {
+        const girls = (state.playerDetailData && state.playerDetailData.armorGirls) || [];
+        const picked = girls.filter((g) => state.reclaimSelection.girls.has(Number(g && g.guid)));
+        if (!picked.length) return;
+        openReclaimDialog({ girls: picked });
+      });
+    }
+
+    // Reclaim dialog events
+    const dialog = byId("reclaim-assets-dialog");
+    const cancelBtn = byId("reclaim-dialog-cancel");
+    const allZeroBtn = byId("reclaim-items-all-zero");
+    const form = byId("reclaim-dialog-form");
+    if (cancelBtn && dialog) {
+      cancelBtn.addEventListener("click", () => dialog.close("cancel"));
+    }
+    if (dialog) {
+      dialog.addEventListener("close", () => {
+        state.reclaimDialogContext = null;
+        setFeedback("reclaim-dialog-feedback", "");
+      });
+    }
+    if (allZeroBtn) {
+      allZeroBtn.addEventListener("click", () => {
+        const ctx = state.reclaimDialogContext;
+        if (!ctx || !Array.isArray(ctx.items)) return;
+        ctx.items.forEach((it) => {
+          it.clearAll = true;
+          it.count = it.current;
+        });
+        renderReclaimDialogItems(ctx.items);
+      });
+    }
+    if (form) {
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void submitReclaimDialog();
+      });
+    }
+  }
+
+  function renderReclaimDialogItems(items) {
+    const rowsBox = byId("reclaim-items-rows");
+    if (!rowsBox) return;
+    clearNode(rowsBox);
+    items.forEach((item) => {
+      const row = createNode("div", "reclaim-item-row");
+      const info = createNode("div", "reclaim-item-info");
+      info.appendChild(createNode("strong", "", `${item.name}`));
+      info.appendChild(createNode("span", "muted-text mono", `ID ${item.id} · 当前 ${formatNumber(item.current)}`));
+
+      const ctrl = createNode("div", "reclaim-item-ctrl");
+      const numInput = document.createElement("input");
+      numInput.type = "number";
+      numInput.className = "compact-number-input mono";
+      numInput.min = "1";
+      numInput.max = String(Math.max(1, item.current));
+      numInput.value = String(item.clearAll ? item.current : Math.max(1, Math.min(item.count || 1, item.current)));
+      numInput.disabled = Boolean(item.clearAll);
+      numInput.addEventListener("input", () => {
+        item.count = Math.max(0, Math.floor(Number(numInput.value) || 0));
+      });
+
+      const zeroLabel = createNode("label", "reclaim-zero-toggle");
+      const zeroChk = document.createElement("input");
+      zeroChk.type = "checkbox";
+      zeroChk.checked = Boolean(item.clearAll);
+      zeroChk.addEventListener("change", () => {
+        item.clearAll = zeroChk.checked;
+        numInput.disabled = item.clearAll;
+        if (item.clearAll) {
+          numInput.value = String(item.current);
+          item.count = item.current;
+        }
+      });
+      zeroLabel.appendChild(zeroChk);
+      zeroLabel.appendChild(document.createTextNode("清零"));
+
+      ctrl.appendChild(numInput);
+      ctrl.appendChild(zeroLabel);
+      row.appendChild(info);
+      row.appendChild(ctrl);
+      rowsBox.appendChild(row);
+    });
+  }
+
+  function openReclaimDialog({ items = [], equips = [], girls = [] }) {
+    const uid = selectedPlayerUid();
+    const player = state.selectedPlayer;
+    const dialog = byId("reclaim-assets-dialog");
+    if (uid === null || !player || !dialog) {
+      showToast("请先选择一位玩家", "error");
+      return;
+    }
+
+    const clonedItems = items.map((it) => ({ ...it }));
+    state.reclaimDialogContext = { uid, items: clonedItems, equips, girls };
+
+    const isOnline = Boolean(state.selectedPlayerMeta && state.selectedPlayerMeta.online);
+    const kickSupported = Boolean(state.selectedPlayerMeta && state.selectedPlayerMeta.kickSupported);
+    const nick = hasDisplayValue(player.nickname) ? player.nickname : "未命名玩家";
+    const summaryParts = [];
+    if (clonedItems.length) summaryParts.push(`${clonedItems.length} 种物品/货币`);
+    if (equips.length) summaryParts.push(`${equips.length} 件装备`);
+    if (girls.length) summaryParts.push(`${girls.length} 名战姬`);
+
+    byId("reclaim-dialog-target").textContent =
+      `目标玩家：${nick}（UID ${uid}，当前${isOnline ? "在线" : "离线"}）· 即将回收 ${summaryParts.join(" + ")}。此操作会立即写入 SQLite 存档并记录审计日志。`;
+
+    // Items editor
+    const itemsBox = byId("reclaim-items-editor");
+    itemsBox.hidden = clonedItems.length === 0;
+    if (clonedItems.length > 0) {
+      renderReclaimDialogItems(clonedItems);
+    }
+
+    // Equips / Girls preview
+    const entBox = byId("reclaim-entities-preview");
+    const entList = byId("reclaim-entities-list");
+    clearNode(entList);
+    const totalEntities = equips.length + girls.length;
+    entBox.hidden = totalEntities === 0;
+    if (totalEntities > 0) {
+      byId("reclaim-entities-label").textContent =
+        equips.length && girls.length ? "待回收装备与战姬" : equips.length ? "待回收装备" : "待回收战姬";
+      byId("reclaim-entities-count").textContent = `${totalEntities} 项`;
+      const previewLimit = 14;
+      let shown = 0;
+      equips.forEach((eq) => {
+        if (shown >= previewLimit) return;
+        shown++;
+        const li = createNode(
+          "li",
+          "",
+          `[装备] ${eq.name || `模板 ${eq.tableId}`} +${eq.enhanced || 0} (GUID ${eq.id}${eq.isLock ? " · 已锁" : ""}${eq.agId > 0 ? " · 穿戴中" : ""})`
+        );
+        entList.appendChild(li);
+      });
+      girls.forEach((g) => {
+        if (shown >= previewLimit) return;
+        shown++;
+        const li = createNode(
+          "li",
+          "",
+          `[战姬] ${g.name || `ID ${g.tableId}`} Lv.${g.level} ${g.star}★ (GUID ${g.guid}${g.isLock ? " · 已锁" : ""}${g.wornEquipCount > 0 ? ` · 穿装×${g.wornEquipCount}` : ""})`
+        );
+        entList.appendChild(li);
+      });
+      if (totalEntities > previewLimit) {
+        entList.appendChild(createNode("li", "muted-text", `……以及其余 ${totalEntities - previewLimit} 项`));
+      }
+    }
+
+    // Dynamic safety switches
+    const hasLocked =
+      equips.some((e) => e && e.isLock) || girls.some((g) => g && g.isLock);
+    const hasBusy =
+      equips.some((e) => e && e.agId > 0) ||
+      girls.some((g) => g && (g.wornEquipCount > 0 || g.inHome || g.inPvp));
+    const showKick = totalEntities > 0 && isOnline && kickSupported;
+
+    byId("reclaim-opt-locked").checked = false;
+    byId("reclaim-opt-busy").checked = false;
+    byId("reclaim-opt-kick").checked = showKick;
+    byId("reclaim-opt-locked-row").hidden = !hasLocked;
+    byId("reclaim-opt-busy-row").hidden = !hasBusy;
+    byId("reclaim-opt-kick-row").hidden = !showKick;
+    byId("reclaim-options-box").hidden = !(hasLocked || hasBusy || showKick);
+
+    const reasonInput = byId("reclaim-reason-input");
+    if (reasonInput && !reasonInput.value.trim()) {
+      reasonInput.value = "GM 回收异常发放资产";
+    }
+    setFeedback("reclaim-dialog-feedback", "");
+    byId("reclaim-dialog-confirm").disabled = false;
+    dialog.showModal();
+  }
+
+  async function submitReclaimDialog() {
+    const ctx = state.reclaimDialogContext;
+    const dialog = byId("reclaim-assets-dialog");
+    if (!ctx || !dialog) return;
+
+    const reason = (byId("reclaim-reason-input").value || "").trim();
+    if (!reason) {
+      setFeedback("reclaim-dialog-feedback", "请填写回收原因。", "error");
+      return;
+    }
+
+    const reqItems = [];
+    for (const it of ctx.items) {
+      if (!it.clearAll && (!Number.isFinite(it.count) || it.count <= 0)) {
+        setFeedback("reclaim-dialog-feedback", `${it.name} 的回收数量必须大于 0（或勾选清零）。`, "error");
+        return;
+      }
+      reqItems.push({
+        id: it.id,
+        count: it.clearAll ? 0 : Math.floor(it.count),
+        clearAll: Boolean(it.clearAll)
+      });
+    }
+
+    const confirmBtn = byId("reclaim-dialog-confirm");
+    confirmBtn.disabled = true;
+    setFeedback("reclaim-dialog-feedback", "正在提交回收请求并落盘存档…", "info");
+
+    try {
+      const res = await requestJSON("/api/players/reclaim", {
+        method: "POST",
+        body: {
+          uid: ctx.uid,
+          items: reqItems,
+          equipIds: ctx.equips.map((e) => Number(e.id)),
+          armorGirlGuids: ctx.girls.map((g) => Number(g.guid)),
+          forceLocked: Boolean(byId("reclaim-opt-locked").checked),
+          forceBusy: Boolean(byId("reclaim-opt-busy").checked),
+          kickAfter: Boolean(!byId("reclaim-opt-kick-row").hidden && byId("reclaim-opt-kick").checked),
+          reason,
+          requestId: `rc-${generateRequestId()}`
+        }
+      });
+
+      // Clear reclaimed selections
+      reqItems.forEach((it) => state.reclaimSelection.items.delete(it.id));
+      ctx.equips.forEach((e) => state.reclaimSelection.equips.delete(Number(e.id)));
+      ctx.girls.forEach((g) => state.reclaimSelection.girls.delete(Number(g.guid)));
+
+      dialog.close("confirmed");
+
+      const doneParts = [];
+      if (res.items && res.items.length) doneParts.push(`${res.items.length} 种物品/货币`);
+      if (res.equips && res.equips.length) doneParts.push(`${res.equips.length} 件装备`);
+      if (res.armorGirls && res.armorGirls.length) doneParts.push(`${res.armorGirls.length} 名战姬`);
+      let tail = "";
+      if (res.kicked) {
+        tail = "（已踢下线，玩家重登即同步）";
+      } else if (res.requiresRelogin) {
+        tail = "（装备/战姬删除需玩家重登刷新）";
+      } else if (res.delivery && res.delivery.state) {
+        tail = `（${describeRewardDelivery(res.delivery)}）`;
+      }
+      showToast(`已回收 UID ${ctx.uid}：${doneParts.join("、")}${tail}`, "success");
+      await loadPlayer(ctx.uid, { quiet: true });
+    } catch (error) {
+      setFeedback("reclaim-dialog-feedback", apiErrorMessage(error), "error");
+      confirmBtn.disabled = false;
+    }
   }
 
   function renderPlayerGacha(gacha, query = "") {
@@ -4669,7 +5981,74 @@
         byId("mail-uid").focus();
       });
     }
+    const retroModeSelect = byId("mail-retroactive-mode");
+    if (retroModeSelect) {
+      retroModeSelect.addEventListener("change", updateMailRetroactiveUi);
+    }
+    document.querySelectorAll("[data-mail-template]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        applyBuiltInMailTemplate(btn.dataset.mailTemplate);
+      });
+    });
     updateMailTargetUi();
+  }
+
+  function updateMailRetroactiveUi() {
+    const modeNode = byId("mail-retroactive-mode");
+    const customWrap = byId("mail-retroactive-days-wrap");
+    if (!modeNode || !customWrap) {
+      return;
+    }
+    customWrap.hidden = modeNode.value !== "custom";
+  }
+
+  function applyBuiltInMailTemplate(key) {
+    const templates = {
+      stamina: {
+        name: "体力补给包",
+        title: "能源补给礼包",
+        body: "指挥官您好，感谢您的持续作战！请查收本份能源与资金补给物资。",
+        reason: "体力补给包",
+        items: [
+          { id: 1009, count: 300, name: "能源", category: "currency", mailAllowed: true },
+          { id: 1001, count: 50000, name: "资金", category: "currency", mailAllowed: true }
+        ]
+      },
+      maintenance: {
+        name: "常规维护补偿",
+        title: "服务器维护补偿",
+        body: "指挥官您好，本次服务器维护已完成。感谢您的耐心等待，请查收以下维护补偿。",
+        reason: "常规维护补偿",
+        items: [
+          { id: 1002, count: 600, name: "锻素结晶", category: "currency", mailAllowed: true },
+          { id: 1009, count: 120, name: "能源", category: "currency", mailAllowed: true },
+          { id: 1001, count: 100000, name: "资金", category: "currency", mailAllowed: true }
+        ]
+      },
+      recruit: {
+        name: "招募测试包",
+        title: "招募测试补给包",
+        body: "指挥官您好，请查收本次招募测试资源包，祝您招募顺利！",
+        reason: "招募测试包",
+        items: [
+          { id: 1020, count: 10, name: "特殊任用许可", category: "currency", mailAllowed: true },
+          { id: 1018, count: 10, name: "常规任用许可", category: "currency", mailAllowed: true },
+          { id: 1002, count: 1800, name: "锻素结晶", category: "currency", mailAllowed: true }
+        ]
+      }
+    };
+    const tpl = templates[key];
+    if (!tpl) {
+      return;
+    }
+    byId("mail-title").value = tpl.title;
+    byId("mail-body").value = tpl.body;
+    byId("mail-reason").value = tpl.reason;
+    const picker = state.pickers.get("mail");
+    if (picker) {
+      clearPicker(picker);
+    }
+    applyBundleToPicker("mail", tpl.items, tpl.name);
   }
 
   function updateMailFillSelectedButton() {
@@ -4689,9 +6068,11 @@
   function updateMailTargetUi() {
     const all = byId("mail-target-all").checked;
     setHidden("mail-uid-field", all);
+    setHidden("mail-retroactive-group", !all);
     byId("mail-uid").disabled = all;
     byId("mail-submit-button").textContent = all ? "准备全服发送" : "准备发送";
     updateMailFillSelectedButton();
+    updateMailRetroactiveUi();
 
     if (!all && !byId("mail-uid").value && state.selectedPlayer) {
       byId("mail-uid").value = String(state.selectedPlayer.uid);
@@ -4755,7 +6136,7 @@
       items = pickerPayload(picker);
     }
 
-    return {
+    const payload = {
       uid,
       all,
       title,
@@ -4765,6 +6146,41 @@
       expiresDays,
       confirm: all ? ALL_MAIL_CONFIRM : ""
     };
+    if (all) {
+      const modeNode = byId("mail-retroactive-mode");
+      const mode = modeNode ? modeNode.value : "default";
+      if (mode === "none") {
+        payload.disableRetroactive = true;
+      } else if (mode === "match_expire") {
+        payload.retroactiveDays = expiresDays;
+      } else if (mode === "custom") {
+        const customDays = Number(byId("mail-retroactive-days").value);
+        if (!Number.isSafeInteger(customDays) || customDays < 1 || customDays > 3650) {
+          throw new Error("自定义追溯天数必须是 1 至 3650 之间的整数。");
+        }
+        payload.retroactiveDays = Math.min(customDays, expiresDays);
+      }
+      const noteNode = byId("mail-campaign-note");
+      const note = noteNode ? noteNode.value.trim() : "";
+      if (note) {
+        payload.campaignNote = note;
+      }
+    }
+    return payload;
+  }
+
+  function describeMailRetroactivePolicy(body) {
+    if (!body || !body.all) {
+      return "—";
+    }
+    if (body.disableRetroactive) {
+      return "仅当前玩家（不向新玩家补发）";
+    }
+    if (Number.isSafeInteger(body.retroactiveDays) && body.retroactiveDays > 0) {
+      return `${body.retroactiveDays} 天内新玩家自动补发`;
+    }
+    const capped = Math.min(30, Number(body.expiresDays) || 30);
+    return `默认 ${capped} 天内新玩家自动补发`;
   }
 
   function openAllMailDialog(request) {
@@ -4772,6 +6188,10 @@
     byId("confirm-mail-title").textContent = displayValue(request.body.title);
     byId("confirm-mail-items").textContent = String(request.body.items.length);
     byId("confirm-mail-expires").textContent = `${request.body.expiresDays} 天`;
+    const retroNode = byId("confirm-mail-retroactive");
+    if (retroNode) {
+      retroNode.textContent = describeMailRetroactivePolicy(request.body);
+    }
     byId("confirm-mail-reason").textContent = displayValue(request.body.reason);
     byId("all-mail-confirm-input").value = "";
     byId("all-mail-confirm-button").disabled = true;
@@ -4821,24 +6241,28 @@
       "info"
     );
     try {
-      await requestJSON("/api/mail/send", {
+      const res = await requestJSON("/api/mail/send", {
         method: "POST",
         body: request.body
       });
       state.mailPending = null;
       setHidden("mail-pending", true);
+      const campaignPart = res && res.campaignId ? ` · 活动ID ${res.campaignId}` : "";
       setFeedback(
         "mail-feedback",
-        `${request.body.all ? "全服" : "单人"}邮件请求已由服务端确认，requestId ${request.requestId}。`,
+        `${request.body.all ? "全服" : "单人"}邮件已投递（收件人数 ${formatNumber(res && res.recipients)}）${campaignPart}，requestId ${request.requestId}。`,
         "success"
       );
       showToast(
-        request.body.all ? "全服邮件请求成功。" : "单人邮件请求成功。",
+        request.body.all ? "全服邮件发送成功。" : "单人邮件发送成功。",
         "success"
       );
       byId("mail-form").reset();
       clearPicker(state.pickers.get("mail"));
       updateMailTargetUi();
+      if (request.body.all) {
+        void loadMailCampaigns({ quiet: true });
+      }
     } catch (error) {
       state.mailPending = request;
       renderMailPending();
@@ -4902,8 +6326,17 @@
     byId("refresh-operations-button").addEventListener("click", () => {
       void loadOperations();
     });
+    byId("open-all-pools-button").addEventListener("click", () => {
+      void openAllOperations("pools");
+    });
     byId("close-all-pools-button").addEventListener("click", () => {
-      void closeAllPools();
+      void closeAllOperations("pools");
+    });
+    byId("open-all-activities-button").addEventListener("click", () => {
+      void openAllOperations("activities");
+    });
+    byId("close-all-activities-button").addEventListener("click", () => {
+      void closeAllOperations("activities");
     });
 
     document.querySelectorAll("[data-operations-view]").forEach((button) => {
@@ -5340,21 +6773,46 @@
       filtersBox.hidden = isFleetPlan;
     }
 
-    const closeAllPoolsBtn = byId("close-all-pools-button");
-    if (closeAllPoolsBtn) {
-      const enabledPoolCount = state.operations.pools.filter(
-        (item) => item && item.enabled === true
-      ).length;
-      closeAllPoolsBtn.hidden = view !== "pools";
-      closeAllPoolsBtn.disabled =
-        state.operationsSavingKey !== null || enabledPoolCount === 0;
-      if (state.operationsSavingKey !== "pools:close-all") {
-        closeAllPoolsBtn.textContent =
-          enabledPoolCount > 0
-            ? `一键关闭全部卡池 (${enabledPoolCount})`
-            : "卡池已全部关闭";
+    const syncBulkButtons = (kind, openBtnId, closeBtnId, label) => {
+      const items = Array.isArray(state.operations[kind]) ? state.operations[kind] : [];
+      const openBtn = byId(openBtnId);
+      const closeBtn = byId(closeBtnId);
+      const isCurrentView = view === kind;
+      if (openBtn) {
+        const notAlwaysOpenCount = items.filter(
+          (item) => item && !(item.enabled === true && !item.startAt && !item.endAt)
+        ).length;
+        const notOpenCount = items.filter((item) => item && item.open !== true).length;
+        openBtn.hidden = !isCurrentView;
+        openBtn.disabled =
+          state.operationsSavingKey !== null || notAlwaysOpenCount === 0;
+        if (state.operationsSavingKey !== `${kind}:open-all`) {
+          if (notAlwaysOpenCount === 0) {
+            openBtn.textContent = `${label}已全部常开`;
+          } else if (notOpenCount > 0) {
+            openBtn.textContent = `一键开启全部${label} (${notOpenCount})`;
+          } else {
+            openBtn.textContent = `一键常开全部${label} (${notAlwaysOpenCount})`;
+          }
+        }
       }
-    }
+      if (closeBtn) {
+        const enabledCount = items.filter(
+          (item) => item && item.enabled === true
+        ).length;
+        closeBtn.hidden = !isCurrentView;
+        closeBtn.disabled =
+          state.operationsSavingKey !== null || enabledCount === 0;
+        if (state.operationsSavingKey !== `${kind}:close-all`) {
+          closeBtn.textContent =
+            enabledCount > 0
+              ? `一键关闭全部${label} (${enabledCount})`
+              : `${label}已全部关闭`;
+        }
+      }
+    };
+    syncBulkButtons("pools", "open-all-pools-button", "close-all-pools-button", "卡池");
+    syncBulkButtons("activities", "open-all-activities-button", "close-all-activities-button", "活动");
 
     renderWorldBossBanner(view);
     if (isFleetPlan) {
@@ -5821,6 +7279,12 @@
         effectiveState.label,
         item.enabled === true ? "启用" : "停用"
       ];
+      if (hasDisplayValue(item.alias)) {
+        fields.push(String(item.alias));
+      }
+      if (view === "activities") {
+        fields.push(item.isResident === true ? "常驻" : "限时");
+      }
       if (view === "pools" && Array.isArray(item.upIds)) {
         item.upIds.forEach((upId) => {
           fields.push(displayValue(upId));
@@ -5904,7 +7368,7 @@
       row.classList.add("is-saving");
     }
 
-    row.appendChild(createOperationIdentityCell(item));
+    row.appendChild(createOperationIdentityCell(item, kind));
     if (kind === "pools") {
       row.appendChild(createOperationUpCell(item.upIds));
     } else if (kind === "worldBosses") {
@@ -5998,18 +7462,32 @@
     return cell;
   }
 
-  function createOperationIdentityCell(item) {
+  function createOperationIdentityCell(item, kind) {
     const cell = createNode("td", "operation-identity");
-    cell.appendChild(
-      createNode(
-        "strong",
-        "operation-name",
-        hasDisplayValue(item.name) ? item.name : "未命名项目"
-      )
+    const nameNode = createNode(
+      "strong",
+      "operation-name",
+      hasDisplayValue(item.name) ? item.name : "未命名项目"
     );
-    cell.appendChild(
+    if (hasDisplayValue(item.alias)) {
+      nameNode.title = `原表备注：${item.alias}`;
+    }
+    cell.appendChild(nameNode);
+    const metaRow = createNode("span", "operation-meta-row");
+    metaRow.appendChild(
       createNode("span", "operation-id mono", `ID ${displayValue(item.id)}`)
     );
+    if (kind === "activities") {
+      const isResident = item.isResident === true;
+      metaRow.appendChild(
+        createNode(
+          "span",
+          `operation-kind-badge ${isResident ? "is-resident" : "is-timed"}`,
+          isResident ? "常驻" : "限时"
+        )
+      );
+    }
+    cell.appendChild(metaRow);
     return cell;
   }
 
@@ -6510,46 +7988,55 @@
     );
   }
 
-  async function closeAllPools() {
+  async function openAllOperations(kind) {
     if (state.operationsSavingKey !== null) {
       return;
     }
-    const enabledPools = state.operations.pools.filter(
-      (item) => item && item.enabled === true
+    const isPool = kind === "pools";
+    const label = isPool ? "卡池" : "活动";
+    const unit = isPool ? "个" : "项";
+    const endpoint = isPool
+      ? "/api/operations/pools/open-all"
+      : "/api/operations/activities/open-all";
+    const buttonId = isPool ? "open-all-pools-button" : "open-all-activities-button";
+    const items = Array.isArray(state.operations[kind]) ? state.operations[kind] : [];
+    const notAlwaysOpen = items.filter(
+      (item) => item && !(item.enabled === true && !item.startAt && !item.endAt)
     );
-    if (!enabledPools.length) {
-      setFeedback("operations-feedback", "全部卡池当前已处于关闭状态。", "info");
+    if (!notAlwaysOpen.length) {
+      setFeedback("operations-feedback", `全部${label}当前已处于常开状态。`, "info");
       return;
     }
-    const openCount = enabledPools.filter((item) => item && item.open === true).length;
+    const notOpenCount = items.filter((item) => item && item.open !== true).length;
+    const scopeHint = isPool ? "" : "（含限时活动与常驻活动）";
     const confirmed = window.confirm(
-      `确认一键关闭全部卡池？\n\n当前有 ${openCount} 个开放中、${enabledPools.length} 个已启用卡池将被设为停用（原有排期时间会保留，随时可在列表中重新开启任意卡池）。`
+      `确认一键开启全部${label}？\n\n全部 ${items.length} ${unit}${label}${scopeHint}中，当前有 ${notOpenCount} ${unit}未开放；本次将全部设为「常开」（启用并清空起止时间），立即生效。`
     );
     if (!confirmed) {
       return;
     }
 
-    const button = byId("close-all-pools-button");
-    state.operationsSavingKey = "pools:close-all";
-    setButtonBusy(button, true, "正在关闭…");
+    const button = byId(buttonId);
+    state.operationsSavingKey = `${kind}:open-all`;
+    setButtonBusy(button, true, "正在开启…");
     setButtonBusy(byId("refresh-operations-button"), true, "保存中…");
     renderOperations();
-    setFeedback("operations-feedback", "正在一键关闭全部卡池并同步排期…", "info");
+    setFeedback("operations-feedback", `正在一键开启全部${label}并同步排期…`, "info");
 
     try {
-      const response = await requestJSON("/api/operations/pools/close-all", {
+      const response = await requestJSON(endpoint, {
         method: "POST",
-        body: { reason: "GM 一键关闭全部卡池" }
+        body: { reason: `GM 一键开启全部${label}` }
       });
       if (!response || response.accepted !== true) {
-        throw new Error("服务端未确认一键关闭卡池操作。");
+        throw new Error(`服务端未确认一键开启${label}操作。`);
       }
-      const reloaded = await loadOperations({ silent: true });
+      const reloaded = await loadOperations({ quiet: true, fromSave: true });
       if (!reloaded) {
         markOperationsUnverified();
         setFeedback(
           "operations-feedback",
-          "已提交一键关闭全部卡池，但自动刷新失败，请手动点击“刷新排期”确认。",
+          `已提交一键开启全部${label}，但自动刷新失败，请手动点击“刷新排期”确认。`,
           "error"
         );
         return;
@@ -6557,7 +8044,79 @@
       const delivery = describeOperationDelivery(response.delivery);
       setFeedback(
         "operations-feedback",
-        `已一键关闭 ${formatNumber(response.changed)} 个卡池（共 ${formatNumber(response.total)} 个）。${delivery.message}`,
+        `已一键开启 ${formatNumber(response.changed)} ${unit}${label}（共 ${formatNumber(response.total)} ${unit}）。${delivery.message}`,
+        delivery.tone
+      );
+    } catch (error) {
+      markOperationsUnverified();
+      setFeedback(
+        "operations-feedback",
+        `${apiErrorMessage(error)} 批量开启结果待核对，请刷新实际排期。`,
+        "error"
+      );
+    } finally {
+      state.operationsSavingKey = null;
+      setButtonBusy(button, false);
+      setButtonBusy(byId("refresh-operations-button"), false);
+      renderOperations();
+    }
+  }
+
+  async function closeAllOperations(kind) {
+    if (state.operationsSavingKey !== null) {
+      return;
+    }
+    const isPool = kind === "pools";
+    const label = isPool ? "卡池" : "活动";
+    const unit = isPool ? "个" : "项";
+    const endpoint = isPool
+      ? "/api/operations/pools/close-all"
+      : "/api/operations/activities/close-all";
+    const buttonId = isPool ? "close-all-pools-button" : "close-all-activities-button";
+    const items = Array.isArray(state.operations[kind]) ? state.operations[kind] : [];
+    const enabledItems = items.filter((item) => item && item.enabled === true);
+    if (!enabledItems.length) {
+      setFeedback("operations-feedback", `全部${label}当前已处于关闭状态。`, "info");
+      return;
+    }
+    const openCount = enabledItems.filter((item) => item && item.open === true).length;
+    const scopeHint = isPool ? "" : "（含限时活动与常驻活动）";
+    const confirmed = window.confirm(
+      `确认一键关闭全部${label}？\n\n当前有 ${openCount} ${unit}开放中、${enabledItems.length} ${unit}已启用${label}${scopeHint}将被设为停用（原有排期时间会保留，随时可在列表中重新开启任意${label}）。`
+    );
+    if (!confirmed) {
+      return;
+    }
+
+    const button = byId(buttonId);
+    state.operationsSavingKey = `${kind}:close-all`;
+    setButtonBusy(button, true, "正在关闭…");
+    setButtonBusy(byId("refresh-operations-button"), true, "保存中…");
+    renderOperations();
+    setFeedback("operations-feedback", `正在一键关闭全部${label}并同步排期…`, "info");
+
+    try {
+      const response = await requestJSON(endpoint, {
+        method: "POST",
+        body: { reason: `GM 一键关闭全部${label}` }
+      });
+      if (!response || response.accepted !== true) {
+        throw new Error(`服务端未确认一键关闭${label}操作。`);
+      }
+      const reloaded = await loadOperations({ quiet: true, fromSave: true });
+      if (!reloaded) {
+        markOperationsUnverified();
+        setFeedback(
+          "operations-feedback",
+          `已提交一键关闭全部${label}，但自动刷新失败，请手动点击“刷新排期”确认。`,
+          "error"
+        );
+        return;
+      }
+      const delivery = describeOperationDelivery(response.delivery);
+      setFeedback(
+        "operations-feedback",
+        `已一键关闭 ${formatNumber(response.changed)} ${unit}${label}（共 ${formatNumber(response.total)} ${unit}）。${delivery.message}`,
         delivery.tone
       );
     } catch (error) {
@@ -8425,6 +9984,15 @@
       const raw = displayToRawInt(row.displayValue, propEnum);
       if (raw === null) {
         rowErrors[idx] = rowErrors[idx] || "数值须为有效正数且不超限";
+      } else if (
+        state.equipGrant.options &&
+        state.equipGrant.options.strictLegalEquip &&
+        meta.normalMax > 0 &&
+        raw > meta.normalMax
+      ) {
+        rowErrors[idx] =
+          rowErrors[idx] ||
+          `严格模式副词条上限 ${rawToDisplayString(propEnum, meta.normalMax)}${meta.unit || ""}`;
       }
     });
 
@@ -9706,6 +11274,1531 @@
         }
       }
     });
+  }
+
+  /* ==========================================================================
+     Online Players Monitoring & Safe Kick
+     ========================================================================== */
+
+  function jumpToInspectPlayer(uidValue) {
+    const uid = Number(uidValue);
+    if (!isValidUid(uid)) {
+      return;
+    }
+    state.selectedPlayerUid = uid;
+    setPlayersSubView("directory", { load: false });
+    if (state.currentPage !== "players") {
+      navigateTo("players");
+    }
+    if (!state.playerDirectory.loaded && !state.playerDirectory.loading) {
+      void loadPlayerDirectory({ query: "", offset: 0 });
+    }
+    void loadPlayer(uid);
+  }
+
+  function jumpToMailPlayer(uidValue) {
+    const uid = Number(uidValue);
+    if (!isValidUid(uid)) {
+      return;
+    }
+    byId("mail-target-single").checked = true;
+    byId("mail-uid").value = String(uid);
+    navigateTo("mail");
+    updateMailTargetUi();
+    window.setTimeout(() => {
+      const title = byId("mail-title");
+      if (title) {
+        title.focus();
+      }
+    }, 60);
+    showToast(`已切换至邮件页并预填 UID ${uid}`, "info");
+  }
+
+  function setPlayersSubView(view, options = {}) {
+    const next = view === "online" ? "online" : "directory";
+    state.playersSubView = next;
+    const dirBtn = byId("players-view-directory");
+    const onlineBtn = byId("players-view-online");
+    const dirPanel = byId("players-directory-view");
+    const onlinePanel = byId("online-players-panel");
+    if (dirBtn) {
+      dirBtn.classList.toggle("is-active", next === "directory");
+      dirBtn.setAttribute("aria-selected", String(next === "directory"));
+    }
+    if (onlineBtn) {
+      onlineBtn.classList.toggle("is-active", next === "online");
+      onlineBtn.setAttribute("aria-selected", String(next === "online"));
+    }
+    if (dirPanel) {
+      dirPanel.hidden = next !== "directory";
+    }
+    if (onlinePanel) {
+      onlinePanel.hidden = next !== "online";
+    }
+    if (next === "online") {
+      if (options.load !== false && state.authenticated && state.currentPage === "players") {
+        void loadOnlinePlayers();
+        startOnlinePlayersPolling();
+      }
+    } else {
+      stopOnlinePlayersPolling();
+      if (options.load !== false && state.authenticated && state.currentPage === "players" && !state.playerDirectory.loaded) {
+        void loadPlayerDirectory({ query: "", offset: 0 });
+      }
+    }
+  }
+
+  function startOnlinePlayersPolling() {
+    stopOnlinePlayersPolling();
+    if (document.hidden || !state.onlinePlayers.autoRefresh) {
+      return;
+    }
+    state.onlinePlayers.timer = window.setInterval(() => {
+      if (
+        state.authenticated &&
+        state.currentPage === "players" &&
+        state.playersSubView === "online" &&
+        state.onlinePlayers.autoRefresh &&
+        !document.hidden
+      ) {
+        void loadOnlinePlayers({ quiet: true });
+      }
+    }, 5000);
+  }
+
+  function stopOnlinePlayersPolling() {
+    if (state.onlinePlayers.timer !== null) {
+      window.clearInterval(state.onlinePlayers.timer);
+      state.onlinePlayers.timer = null;
+    }
+  }
+
+  function bindOnlinePlayersEvents() {
+    const dirBtn = byId("players-view-directory");
+    if (dirBtn) {
+      dirBtn.addEventListener("click", () => setPlayersSubView("directory"));
+    }
+    const onlineBtn = byId("players-view-online");
+    if (onlineBtn) {
+      onlineBtn.addEventListener("click", () => setPlayersSubView("online"));
+    }
+    const refreshBtn = byId("online-players-refresh-btn");
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", () => {
+        void loadOnlinePlayers();
+      });
+    }
+    const autoCheck = byId("online-players-autorefresh");
+    if (autoCheck) {
+      autoCheck.addEventListener("change", () => {
+        state.onlinePlayers.autoRefresh = autoCheck.checked;
+        if (autoCheck.checked) {
+          startOnlinePlayersPolling();
+        } else {
+          stopOnlinePlayersPolling();
+        }
+      });
+    }
+    const searchInput = byId("online-players-search");
+    if (searchInput) {
+      searchInput.addEventListener("input", () => {
+        state.onlinePlayers.query = searchInput.value.trim();
+        renderOnlinePlayersTable();
+      });
+    }
+    const clearBtn = byId("online-players-clear-btn");
+    if (clearBtn) {
+      clearBtn.addEventListener("click", () => {
+        if (searchInput) {
+          searchInput.value = "";
+        }
+        state.onlinePlayers.query = "";
+        state.onlinePlayers.stateFilter = "all";
+        document.querySelectorAll("[data-online-state]").forEach((pill) => {
+          pill.classList.toggle("is-active", pill.dataset.onlineState === "all");
+        });
+        renderOnlinePlayersTable();
+        if (searchInput) {
+          searchInput.focus();
+        }
+      });
+    }
+    document.querySelectorAll("[data-online-state]").forEach((pill) => {
+      pill.addEventListener("click", () => {
+        const nextState = pill.dataset.onlineState || "all";
+        state.onlinePlayers.stateFilter = nextState;
+        document.querySelectorAll("[data-online-state]").forEach((btn) => {
+          btn.classList.toggle("is-active", btn.dataset.onlineState === nextState);
+        });
+        renderOnlinePlayersTable();
+      });
+    });
+
+    const kickForm = byId("kick-player-form");
+    if (kickForm) {
+      kickForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void submitKickPlayer();
+      });
+    }
+    const kickCancel = byId("kick-player-cancel-btn");
+    if (kickCancel) {
+      kickCancel.addEventListener("click", () => {
+        const dlg = byId("kick-player-dialog");
+        if (dlg && dlg.open) {
+          dlg.close("cancel");
+        }
+      });
+    }
+    const kickDlg = byId("kick-player-dialog");
+    if (kickDlg) {
+      kickDlg.addEventListener("close", () => {
+        state.kickTarget = null;
+        const reasonInput = byId("kick-player-reason-input");
+        if (reasonInput) {
+          reasonInput.value = "";
+        }
+        setFeedback("kick-player-feedback", "");
+      });
+    }
+  }
+
+  async function loadOnlinePlayers(options = {}) {
+    if (state.onlinePlayers.loading || !state.authenticated) {
+      return;
+    }
+    state.onlinePlayers.loading = true;
+    const refreshBtn = byId("online-players-refresh-btn");
+    if (refreshBtn && !options.quiet) {
+      setButtonBusy(refreshBtn, true, "刷新中…");
+    }
+    try {
+      const resp = await requestJSON("/api/online-players");
+      const list = resp && Array.isArray(resp.players) ? resp.players : [];
+      state.onlinePlayers.list = list;
+      state.onlinePlayers.totalOnline = Number(resp && resp.totalOnline) || list.length;
+      state.onlinePlayers.inBattleCount = Number(resp && resp.inBattleCount) || 0;
+      state.onlinePlayers.kickSupported = Boolean(resp && resp.kickSupported);
+
+      const tabCount = byId("players-online-tab-count");
+      if (tabCount) {
+        tabCount.textContent = formatNumber(state.onlinePlayers.totalOnline);
+      }
+      const onlineOnlyCount = byId("player-online-only-count");
+      if (onlineOnlyCount) {
+        onlineOnlyCount.textContent = formatNumber(state.onlinePlayers.totalOnline);
+      }
+      const summary = byId("online-players-summary");
+      if (summary) {
+        const bd = resp && resp.battleBreakdown ? resp.battleBreakdown : {};
+        summary.textContent =
+          `当前在线 ${formatNumber(state.onlinePlayers.totalOnline)} 人 · 战斗中 ${formatNumber(state.onlinePlayers.inBattleCount)} 人` +
+          `（PVE ${formatNumber(bd.pve || 0)} / RTA ${formatNumber(bd.rta || 0)} / 代理 ${formatNumber(bd.moh || 0)}）` +
+          ` · 更新于 ${shortClock()}`;
+      }
+      setFeedback("online-players-feedback", "");
+      renderOnlinePlayersTable();
+    } catch (error) {
+      setFeedback("online-players-feedback", apiErrorMessage(error), "error");
+      if (!options.quiet) {
+        showToast(apiErrorMessage(error), "error");
+      }
+    } finally {
+      state.onlinePlayers.loading = false;
+      if (refreshBtn && !options.quiet) {
+        setButtonBusy(refreshBtn, false);
+      }
+    }
+  }
+
+  function renderOnlinePlayersTable() {
+    const tbody = byId("online-players-body");
+    const empty = byId("online-players-empty");
+    if (!tbody || !empty) {
+      return;
+    }
+    const q = (state.onlinePlayers.query || "").toLowerCase();
+    const filter = state.onlinePlayers.stateFilter || "all";
+    const filtered = state.onlinePlayers.list.filter((p) => {
+      if (filter === "battle" && !p.inBattle) {
+        return false;
+      }
+      if (filter === "lobby" && p.inBattle) {
+        return false;
+      }
+      if (!q) {
+        return true;
+      }
+      const hay = [
+        p.uid,
+        p.nickname,
+        p.account,
+        p.remoteAddr,
+        p.guildName,
+        p.statusLabel,
+        p.battleKind
+      ]
+        .filter((v) => v !== null && v !== undefined)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+
+    clearNode(tbody);
+    if (filtered.length === 0) {
+      empty.hidden = false;
+      empty.textContent =
+        state.onlinePlayers.list.length === 0
+          ? "当前暂无在线玩家。"
+          : "没有符合当前筛选条件的在线玩家。";
+      return;
+    }
+    empty.hidden = true;
+
+    filtered.forEach((p) => {
+      const tr = document.createElement("tr");
+
+      const nickCell = document.createElement("td");
+      const nickWrap = createNode("div", "online-nick-cell");
+      nickWrap.appendChild(
+        createNode("strong", "", hasDisplayValue(p.nickname) ? String(p.nickname) : "未命名指挥官")
+      );
+      const subParts = [];
+      if (p.guildName) {
+        subParts.push(`公会: ${p.guildName}`);
+      }
+      if (p.account) {
+        subParts.push(String(p.account));
+      }
+      if (subParts.length > 0) {
+        nickWrap.appendChild(createNode("span", "online-nick-sub", subParts.join(" · ")));
+      }
+      nickCell.appendChild(nickWrap);
+
+      const lastActiveText =
+        Number(p.lastActiveUnix) > 0 ? formatEventTime(Number(p.lastActiveUnix) * 1000) : "—";
+      const lastCmdText = Number(p.lastCmdId) > 0 ? String(p.lastCmdId) : "—";
+
+      const statusCell = document.createElement("td");
+      statusCell.appendChild(
+        createNode(
+          "span",
+          `status-pill ${p.inBattle ? "status-warning" : "status-positive"} status-with-dot`,
+          p.statusLabel || (p.inBattle ? "战斗中" : "大厅")
+        )
+      );
+
+      const actionsCell = document.createElement("td");
+      const actionsWrap = createNode("div", "online-row-actions");
+
+      const inspectBtn = createNode("button", "button button-quiet button-xs", "查看/编辑");
+      inspectBtn.type = "button";
+      inspectBtn.addEventListener("click", () => jumpToInspectPlayer(p.uid));
+
+      const mailBtn = createNode("button", "button button-quiet button-xs", "快捷发信");
+      mailBtn.type = "button";
+      mailBtn.addEventListener("click", () => jumpToMailPlayer(p.uid));
+
+      const copyBtn = createNode("button", "button button-quiet button-xs", "复制 UID");
+      copyBtn.type = "button";
+      copyBtn.addEventListener("click", async () => {
+        const ok = await copyTextWithFallback(String(p.uid));
+        showToast(ok ? `已复制 UID ${p.uid}` : `UID: ${p.uid}`, ok ? "success" : "info");
+      });
+
+      const kickBtn = createNode("button", "button button-danger-quiet button-xs", "安全踢下线");
+      kickBtn.type = "button";
+      kickBtn.disabled = !state.onlinePlayers.kickSupported;
+      kickBtn.title = state.onlinePlayers.kickSupported
+        ? "安全断开此玩家当前 TCP 会话"
+        : "当前运行模式未挂载踢下线接口";
+      kickBtn.addEventListener("click", () => openKickPlayerDialog(p));
+
+      actionsWrap.append(inspectBtn, mailBtn, copyBtn, kickBtn);
+      actionsCell.appendChild(actionsWrap);
+
+      tr.append(
+        createNode("td", "mono", String(p.uid)),
+        nickCell,
+        createNode("td", "mono", `Lv.${displayValue(p.level)}`),
+        createNode("td", "mono", p.remoteAddr || "—"),
+        createNode("td", "mono", formatDurationShort(p.onlineSeconds)),
+        createNode("td", "mono", lastActiveText),
+        createNode("td", "mono", lastCmdText),
+        statusCell,
+        actionsCell
+      );
+      tbody.appendChild(tr);
+    });
+  }
+
+  function openKickPlayerDialog(player) {
+    if (!player || !isValidUid(Number(player.uid))) {
+      return;
+    }
+    state.kickTarget = player;
+    byId("kick-player-uid-text").textContent = String(player.uid);
+    byId("kick-player-name-text").textContent = hasDisplayValue(player.nickname)
+      ? String(player.nickname)
+      : "未命名指挥官";
+    byId("kick-player-ip-text").textContent = player.remoteAddr || "—";
+    byId("kick-player-state-text").textContent = player.statusLabel || (player.inBattle ? "战斗中" : "大厅");
+    const reasonInput = byId("kick-player-reason-input");
+    reasonInput.value = "";
+    setFeedback("kick-player-feedback", "");
+    const dlg = byId("kick-player-dialog");
+    if (dlg && !dlg.open) {
+      dlg.showModal();
+    }
+    window.setTimeout(() => reasonInput.focus(), 0);
+  }
+
+  async function submitKickPlayer() {
+    const target = state.kickTarget;
+    if (!target) {
+      return;
+    }
+    const reason = byId("kick-player-reason-input").value.trim();
+    if (!reason) {
+      setFeedback("kick-player-feedback", "请填写踢下线原因。", "error");
+      byId("kick-player-reason-input").focus();
+      return;
+    }
+    const confirmBtn = byId("kick-player-confirm-btn");
+    setButtonBusy(confirmBtn, true, "执行中…");
+    try {
+      const res = await requestJSON("/api/online-players/kick", {
+        method: "POST",
+        body: {
+          uid: Number(target.uid),
+          reason
+        }
+      });
+      const dlg = byId("kick-player-dialog");
+      if (dlg && dlg.open) {
+        dlg.close("confirmed");
+      }
+      if (res && res.kicked) {
+        showToast(`已将 UID ${target.uid} 安全踢下线并写入审计日志。`, "success");
+      } else {
+        showToast(`UID ${target.uid} 当前已离线，无需断开连接。`, "info");
+      }
+      void loadOnlinePlayers({ quiet: true });
+      if (selectedPlayerUid() === Number(target.uid)) {
+        void loadPlayer(target.uid, { quiet: true });
+      }
+    } catch (error) {
+      setFeedback("kick-player-feedback", apiErrorMessage(error), "error");
+    } finally {
+      setButtonBusy(confirmBtn, false);
+    }
+  }
+
+  /* ==========================================================================
+     Broadcast Mail Campaigns Management
+     ========================================================================== */
+
+  function bindMailCampaignEvents() {
+    const refreshBtn = byId("mail-campaigns-refresh-btn");
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", () => {
+        void loadMailCampaigns();
+      });
+    }
+    document.querySelectorAll("[data-campaign-status]").forEach((pill) => {
+      pill.addEventListener("click", () => {
+        const nextStatus = pill.dataset.campaignStatus || "all";
+        state.mailCampaigns.statusFilter = nextStatus;
+        document.querySelectorAll("[data-campaign-status]").forEach((btn) => {
+          btn.classList.toggle("is-active", btn.dataset.campaignStatus === nextStatus);
+        });
+        renderMailCampaigns();
+      });
+    });
+
+    const revokeForm = byId("revoke-campaign-form");
+    if (revokeForm) {
+      revokeForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void submitRevokeCampaign();
+      });
+    }
+    const revokeCancel = byId("revoke-campaign-cancel-btn");
+    if (revokeCancel) {
+      revokeCancel.addEventListener("click", () => {
+        const dlg = byId("revoke-campaign-dialog");
+        if (dlg && dlg.open) {
+          dlg.close("cancel");
+        }
+      });
+    }
+    const revokeDlg = byId("revoke-campaign-dialog");
+    if (revokeDlg) {
+      revokeDlg.addEventListener("close", () => {
+        state.revokeTarget = null;
+        const input = byId("revoke-campaign-reason-input");
+        if (input) {
+          input.value = "";
+        }
+        setFeedback("revoke-campaign-feedback", "");
+      });
+    }
+  }
+
+  async function loadMailCampaigns(options = {}) {
+    if (state.mailCampaigns.loading || !state.authenticated) {
+      return;
+    }
+    state.mailCampaigns.loading = true;
+    const refreshBtn = byId("mail-campaigns-refresh-btn");
+    if (refreshBtn && !options.quiet) {
+      setButtonBusy(refreshBtn, true, "刷新中…");
+    }
+    try {
+      const resp = await requestJSON("/api/mail/campaigns");
+      state.mailCampaigns.list = resp && Array.isArray(resp.campaigns) ? resp.campaigns : [];
+      state.mailCampaigns.supported = resp ? resp.supported !== false : false;
+      const countNode = byId("mail-campaigns-count");
+      if (countNode) {
+        countNode.textContent = `${formatNumber(state.mailCampaigns.list.length)} 项活动`;
+      }
+      setFeedback("mail-campaigns-feedback", "");
+      renderMailCampaigns();
+    } catch (error) {
+      setFeedback("mail-campaigns-feedback", apiErrorMessage(error), "error");
+      if (!options.quiet) {
+        showToast(apiErrorMessage(error), "error");
+      }
+    } finally {
+      state.mailCampaigns.loading = false;
+      if (refreshBtn && !options.quiet) {
+        setButtonBusy(refreshBtn, false);
+      }
+    }
+  }
+
+  function campaignStatusTone(status) {
+    if (status === "active") return "positive";
+    if (status === "revoked") return "danger";
+    return "neutral";
+  }
+
+  function formatUnixDateTime(sec) {
+    const num = Number(sec);
+    if (!Number.isFinite(num) || num <= 0) {
+      return "—";
+    }
+    return formatDateTime(new Date(num * 1000).toISOString());
+  }
+
+  function renderMailCampaigns() {
+    const tbody = byId("mail-campaigns-body");
+    const empty = byId("mail-campaigns-empty");
+    if (!tbody || !empty) {
+      return;
+    }
+    const filter = state.mailCampaigns.statusFilter || "all";
+    const rows = state.mailCampaigns.list.filter((c) => {
+      if (filter === "all") return true;
+      if (filter === "active") return c.status === "active";
+      if (filter === "revoked") return c.status === "revoked";
+      if (filter === "expired") {
+        return c.status === "expired" || c.status === "retroactive_ended" || c.status === "current_only";
+      }
+      return true;
+    });
+
+    clearNode(tbody);
+    if (rows.length === 0) {
+      empty.hidden = false;
+      empty.textContent =
+        state.mailCampaigns.list.length === 0
+          ? "暂无全服群发邮件活动记录。发送全服补偿后将在此展示。"
+          : "当前筛选状态下暂无群发活动。";
+      return;
+    }
+    empty.hidden = true;
+
+    rows.forEach((c) => {
+      const tr = document.createElement("tr");
+
+      const titleCell = document.createElement("td");
+      const titleWrap = createNode("div", "online-nick-cell");
+      titleWrap.appendChild(createNode("strong", "", c.title || "—"));
+      const subText = c.note || c.reason || "";
+      if (subText) {
+        titleWrap.appendChild(createNode("span", "online-nick-sub", subText));
+      }
+      titleCell.appendChild(titleWrap);
+
+      const itemsCell = document.createElement("td");
+      const itemsWrap = createNode("div", "campaign-items-summary");
+      const items = Array.isArray(c.items) ? c.items : [];
+      if (items.length === 0) {
+        itemsWrap.appendChild(createNode("span", "muted-text", "纯文本通知"));
+      } else {
+        items.slice(0, 4).forEach((it) => {
+          const name = it.name || `道具#${it.id}`;
+          itemsWrap.appendChild(
+            createNode("span", "campaign-item-chip mono", `${name} ×${formatNumber(it.count)}`)
+          );
+        });
+        if (items.length > 4) {
+          itemsWrap.appendChild(createNode("span", "campaign-item-chip", `+${items.length - 4} 项`));
+        }
+      }
+      itemsCell.appendChild(itemsWrap);
+
+      const retroText =
+        c.disableRetroactive || Number(c.retroactiveUntil) <= 0
+          ? "仅当期（不补发）"
+          : formatUnixDateTime(c.retroactiveUntil);
+
+      const statusCell = document.createElement("td");
+      statusCell.appendChild(
+        createNode(
+          "span",
+          `status-pill status-${campaignStatusTone(c.status)} status-with-dot`,
+          c.statusLabel || c.status || "—"
+        )
+      );
+
+      const actionsCell = document.createElement("td");
+      if (!c.revoked && c.status === "active") {
+        const revokeBtn = createNode("button", "button button-danger-quiet button-xs", "停止补发");
+        revokeBtn.type = "button";
+        revokeBtn.addEventListener("click", () => openRevokeCampaignDialog(c));
+        actionsCell.appendChild(revokeBtn);
+      } else {
+        actionsCell.appendChild(createNode("span", "muted-text", c.revoked ? "已撤回" : "已结束"));
+      }
+
+      tr.append(
+        createNode("td", "mono", c.campaignId || "—"),
+        titleCell,
+        itemsCell,
+        createNode("td", "mono", formatUnixDateTime(c.createdAt)),
+        createNode("td", "mono", retroText),
+        createNode("td", "mono", formatUnixDateTime(c.expireAt)),
+        createNode("td", "mono", `${formatNumber(c.deliveredCount)} 人`),
+        statusCell,
+        actionsCell
+      );
+      tbody.appendChild(tr);
+    });
+  }
+
+  function openRevokeCampaignDialog(campaign) {
+    if (!campaign || !campaign.campaignId) {
+      return;
+    }
+    state.revokeTarget = campaign;
+    byId("revoke-campaign-id-text").textContent = campaign.campaignId;
+    byId("revoke-campaign-title-text").textContent = campaign.title || "—";
+    byId("revoke-campaign-delivered-text").textContent = `${formatNumber(campaign.deliveredCount)} 人`;
+    const input = byId("revoke-campaign-reason-input");
+    input.value = "";
+    setFeedback("revoke-campaign-feedback", "");
+    const dlg = byId("revoke-campaign-dialog");
+    if (dlg && !dlg.open) {
+      dlg.showModal();
+    }
+    window.setTimeout(() => input.focus(), 0);
+  }
+
+  async function submitRevokeCampaign() {
+    const target = state.revokeTarget;
+    if (!target || !target.campaignId) {
+      return;
+    }
+    const reason = byId("revoke-campaign-reason-input").value.trim();
+    if (!reason) {
+      setFeedback("revoke-campaign-feedback", "请填写撤回原因。", "error");
+      byId("revoke-campaign-reason-input").focus();
+      return;
+    }
+    const confirmBtn = byId("revoke-campaign-confirm-btn");
+    setButtonBusy(confirmBtn, true, "提交中…");
+    try {
+      await requestJSON("/api/mail/campaigns/revoke", {
+        method: "POST",
+        body: {
+          campaignId: target.campaignId,
+          reason
+        }
+      });
+      const dlg = byId("revoke-campaign-dialog");
+      if (dlg && dlg.open) {
+        dlg.close("confirmed");
+      }
+      showToast(`群发活动 ${target.campaignId} 已停止新玩家补发。`, "success");
+      await loadMailCampaigns({ quiet: true });
+    } catch (error) {
+      setFeedback("revoke-campaign-feedback", apiErrorMessage(error), "error");
+    } finally {
+      setButtonBusy(confirmBtn, false);
+    }
+  }
+
+  /* ==========================================================================
+     Categorized Log Center & Persisted GM Audit History
+     ========================================================================== */
+
+  function setLogsTab(tab, options = {}) {
+    const allowed = ["categories", "users", "audit", "stream"];
+    const next = allowed.includes(tab) ? tab : "categories";
+    state.logsTab = next;
+    const mapping = [
+      { key: "categories", btn: "logs-tab-categories", view: "logs-categories-view" },
+      { key: "users", btn: "logs-tab-users", view: "logs-users-view" },
+      { key: "audit", btn: "logs-tab-audit", view: "logs-audit-view" },
+      { key: "stream", btn: "logs-tab-stream", view: "logs-stream-view" }
+    ];
+    mapping.forEach((entry) => {
+      const active = entry.key === next;
+      const btn = byId(entry.btn);
+      const view = byId(entry.view);
+      if (btn) {
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-selected", String(active));
+      }
+      if (view) {
+        view.hidden = !active;
+      }
+    });
+
+    if (next !== "stream") {
+      disconnectEventStream();
+    }
+    if (next !== "categories") {
+      stopLogTailPolling();
+    }
+    if (next !== "users") {
+      stopUserLogTailPolling();
+    }
+    if (options.load === false || !state.authenticated || state.currentPage !== "events") {
+      return;
+    }
+    if (next === "categories") {
+      void loadLogCategories({ autoLoadTail: true });
+      startLogTailPolling();
+    } else if (next === "users") {
+      void loadUserLogs({ autoLoadTail: true });
+      startUserLogTailPolling();
+    } else if (next === "audit") {
+      void loadAuditHistory();
+    } else {
+      syncEventLevelPills();
+      connectEventStream();
+    }
+  }
+
+  function openUserLogViewer(uid) {
+    const parsed = Number(uid);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      return;
+    }
+    state.userLogTail.uid = parsed;
+    const uidInput = byId("user-log-tail-uid");
+    if (uidInput) {
+      uidInput.value = String(parsed);
+    }
+    setLogsTab("users", { load: false });
+    if (state.currentPage === "events") {
+      void loadUserLogs({ autoLoadTail: true });
+      startUserLogTailPolling();
+    } else {
+      navigateTo("events");
+    }
+    showToast(`已切换至玩家 UID ${parsed} 专属日志`, "info");
+  }
+
+  function startUserLogTailPolling() {
+    stopUserLogTailPolling();
+    if (document.hidden || !state.userLogTail.autoRefreshMs || state.userLogTail.autoRefreshMs <= 0) {
+      return;
+    }
+    state.userLogTail.timer = window.setInterval(() => {
+      if (
+        state.authenticated &&
+        state.currentPage === "events" &&
+        state.logsTab === "users" &&
+        state.userLogTail.uid > 0 &&
+        !document.hidden
+      ) {
+        void loadUserLogTail({ quiet: true });
+      }
+    }, state.userLogTail.autoRefreshMs);
+  }
+
+  function stopUserLogTailPolling() {
+    if (state.userLogTail.timer !== null) {
+      window.clearInterval(state.userLogTail.timer);
+      state.userLogTail.timer = null;
+    }
+  }
+
+  function startLogTailPolling() {
+    stopLogTailPolling();
+    if (document.hidden || !state.logTail.autoRefreshMs || state.logTail.autoRefreshMs <= 0) {
+      return;
+    }
+    state.logTail.timer = window.setInterval(() => {
+      if (
+        state.authenticated &&
+        state.currentPage === "events" &&
+        state.logsTab === "categories" &&
+        state.logTail.category &&
+        !document.hidden
+      ) {
+        void loadLogTail({ quiet: true });
+      }
+    }, state.logTail.autoRefreshMs);
+  }
+
+  function stopLogTailPolling() {
+    if (state.logTail.timer !== null) {
+      window.clearInterval(state.logTail.timer);
+      state.logTail.timer = null;
+    }
+  }
+
+  function bindLogsCenterEvents() {
+    const catTab = byId("logs-tab-categories");
+    if (catTab) catTab.addEventListener("click", () => setLogsTab("categories"));
+    const usersTab = byId("logs-tab-users");
+    if (usersTab) usersTab.addEventListener("click", () => setLogsTab("users"));
+    const auditTab = byId("logs-tab-audit");
+    if (auditTab) auditTab.addEventListener("click", () => setLogsTab("audit"));
+    const streamTab = byId("logs-tab-stream");
+    if (streamTab) streamTab.addEventListener("click", () => setLogsTab("stream"));
+
+    const userLogsRefreshBtn = byId("user-logs-refresh-btn");
+    if (userLogsRefreshBtn) {
+      userLogsRefreshBtn.addEventListener("click", () => {
+        void loadUserLogs({ autoLoadTail: true });
+      });
+    }
+    const userLogsFilterForm = byId("user-logs-filter-form");
+    if (userLogsFilterForm) {
+      userLogsFilterForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        state.userLogTail.query = byId("user-logs-search").value.trim();
+        state.userLogTail.onlineOnly = Boolean(byId("user-logs-online-only").checked);
+        void loadUserLogs({ autoLoadTail: false });
+      });
+    }
+    const userLogsOnlineOnly = byId("user-logs-online-only");
+    if (userLogsOnlineOnly) {
+      userLogsOnlineOnly.addEventListener("change", () => {
+        state.userLogTail.onlineOnly = Boolean(userLogsOnlineOnly.checked);
+        void loadUserLogs({ autoLoadTail: false });
+      });
+    }
+    const userTailForm = byId("user-log-tail-form");
+    if (userTailForm) {
+      userTailForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const uidVal = Number(byId("user-log-tail-uid").value);
+        if (!Number.isInteger(uidVal) || uidVal <= 0) {
+          setFeedback("user-log-tail-feedback", "请输入有效的正整数玩家 UID", "error");
+          return;
+        }
+        state.userLogTail.uid = uidVal;
+        state.userLogTail.lines = Number(byId("user-log-tail-lines").value) || 200;
+        state.userLogTail.keyword = byId("user-log-tail-keyword").value.trim();
+        renderUserLogCards();
+        void loadUserLogTail();
+      });
+    }
+    const userLinesSelect = byId("user-log-tail-lines");
+    if (userLinesSelect) {
+      userLinesSelect.addEventListener("change", () => {
+        state.userLogTail.lines = Number(userLinesSelect.value) || 200;
+        if (state.userLogTail.uid > 0) {
+          void loadUserLogTail();
+        }
+      });
+    }
+    const userAutoSelect = byId("user-log-tail-autorefresh");
+    if (userAutoSelect) {
+      userAutoSelect.addEventListener("change", () => {
+        state.userLogTail.autoRefreshMs = Number(userAutoSelect.value) || 0;
+        startUserLogTailPolling();
+      });
+    }
+    const userTailRefreshBtn = byId("user-log-tail-refresh-btn");
+    if (userTailRefreshBtn) {
+      userTailRefreshBtn.addEventListener("click", () => {
+        const uidVal = Number(byId("user-log-tail-uid").value);
+        if (Number.isInteger(uidVal) && uidVal > 0) {
+          state.userLogTail.uid = uidVal;
+        }
+        state.userLogTail.keyword = byId("user-log-tail-keyword").value.trim();
+        void loadUserLogTail();
+      });
+    }
+    const userCopyBtn = byId("user-log-tail-copy-btn");
+    if (userCopyBtn) {
+      userCopyBtn.addEventListener("click", () => {
+        void copyUserLogTail();
+      });
+    }
+    const userDownloadBtn = byId("user-log-tail-download-btn");
+    if (userDownloadBtn) {
+      userDownloadBtn.addEventListener("click", downloadUserLogTail);
+    }
+
+    const refreshCatsBtn = byId("log-categories-refresh-btn");
+    if (refreshCatsBtn) {
+      refreshCatsBtn.addEventListener("click", () => {
+        void loadLogCategories({ autoLoadTail: true });
+      });
+    }
+    const tailForm = byId("log-tail-form");
+    if (tailForm) {
+      tailForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        state.logTail.category = byId("log-tail-category").value;
+        state.logTail.lines = Number(byId("log-tail-lines").value) || 200;
+        state.logTail.keyword = byId("log-tail-keyword").value.trim();
+        void loadLogTail();
+      });
+    }
+    const catSelect = byId("log-tail-category");
+    if (catSelect) {
+      catSelect.addEventListener("change", () => {
+        state.logTail.category = catSelect.value;
+        renderLogCategoryCards();
+        void loadLogTail();
+      });
+    }
+    const linesSelect = byId("log-tail-lines");
+    if (linesSelect) {
+      linesSelect.addEventListener("change", () => {
+        state.logTail.lines = Number(linesSelect.value) || 200;
+        if (state.logTail.category) {
+          void loadLogTail();
+        }
+      });
+    }
+    const autoSelect = byId("log-tail-autorefresh");
+    if (autoSelect) {
+      autoSelect.addEventListener("change", () => {
+        state.logTail.autoRefreshMs = Number(autoSelect.value) || 0;
+        startLogTailPolling();
+      });
+    }
+    const tailRefreshBtn = byId("log-tail-refresh-btn");
+    if (tailRefreshBtn) {
+      tailRefreshBtn.addEventListener("click", () => {
+        state.logTail.keyword = byId("log-tail-keyword").value.trim();
+        void loadLogTail();
+      });
+    }
+    const copyBtn = byId("log-tail-copy-btn");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", () => {
+        void copyLogTail();
+      });
+    }
+    const downloadBtn = byId("log-tail-download-btn");
+    if (downloadBtn) {
+      downloadBtn.addEventListener("click", downloadLogTail);
+    }
+
+    const auditForm = byId("audit-filter-form");
+    if (auditForm) {
+      auditForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void loadAuditHistory();
+      });
+    }
+    const auditClearBtn = byId("audit-clear-btn");
+    if (auditClearBtn) {
+      auditClearBtn.addEventListener("click", () => {
+        byId("audit-action-filter").value = "";
+        byId("audit-uid-filter").value = "";
+        byId("audit-outcome-filter").value = "";
+        byId("audit-keyword-filter").value = "";
+        byId("audit-limit-select").value = "100";
+        void loadAuditHistory();
+      });
+    }
+    const auditExportBtn = byId("audit-export-btn");
+    if (auditExportBtn) {
+      auditExportBtn.addEventListener("click", exportAuditHistory);
+    }
+  }
+
+  async function loadLogCategories(options = {}) {
+    if (!state.authenticated) {
+      return;
+    }
+    const refreshBtn = byId("log-categories-refresh-btn");
+    if (refreshBtn && !options.quiet) {
+      setButtonBusy(refreshBtn, true, "读取中…");
+    }
+    try {
+      const resp = await requestJSON("/api/logs/categories");
+      const list = resp && Array.isArray(resp.categories) ? resp.categories : [];
+      state.logCategories = list;
+
+      const select = byId("log-tail-category");
+      if (select) {
+        clearNode(select);
+        list.forEach((cat) => {
+          const opt = document.createElement("option");
+          opt.value = cat.name;
+          opt.textContent = `${cat.name} (${cat.filename || `${cat.name}.log`})`;
+          select.appendChild(opt);
+        });
+        if (!state.logTail.category || !list.some((c) => c.name === state.logTail.category)) {
+          state.logTail.category = list.length > 0 ? list[0].name : "";
+        }
+        if (state.logTail.category) {
+          select.value = state.logTail.category;
+        }
+      }
+      renderLogCategoryCards();
+      if (options.autoLoadTail && state.logTail.category) {
+        await loadLogTail({ quiet: true });
+      }
+    } catch (error) {
+      setFeedback("log-tail-feedback", apiErrorMessage(error), "error");
+    } finally {
+      if (refreshBtn && !options.quiet) {
+        setButtonBusy(refreshBtn, false);
+      }
+    }
+  }
+
+  function renderLogCategoryCards() {
+    const grid = byId("log-category-cards");
+    const empty = byId("log-category-empty");
+    if (!grid || !empty) {
+      return;
+    }
+    clearNode(grid);
+    if (state.logCategories.length === 0) {
+      empty.hidden = false;
+      empty.textContent = "未发现可用分类日志。";
+      return;
+    }
+    empty.hidden = true;
+    state.logCategories.forEach((cat) => {
+      const card = createNode(
+        "button",
+        `log-category-card${state.logTail.category === cat.name ? " is-selected" : ""}`
+      );
+      card.type = "button";
+      card.setAttribute("role", "listitem");
+
+      const head = createNode("div", "log-category-card-head");
+      head.appendChild(createNode("span", "log-category-name mono", cat.name));
+      head.appendChild(
+        createNode(
+          "span",
+          `status-pill ${cat.active ? "status-positive" : "status-neutral"}`,
+          cat.active ? "运行中" : "空闲"
+        )
+      );
+
+      const desc = createNode("span", "log-category-desc", cat.description || cat.filename || "—");
+      const meta = createNode("div", "log-category-meta mono");
+      meta.appendChild(createNode("span", "", formatBytes(cat.sizeBytes || 0)));
+      const modText = cat.modTime ? formatEventTime(cat.modTime) : "—";
+      const bakPart = Number(cat.backupCount) > 0 ? ` · ${cat.backupCount} 份归档` : "";
+      meta.appendChild(createNode("span", "", `${modText}${bakPart}`));
+
+      card.append(head, desc, meta);
+      card.addEventListener("click", () => {
+        state.logTail.category = cat.name;
+        const sel = byId("log-tail-category");
+        if (sel) {
+          sel.value = cat.name;
+        }
+        renderLogCategoryCards();
+        void loadLogTail();
+      });
+      grid.appendChild(card);
+    });
+  }
+
+  function classifyLogLineTone(line) {
+    const upper = String(line || "").toUpperCase();
+    if (upper.includes("[ERROR]") || upper.includes("[FATAL]") || upper.includes("[PANIC]") || upper.includes("LEVEL=ERROR")) {
+      return "is-error";
+    }
+    if (upper.includes("[WARN]") || upper.includes("[SLOW]") || upper.includes("LEVEL=WARN")) {
+      return "is-warn";
+    }
+    if (upper.includes("[GM") || upper.includes("[MAIL]") || upper.includes("[ECONOMY]")) {
+      return "is-audit";
+    }
+    if (upper.includes("[BATTLE") || upper.includes("[DMG]") || upper.includes("[COMBAT]") || upper.includes("[RTA")) {
+      return "is-combat";
+    }
+    return "";
+  }
+
+  async function loadLogTail(options = {}) {
+    if (state.logTail.loading || !state.authenticated) {
+      return;
+    }
+    const category = state.logTail.category || (byId("log-tail-category") ? byId("log-tail-category").value : "");
+    if (!category) {
+      return;
+    }
+    state.logTail.loading = true;
+    const refreshBtn = byId("log-tail-refresh-btn");
+    if (refreshBtn && !options.quiet) {
+      setButtonBusy(refreshBtn, true, "读取中…");
+    }
+    try {
+      const params = new URLSearchParams({
+        category,
+        lines: String(state.logTail.lines || 200)
+      });
+      if (state.logTail.keyword) {
+        params.set("keyword", state.logTail.keyword);
+      }
+      const resp = await requestJSON(`/api/logs/tail?${params.toString()}`);
+      const lines = resp && Array.isArray(resp.lines) ? resp.lines : [];
+      state.logTail.data = lines;
+      renderLogTail(category, lines);
+      setFeedback("log-tail-feedback", "");
+    } catch (error) {
+      setFeedback("log-tail-feedback", apiErrorMessage(error), "error");
+      if (!options.quiet) {
+        showToast(apiErrorMessage(error), "error");
+      }
+    } finally {
+      state.logTail.loading = false;
+      if (refreshBtn && !options.quiet) {
+        setButtonBusy(refreshBtn, false);
+      }
+    }
+  }
+
+  function renderLogTail(category, lines) {
+    const viewer = byId("log-tail-viewer");
+    const empty = byId("log-tail-empty");
+    const meta = byId("log-tail-meta");
+    if (!viewer || !empty) {
+      return;
+    }
+    const kwNote = state.logTail.keyword ? ` · 关键词 "${state.logTail.keyword}"` : "";
+    if (meta) {
+      meta.textContent = `${category}.log · 返回 ${formatNumber(lines.length)} 行${kwNote} · 更新于 ${shortClock()}`;
+    }
+    clearNode(viewer);
+    if (lines.length === 0) {
+      viewer.hidden = true;
+      empty.hidden = false;
+      empty.textContent = state.logTail.keyword
+        ? `在 ${category}.log 中未匹配到包含 “${state.logTail.keyword}” 的记录。`
+        : `${category}.log 当前为空。`;
+      return;
+    }
+    viewer.hidden = false;
+    empty.hidden = true;
+    const frag = document.createDocumentFragment();
+    lines.forEach((line, idx) => {
+      const tone = classifyLogLineTone(line);
+      const row = createNode("div", tone ? `log-tail-line ${tone}` : "log-tail-line");
+      row.appendChild(createNode("span", "log-line-num", String(idx + 1)));
+      row.appendChild(createNode("span", "log-line-text", String(line)));
+      frag.appendChild(row);
+    });
+    viewer.appendChild(frag);
+    viewer.scrollTop = viewer.scrollHeight;
+  }
+
+  async function copyLogTail() {
+    const lines = state.logTail.data || [];
+    if (lines.length === 0) {
+      showToast("当前没有可复制的日志行", "info");
+      return;
+    }
+    const ok = await copyTextWithFallback(lines.join("\n"));
+    showToast(ok ? `已复制 ${lines.length} 行日志` : "自动复制受限，请手动选择复制", ok ? "success" : "info");
+  }
+
+  function downloadLogTail() {
+    const lines = state.logTail.data || [];
+    if (lines.length === 0) {
+      showToast("当前没有可下载的日志内容", "info");
+      return;
+    }
+    const cat = state.logTail.category || "server";
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const blob = new Blob(["\uFEFF" + lines.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${cat}_tail_${stamp}.log`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(`已下载 ${cat} 日志（${lines.length} 行）`, "success");
+  }
+
+  async function loadUserLogs(options = {}) {
+    if (!state.authenticated) {
+      return;
+    }
+    const refreshBtn = byId("user-logs-refresh-btn");
+    if (refreshBtn && !options.quiet) {
+      setButtonBusy(refreshBtn, true, "读取中…");
+    }
+    try {
+      const params = new URLSearchParams({ limit: "200" });
+      if (state.userLogTail.query) {
+        params.set("q", state.userLogTail.query);
+      }
+      if (state.userLogTail.onlineOnly) {
+        params.set("onlineOnly", "1");
+      }
+      const resp = await requestJSON(`/api/logs/users?${params.toString()}`);
+      const list = resp && Array.isArray(resp.users) ? resp.users : [];
+      state.userLogs = list;
+      state.userLogsEnabled = resp ? resp.enabled !== false : true;
+      state.userLogsTotalAll = resp && Number.isFinite(Number(resp.totalAll)) ? Number(resp.totalAll) : list.length;
+
+      const countNode = byId("user-logs-count");
+      if (countNode) {
+        const totalMatched = resp && Number.isFinite(Number(resp.total)) ? Number(resp.total) : list.length;
+        countNode.textContent =
+          totalMatched === state.userLogsTotalAll
+            ? `${formatNumber(totalMatched)} 位玩家`
+            : `命中 ${formatNumber(totalMatched)} / 共 ${formatNumber(state.userLogsTotalAll)} 位`;
+      }
+
+      if (state.userLogTail.uid <= 0 && list.length > 0) {
+        state.userLogTail.uid = Number(list[0].uid) || 0;
+        const uidInput = byId("user-log-tail-uid");
+        if (uidInput && state.userLogTail.uid > 0) {
+          uidInput.value = String(state.userLogTail.uid);
+        }
+      }
+      renderUserLogCards();
+      if (options.autoLoadTail && state.userLogTail.uid > 0) {
+        await loadUserLogTail({ quiet: true });
+      }
+    } catch (error) {
+      setFeedback("user-log-tail-feedback", apiErrorMessage(error), "error");
+    } finally {
+      if (refreshBtn && !options.quiet) {
+        setButtonBusy(refreshBtn, false);
+      }
+    }
+  }
+
+  function renderUserLogCards() {
+    const grid = byId("user-log-cards");
+    const empty = byId("user-log-empty");
+    if (!grid || !empty) {
+      return;
+    }
+    clearNode(grid);
+    if (state.userLogs.length === 0) {
+      empty.hidden = false;
+      if (!state.userLogsEnabled) {
+        empty.textContent = "按玩家分流日志已被环境变量 AGF_USER_LOG_ENABLED 关闭。";
+      } else if (state.userLogTail.query || state.userLogTail.onlineOnly) {
+        empty.textContent = "当前筛选条件下没有匹配的玩家日志文件。";
+      } else {
+        empty.textContent = "暂未产生玩家日志文件（玩家登录或进行对局后将自动生成 logs/users/<uid>.log）。";
+      }
+      return;
+    }
+    empty.hidden = true;
+    state.userLogs.forEach((entry) => {
+      const uid = Number(entry.uid) || 0;
+      const card = createNode(
+        "button",
+        `log-category-card${state.userLogTail.uid === uid ? " is-selected" : ""}`
+      );
+      card.type = "button";
+      card.setAttribute("role", "listitem");
+
+      const head = createNode("div", "log-category-card-head");
+      head.appendChild(createNode("span", "log-category-name mono", `UID ${uid}`));
+      const badges = createNode("span", "user-log-card-badges");
+      if (entry.online) {
+        badges.appendChild(createNode("span", "status-pill status-positive", "在线"));
+      } else if (entry.active) {
+        badges.appendChild(createNode("span", "status-pill status-info", "活跃句柄"));
+      } else {
+        badges.appendChild(createNode("span", "status-pill status-neutral", "离线"));
+      }
+      head.appendChild(badges);
+
+      const labelText = entry.playerName
+        ? `${entry.playerName}${entry.account ? ` · ${entry.account}` : ""}`
+        : entry.account || entry.filename || `${uid}.log`;
+      const desc = createNode("span", "log-category-desc", labelText);
+      const meta = createNode("div", "log-category-meta mono");
+      meta.appendChild(createNode("span", "", formatBytes(entry.sizeBytes || 0)));
+      const modText = entry.modTime ? formatEventTime(entry.modTime) : "—";
+      const bakPart = Number(entry.backupCount) > 0 ? ` · ${entry.backupCount} 份归档` : "";
+      meta.appendChild(createNode("span", "", `${modText}${bakPart}`));
+
+      card.append(head, desc, meta);
+      card.addEventListener("click", () => {
+        state.userLogTail.uid = uid;
+        state.userLogTail.playerName = entry.playerName || "";
+        const uidInput = byId("user-log-tail-uid");
+        if (uidInput) {
+          uidInput.value = String(uid);
+        }
+        renderUserLogCards();
+        void loadUserLogTail();
+      });
+      grid.appendChild(card);
+    });
+  }
+
+  async function loadUserLogTail(options = {}) {
+    if (state.userLogTail.loading || !state.authenticated) {
+      return;
+    }
+    const uid = state.userLogTail.uid || Number(byId("user-log-tail-uid") ? byId("user-log-tail-uid").value : 0);
+    if (!Number.isInteger(uid) || uid <= 0) {
+      return;
+    }
+    state.userLogTail.uid = uid;
+    state.userLogTail.loading = true;
+    const refreshBtn = byId("user-log-tail-refresh-btn");
+    if (refreshBtn && !options.quiet) {
+      setButtonBusy(refreshBtn, true, "读取中…");
+    }
+    try {
+      const params = new URLSearchParams({
+        uid: String(uid),
+        lines: String(state.userLogTail.lines || 200)
+      });
+      if (state.userLogTail.keyword) {
+        params.set("keyword", state.userLogTail.keyword);
+      }
+      const resp = await requestJSON(`/api/logs/users/tail?${params.toString()}`);
+      const lines = resp && Array.isArray(resp.lines) ? resp.lines : [];
+      state.userLogTail.data = lines;
+      state.userLogTail.playerName = (resp && resp.playerName) || "";
+      renderUserLogTail(uid, state.userLogTail.playerName, lines);
+      setFeedback("user-log-tail-feedback", "");
+    } catch (error) {
+      setFeedback("user-log-tail-feedback", apiErrorMessage(error), "error");
+      if (!options.quiet) {
+        showToast(apiErrorMessage(error), "error");
+      }
+    } finally {
+      state.userLogTail.loading = false;
+      if (refreshBtn && !options.quiet) {
+        setButtonBusy(refreshBtn, false);
+      }
+    }
+  }
+
+  function renderUserLogTail(uid, playerName, lines) {
+    const viewer = byId("user-log-tail-viewer");
+    const empty = byId("user-log-tail-empty");
+    const meta = byId("user-log-tail-meta");
+    if (!viewer || !empty) {
+      return;
+    }
+    const nameNote = playerName ? ` (${playerName})` : "";
+    const kwNote = state.userLogTail.keyword ? ` · 关键词 "${state.userLogTail.keyword}"` : "";
+    if (meta) {
+      meta.textContent = `users/${uid}.log${nameNote} · 返回 ${formatNumber(lines.length)} 行${kwNote} · 更新于 ${shortClock()}`;
+    }
+    clearNode(viewer);
+    if (lines.length === 0) {
+      viewer.hidden = true;
+      empty.hidden = false;
+      empty.textContent = state.userLogTail.keyword
+        ? `在 users/${uid}.log 中未匹配到包含 “${state.userLogTail.keyword}” 的记录。`
+        : `users/${uid}.log 当前为空或尚未生成。`;
+      return;
+    }
+    viewer.hidden = false;
+    empty.hidden = true;
+    const frag = document.createDocumentFragment();
+    lines.forEach((line, idx) => {
+      const tone = classifyLogLineTone(line);
+      const row = createNode("div", tone ? `log-tail-line ${tone}` : "log-tail-line");
+      row.appendChild(createNode("span", "log-line-num", String(idx + 1)));
+      row.appendChild(createNode("span", "log-line-text", String(line)));
+      frag.appendChild(row);
+    });
+    viewer.appendChild(frag);
+    viewer.scrollTop = viewer.scrollHeight;
+  }
+
+  async function copyUserLogTail() {
+    const lines = state.userLogTail.data || [];
+    if (lines.length === 0) {
+      showToast("当前没有可复制的玩家日志行", "info");
+      return;
+    }
+    const ok = await copyTextWithFallback(lines.join("\n"));
+    showToast(ok ? `已复制 ${lines.length} 行玩家日志` : "自动复制受限，请手动选择复制", ok ? "success" : "info");
+  }
+
+  function downloadUserLogTail() {
+    const lines = state.userLogTail.data || [];
+    if (lines.length === 0) {
+      showToast("当前没有可下载的玩家日志内容", "info");
+      return;
+    }
+    const uid = state.userLogTail.uid || "unknown";
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const blob = new Blob(["\uFEFF" + lines.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `user_${uid}_tail_${stamp}.log`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(`已下载 UID ${uid} 日志（${lines.length} 行）`, "success");
+  }
+
+  async function loadAuditHistory(options = {}) {
+    if (state.auditHistory.loading || !state.authenticated) {
+      return;
+    }
+    state.auditHistory.loading = true;
+    const searchBtn = byId("audit-search-btn");
+    if (searchBtn && !options.quiet) {
+      setButtonBusy(searchBtn, true, "查询中…");
+    }
+    try {
+      const params = new URLSearchParams();
+      const action = byId("audit-action-filter").value.trim();
+      const uid = byId("audit-uid-filter").value.trim();
+      const outcome = byId("audit-outcome-filter").value.trim();
+      const keyword = byId("audit-keyword-filter").value.trim();
+      const limit = byId("audit-limit-select").value || "100";
+      if (action) params.set("action", action);
+      if (uid) params.set("uid", uid);
+      if (outcome) params.set("outcome", outcome);
+      if (keyword) params.set("q", keyword);
+      params.set("limit", limit);
+
+      const resp = await requestJSON(`/api/audit?${params.toString()}`);
+      const entries = resp && Array.isArray(resp.entries) ? resp.entries : [];
+      const actions = resp && Array.isArray(resp.actions) ? resp.actions : [];
+      state.auditHistory.entries = entries;
+      state.auditHistory.actions = actions;
+
+      const datalist = byId("audit-action-options");
+      if (datalist) {
+        clearNode(datalist);
+        actions.forEach((a) => {
+          const opt = document.createElement("option");
+          opt.value = a;
+          datalist.appendChild(opt);
+        });
+      }
+      const countNode = byId("audit-count");
+      if (countNode) {
+        countNode.textContent = `显示 ${formatNumber(entries.length)} / 匹配 ${formatNumber(resp && resp.totalMatched)} 条`;
+      }
+      setFeedback("audit-feedback", "");
+      renderAuditHistory(entries);
+    } catch (error) {
+      setFeedback("audit-feedback", apiErrorMessage(error), "error");
+      if (!options.quiet) {
+        showToast(apiErrorMessage(error), "error");
+      }
+    } finally {
+      state.auditHistory.loading = false;
+      if (searchBtn && !options.quiet) {
+        setButtonBusy(searchBtn, false);
+      }
+    }
+  }
+
+  function renderAuditHistory(entries) {
+    const tbody = byId("audit-body");
+    const empty = byId("audit-empty");
+    if (!tbody || !empty) {
+      return;
+    }
+    clearNode(tbody);
+    if (!entries.length) {
+      empty.hidden = false;
+      return;
+    }
+    empty.hidden = true;
+    entries.forEach((entry) => {
+      const tr = document.createElement("tr");
+
+      const uidCell = document.createElement("td");
+      if (Number(entry.uid) > 0) {
+        const uidBtn = createNode("button", "audit-uid-link", String(entry.uid));
+        uidBtn.type = "button";
+        uidBtn.title = `跳转到 UID ${entry.uid} 玩家详情`;
+        uidBtn.addEventListener("click", () => jumpToInspectPlayer(entry.uid));
+        uidCell.appendChild(uidBtn);
+      } else {
+        uidCell.textContent = "—";
+      }
+
+      const outcome = String(entry.outcome || "—");
+      const outcomeTone =
+        outcome === "success" ? "positive" : outcome === "failure" ? "danger" : outcome === "attempt" ? "info" : "neutral";
+      const outcomeCell = document.createElement("td");
+      outcomeCell.appendChild(createNode("span", `status-pill status-${outcomeTone}`, outcome));
+
+      const detailsCell = document.createElement("td");
+      if (entry.details && typeof entry.details === "object" && Object.keys(entry.details).length > 0) {
+        const detailsBox = createNode("details", "audit-details-box");
+        const summaryText = Object.entries(entry.details)
+          .slice(0, 3)
+          .map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : String(v)}`)
+          .join(" · ");
+        detailsBox.appendChild(createNode("summary", "mono", summaryText || "查看详情"));
+        detailsBox.appendChild(createNode("pre", "audit-details-pre", JSON.stringify(entry.details, null, 2)));
+        detailsCell.appendChild(detailsBox);
+      } else {
+        detailsCell.textContent = "—";
+      }
+
+      tr.append(
+        createNode("td", "mono", formatDateTime(entry.time)),
+        createNode("td", "mono", entry.action || "—"),
+        uidCell,
+        outcomeCell,
+        detailsCell
+      );
+      tbody.appendChild(tr);
+    });
+  }
+
+  function exportAuditHistory() {
+    const entries = state.auditHistory.entries || [];
+    if (entries.length === 0) {
+      showToast("当前没有可导出的审计记录", "info");
+      return;
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const blob = new Blob(["\uFEFF" + JSON.stringify(entries, null, 2) + "\n"], {
+      type: "application/json;charset=utf-8"
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `gm_audit_${stamp}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(`已导出 ${entries.length} 条审计记录`, "success");
   }
 
   document.addEventListener("DOMContentLoaded", init, { once: true });

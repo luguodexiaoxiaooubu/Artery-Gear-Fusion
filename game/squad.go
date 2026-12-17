@@ -524,17 +524,25 @@ func BuildSquadSnapshotWithSquad(src SquadDataSource, uid, sectionID, preferredS
 	return buildSquadSnapshotFromBags(src, uid, sectionID, squad, rejectionEnabled)
 }
 
-// BuildSquadSnapshotFromSlots 按调用方给定的「站位 -> 玩家存档战姬 GUID」
-// 生成出战快照与 Pb 形态。
+const gvgPreloadPosBase int32 = 10
+
+// BuildGvgTeamSnapshotsFromSlots 按 230020 提交的「站位 1..8 -> 玩家存档战姬 GUID」
+// 拆分为 GVG 一队/二队战斗快照与 6001 预加载编队（原版 3v3 契约，每队最多 3 人）：
+//   - team1Snap / team1Squad：一队（原 pos 1..4，战斗内 pos 1..4）；
+//   - team2Snap / team2Squad：二队（原 pos 5..8，战斗内映射为 pos 1..4）；
+//   - preloadSquad：供 6001 EnterSection_S2C.info.squad 预加载使用，一队保持 pos 1..4，
+//     二队克隆并置于 pos=10,11,12（满足 MapPreLoadControl pos>0 预加载，同时避开
+//     MapRoleControl.InitRole 1..6 角色槽与 7..9 支援槽）。
 //
-// GVG（battleType=15）专用：230020 提交的是两组各 4 人的进攻编队
-// （position 1..8），不是游戏内预设编队号，因此不能走
-// BuildSquadSnapshotWithSquad 的 formation 解析。这里严格只认传入的 GUID：
-// 查不到的战姬跳过；一个都构造不出来时返回 nil，调用方必须 fail-closed
-// （6001 回 5017），绝不回退默认编队/序章试用队。
-func BuildSquadSnapshotFromSlots(src SquadDataSource, uid, sectionID int32, slots []model.SquadSlotRef, rejectionEnabled bool) (*combat.SquadInput, *pb.BattleSquad) {
+// 严格只认传入的 GUID；查不到的战姬跳过，绝不回退默认编队/序章试用队。
+func BuildGvgTeamSnapshotsFromSlots(
+	src SquadDataSource,
+	uid, sectionID int32,
+	slots []model.SquadSlotRef,
+	rejectionEnabled bool,
+) (team1Snap, team2Snap *combat.SquadInput, preloadSquad, team1Squad, team2Squad *pb.BattleSquad) {
 	if src == nil || uid <= 0 || len(slots) == 0 {
-		return nil, nil
+		return nil, nil, nil, nil, nil
 	}
 	agByGUID := make(map[int32]*model.ArmorGirl)
 	for _, ag := range src.GetPlayerArmorGirls(uid) {
@@ -543,66 +551,109 @@ func BuildSquadSnapshotFromSlots(src SquadDataSource, uid, sectionID int32, slot
 		}
 	}
 	if len(agByGUID) == 0 {
-		return nil, nil
+		return nil, nil, nil, nil, nil
 	}
 	ordered := append([]model.SquadSlotRef(nil), slots...)
 	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].Position < ordered[j].Position })
+
 	side := combat.SidePlayerFor(uid)
 	playerEquips := src.GetPlayerEquips(uid)
-	bags := make([]*pb.BattleArmorGirl, 0, len(ordered))
-	usedPos := make(map[int32]bool, len(ordered))
-	usedGUID := make(map[int32]bool, len(ordered))
+	team1Bags := make([]*pb.BattleArmorGirl, 0, 3)
+	team2Bags := make([]*pb.BattleArmorGirl, 0, 3)
+	usedPos1 := make(map[int32]bool, 4)
+	usedPos2 := make(map[int32]bool, 4)
+	usedGUID := make(map[int32]bool, 6)
+
 	for _, slot := range ordered {
-		pos := slot.Position
-		if pos <= 0 || pos > 8 || usedPos[pos] || usedGUID[slot.GUID] {
+		origPos := slot.Position
+		if origPos <= 0 || origPos > 8 || slot.GUID <= 0 || usedGUID[slot.GUID] {
 			continue
 		}
 		ag := agByGUID[slot.GUID]
 		if ag == nil {
-			log.Printf("[SQUAD] GVG 出战编队引用不存在 uid=%d pos=%d guid=%d，跳过", uid, pos, slot.GUID)
+			log.Printf("[SQUAD] GVG 出战编队引用不存在 uid=%d pos=%d guid=%d，跳过", uid, origPos, slot.GUID)
 			continue
 		}
-		bag := buildBattleArmorGirl(uid, ag, pos, side, src, playerEquips)
-		if bag == nil {
-			continue
-		}
-		usedPos[pos] = true
-		usedGUID[slot.GUID] = true
-		bags = append(bags, bag)
-	}
-	if len(bags) == 0 {
-		return nil, nil
-	}
-	squad := &pb.BattleSquad{
-		Id:         proto.Int32(0), // GVG 无预设编队号；客户端按 armorGirls 逐只渲染
-		ArmorGirls: bags,
-	}
-	// 6001 的 Squad 同时服务 MapPreLoadControl 预加载，所以保留两队 8 人；
-	// 但客户端战斗场景常规只创建 4 名我方 actor（BuildBattleStartPush 同样
-	// 只下发 pos1..4）。这里战斗快照只取一队，二队留给 230030 的 win2 保守口径，
-	// 避免引擎里存在客户端不可见的 pos5..8 单位。
-	combatBags := make([]*pb.BattleArmorGirl, 0, 4)
-	for _, bag := range bags {
-		if bag != nil && bag.GetPosition() >= 1 && bag.GetPosition() <= 4 {
-			combatBags = append(combatBags, bag)
-		}
-	}
-	if len(combatBags) == 0 {
-		for _, bag := range bags {
+		if origPos <= 4 {
+			if usedPos1[origPos] || len(team1Bags) >= 3 {
+				continue
+			}
+			bag := buildBattleArmorGirl(uid, ag, origPos, side, src, playerEquips)
 			if bag == nil {
 				continue
 			}
-			combatBags = append(combatBags, bag)
-			if len(combatBags) >= 4 {
-				break
+			usedPos1[origPos] = true
+			usedGUID[slot.GUID] = true
+			team1Bags = append(team1Bags, bag)
+		} else {
+			combatPos := origPos - 4
+			if usedPos2[combatPos] || len(team2Bags) >= 3 {
+				continue
 			}
+			bag := buildBattleArmorGirl(uid, ag, combatPos, side, src, playerEquips)
+			if bag == nil {
+				continue
+			}
+			usedPos2[combatPos] = true
+			usedGUID[slot.GUID] = true
+			team2Bags = append(team2Bags, bag)
 		}
 	}
-	combatSquad := &pb.BattleSquad{Id: proto.Int32(0), ArmorGirls: combatBags}
-	log.Printf("[SQUAD] GVG section=%d uid=%d 按提交编队出战 %d 人（预加载 %d 人，战斗取一队 %d 人）: %s",
-		sectionID, uid, len(bags), len(bags), len(combatBags), describeSquad(bags))
-	snap, _ := buildSquadSnapshotFromBags(src, uid, sectionID, combatSquad, rejectionEnabled)
-	return snap, squad
+	if len(team1Bags) == 0 && len(team2Bags) == 0 {
+		return nil, nil, nil, nil, nil
+	}
+	if len(team1Bags) == 0 {
+		team1Bags = team2Bags
+		team2Bags = nil
+	}
+
+	team1Squad = &pb.BattleSquad{
+		Id:            proto.Int32(0),
+		SupportType:   proto.Int32(0),
+		SupportEnergy: proto.Int32(0),
+		ArmorGirls:    team1Bags,
+	}
+	team1Snap, _ = buildSquadSnapshotFromBags(src, uid, sectionID, team1Squad, rejectionEnabled)
+
+	if len(team2Bags) > 0 {
+		team2Squad = &pb.BattleSquad{
+			Id:            proto.Int32(0),
+			SupportType:   proto.Int32(0),
+			SupportEnergy: proto.Int32(0),
+			ArmorGirls:    team2Bags,
+		}
+		team2Snap, _ = buildSquadSnapshotFromBags(src, uid, sectionID, team2Squad, rejectionEnabled)
+	}
+
+	preloadBags := make([]*pb.BattleArmorGirl, 0, len(team1Bags)+len(team2Bags))
+	for _, bag := range team1Bags {
+		if cloned, ok := proto.Clone(bag).(*pb.BattleArmorGirl); ok && cloned != nil {
+			preloadBags = append(preloadBags, cloned)
+		}
+	}
+	nextPreloadPos := gvgPreloadPosBase
+	for _, bag := range team2Bags {
+		cloned, ok := proto.Clone(bag).(*pb.BattleArmorGirl)
+		if !ok || cloned == nil {
+			continue
+		}
+		cloned.Position = proto.Int32(nextPreloadPos)
+		if cloned.Ag != nil {
+			cloned.Ag.Pos = proto.Int32(nextPreloadPos)
+		}
+		nextPreloadPos++
+		preloadBags = append(preloadBags, cloned)
+	}
+	preloadSquad = &pb.BattleSquad{
+		Id:            proto.Int32(0),
+		SupportType:   proto.Int32(0),
+		SupportEnergy: proto.Int32(0),
+		ArmorGirls:    preloadBags,
+	}
+
+	log.Printf("[SQUAD] GVG section=%d uid=%d 两队出战 team1=%d(%s) team2=%d(%s) preload=%d",
+		sectionID, uid, len(team1Bags), describeSquad(team1Bags), len(team2Bags), describeSquad(team2Bags), len(preloadBags))
+	return team1Snap, team2Snap, preloadSquad, team1Squad, team2Squad
 }
 
 // buildSquadSnapshotFromBags 把已经装配好的 BattleSquad 定格成战斗快照。

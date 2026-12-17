@@ -14,29 +14,20 @@ import (
 
 // ---------- 通用落点 ----------
 
-// h05ApplyStateLocked 单状态落点：概率门 → 抵抗门（ignoreResist 跳过）→ 配表规格施加。
+// h05ApplyStateLocked 单状态落点：概率门 → 统一抵抗门（ignoreResist 跳过；type1/3/护盾永不抵抗）→ 配表规格施加。
 func (e *CombatEngine) h05ApplyStateLocked(caster, target *CombatFighter, stateID, prob, duration int32, ignoreResist bool) bool {
 	if e == nil || caster == nil || target == nil || target.IsDead {
 		return false
 	}
-	if !t52Roll(prob) {
+	if !e.rollT52PercentLocked(target, prob, "h05:state:"+itoa32(stateID), uint16(target.Position)) {
 		return false
 	}
-	if !ignoreResist {
-		if e.t68FixedResistBlocks(caster, target) {
-			return false
-		}
-		if debuffResisted(caster, target, ActiveBuffSpec{StateID: stateID, Probability: prob, Duration: duration, IsDebuff: true}) {
-			return false
-		}
-	}
-	spec := BuffSpecFromConfig(stateID, duration)
-	if spec == nil {
-		return false
-	}
-	spec.SourceSide = caster.Side
-	spec.SourcePos = caster.Position
-	return e.applyBuffLocked(target.Side, target.Position, spec)
+	return e.applyStateWithResistGateLocked(caster, target, stateID, prob, duration, stateApplyOptions{
+		Cause:         "h05:state:" + itoa32(stateID) + ":resist",
+		Ordinal:       uint16(target.Position),
+		IgnoreResist:  ignoreResist,
+		LegacyHostile: true,
+	})
 }
 
 // h05HasItemShow 目标是否持有某 itemshow 族的状态（任一 Buffstate 行）。
@@ -127,7 +118,8 @@ func (e *CombatEngine) H05ValeriaOnAttackedLocked(holder *CombatFighter, level i
 	if !ok {
 		return false
 	}
-	return e.h05ApplyStateLocked(holder, holder, stateID, p, 1, false)
+	// 己方防御上升属增益，跳过效果抵抗门，只保留概率门。
+	return e.h05ApplyStateLocked(holder, holder, stateID, p, 1, true)
 }
 
 // ---------- 黄珀骑士艾卡西亚 10000093 ----------
@@ -300,12 +292,13 @@ func (e *CombatEngine) H05ClariceS2PostCastLocked(actor, target *CombatFighter, 
 		return false
 	}
 	h05ApplyPair := func(itemShow, fallback int32) {
+		// 己方增益与觉醒〈免疫〉均为无条件赋予，跳过效果抵抗门。
 		if id, ok := h05SpecStateID(ovID, level, itemShow); ok {
-			e.h05ApplyStateLocked(actor, target, id, 100, 2, false)
+			e.h05ApplyStateLocked(actor, target, id, 100, 2, true)
 			return
 		}
 		if fallback != 0 {
-			e.h05ApplyStateLocked(actor, target, fallback, 100, 2, false)
+			e.h05ApplyStateLocked(actor, target, fallback, 100, 2, true)
 		}
 	}
 	if target.EffectiveCrit() >= 10000 {
@@ -383,13 +376,17 @@ func (e *CombatEngine) consumeLimitedInvincibleLocked(target *CombatFighter) boo
 	if e == nil || target == nil {
 		return false
 	}
-	for i, b := range target.Buffs {
+	for _, b := range target.Buffs {
 		if b != nil && isLimitedInvincibleStateID(b.StateID) {
 			if b.Uses > 1 {
 				b.Uses--
 				return true
 			}
-			target.Buffs = append(target.Buffs[:i], target.Buffs[i+1:]...)
+			targetBuff := b
+			e.logBuffEventLocked("consume", target, b, "limited_invincible")
+			e.removeFighterBuffsLocked(target, "limited_invincible_depleted", func(cur *CombatBuff) bool {
+				return cur == targetBuff
+			})
 			return true
 		}
 	}
@@ -409,11 +406,21 @@ func (e *CombatEngine) H05ClariceCounterLocked(holder, attacker *CombatFighter, 
 	if e == nil || holder == nil || holder.IsDead || attacker == nil || attacker.IsDead {
 		return false
 	}
+	// HERO-P1-17 + [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-06b:
+	// 眩晕/宕机(5102/5101)或被动封禁时不得反击且不得提前烧掉本回合反击额度；
+	// 仅〈技能干扰〉(5103) 时该被动反击（stageparam=3, counter=true）允许在 skillfw_live_cast.go 放行。
+	if e.passivesDisabled || e.fighterHasPassiveLockLocked(holder) || t225HasControl(holder) {
+		return false
+	}
 	if level < 1 || level > 6 {
 		return false
 	}
-	if !e.t296OncePerRound(holder, h05ClariceS3, "h05-12003-counter") {
-		return false
+	cycleRound := e.currentCycleRoundLocked()
+	onceKey := actorKey(holder) + "|" + itoa32(h05ClariceS3) + "|h05-12003-counter"
+	if e.t296Once != nil {
+		if r, ok := e.t296Once[onceKey]; ok && r == cycleRound {
+			return false
+		}
 	}
 	// 调用者保存攻击前的限次无敌条件；结算时末次无敌可能已被本次攻击消耗。
 	rate, ok := skilltext.H05ClariceS3CounterRate(level)
@@ -435,6 +442,10 @@ func (e *CombatEngine) H05ClariceCounterLocked(holder, attacker *CombatFighter, 
 		skill: profile, key: t35EventKey("h05-12003-counter", holder.ID, attacker.ID), stageparam: 3, counter: true}) {
 		return false
 	}
+	if e.t296Once == nil {
+		e.t296Once = map[string]int32{}
+	}
+	e.t296Once[onceKey] = cycleRound
 	if pct, ok := skilltext.H05ClariceS3CounterPushPct(level); ok {
 		e.addProceedingLocked(holder, float32(pct/100.0))
 	}
@@ -778,7 +789,7 @@ func (e *CombatEngine) h05BeforeAttackLocked(actor *CombatFighter, sk *CombatSki
 				}
 			}
 		}
-		if !t67SkillNoCounterForActor(actor, sk) && t12SkillByOverview(holder, h05ClariceS3) != nil {
+		if e.t296AllowCounterLocked(actor, sk) && t12SkillByOverview(holder, h05ClariceS3) != nil {
 			for _, ally := range t16AllLivingAllies(e, holder) {
 				if H05ClariceHasLimited(ally) {
 					counters = append(counters, holder)
@@ -831,10 +842,11 @@ func (e *CombatEngine) h05AfterAttackLocked(actor *CombatFighter, sk *CombatSkil
 		for _, ally := range t16AllLivingAllies(e, actor) {
 			e.T351OnAllyPostAttackLocked(ally, actor)
 		}
+		didReset310 := false
 		if len(targets) > 0 {
-			e.T351AfterActiveAttackLocked(actor, sk, targets[0], res, isExtraAction)
+			didReset310 = e.T351AfterActiveAttackLocked(actor, sk, targets[0], res, isExtraAction)
 		}
-		if !isExtraAction {
+		if !isExtraAction && !didReset310 {
 			e.T351OnActive310PostAttackLocked(actor, sk, res)
 		}
 	}

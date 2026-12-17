@@ -11,73 +11,74 @@ import "sort"
 type sortedStaticCaches struct {
 	sortedStaticCachesReady bool
 
-	storesSorted                   []*StoreConfig
-	storeLimitsSorted              []*StoreLimitConfig
-	taskIDsSorted                  []int32
-	taskIDsByFunType               map[int32][]int32
-	taskChainHeadsAll              []int32
-	taskChainHeadsByType           map[int32][]int32
-	agRankAllSorted                []*AgRankConfig
-	handbookEntryIDsSorted         []int32
-	eventPassesSorted              []*EventPassConfig
-	eventPassGroupIDsSorted        []int32
-	eventPassLevelsByPass          map[int32][]*EventPassLevelConfig
-	experienceConfigIDsSorted      []int32
-	darkAreaIDsSorted              []int32
-	prestigeItemIDsSorted          []int32
-	monthCardsSorted               []*MonthCardDataEntry
-	paymentsSorted                 []*PaymentDataEntry
-	dailypacksSorted               []*DailypackConfig
-	openTimedActivityIDsSorted     []int32
-	promotionsByTemplate           map[int32][]*PromotionConfig
-	mazeGroupsSorted               []*MazeGroupConfig
-	mazesSorted                    []*MazeConfig
-	buffStateIDsSorted             []int32
-	buffStateIDsByItemShow         map[int32][]int32
-	buffStateIDsByInfluence        map[int32][]int32
-	passiveBuffStateIDsSorted      []int32
-	skillOverviewIDsSorted         []int32
-	skillIDsByExactName            map[string][]int32
-	eventIDsSorted                 []int32
-	allActivitySubIDsByEvent       map[int32][]int32
-	unchainedSectionGroupIDsSorted []int32
-	activityBossGroupIDsSorted     []int32
-	activitySpireGroupIDsSorted    []int32
-	ticketBossGroupIDsSorted       []int32
-	activityPvpTaskIDsSorted       []int32
-	activityPvpTaskIDsByGroup      map[int32][]int32
-	activityPvpGroupsSorted        []int32
-	alchemyExploreIDsSorted        []int32
-	charHireGroupIDsSorted         []int32
-	arenaMadeRobotIDsSorted        []int32
-	rogueNodeIDsSorted             []int32
-	rogueSupportAGsSorted          []*RogueSupportAGConfig
-	rogueSkillGroupsSorted         []*RogueSkillGroupConfig
-	rogueUniqueIncreasesSorted     []*RogueUniqueIncreaseConfig
-	rogueCodexRewardsSorted        []*RogueCodexRewardConfig
-	exclusiveWeaponIDsSorted       []int32
-	nineTaskLibraryIDsSorted       []int32
-	nineTaskIDsByGroup             map[int32][]int32
-	nineTaskGroupIDsByLibrary      map[int32][]int32
-	weeklyBossRecommendIDsSorted   []int32
-	counterfeitGroupsSorted        []*CounterfeitGroupConfig
-	supportsByType                 map[int32][]*SupportAgConfig
-	equipExtraPropIDsSorted        []int32
-	subAttrCandidatesByIntensify   map[int32][]int32
-	equipIDsSorted                 []int32
-	chapterIDsSorted               []int32
-	eventQuestGroupIDsSorted       []int32
-	cardpoolIDsSorted              []int32
-	rareArmorGirlIDsByRare         map[int32][]int32
-	homeRoomsSorted                []*HomeRoomConfig
-	homeEventsSorted               []*HomeEventConfig
-	expeditionAreasSorted          []*ExpeditionAreaConfig
-	expeditionSlotsSorted          []*ExpeditionSlotConfig
-	handbookUnlockGroupsSorted     []*HandbookUnlockGroupConfig
-	materialGroupsSorted           []*MaterialGroupConfig
-	catballAGsSorted               []*CatballAGConfig
-	signinConfigIDsSorted          []int32
-	battlePassNewGroupIDsSorted    []int32
+	storesSorted                       []*StoreConfig
+	storeLimitsSorted                  []*StoreLimitConfig
+	taskIDsSorted                      []int32
+	taskIDsByFunType                   map[int32][]int32
+	taskChainHeadsAll                  []int32
+	taskChainHeadsByType               map[int32][]int32
+	agRankAllSorted                    []*AgRankConfig
+	handbookEntryIDsSorted             []int32
+	eventPassesSorted                  []*EventPassConfig
+	eventPassGroupIDsSorted            []int32
+	eventPassLevelsByPass              map[int32][]*EventPassLevelConfig
+	experienceConfigIDsSorted          []int32
+	darkAreaIDsSorted                  []int32
+	prestigeItemIDsSorted              []int32
+	monthCardsSorted                   []*MonthCardDataEntry
+	paymentsSorted                     []*PaymentDataEntry
+	dailypacksSorted                   []*DailypackConfig
+	openTimedActivityIDsSorted         []int32
+	promotionsByTemplate               map[int32][]*PromotionConfig
+	mazeGroupsSorted                   []*MazeGroupConfig
+	mazesSorted                        []*MazeConfig
+	buffStateIDsSorted                 []int32
+	buffStateIDsByItemShow             map[int32][]int32
+	buffStateIDsByInfluence            map[int32][]int32
+	passiveBuffStateIDsSorted          []int32
+	skillOverviewIDsSorted             []int32
+	skillIDsByExactName                map[string][]int32
+	eventIDsSorted                     []int32
+	allActivitySubIDsByEvent           map[int32][]int32
+	unchainedSectionGroupIDsSorted     []int32
+	activityBossGroupIDsSorted         []int32
+	activitySpireGroupIDsSorted        []int32
+	ticketBossGroupIDsSorted           []int32
+	activityPvpTaskIDsSorted           []int32
+	activityPvpTaskIDsByGroup          map[int32][]int32
+	activityPvpGroupsSorted            []int32
+	alchemyExploreIDsSorted            []int32
+	charHireGroupIDsSorted             []int32
+	arenaMadeRobotIDsSorted            []int32
+	rogueNodeIDsSorted                 []int32
+	rogueSupportAGsSorted              []*RogueSupportAGConfig
+	rogueSkillGroupsSorted             []*RogueSkillGroupConfig
+	rogueUniqueIncreasesSorted         []*RogueUniqueIncreaseConfig
+	rogueCodexRewardsSorted            []*RogueCodexRewardConfig
+	exclusiveWeaponIDsSorted           []int32
+	nineTaskLibraryIDsSorted           []int32
+	nineTaskIDsByGroup                 map[int32][]int32
+	nineTaskGroupIDsByLibrary          map[int32][]int32
+	weeklyBossRecommendIDsSorted       []int32
+	counterfeitGroupsSorted            []*CounterfeitGroupConfig
+	supportsByType                     map[int32][]*SupportAgConfig
+	equipExtraPropIDsSorted            []int32
+	subAttrCandidatesByIntensify       map[int32][]int32
+	strictSubAttrCandidatesByIntensify map[int32][]int32
+	equipIDsSorted                     []int32
+	chapterIDsSorted                   []int32
+	eventQuestGroupIDsSorted           []int32
+	cardpoolIDsSorted                  []int32
+	rareArmorGirlIDsByRare             map[int32][]int32
+	homeRoomsSorted                    []*HomeRoomConfig
+	homeEventsSorted                   []*HomeEventConfig
+	expeditionAreasSorted              []*ExpeditionAreaConfig
+	expeditionSlotsSorted              []*ExpeditionSlotConfig
+	handbookUnlockGroupsSorted         []*HandbookUnlockGroupConfig
+	materialGroupsSorted               []*MaterialGroupConfig
+	catballAGsSorted                   []*CatballAGConfig
+	signinConfigIDsSorted              []int32
+	battlePassNewGroupIDsSorted        []int32
 }
 
 func cloneSlice[T any](src []T) []T {
@@ -467,16 +468,24 @@ func (m *ConfigManager) buildSortedStaticCachesLocked() {
 	m.counterfeitGroupsSorted = buildSortedNonNilValues(m.counterfeitGroups, func(v *CounterfeitGroupConfig) int32 { return v.ID })
 	m.supportsByType = buildSupportsByType(m.supportAGs)
 	m.equipExtraPropIDsSorted = sortedMapKeys(m.equipExtraProps)
+	canonMax := m.canonicalSubAttrMaxMapLocked()
 	m.subAttrCandidatesByIntensify = make(map[int32][]int32, 5)
+	m.strictSubAttrCandidatesByIntensify = make(map[int32][]int32, 5)
 	for intensify := int32(1); intensify <= 5; intensify++ {
 		ids := make([]int32, 0, len(m.equipExtraProps))
+		strictIDs := make([]int32, 0, len(m.equipExtraProps))
 		for id, cfg := range m.equipExtraProps {
 			if _, _, ok := m.subAttrRangeLocked(cfg, intensify); ok {
 				ids = append(ids, id)
+				if m.isStrictLegalSubAttrRowLocked(cfg, canonMax) {
+					strictIDs = append(strictIDs, id)
+				}
 			}
 		}
 		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		sort.Slice(strictIDs, func(i, j int) bool { return strictIDs[i] < strictIDs[j] })
 		m.subAttrCandidatesByIntensify[intensify] = ids
+		m.strictSubAttrCandidatesByIntensify[intensify] = strictIDs
 	}
 	m.equipIDsSorted = sortedMapKeys(m.equips)
 	m.chapterIDsSorted = buildSortedNonNilKeys(m.chapters)

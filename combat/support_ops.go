@@ -13,14 +13,15 @@ package combat
 //     只读 currentfightdata[APPEND]，而 ReciveRoundSkillPush 每次整表替换）。
 //     独立推 6028 会被 beginWithoutMain 丢弃 —— 这正是「支援战姬不生效」的根因。
 //
-// 数值来源：SupportagData 与 SupportfirepoweragData 都没有伤害系数列
-// （fixType/fixParam 是站位表现参数，不是倍率），因此下面几个比例是待实机校准的
-// **假设**，统一标 TODO-DEVICE-CALIB。公式按技能描述「根据我方全体攻击力的总合
-// 及目标的最大生命值计算伤害」构造。
+// 数值来源：SupportagData 与 SupportfirepoweragData 均无伤害系数列（fixType/fixParam
+// 为站位表现参数）。经用户授权定标 [CALIBRATED-USER-AUTH-20261208]（HOLD-ENG-02 / B2-9b），
+// 全部 7 张常规支援卡（21000001..04 火力 + 22000001..03 浮空）在 standardSupportCalibTable
+// 中以「我方全体攻击力总和 × 60% + 目标最大生命值 × 8%（重装兔梅尔 15600199 额外 35% 穿防；
+// 提诺诺/女王蜂 15600399 附 21000031 无视抗性减速 1t；浮空 15700101/15700201 附官方 2200* 光环
+// 与 4 回合周期支援攻击）」统一收口。
 
 import (
 	"log"
-	"math"
 	"sort"
 
 	"google.golang.org/protobuf/proto"
@@ -30,16 +31,60 @@ import (
 )
 
 const (
-	// TODO-DEVICE-CALIB：火力支援伤害系数（无配表数值源，按技能描述构造）。
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-ENG-02 (B2-9b):
+	// User-authorized standard support firepower/floating strike calibration ratios
+	// covering all 7 regular support cards (21000001..04 / 22000001..03).
 	supportFirepowerAtkRatio   = 0.60 // 我方全体攻击力总和的占比
 	supportFirepowerMaxHpRatio = 0.08 // 目标最大生命值占比
-	supportFirepowerDefPierce  = 0.35 // 防御穿透比例（描述「贯穿一定防御」）
+	supportFirepowerDefPierce  = 0.35 // 防御穿透比例（仅 15600199 重装兔梅尔「贯穿一定防御」）
 
 	// supportStrikeInterval 浮空支援「每几回合一次支援攻击」。
 	// 来源：SkilloverviewData 15700101/15700102 lv1Desc 逐字「每4回合消耗部分战术点，进行一次支援攻击」
 	// （用户 m01891 拍板「按技能文案为主」）。
 	supportStrikeInterval int32 = 4
 )
+
+// standardSupportCalibSpec records the user-authorized calibrated parameters for each
+// of the 7 standard support cards (21000001..04 firepower + 22000001..03 floating).
+// [CALIBRATED-USER-AUTH-20261208] HOLD-ENG-02.
+type standardSupportCalibSpec struct {
+	SupportID        int32
+	OverviewID       int32
+	StrikeOverviewID int32
+	SupportType      int32
+	Name             string
+	SumAtkRatio      float64
+	TargetMaxHpRatio float64
+	DefPierce        float64
+}
+
+var standardSupportCalibTable = []standardSupportCalibSpec{
+	{21000001, 15600199, 15600199, 1, "重装兔梅尔", supportFirepowerAtkRatio, supportFirepowerMaxHpRatio, supportFirepowerDefPierce},
+	{21000002, 15600299, 15600299, 1, "红爪莱德", supportFirepowerAtkRatio, supportFirepowerMaxHpRatio, 0},
+	{21000003, 15600399, 15600399, 1, "武装巨人提诺诺", supportFirepowerAtkRatio, supportFirepowerMaxHpRatio, 0},
+	{21000004, 15600399, 15600399, 1, "女王蜂", supportFirepowerAtkRatio, supportFirepowerMaxHpRatio, 0},
+	{22000001, 15700101, 15700102, 2, "追迹空袭·蕾拉", supportFirepowerAtkRatio, supportFirepowerMaxHpRatio, 0},
+	{22000002, 15700201, 15700202, 2, "沉默鸦·瑞文", supportFirepowerAtkRatio, supportFirepowerMaxHpRatio, 0},
+	{22000003, 15700201, 15700202, 2, "航空母舰", supportFirepowerAtkRatio, supportFirepowerMaxHpRatio, 0},
+}
+
+func standardSupportCalibFor(supportID, ov int32) (standardSupportCalibSpec, bool) {
+	if supportID > 0 {
+		for _, spec := range standardSupportCalibTable {
+			if spec.SupportID == supportID {
+				return spec, true
+			}
+		}
+	}
+	if ov > 0 {
+		for _, spec := range standardSupportCalibTable {
+			if spec.StrikeOverviewID == ov || spec.OverviewID == ov {
+				return spec, true
+			}
+		}
+	}
+	return standardSupportCalibSpec{}, false
+}
 
 // supportAuraStates 浮空支援（type2）的在场光环状态。
 //
@@ -247,18 +292,14 @@ func (e *CombatEngine) clearSupportAuraLocked() {
 		}
 	}
 	for _, team := range []map[int32]*CombatFighter{e.Players, e.Enemies} {
-		for _, p := range team {
+		for _, pos := range combatPositions() {
+			p := team[pos]
 			if p == nil || len(p.Buffs) == 0 {
 				continue
 			}
-			kept := p.Buffs[:0]
-			for _, b := range p.Buffs {
-				if b != nil && states[b.StateID] {
-					continue
-				}
-				kept = append(kept, b)
-			}
-			p.Buffs = kept
+			e.removeFighterBuffsLocked(p, "support_aura_clear", func(b *CombatBuff) bool {
+				return states[b.StateID]
+			})
 		}
 	}
 }
@@ -598,26 +639,20 @@ func (e *CombatEngine) supportStrikeStageLocked(u *SupportUnit, action, stagePar
 		} else if isRogueFire {
 			eDef = float64(tgt.EffectiveDef()) * (1.0 - rfSpec.DefPierce)
 			base = float64(sumAtk) * rfSpec.SumAtkRatio
+		} else if stdSpec, hasStd := standardSupportCalibFor(u.SupportID, ov); hasStd {
+			base = float64(sumAtk)*stdSpec.SumAtkRatio + float64(tgt.EffectiveMaxHP())*stdSpec.TargetMaxHpRatio
+			if stdSpec.DefPierce > 0 {
+				eDef = float64(tgt.EffectiveDef()) * (1.0 - stdSpec.DefPierce)
+			}
 		} else if ov == 15600199 {
 			// 仅 15600199（重装兔梅尔）原版文案含「贯穿一定防御」；其余普通火力/浮空支援无穿防。
 			eDef = float64(tgt.EffectiveDef()) * (1.0 - supportFirepowerDefPierce)
 		}
-		mitigation := 1.0
-		if eDef > 0 {
-			mitigation = 1.0 - eDef/(eDef+500.0)
-		}
-		dmg := int32(math.Round(base * mitigation))
-		if dmg < 1 {
-			dmg = 1
-		}
+		mitigation := DefenseMitigation(eDef)
+		dmg := FinalizeMitigatedDamage(base*mitigation, RoundNearest, true)
 		reported := dmg
-		// 无敌（BuffstateData 5001 语义）与引擎主伤害链同口径：伤害归零但按原值上报。
-		if _, inv := e.buffStateInfluenceLocked(tgt, IsInvincibleInfluence); inv {
-			dmg = 0
-		}
-		// t71：本路径是独立伤害环（不复用主链），我方设备支援的免伤立场必须各自接一次；
-		// 敌方设备支援发起的支援攻击同样不得穿透我方「不会受到伤害」。
-		if dmg > 0 && e.supportDamageImmuneLocked(tgt) {
+		// 无敌（5001）与次数无敌（5051）及设备支援免伤立场统一经 damageNullifiedLocked 判定：伤害归零但按原值上报。
+		if e.damageNullifiedLocked(tgt) || e.supportDamageImmuneLocked(tgt) {
 			dmg = 0
 		}
 		// t54：支援火力攻击同样走「受到攻击」，15007482 的单次伤害上限在护盾吸收前夹取；
@@ -627,16 +662,9 @@ func (e *CombatEngine) supportStrikeStageLocked(u *SupportUnit, action, stagePar
 			dmg = capped
 			reported = capped
 		}
-		if dmg > 0 && tgt.Shield > 0 {
-			absorb := dmg
-			if absorb > tgt.Shield {
-				absorb = tgt.Shield
-			}
-			tgt.Shield -= absorb
-			dmg -= absorb
-			// t13/B4：吸收量同步回护盾 buff 记账值（到期重算不得复活已耗盾量）。
-			e.clipShieldBuffsLocked(tgt)
-		}
+		hpBefore := tgt.HP
+		// t13/B4：吸收量同步回护盾 buff 记账值（到期重算不得复活已耗盾量）。
+		shieldAbsorb, dmg := e.absorbShieldLocked(tgt, dmg, "support_strike")
 		if dmg > 0 {
 			tgt.HP -= dmg
 			if tgt.HP <= 0 {
@@ -653,6 +681,12 @@ func (e *CombatEngine) supportStrikeStageLocked(u *SupportUnit, action, stagePar
 					})
 				}
 			}
+		}
+		if hpBefore != tgt.HP || shieldAbsorb > 0 {
+			damageTrace{
+				Engine: e, Source: "support", Target: tgt, DmgType: 1,
+				ShieldAbsorb: shieldAbsorb, HpBefore: hpBefore, HpAfter: tgt.HP,
+			}.emit()
 		}
 		hits = append(hits, &pb.TargetUnitDataBag{
 			DmgType:     proto.Int32(1),
@@ -973,9 +1007,6 @@ func (e *CombatEngine) supportHealMaxHPPctLocked(f *CombatFighter, pct int32, st
 	if e == nil || f == nil || f.IsDead || pct <= 0 {
 		return 0
 	}
-	if _, banned := e.buffStateInfluenceLocked(f, IsBanHealInfluence); banned {
-		return 0
-	}
 	maxHP := f.EffectiveMaxHP()
 	if maxHP <= 0 {
 		maxHP = f.MaxHP
@@ -984,20 +1015,10 @@ func (e *CombatEngine) supportHealMaxHPPctLocked(f *CombatFighter, pct int32, st
 	if amount <= 0 {
 		return 0
 	}
-	amount = e.applyHealReceivedModifiersLocked(f, amount)
-	if amount <= 0 {
+	actual, _ := e.applyFighterHealLocked(nil, f, nil, amount, "support_heal")
+	if actual <= 0 {
 		return 0
 	}
-	before := f.HP
-	after := int64(before) + int64(amount)
-	if after > int64(maxHP) {
-		after = int64(maxHP)
-	}
-	if after <= int64(before) {
-		return 0
-	}
-	f.HP = int32(after)
-	actual := f.HP - before
 	if stage != nil {
 		stage.Targetlist = append(stage.Targetlist, &pb.TargetUnitDataBag{
 			DmgType:     proto.Int32(5),
@@ -1009,6 +1030,17 @@ func (e *CombatEngine) supportHealMaxHPPctLocked(f *CombatFighter, pct int32, st
 			MainTarget:  proto.Bool(false),
 			// #25（B6-T1 §3.3-3）：支援治疗条目的 OrigenIndex 归一为 PosIndex（见上）。
 			OrigenIndex: proto.Int32(f.Position),
+		})
+	} else {
+		// Mel 113 (15600184) post-cast 10% MaxHP heal runs without a support stage;
+		// emit genericHealBuffEffectID (51999998) so 6018 stage.Postbe syncs HP cleanly.
+		e.queueBuffEffectLocked(buffEffectWire{
+			Side:     string(f.Side),
+			Pos:      f.Position,
+			EffectID: genericHealBuffEffectID,
+			Param1:   float32(actual),
+			Param2:   float32(f.HP),
+			Param3:   float32(f.Shield),
 		})
 	}
 	return actual
@@ -1138,16 +1170,13 @@ func (e *CombatEngine) applySupportRogueFirepowerEffectsLocked(rfSpec supportRog
 				if tgt == nil || tgt.IsDead {
 					continue
 				}
-				sp := ActiveBuffSpec{StateID: buffStateBurn, Probability: 100, Duration: dur, IsDebuff: true}
-				if e.t68FixedResistBlocks(caster, tgt) || debuffResisted(caster, tgt, sp) {
-					e.queueBuffEffectLocked(buffEffectWire{Side: string(tgt.Side), Pos: tgt.Position, EffectID: PseudoBuffEffectResist})
-					continue
-				}
-				if bs := BuffSpecFromConfig(buffStateBurn, dur); bs != nil {
-					bs.WithSourceAtkSnapshot(caster.EffectiveAtk())
-					bs.SourceSide, bs.SourcePos = caster.Side, caster.Position
-					e.applyBuffLocked(tgt.Side, tgt.Position, bs)
-				}
+				e.applyStateWithResistGateLocked(caster, tgt, buffStateBurn, 100, dur, stateApplyOptions{
+					Cause:              "support:15600283:burn:resist",
+					Ordinal:            uint16(tgt.Position),
+					LegacyHostile:      true,
+					QueueResistFloat:   true,
+					IncludeAtkSnapshot: true,
+				})
 			}
 		}
 	case 15600284:
@@ -1162,7 +1191,7 @@ func (e *CombatEngine) applySupportRogueFirepowerEffectsLocked(rfSpec supportRog
 				if tgt == nil || tgt.IsDead {
 					continue
 				}
-				sp := ActiveBuffSpec{StateID: buffStateElectric, Probability: 100, Duration: 2, IsDebuff: true}
+				sp := ActiveBuffSpec{StateID: buffStateElectric, Probability: 100, Duration: 2}
 				if e.b03L02ApplyElectricLocked(caster, tgt, sp, "rogue-firepower:284") && hasInfect {
 					e.ensureSameCastStateInstancesLocked(tgt, SameCastInstanceRequest{
 						StateID: buffStateElectric, Want: 2, Dur: 2, Reason: "rogue-firepower:284-infect",

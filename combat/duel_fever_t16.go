@@ -120,18 +120,18 @@ func t16HasGainBuffLocked(f *CombatFighter) bool {
 	return false
 }
 
-// t16DuelFeverStrikeLocked 执行一次「决斗狂热」。返回伤害；持有者/文本缺失 ok=false。
-func (e *CombatEngine) t16DuelFeverStrikeLocked(attacker, target *CombatFighter) (int32, bool) {
+// t16DuelFeverStrikeLocked 执行一次「决斗狂热」。返回单段伤害与 DmgType；持有者/文本缺失 ok=false。
+func (e *CombatEngine) t16DuelFeverStrikeLocked(attacker, target *CombatFighter) (singleHitOutcome, bool) {
 	if e == nil || attacker == nil || target == nil || attacker.IsDead || target.IsDead {
-		return 0, false
+		return singleHitOutcome{}, false
 	}
 	_, sk := t16DuelSlot(attacker)
 	if sk == nil {
-		return 0, false
+		return singleHitOutcome{}, false
 	}
 	sp, ok := t16DuelSpecFor(int(sk.SkillLevel))
 	if !ok {
-		return 0, false
+		return singleHitOutcome{}, false
 	}
 	hadGain := t16HasGainBuffLocked(target)
 	if sp.ClearCount > 0 {
@@ -141,9 +141,9 @@ func (e *CombatEngine) t16DuelFeverStrikeLocked(attacker, target *CombatFighter)
 	if !hadGain {
 		mult *= 1 + sp.BonusPct/100
 	}
-	dmg, _ := e.singleHitDamageLocked(attacker, target, attacker.EffectiveAtk(), mult)
-	if dmg < 1 {
-		dmg = 1
+	out := e.singleHitDamageWithKindLocked(attacker, target, attacker.EffectiveAtk(), mult, sk, e.oathAttackKindLocked(false))
+	if out.Dmg < 1 {
+		out.Dmg = 1
 	}
-	return dmg, true
+	return out, true
 }

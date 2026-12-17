@@ -37,9 +37,6 @@ package combat
 // 名单里删掉 15002701 这一行即彻底移除该技能的特殊路径。
 
 import (
-	"os"
-	"strings"
-
 	"server/config"
 )
 
@@ -73,11 +70,7 @@ type formChoice struct {
 // 明确冲突。原版明确规则优先于旧默认值，故改为默认开启；保留 0/false/no/off/n/disable/disabled
 // 的显式关闭口径，供需要复现旧叠加行为时回滚（每次现读环境变量，不做启动快照）。
 func FormSplitEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(FormSplitEnvKey))) {
-	case "0", "false", "no", "off", "n", "disable", "disabled":
-		return false
-	}
-	return true
+	return envSwitchFormSplit2701.enabled()
 }
 
 // selfHasGainBuff 判断施法者身上是否存在**增益**状态。

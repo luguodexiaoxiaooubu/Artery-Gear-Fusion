@@ -63,29 +63,54 @@ func t61PiercedDef(actor *CombatFighter, sk *CombatSkill, eDef int32) int32 {
 	return got
 }
 
-// t61PostHitLocked 在主伤害结算后处理 1214/1215。
-// 1214 仅命中后逐目标掷骰；1215 由受击者（target）反手眩晕攻击者。
+// t61PostHitLocked 在主伤害结算后处理 1214/1215（默认非偏斜入口，保持测试兼容）。
 func (e *CombatEngine) t61PostHitLocked(actor, target *CombatFighter) {
+	e.t61PostHitWithDeflectLocked(actor, target, false)
+}
+
+// t61PostHitWithDeflectLocked 在主伤害结算后处理 1214/1215：
+//   - 1214（干扰套装）：攻击侧效果，偏斜命中不得触发（HelpData 100102 desc6），
+//     触发后经 stateResistBlockLocked 走效果命中/抵抗门（HelpData 104002 desc2/4）。
+//   - 1215（反应装甲套装）：受击者反手眩晕攻击者，仍经 stateResistBlockLocked 走抵抗门。
+func (e *CombatEngine) t61PostHitWithDeflectLocked(actor, target *CombatFighter, deflected bool) {
 	if e == nil || actor == nil || target == nil || actor.IsDead {
 		return
 	}
-	// 1214：攻击者四件套，命中后 15% 封锁被攻击者 1 回合。
-	if target != nil && !target.IsDead && hasT52SuitBuff(actor, SuitBuffEmp) && t61Roll(T61SealRatePercent) {
-		e.applyBuffLocked(target.Side, target.Position, &BuffSpec{
-			StateID: SuitBuffSkillLock, Duration: T61SealDuration,
-			Label: "text:1214:seal", SourceSide: actor.Side, SourcePos: actor.Position,
+	// 1214：攻击者四件套，非偏斜命中后 15% 封锁被攻击者 1 回合（经抵抗门）。
+	if !deflected && !target.IsDead && hasT52SuitBuff(actor, SuitBuffEmp) && e.rollT61PercentLocked(target, T61SealRatePercent, "t61:1214:seal", uint16(target.Position)) {
+		e.applyStateWithResistGateLocked(actor, target, SuitBuffSkillLock, T61SealRatePercent, T61SealDuration, stateApplyOptions{
+			Cause:            "t61:1214:seal",
+			Ordinal:          uint16(target.Position),
+			Label:            "text:1214:seal",
+			LegacyHostile:    true,
+			QueueResistFloat: true,
+			MarkSpecDebuff:   true,
+			Spec: &BuffSpec{
+				StateID: SuitBuffSkillLock, Duration: T61SealDuration,
+				Label: "text:1214:seal", SourceSide: actor.Side, SourcePos: actor.Position,
+				IsDebuff: true,
+			},
 		})
 	}
-	// 1215：受击者四件套，20% 反手眩晕攻击者 1 回合；死亡受击者不触发。
-	if !target.IsDead && hasT52SuitBuff(target, SuitBuffReactive) && t61Roll(T61ReactiveStunPercent) {
-		e.applyBuffLocked(actor.Side, actor.Position, &BuffSpec{
-			StateID: SuitBuffStun, Duration: T61StunDuration,
-			Label: "text:1215:stun", SourceSide: target.Side, SourcePos: target.Position,
+	// 1215：受击者四件套，20% 反手眩晕攻击者 1 回合（经抵抗门）；死亡受击者不触发。
+	if !target.IsDead && hasT52SuitBuff(target, SuitBuffReactive) && e.rollT61PercentLocked(actor, T61ReactiveStunPercent, "t61:1215:stun", uint16(actor.Position)) {
+		e.applyStateWithResistGateLocked(target, actor, SuitBuffStun, T61ReactiveStunPercent, T61StunDuration, stateApplyOptions{
+			Cause:            "t61:1215:stun",
+			Ordinal:          uint16(actor.Position),
+			Label:            "text:1215:stun",
+			LegacyHostile:    true,
+			QueueResistFloat: true,
+			MarkSpecDebuff:   true,
+			Spec: &BuffSpec{
+				StateID: SuitBuffStun, Duration: T61StunDuration,
+				Label: "text:1215:stun", SourceSide: target.Side, SourcePos: target.Position,
+				IsDebuff: true,
+			},
 		})
 	}
 }
 
-// t61ReactionCapFor 返回 1216 2/4/6 件套每次受击最多推进的跳数（text-derived）。
+// t61ReactionCapFor 返回 1216 反应引擎激活的 2/4/6 件套数（1/2/3 组，对应每损 10% 最大生命推进 5%/10%/15%）。
 func t61ReactionCapFor(f *CombatFighter) int32 {
 	if hasT52SuitBuff(f, SuitBuffBoost3) {
 		return 3

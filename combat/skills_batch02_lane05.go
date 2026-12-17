@@ -473,7 +473,7 @@ func (e *CombatEngine) b02L05KatieStepPostCastLocked(actor *CombatFighter, castS
 		if target == nil || target.IsDead || target.Side == actor.Side || b02L05KatieTargetDeflectedOrDodgedLocked(e, target, res) {
 			return
 		}
-		if e.t68FixedResistBlocks(actor, target) || e.debuffResistedLocked(actor, target, ActiveBuffSpec{IsDebuff: true, Probability: 100}, "b02L05:15003902:knockback", 0) {
+		if e.stateResistBlockLocked(actor, target, resistGateSpec{Probability: 100, LegacyHostile: true}, "b02L05:15003902:knockback", 0) != resistNotBlocked {
 			e.queueBuffEffectLocked(buffEffectWire{Side: string(target.Side), Pos: target.Position, EffectID: PseudoBuffEffectResist})
 			return
 		}

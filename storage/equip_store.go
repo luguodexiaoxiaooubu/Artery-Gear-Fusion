@@ -6,8 +6,6 @@ package storage
 
 import (
 	"strconv"
-	"sync/atomic"
-	"time"
 
 	"server/config"
 	"server/model"
@@ -38,44 +36,20 @@ func (s *Store) NextEquipUpdateTime() string {
 // 不能在这里获取 s.mu：部分生产调用已经持有该锁装配状态。CAS 失败时只重读
 // 水位并重新提议，可避免两个并发强化拿到同一毫秒值或把水位写回旧值。
 func (s *Store) nextEquipUpdateTimeValue() int64 {
-	floor := time.Now().UnixMilli()
-	if floor < equipUpdateTimeBase {
-		floor = equipUpdateTimeBase
-	}
-	for {
-		last := atomic.LoadInt64(&s.lastEquipUpdateTime)
-		next := floor
-		if next <= last {
-			next = last + 1
-		}
-		if atomic.CompareAndSwapInt64(&s.lastEquipUpdateTime, last, next) {
-			return next
-		}
-	}
+	return nextAtomicWatermark(&s.lastEquipUpdateTime, equipUpdateTimeBase)
 }
 
 // equipUpdateTimeWatermark 返回当前进程已分配或已载入的装备时间水位。
 func (s *Store) equipUpdateTimeWatermark() int64 {
-	return atomic.LoadInt64(&s.lastEquipUpdateTime)
+	return s.lastEquipUpdateTime.Load()
 }
 
 // raiseEquipUpdateTimeWatermark 用 CAS 把水位原子抬到 watermark。
 //
 // 全局快照和多个分片可能同时携带水位；这里只允许升高，避免旧快照或低水位
 // 分片覆盖当前值。watermark<=0 表示旧档缺字段，不改变当前水位。
-func (s *Store) raiseEquipUpdateTimeWatermark(watermark int64) {
-	if watermark <= 0 {
-		return
-	}
-	for {
-		current := atomic.LoadInt64(&s.lastEquipUpdateTime)
-		if watermark <= current {
-			return
-		}
-		if atomic.CompareAndSwapInt64(&s.lastEquipUpdateTime, current, watermark) {
-			return
-		}
-	}
+func (s *Store) raiseEquipUpdateTimeWatermark(watermark int64) bool {
+	return raiseAtomicWatermark(&s.lastEquipUpdateTime, watermark)
 }
 
 // GetPlayerEquips 返回玩家的全部装备实例（只读快照）。
@@ -103,19 +77,39 @@ func (s *Store) GetPlayerEquips(uid int32) []*model.PlayerEquip {
 //
 // 无穿戴返回【空切片（非 nil）】：调用方据此下发空 repeated 是安全的
 // （pb 序列化 size=0 即 {}）。
-// SnapshotPlayerEquips 返回该玩家装备实例的值拷贝快照（只读映射用）。
+func clonePlayerEquipDeep(src *model.PlayerEquip) *model.PlayerEquip {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.MainAttrs != nil {
+		ma := *src.MainAttrs
+		cp.MainAttrs = &ma
+	}
+	if src.ExtraAttrs != nil {
+		xa := make([]model.EquipSubAttr, len(src.ExtraAttrs))
+		copy(xa, src.ExtraAttrs)
+		cp.ExtraAttrs = xa
+	}
+	return &cp
+}
+
+// SnapshotPlayerEquips 返回该玩家装备实例的深拷贝快照（只读映射与跨玩家装配用）。
 //
 // 网关拼 10011 战姬 info 时 AttrDeps.PlayerEquips 需要"同一份快照"做
-// 实例 id -> 配表 id 映射（t25 验收 1）。拷贝纪律与 WornEquipIDs 同源。
+// 实例 id -> 配表 id 映射（t25 验收 1）。拷贝纪律与 WornEquipIDs 同源，
+// 且深拷贝 MainAttrs/ExtraAttrs 避免跨玩家读写竞态。
 func (s *Store) SnapshotPlayerEquips(uid int32) []*model.PlayerEquip {
+	if s == nil {
+		return nil
+	}
 	s.mu.RLock()
 	out := make([]*model.PlayerEquip, 0, len(s.playerEquips[uid]))
 	for _, e := range s.playerEquips[uid] {
 		if e == nil {
 			continue
 		}
-		cp := *e
-		out = append(out, &cp)
+		out = append(out, clonePlayerEquipDeep(e))
 	}
 	s.mu.RUnlock()
 	return out
@@ -124,8 +118,8 @@ func (s *Store) SnapshotPlayerEquips(uid int32) []*model.PlayerEquip {
 func (s *Store) WornEquipIDs(uid, agGUID int32) []int32 {
 	// 加锁只做快照，推导逻辑委托给纯函数，避免两份实现漂移。
 	//
-	// 【锁内拷值】快照必须是值拷贝（cp := *e），不能只拷指针切片：否则解锁后
-	// 读 pe.AgID/pe.ID 会与并发写入竞争。
+	// 【锁内拷值】快照必须是深拷贝（clonePlayerEquipDeep），不能只拷指针切片：否则解锁后
+	// 读 pe.AgID/pe.ID/MainAttrs/ExtraAttrs 会与并发写入竞争。
 	// 【写入契约】穿戴/卸下更新必须【替换 PlayerEquip 指针】（见
 	// CommitIntensify → replaceEquipLocked），不得原地改 pe.AgID —— 原地改会让
 	// 任何已取走的快照读到新旧混合状态。
@@ -135,8 +129,7 @@ func (s *Store) WornEquipIDs(uid, agGUID int32) []int32 {
 		if e == nil {
 			continue
 		}
-		cp := *e
-		equips = append(equips, &cp)
+		equips = append(equips, clonePlayerEquipDeep(e))
 	}
 	s.mu.RUnlock()
 
@@ -491,6 +484,8 @@ const (
 	// 现在锁内比对 expectedEnhanced/expectedUpdateTime，不匹配即原子拒绝：
 	// 零扣减、零写回、不落盘，客户端重拉一次再重试即可。
 	DebitStale
+	// DebitPendingRemould 目标装备或材料装备正处于未决重塑（PendingRemouldEquip）状态。
+	DebitPendingRemould
 )
 
 // IntensifyDebit 一次强化要落库的全部变更（阶段A 算好，阶段B 一次提交）。
@@ -539,6 +534,9 @@ func (s *Store) CommitIntensify(uid int32, d IntensifyDebit) DebitFailure {
 		if !equipExistsLocked(s.playerEquips[uid], id) {
 			return DebitMissingEquip
 		}
+		if isPendingRemouldEquipLocked(p, id) {
+			return DebitPendingRemould
+		}
 	}
 	// 目标装备同样必须复核（审计 N5）：阶段A 与阶段B 之间目标可能已被并发
 	// 请求吃掉，此时写回会把一件已不存在的装备"复活"回背包。
@@ -546,6 +544,9 @@ func (s *Store) CommitIntensify(uid int32, d IntensifyDebit) DebitFailure {
 	if d.Equip != nil {
 		if !equipExistsLocked(s.playerEquips[uid], d.Equip.ID) {
 			return DebitMissingEquip
+		}
+		if isPendingRemouldEquipLocked(p, d.Equip.ID) {
+			return DebitPendingRemould
 		}
 		for _, id := range d.RemoveIDs {
 			if id == d.Equip.ID {
@@ -694,18 +695,7 @@ const (
 )
 
 func clonePlayerEquip(src *model.PlayerEquip) *model.PlayerEquip {
-	if src == nil {
-		return nil
-	}
-	cp := *src
-	if src.MainAttrs != nil {
-		m := *src.MainAttrs
-		cp.MainAttrs = &m
-	}
-	if len(src.ExtraAttrs) > 0 {
-		cp.ExtraAttrs = append([]model.EquipSubAttr(nil), src.ExtraAttrs...)
-	}
-	return &cp
+	return clonePlayerEquipDeep(src)
 }
 
 // CommitEquipMake 在同一把写锁内完成：背包上限复核 -> 材料余额复核 -> 原子分配装备 ID(maxID+1) ->

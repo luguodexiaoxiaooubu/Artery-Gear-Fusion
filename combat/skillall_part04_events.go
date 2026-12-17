@@ -51,14 +51,14 @@ func skillAllPart04VeronicaDefBonus(f *CombatFighter) bool {
 	return false
 }
 
-// skillAllPart04OnGuardianDodgeLocked consumes only the proven 5052 dodge
-// event for the naturally granted 15006782 L1 passive. The hidden state and
-// cooldown projection use the existing 15006702 primitives.
+// skillAllPart04OnGuardianDodgeLocked consumes both guaranteed dodge (5052) and
+// natural evasion/deflect (influence==0) for the 15006782 L1 passive (D4-01).
 func (e *CombatEngine) skillAllPart04OnGuardianDodgeLocked(defender *CombatFighter, influence int32, res *SkillExecutionResult) {
-	if e == nil || e.passivesDisabled || defender == nil || defender.IsDead || res == nil || influence != BuffInfluenceGuaranteedDodge52 {
+	if e == nil || e.passivesDisabled || defender == nil || defender.IsDead || res == nil || (influence != 0 && influence != BuffInfluenceGuaranteedDodge52) {
 		return
 	}
-	for _, sk := range defender.Skills {
+	for _, slot := range skillFWLiveFighterSlots(defender) {
+		sk := defender.Skills[slot]
 		if sk != nil && sk.IsPassive && sk.OverviewID == 15006782 && sk.SkillLevel == 1 {
 			e.l04GrantHiddenLocked(defender, 1)
 			e.l04ReduceAllOwnCDLocked(defender, 1, res)
@@ -73,16 +73,16 @@ func (e *CombatEngine) skillAllPart04OnSpiderAttackedLocked(victim, attacker *Co
 	if e == nil || e.passivesDisabled || victim == nil || attacker == nil || victim.IsDead || attacker.IsDead || victim.Side == attacker.Side {
 		return
 	}
-	for _, sk := range victim.Skills {
+	for _, slot := range skillFWLiveFighterSlots(victim) {
+		sk := victim.Skills[slot]
 		if sk == nil || !sk.IsPassive || sk.OverviewID != 15006696 || sk.SkillLevel != 1 {
 			continue
 		}
 		spec := t296SpecFor(sk.OverviewID, sk.SkillLevel, BuffInfluenceStun)
-		if spec == nil || !t296Roll(20) {
+		if spec == nil || !e.rollT296PercentLocked(attacker, 20, "part04:15006696:stun:prob", uint16(attacker.Position)) {
 			return
 		}
-		active := ActiveBuffSpec{StateID: spec.StateID, Duration: 1, IsDebuff: true}
-		if e.t68FixedResistBlocks(victim, attacker) || debuffResisted(victim, attacker, active) {
+		if e.stateResistBlockLocked(victim, attacker, resistGateSpec{StateID: spec.StateID, Duration: 1, LegacyHostile: true}, "part04:15006696:stun:resist", uint16(attacker.Position)) != resistNotBlocked {
 			e.t302QueueResistLocked(attacker)
 			return
 		}

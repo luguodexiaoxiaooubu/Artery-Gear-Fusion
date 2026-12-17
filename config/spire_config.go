@@ -284,14 +284,6 @@ func (m *ConfigManager) GetSpireGroup(id int32) (*SpireGroupConfig, bool) {
 	return cfg, ok
 }
 
-// GetSpireLimit 返回塔层限制配表行。
-func (m *ConfigManager) GetSpireLimit(id int32) (*SpireLimitConfig, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	cfg, ok := m.spireLimits[id]
-	return cfg, ok
-}
-
 // ThreeColorTowerGroups 返回属性塔（三色塔）普通/困难组 id 列表（升序副本）。
 func (m *ConfigManager) ThreeColorTowerGroups() (normal, hard []int32) {
 	m.mu.RLock()

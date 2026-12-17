@@ -93,13 +93,12 @@ func MarshalJigsawInfo(point, needPoint int32, jigsaws []AjaxJigsaw, redPoint bo
 			Status: proto.Int32(j.Status),
 		})
 	}
-	b, _ := proto.Marshal(&JigsawInfo{
+	return marshalProtoOrLog("MarshalJigsawInfo", &JigsawInfo{
 		Point:                 proto.Int32(point),
 		NeedPointForNextPiece: proto.Int32(needPoint),
 		Jigsaws:               list,
 		RedPoint:              proto.Bool(redPoint),
 	})
-	return b
 }
 
 // MarshalLevelGameInfo 编码 LEVELGAMEINFO{unlock=1,maxScore=2}。
@@ -111,11 +110,10 @@ func MarshalLevelGameInfo(levels []AjaxLevel, maxScore int32) []byte {
 			Complete: proto.Bool(l.Complete),
 		})
 	}
-	b, _ := proto.Marshal(&LevelGameInfo{
+	return marshalProtoOrLog("MarshalLevelGameInfo", &LevelGameInfo{
 		Unlock:   list,
 		MaxScore: proto.Int32(maxScore),
 	})
-	return b
 }
 
 // MarshalSandbox 编码 SANDBOX{id=1,bases=2,endingIds=3,clues=4}。
@@ -132,49 +130,44 @@ func MarshalSandbox(id int32, bases []AjaxSandboxBase, endingIDs []int32, clues 
 	for _, c := range clues {
 		pbClues = append(pbClues, &Clue{Id: proto.Int32(c.ID)})
 	}
-	b, _ := proto.Marshal(&Sandbox{
+	return marshalProtoOrLog("MarshalSandbox", &Sandbox{
 		Id:        proto.Int32(id),
 		Bases:     pbBases,
 		EndingIds: endingIDs,
 		Clues:     pbClues,
 	})
-	return b
 }
 
 // MarshalFinishJigsawS2C 编码 FinishJigsaw_S2C{errorCode=1,id=2,jigsawInfo=3,rewards=4}。
 func MarshalFinishJigsawS2C(errorCode, id int32, jigsawInfo []byte, rewards []*Reward) []byte {
-	b, _ := protoMarshalPartial.Marshal(&FinishJigsaw_S2C{
+	return marshalProtoPartialOrLog("MarshalFinishJigsawS2C", &FinishJigsaw_S2C{
 		ErrorCode:  proto.Int32(errorCode),
 		Id:         proto.Int32(id),
 		JigsawInfo: axUnmarshalPartial[JigsawInfo](jigsawInfo),
 		Rewards:    rewardsToREWARDs(rewards),
 	})
-	return b
 }
 
 // MarshalJigsawRedPointS2C 编码 JigsawRedPoint_S2C{errorCode=1}。
 func MarshalJigsawRedPointS2C(errorCode int32) []byte {
-	b, _ := proto.Marshal(&JigsawRedPoint_S2C{ErrorCode: proto.Int32(errorCode)})
-	return b
+	return marshalProtoOrLog("MarshalJigsawRedPointS2C", &JigsawRedPoint_S2C{ErrorCode: proto.Int32(errorCode)})
 }
 
 // MarshalFinishLevelGameSectionS2C 编码 FinishLevelGameSection_S2C{errorCode=1,levelGameInfo=2}。
 func MarshalFinishLevelGameSectionS2C(errorCode int32, levelGameInfo []byte) []byte {
-	b, _ := protoMarshalPartial.Marshal(&FinishLevelGameSection_S2C{
+	return marshalProtoPartialOrLog("MarshalFinishLevelGameSectionS2C", &FinishLevelGameSection_S2C{
 		ErrorCode:     proto.Int32(errorCode),
 		LevelGameInfo: axUnmarshalPartial[LevelGameInfo](levelGameInfo),
 	})
-	return b
 }
 
 // MarshalReasoningS2C 编码 Reasoning_S2C{errorCode=1,endId=2,sandbox=3}。
 func MarshalReasoningS2C(errorCode, endID int32, sandbox []byte) []byte {
-	b, _ := protoMarshalPartial.Marshal(&Reasoning_S2C{
+	return marshalProtoPartialOrLog("MarshalReasoningS2C", &Reasoning_S2C{
 		ErrorCode: proto.Int32(errorCode),
 		EndId:     proto.Int32(endID),
 		Sandbox:   axUnmarshalPartial[Sandbox](sandbox),
 	})
-	return b
 }
 
 // ---- M23 累充 / 累消 / 回归 ----
@@ -230,12 +223,11 @@ func MarshalReturnRewardS2C(errorCode int32, rewards []*Reward, rewardGet bool) 
 	if rewardGet {
 		rg = 1
 	}
-	b, _ := proto.Marshal(&ReturnReward_S2C{
+	return marshalProtoOrLog("MarshalReturnRewardS2C", &ReturnReward_S2C{
 		ErrorCode: proto.Int32(errorCode),
 		Rewards:   rewardsToREWARDs(rewards),
 		RewardGet: proto.Int32(rg),
 	})
-	return b
 }
 
 func axReturnSignsToProto(signs []AjaxReturnSign) []*ReturnSignInfo {
@@ -252,12 +244,11 @@ func axReturnSignsToProto(signs []AjaxReturnSign) []*ReturnSignInfo {
 
 // MarshalReturnSignRewardS2C 编码 ReturnSignReward_S2C{errorCode=1,rewards=2,signInfo=3}。
 func MarshalReturnSignRewardS2C(errorCode int32, rewards []*Reward, signs []AjaxReturnSign) []byte {
-	b, _ := proto.Marshal(&ReturnSignReward_S2C{
+	return marshalProtoOrLog("MarshalReturnSignRewardS2C", &ReturnSignReward_S2C{
 		ErrorCode: proto.Int32(errorCode),
 		Rewards:   rewardsToREWARDs(rewards),
 		SignInfo:  axReturnSignsToProto(signs),
 	})
-	return b
 }
 
 // MarshalReturnEventMainPush 编码 ReturnEventMain_S2C_Push{id=1,rewardGet=2,signInfo=3,endTime=6,refreshTime=7,firstIn=8}。
@@ -269,7 +260,7 @@ func MarshalReturnEventMainPush(id int32, rewardGet bool, signs []AjaxReturnSign
 	if firstIn {
 		fi = 1
 	}
-	b, _ := proto.Marshal(&ReturnEventMain_S2C_Push{
+	return marshalProtoOrLog("MarshalReturnEventMainPush", &ReturnEventMain_S2C_Push{
 		Id:          proto.Int32(id),
 		RewardGet:   proto.Int32(rg),
 		SignInfo:    axReturnSignsToProto(signs),
@@ -277,7 +268,6 @@ func MarshalReturnEventMainPush(id int32, rewardGet bool, signs []AjaxReturnSign
 		RefreshTime: proto.Int32(int32(refreshTime)),
 		FirstIn:     proto.Int32(fi),
 	})
-	return b
 }
 
 // ---- M24 全服Boss / 角色专属任务 / 奖励树 ----
@@ -348,19 +338,18 @@ func axGroupsToProto(groups []AjaxGroupInfo) []*GlobalBossGroupInfo {
 
 // MarshalGlobalBossRankListS2C 编码 GlobalBossRankList_S2C{errorCode=1,rankList=2,ownScore=3,ownRank=4,rankRewards=5}。
 func MarshalGlobalBossRankListS2C(errorCode int32, rankList [][]byte, ownScore, ownRank int32, rankRewards string) []byte {
-	b, _ := protoMarshalPartial.Marshal(&GlobalBossRankList_S2C{
+	return marshalProtoPartialOrLog("MarshalGlobalBossRankListS2C", &GlobalBossRankList_S2C{
 		ErrorCode:   proto.Int32(errorCode),
 		RankList:    axUnmarshalSlicePartial[GlobalBossRankInfo](rankList),
 		OwnScore:    proto.Int32(ownScore),
 		OwnRank:     proto.Int32(ownRank),
 		RankRewards: proto.String(rankRewards),
 	})
-	return b
 }
 
 // MarshalGlobalBossSettleAccountsS2C 编码 GlobalBossSettleAccounts_S2C{errorCode,promotionId,groupInfo,reward,hurt,isQuit}。
 func MarshalGlobalBossSettleAccountsS2C(errorCode, promotionID int32, groups []AjaxGroupInfo, rewards []*Reward, hurt int32, isQuit bool) []byte {
-	b, _ := protoMarshalPartial.Marshal(&GlobalBossSettleAccounts_S2C{
+	return marshalProtoPartialOrLog("MarshalGlobalBossSettleAccountsS2C", &GlobalBossSettleAccounts_S2C{
 		ErrorCode:   proto.Int32(errorCode),
 		PromotionId: proto.Int32(promotionID),
 		GroupInfo:   axGroupsToProto(groups),
@@ -368,18 +357,16 @@ func MarshalGlobalBossSettleAccountsS2C(errorCode, promotionID int32, groups []A
 		Hurt:        proto.Int32(hurt),
 		IsQuit:      proto.Bool(isQuit),
 	})
-	return b
 }
 
 // MarshalGetGlobalBossStepRewardS2C 编码 GetGlobalBossStepReward_S2C{errorCode,bossId,stepIds,reward}。
 func MarshalGetGlobalBossStepRewardS2C(errorCode, bossID int32, stepIDs []int32, rewards []*Reward) []byte {
-	b, _ := proto.Marshal(&GetGlobalBossStepReward_S2C{
+	return marshalProtoOrLog("MarshalGetGlobalBossStepRewardS2C", &GetGlobalBossStepReward_S2C{
 		ErrorCode: proto.Int32(errorCode),
 		BossId:    proto.Int32(bossID),
 		StepIds:   stepIDs,
 		Reward:    rewardsToREWARDs(rewards),
 	})
-	return b
 }
 
 // AjaxCharTask 对应 CHARACTERTASKINFO{taskId=1,curSchedule=2,maxSchedule=3,state=4,unlockTime=5,frozen=6}。
@@ -479,15 +466,13 @@ func MarshalGetTreeNodeRewardS2CFull(errorCode, nodeID, promotionID, lastNodeID 
 	if promotionID != 0 {
 		out.PromotionId = proto.Int32(promotionID)
 	}
-	b, _ := proto.Marshal(out)
-	return b
+	return marshalProtoOrLog("MarshalGetTreeNodeRewardS2CFull", out)
 }
 
 // MarshalEventScorePush 编码 EventScore_S2C_Push{id=1,count=2}（M12 活动积分推送）。
 func MarshalEventScorePush(id, count int32) []byte {
-	b, _ := proto.Marshal(&EventScore_S2C_Push{
+	return marshalProtoOrLog("MarshalEventScorePush", &EventScore_S2C_Push{
 		Id:    proto.Int32(id),
 		Count: proto.Int32(count),
 	})
-	return b
 }

@@ -113,6 +113,8 @@ func (e *CombatEngine) tickFighterSettlementLocked(f *CombatFighter) []buffEffec
 				if f.IsDead {
 					e.recordBoundaryDeathLocked(f)
 				} else if f.Life == lifeBeforeDot {
+					// B18: DOT 致死被 5004 不屈/wave2NpBLethalMorphProtectLocked 钳在 HP=1 时立即触发 Boss 变身，避免 1-HP 软锁。
+					e.wave2NpBCheckLethalProtectMorphLocked(f, nil, nil)
 					// 不屈/急救救回，保留恢复后的真实 HP；changeTarget 转阶段保持 0 让旧血条归零
 					wireHP = f.HP
 				}
@@ -202,9 +204,12 @@ func (e *CombatEngine) resolveFatalOutcomeLocked(f *CombatFighter) {
 		return
 	}
 	// All successful fatal returns share this post-transition aura refresh.
+	// Confirmed deaths trigger Rogue 104001 rotation to the next living ally in pos 1..4.
 	defer func() {
 		if !f.IsDead && f.HP > 0 {
 			e.refreshSupportRogueAuraForReviveLocked(f)
+		} else if f.IsDead {
+			e.rogueOnFighterDiedLocked(f)
 		}
 	}()
 	// t249：15007582 致命承接（恢复 1 点生命 + 不屈 dur 回合；已有不屈走下面 5004 分支）。
@@ -218,10 +223,6 @@ func (e *CombatEngine) resolveFatalOutcomeLocked(f *CombatFighter) {
 		return
 	}
 	if e.wave2NpBLethalMorphProtectLocked(f) {
-		return
-	}
-	// t114 G15：致命回归（15000402/15000409）优先于通用不屈/急救结算。
-	if e.t114LethalReturnLocked(f) {
 		return
 	}
 	// t114 G7：胡桃热血（15007404）致命回 1 点 + 不屈 1 回合（9/8/7…轮限次）。
@@ -241,9 +242,14 @@ func (e *CombatEngine) resolveFatalOutcomeLocked(f *CombatFighter) {
 		f.IsDead = false
 		return
 	}
-	// t114 G19 + Phase1B P1-6：核心破坏标记或敌方存活〈复归禁止〉(5007) 均拦截急救自动复活；
+	// HERO-P0-03：SP 妮欧致命「回归战场」（15000402/05..10）排在〈不屈〉之后，
+	// 避免持有不屈时白耗 6 回合被动 CD，并在内部严格服从核心破坏、复归禁止与被动封禁。
+	if !e.rogueForbidsReviveLocked(f) && e.t114LethalReturnLocked(f) {
+		return
+	}
+	// t114 G19 + Phase1B P1-6：核心破坏标记、敌方存活〈复归禁止〉(5007) 或 Rogue 104001 均拦截急救自动复活；
 	// 急救回血基数使用 EffectiveMaxHP()。
-	if _, ok := e.buffStateInfluenceLocked(f, IsFirstAidInfluence); ok && !f.T114CoreBroken && !e.enemyHasReviveBanLocked(f.Side) {
+	if _, ok := e.buffStateInfluenceLocked(f, IsFirstAidInfluence); ok && !f.T114CoreBroken && !e.rogueForbidsReviveLocked(f) && !e.enemyHasReviveBanLocked(f.Side) {
 		healed := int32(float64(f.EffectiveMaxHP()) * 0.30)
 		if healed < 1 {
 			healed = 1
@@ -251,6 +257,7 @@ func (e *CombatEngine) resolveFatalOutcomeLocked(f *CombatFighter) {
 		f.HP = healed
 		f.IsDead = false
 		markUnitRevivedLocked(f)
+		e.wbFieldRuleOnEmergencyReviveLocked(f)
 		e.wbFieldRuleOnReviveLocked(f)
 		// 一次性：移除一个急救实例（同名唯一，同名刷新规则保证不叠加）。
 		kept := f.Buffs[:0]
@@ -275,7 +282,8 @@ func (e *CombatEngine) tickAutomaticStatusDOTLocked(f *CombatFighter) []buffEffe
 	var out []buffEffectWire
 	// t46-downtime：机制类状态 DOT（烧伤/腐蚀/感电…）扣血同样解除宕机；同样循环外改 f.Buffs。
 	hpLostToAutoDot := false
-	for _, b := range f.Buffs {
+	autoBuffs := append([]*CombatBuff(nil), f.Buffs...)
+	for _, b := range autoBuffs {
 		if f.IsDead {
 			break
 		}
@@ -305,6 +313,7 @@ func (e *CombatEngine) tickAutomaticStatusDOTLocked(f *CombatFighter) []buffEffe
 		f.HP -= loss
 		hpLostToAutoDot = true
 		wireHP := f.HP
+		morphedOnAutoDot := false
 		if f.HP <= 0 {
 			f.HP = 0
 			wireHP = 0
@@ -314,6 +323,9 @@ func (e *CombatEngine) tickAutomaticStatusDOTLocked(f *CombatFighter) []buffEffe
 			counted := e.registerKillLocked(f, wasAlive)
 			e.finishDeathLocked(f, wasAlive, counted)
 			if !f.IsDead && f.Life == lifeBeforeAutoDot {
+				// B18: 自动状态 DOT（腐蚀/烧伤/感电）致死被 5004 不屈或 wave2NpBLethalMorphProtectLocked
+				// 钳在 HP=1 时立刻触发 Boss 变身，避免 1-HP 软锁。
+				morphedOnAutoDot = e.wave2NpBCheckLethalProtectMorphLocked(f, nil, nil)
 				wireHP = f.HP
 			}
 		}
@@ -329,6 +341,9 @@ func (e *CombatEngine) tickAutomaticStatusDOTLocked(f *CombatFighter) []buffEffe
 			Side: string(f.Side), Pos: f.Position, EffectID: tickEffect,
 			Param1: float32(loss), Param2: float32(wireHP), Param3: float32(f.Shield),
 		})
+		if morphedOnAutoDot {
+			break // 变身已清除全部减益，跳过后续已被驱散的 DOT
+		}
 	}
 	if hpLostToAutoDot {
 		e.removeDowntimeOnDamageLocked(f)
@@ -342,7 +357,14 @@ var (
 	statusDOTValues          = map[int32]int32{}
 )
 
-const automaticHOTEffectClean int32 = 51999004 // BuffeffectData 中 beInfluence=3、beFloatType=0、无 beFloatText
+const (
+	automaticHOTEffectClean int32 = 51999004 // BuffeffectData 中 beInfluence=3、beFloatType=0、无 beFloatText
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-10:
+	// BuffstateData[150980101] sits in bsInfluence=10003 (Burn bucket) but carries
+	// buffItemShow=50999801 (腐蚀), bsIcon="buff_parasite", bsFloatText="buffstate_text_50999901".
+	// Explicitly resolve it as Corrosion (5% target EffectiveMaxHP, ignoring damage reduction).
+	buffStateCorrosion150980101 int32 = 150980101
+)
 
 func automaticHOTEffectForState(stateID int32) int32 {
 	return automaticHOTEffectClean
@@ -382,6 +404,22 @@ func automaticStatusDOTDamage(target *CombatFighter, buff *CombatBuff) (int32, b
 		return val, true
 	}
 
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-CFG-10:
+	// Treat BuffstateData[150980101] unambiguously as Corrosion (5% target MaxHP, ignoring
+	// damage reduction) matching its player-facing buffItemShow=50999801 / bsIcon="buff_parasite",
+	// never Burn (ATK-based), even if config lookup is unavailable in minimal fixtures.
+	if buff.StateID == buffStateCorrosion150980101 {
+		maxHP := target.EffectiveMaxHP()
+		if maxHP <= 0 {
+			return 0, false
+		}
+		damage := int32(float64(maxHP) * 0.05)
+		if damage < 1 {
+			damage = 1
+		}
+		return damage, true
+	}
+
 	// t6：数据化口径优先 —— 读该状态**自己的** Itemshow 原文（config.DOTProfileForState）。
 	// 改前只认 3 个写死常量，同族其余 277/309 行一律 0 伤害；全表映射后按原文结算，
 	// 并修正两族与常量不一致的口径（50999806 怜悯=当前生命值18%、50451110 裂电激雷=攻击力45%）。
@@ -401,20 +439,17 @@ func automaticStatusDOTDamage(target *CombatFighter, buff *CombatBuff) (int32, b
 			damage = 1
 		}
 		return damage, true
-	case buffStateBurn, buffStateElectric:
+	case buffStateBurn, buffStateElectric, rogueStateBurnUnchanging, rogueStateElectricInfectDot:
 		if buff.SourceAtkSnapshot <= 0 {
 			return 0, false
 		}
 		rate := 0.60
-		if buff.StateID == buffStateElectric {
+		if buff.StateID == buffStateElectric || buff.StateID == rogueStateElectricInfectDot {
 			rate = 0.30
 		}
 		effectiveDef := float64(target.EffectiveDef()) * 0.30 // ignore 70% DEF
-		if effectiveDef < 0 {
-			effectiveDef = 0
-		}
-		mitigation := 1.0 - effectiveDef/(effectiveDef+500.0)
-		damage := int32(float64(buff.SourceAtkSnapshot) * rate * mitigation)
+		mitigation := DefenseMitigation(effectiveDef)
+		damage := FinalizeMitigatedDamage(float64(buff.SourceAtkSnapshot)*rate*mitigation, RoundTrunc, false)
 		// t26/B-2：受伤减轻（itemshow 50999511）对电击/烧伤生效，与技能伤害同口径
 		// （×800/1000，最低 1，多状态只生效一次）。文案依据：
 		//   电击 50999802「回合开始时，造成攻击力30%的伤害，无视70%的防御力」
@@ -423,7 +458,7 @@ func automaticStatusDOTDamage(target *CombatFighter, buff *CombatBuff) (int32, b
 		//   「无视减伤状态」，因此上面 corrosion 分支不加这段（保持无视）。
 		// 「无视70%防御」已由 effectiveDef*0.30 表达，与减伤乘区互不影响。
 		if damage > 0 && fighterHasDamageReductionBuff(target) {
-			damage = int32(float64(damage) * 800.0 / 1000.0)
+			damage = ApplyFlatDamageReduction800(damage, false)
 		}
 		if damage < 1 {
 			damage = 1
@@ -466,6 +501,8 @@ func (e *CombatEngine) tickFighterBuffsLocked(f *CombatFighter) []string {
 func (e *CombatEngine) tickFighterBuffsExcludingSeqLocked(f *CombatFighter, excludeSeqStart, excludeSeqEnd uint64) []string {
 	if f != nil {
 		defer e.tickSupportRogueShieldsLocked(f)
+		defer e.rogueOnActorTurnEndTickLocked(f)
+		defer e.part04OnActorTurnEndLocked(f)
 		if e.CurrentActor == f {
 			defer e.wbFieldRuleOnActorTurnEndLocked(f)
 		}
@@ -501,6 +538,11 @@ func (e *CombatEngine) tickFighterBuffsExcludingSeqLocked(f *CombatFighter, excl
 			kept = append(kept, b)
 			continue
 		}
+		// Rogue 104001 standby-lock states persist until the active ally dies.
+		if rogueIs104001StandbyState(b.StateID) {
+			kept = append(kept, b)
+			continue
+		}
 		if b.Duration > 0 {
 			b.Duration--
 			if b.Duration == 0 {
@@ -512,6 +554,7 @@ func (e *CombatEngine) tickFighterBuffsExcludingSeqLocked(f *CombatFighter, excl
 					expiredStun = true
 				}
 				logs = append(logs, "expired side="+string(f.Side)+" pos="+itoa32(f.Position)+" buff="+itoa32(b.StateID))
+				e.logBuffEventLocked("expire", f, b, "")
 				continue
 			}
 			kept = append(kept, b)
@@ -572,8 +615,9 @@ func (e *CombatEngine) syncShieldAfterBuffLossLocked(f *CombatFighter) {
 	f.Shield = want
 	f.ShieldBuffBacked = best
 	if want != old {
-		log.Printf("[Combat] 护盾收敛 side=%s pos=%d %d -> %d",
-			f.Side, f.Position, old, want)
+		log.Printf("[Combat] %s 护盾收敛 side=%s pos=%d %d -> %d",
+			combatLogCtx(e), f.Side, f.Position, old, want)
+		e.logShieldEventLocked("sync", f, old, want, 0, "expire_sync")
 		if !f.IsDead {
 			// 客户端 RefreshBuffShow / FinalShield=0 均不覆写 self.shield，须推伪效果 -1 (Param1=want)；
 			// 已死亡单位只收敛内存不发 -1（DisplayBuffEffectList 不判死，会对已死单位调用 RefreshHpBar）。
@@ -605,6 +649,120 @@ func (e *CombatEngine) clipShieldBuffsLocked(f *CombatFighter) {
 	if f.ShieldBuffBacked > f.Shield {
 		f.ShieldBuffBacked = f.Shield
 	}
+}
+
+// purgeBrokenShieldBuffsLocked 在破盾（f.Shield <= 0）后清除已耗尽的护盾 buff，
+// 避免破盾后客户端继续残留 0 值护盾图标或误判「处于护盾状态」。
+func (e *CombatEngine) purgeBrokenShieldBuffsLocked(f *CombatFighter, reason string) {
+	if f == nil || f.Shield > 0 || len(f.Buffs) == 0 {
+		return
+	}
+	kept := f.Buffs[:0]
+	for _, b := range f.Buffs {
+		if b != nil && isShieldBuffState(b.StateID) && b.TickValue <= 0 {
+			e.logBuffEventLocked("remove", f, b, "shield_broken:"+reason)
+			continue
+		}
+		kept = append(kept, b)
+	}
+	for i := len(kept); i < len(f.Buffs); i++ {
+		f.Buffs[i] = nil
+	}
+	f.Buffs = kept
+	f.ShieldBuffBacked = 0
+}
+
+// absorbShieldLocked 统一护盾吸收入口：按 min(dmg, f.Shield) 扣减护盾、同步裁剪
+// 护盾 buff 账本与 ShieldBuffBacked，破盾时清除已耗尽护盾 buff，并写出 [SHIELD] absorb 轨迹日志。
+func (e *CombatEngine) absorbShieldLocked(f *CombatFighter, dmg int32, label string) (absorbed, remain int32) {
+	if f == nil || dmg <= 0 || f.Shield <= 0 {
+		return 0, dmg
+	}
+	before := f.Shield
+	absorb := dmg
+	if absorb > f.Shield {
+		absorb = f.Shield
+	}
+	f.Shield -= absorb
+	e.clipShieldBuffsLocked(f)
+	if f.Shield <= 0 {
+		e.purgeBrokenShieldBuffsLocked(f, label)
+	}
+	e.logShieldEventLocked("absorb", f, before, f.Shield, 0, label)
+	return absorb, dmg - absorb
+}
+
+// stripShieldsLocked 显式除罩（15000802 / 菲蒂 S3 / SkillFWFieldShieldStrip）：
+// 移除全部可解除的护盾状态（bsInfluence==5099 且非免疫罩 50999751）、清除己方支援变体盾
+// 与非 buff 背书护盾层（nonBuff），并将 f.Shield / f.ShieldBuffBacked 收敛为剩余不可解护盾
+// 的最大值；若盾量变化且单位存活，仅下发一条 PseudoBuffEffectShield(-1, Param1=best) 同步客户端。
+func (e *CombatEngine) stripShieldsLocked(f *CombatFighter, reason string) bool {
+	if f == nil || f.IsDead {
+		return false
+	}
+	oldShield := f.Shield
+	removedBuff := false
+	if len(f.Buffs) > 0 {
+		var kept []*CombatBuff
+		for i, b := range f.Buffs {
+			if b != nil && b.StateID != T67ShieldImmuneStateID && isShieldBuffState(b.StateID) {
+				if kept == nil {
+					kept = make([]*CombatBuff, i, len(f.Buffs)-1)
+					copy(kept, f.Buffs[:i])
+				}
+				removedBuff = true
+				if e != nil {
+					e.logBuffEventLocked("remove", f, b, reason)
+				}
+				continue
+			}
+			if kept != nil {
+				kept = append(kept, b)
+			}
+		}
+		if removedBuff {
+			f.Buffs = kept
+		}
+	}
+	if len(f.supportRogueShields) > 0 {
+		keptSupport := make([]supportRogueShield, 0, len(f.supportRogueShields))
+		for _, s := range f.supportRogueShields {
+			if supportRogueShieldOwned(s) {
+				continue
+			}
+			keptSupport = append(keptSupport, s)
+		}
+		f.supportRogueShields = keptSupport
+	}
+	best := int32(0)
+	for _, b := range f.Buffs {
+		if b == nil || !isShieldBuffState(b.StateID) {
+			continue
+		}
+		v := b.TickValue
+		if v > oldShield {
+			v = oldShield
+		}
+		if v > best {
+			best = v
+		}
+	}
+	f.Shield = best
+	f.ShieldBuffBacked = best
+	if best != oldShield && e != nil {
+		log.Printf("[Combat] %s 护盾解除 side=%s pos=%d %d -> %d",
+			combatLogCtx(e), f.Side, f.Position, oldShield, best)
+		e.logShieldEventLocked("strip", f, oldShield, best, 0, reason)
+		if !f.IsDead {
+			e.queueBuffEffectLocked(buffEffectWire{
+				Side:     string(f.Side),
+				Pos:      f.Position,
+				EffectID: PseudoBuffEffectShield,
+				Param1:   float32(best),
+			})
+		}
+	}
+	return removedBuff || best != oldShield
 }
 
 // TickActorBuffs 递减指定行动者自身的 buff 剩余持续时间，到期移除。
@@ -686,8 +844,14 @@ func (e *CombatEngine) clearBuffsKeepLocked(keepStateID int32) {
 			} else {
 				f.Buffs = kept
 			}
-			// 保留路径（排异 50503000）：护盾不在保留白名单里，盾量同样清零。
-			e.syncShieldAfterBuffLossLocked(f)
+			// 保留路径（排异 50503000）：换场/LoadBattle 清场时非护盾保留白名单，
+			// 必须将 Shield 与 ShieldBuffBacked 全部清零，避免 nonBuff 盾量跨战泄漏。
+			if !isShieldBuffState(keepStateID) {
+				f.Shield = 0
+				f.ShieldBuffBacked = 0
+			} else {
+				e.syncShieldAfterBuffLossLocked(f)
+			}
 		}
 	}
 	clearSide(e.Players)
@@ -845,11 +1009,8 @@ func automaticStatusDOTDamageFromProfile(target *CombatFighter, buff *CombatBuff
 			ignore = 1000
 		}
 		effDef := float64(target.EffectiveDef()) * (1.0 - float64(ignore)/1000.0)
-		if effDef < 0 {
-			effDef = 0
-		}
-		mitigation := 1.0 - effDef/(effDef+500.0)
-		damage = int32(float64(buff.SourceAtkSnapshot) * rate * mitigation)
+		mitigation := DefenseMitigation(effDef)
+		damage = FinalizeMitigatedDamage(float64(buff.SourceAtkSnapshot)*rate*mitigation, RoundTrunc, false)
 	default:
 		return 0, false
 	}
@@ -866,7 +1027,7 @@ func automaticStatusDOTDamageFromProfile(target *CombatFighter, buff *CombatBuff
 	// 不足以裁决；故此处显式标为实现假设，由 TestFullSkillNumericDOTIgnoreCutFollowsText 冻结，
 	// 一有新的客户端消费侧证据即改。记录位置：FIXED_EFFECTS.csv note、IMPLEMENTATION.md §10。
 	if damage > 0 && !prof.IgnoreCut && fighterHasDamageReductionBuff(target) {
-		damage = int32(float64(damage) * 800.0 / 1000.0)
+		damage = ApplyFlatDamageReduction800(damage, false)
 	}
 	if damage < 1 {
 		damage = 1

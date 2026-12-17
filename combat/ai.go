@@ -57,10 +57,17 @@ func (e *CombatEngine) logSkillLoadout() {
 		}
 		log.Printf("[Combat] 敌人装载 %s(pos%d) %d技 %s", f.Name, f.Position, len(parts), strings.Join(parts, " | "))
 	}
+	e.logBattleInitLocked()
 }
 
 // EnemyAct 敌人 AI 行动：选招 -> 选目标 -> 结算伤害
 func (e *CombatEngine) EnemyAct() *SkillExecutionResult {
+	return e.EnemyActWithPlan(nil)
+}
+
+// EnemyActWithPlan 敌人 AI 行动（可选消费防守方自定义自动技能方案，如演习真人镜像 DefendSet.AutoSkillIndex）。
+// slots 为空时与原 EnemyAct 逐路径等价。
+func (e *CombatEngine) EnemyActWithPlan(slots []SkillPlanSlot) *SkillExecutionResult {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -69,20 +76,41 @@ func (e *CombatEngine) EnemyAct() *SkillExecutionResult {
 		return nil
 	}
 	if IsFighterStunned(actor) {
-		log.Printf("[Combat] 敌人 %s 处于眩晕/控制状态无法行动", actor.Name)
+		log.Printf("[Combat] %s 敌人 %s 处于眩晕/控制状态无法行动", combatLogCtx(e), actor.Name)
+		e.logTurnSkipLocked(actor, "stunned")
 		return nil
 	}
-	sk := ChooseSkillFor(actor)
+	var sk *CombatSkill
+	if len(slots) > 0 {
+		sk = ChooseSkillForWithPlan(actor, slots, e.Enemies, e.Players)
+	} else {
+		sk = ChooseSkillForWithAllies(actor, e.Enemies, 0)
+	}
 	if sk == nil {
-		log.Printf("[Combat] 敌人 %s 无可用技能", actor.Name)
+		log.Printf("[Combat] %s 敌人 %s 无可用技能", combatLogCtx(e), actor.Name)
+		e.logTurnSkipLocked(actor, "no_skill")
 		return nil
 	}
-	// t40：目标由真实战斗状态决定（挑衅 > 默认 Boss > 最低 HP% > 首个存活），
+	// t40：目标由真实战斗状态决定（挑衅 > 防守方案 selectAutoPriority > 默认 Boss > 最低 HP% > 首个存活），
 	// 不再硬编码位置 1。全体技能仍由 ExecuteSkill 内部按 TargetAmount 展开，
 	// 这里的 targetPos 只是单目标锚点 / MainTarget 标记。
-	targetPos := e.enemyAITargetPosLocked(actor, sk)
-	log.Printf("[Combat] 敌人行动: %s 技能[%d]%s autoOrder=%d rate=%.2f charge=%v cd=%d target=%d",
-		actor.Name, sk.SkillPos, sk.Name, sk.AutoOrder, sk.TotalRate, sk.IsCharge, sk.CurrentCD, targetPos)
+	var targetPos int32
+	if len(slots) > 0 && e.tauntSourceLocked(actor) == nil {
+		if selectPrio := SkillPlanTargetPriority(slots, sk.SkillPos); selectPrio > 0 && !IsSelfOnlySkill(sk) {
+			pool := TargetPoolForSkill(sk, actor.Side, actor.Position, e.Players, e.Enemies)
+			if sk.BoxType == 1 {
+				pool = MaskHiddenTargetPool(sk, pool)
+			}
+			if picks := ChooseTargetsBySelectPriority(pool, sk.TargetAmount, selectPrio, actor); len(picks) > 0 && picks[0] != nil {
+				targetPos = picks[0].Position
+			}
+		}
+	}
+	if targetPos <= 0 {
+		targetPos = e.enemyAITargetPosLocked(actor, sk)
+	}
+	log.Printf("[Combat] 敌人行动: %s 技能[%d]%s autoOrder=%d rate=%.2f charge=%v cd=%d target=%d plan=%v",
+		actor.Name, sk.SkillPos, sk.Name, sk.AutoOrder, sk.TotalRate, sk.IsCharge, sk.CurrentCD, targetPos, len(slots) > 0)
 	// 选招、控制门、目标与执行共享同一写锁；施法必须走不重入的锁内核。
 	return e.executeSkillForActorLocked(actor, sk.SkillPos, targetPos, nil, false, false)
 }
@@ -159,11 +187,70 @@ func (e *CombatEngine) enemyAITargetPosLocked(actor *CombatFighter, sk *CombatSk
 		// 初始 100 表示「满血不替换自身」：与 Lua 的 lowestHpPct=1.0 + 严格 < 一致。
 		return lowestHPPercentPos(pool, actor.Position, 100)
 	}
-	// 敌方默认分支：bossEnemyPos -> minHpPctEnemyPos -> firstAlivePos -> 1。
-	if pos := firstAliveBossPos(pool); pos > 0 {
+	// 敌方默认分支（#4）：过滤隐匿 -> Boss 优先 -> SkillFWBattleRNG 按站位加权（1号位=2, 2/3/4等位=1）。
+	visiblePool := t261MaskHiddenPositions(pool)
+	if pos := firstAliveBossPos(visiblePool); pos > 0 {
 		return pos
 	}
-	return lowestHPPercentPos(pool, 1, 101)
+	return e.enemyWeightedTargetPosLocked(actor, visiblePool)
+}
+
+// enemyWeightedTargetPosLocked 在所有高优先级特例（挑衅/技能特例/隐匿过滤/Boss）之后，
+// 使用 SkillFWBattleRNG 对可见存活候选按站位加权随机选靶：1 号位权重=2，其余位置权重=1。
+// RLock 安全：只原子递增 aiTargetDrawSeq，已初始化的 e.skillFWLive.RNG 自带内部互斥锁。
+func (e *CombatEngine) enemyWeightedTargetPosLocked(actor *CombatFighter, pool map[int32]*CombatFighter) int32 {
+	alive := aliveSortedByPosition(pool)
+	if len(alive) == 0 {
+		return 1
+	}
+	if len(alive) == 1 {
+		return alive[0].Position
+	}
+	totalWeight := int32(0)
+	for _, u := range alive {
+		if u.Position == 1 {
+			totalWeight += 2
+		} else {
+			totalWeight += 1
+		}
+	}
+	if totalWeight <= 0 {
+		return alive[0].Position
+	}
+	seq := e.aiTargetDrawSeq.Add(1)
+	cause := "ai:weighted_target"
+	if actor != nil {
+		cause = "ai:weighted_target:" + string(actor.Side) + "#" + itoa32(actor.Position)
+	}
+	key := SkillFWRollKey{
+		BattleID:     int64(e.BattleID),
+		Scope:        SkillFWIdemScopeCast,
+		InvocationID: seq,
+		Axis:         SkillFWRollAxisTargetSelection,
+		Cause:        cause,
+	}
+	var rng *SkillFWBattleRNG
+	if rt := e.skillFWLive; rt != nil && rt.RNG != nil {
+		rng = rt.RNG
+	} else {
+		rng = SkillFWNewBattleRNG(int64(e.BattleID), skillFWBattleSeed(e))
+	}
+	pick, issues := rng.SkillFWDrawIndex(key, totalWeight, "ai:weighted_slot")
+	if skillFWHasBlockingIssue(issues) || pick < 0 {
+		return alive[0].Position
+	}
+	acc := int32(0)
+	for _, u := range alive {
+		w := int32(1)
+		if u.Position == 1 {
+			w = 2
+		}
+		acc += w
+		if pick < acc {
+			return u.Position
+		}
+	}
+	return alive[0].Position
 }
 
 // lowestHPPercentPos 返回存活单位中当前 HP 百分比最低者的位置；同百分比按位置升序。

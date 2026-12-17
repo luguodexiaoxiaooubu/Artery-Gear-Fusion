@@ -194,13 +194,13 @@ func (s *Store) CreatePlayer(accountID, name string, commanderID int32, channelI
 	}
 	s.playerFormations[uid] = formations
 
-	// 3. Initial 5 DIY Groups
+	// 3. Initial 5 DIY Groups (slot 1 unlocked by default; slots 2-5 gated by 99900089.data2)
 	var diyGroups []*model.DIYGroup
 	for i := int32(1); i <= 5; i++ {
 		group := &model.DIYGroup{
 			ID:           i,
 			Type:         1,
-			IsLock:       false,
+			IsLock:       i > 1,
 			Live2D:       false,
 			ArmorGirlID:  0,
 			FashionID:    0,
@@ -413,6 +413,10 @@ func (s *Store) normalizePlayerHomeProfileLocked(uid int32) bool {
 	}
 	if !same {
 		p.ShowIDs = norm
+		changed = true
+	}
+
+	if s.ensureDIYGroupsLocked(uid) {
 		changed = true
 	}
 

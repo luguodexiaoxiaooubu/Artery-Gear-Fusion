@@ -16,9 +16,6 @@ package combat
 // 但本树所有文案驱动的推条都用这一域，保持一致优于自创第二套时序。
 
 import (
-	"os"
-	"strings"
-
 	"server/skilltext"
 )
 
@@ -30,11 +27,7 @@ const t103GaugePushSwitchEnv = "AGF_GAUGE_PUSH"
 // 与 AGF_TARGETHP_MIX 同一口径：未设置 = 生效；0/false/no/off/n/disable/disabled = 关闭。
 // 每次调用重新读环境，不缓存（测试与热切换依赖）。
 func t103GaugePushDisabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(t103GaugePushSwitchEnv))) {
-	case "0", "false", "no", "off", "n", "disable", "disabled":
-		return true
-	}
-	return false
+	return !envSwitchGaugePush103.enabled()
 }
 
 // t103SelfGaugePush 返回本次施放应推进自身的行动条比例（0.08 = 8%）。

@@ -31,6 +31,7 @@ package handler
 
 import (
 	"log"
+	"sort"
 	"sync"
 	"time"
 
@@ -84,6 +85,29 @@ func rtaGradeForScore(score int32) int32 {
 	return best
 }
 
+// rtaGradeForRankAndScore 根据 RealtimearenaData_Xls 的积分门槛与排名门槛计算段位 ID（1..8），
+// 对齐客户端 work/device_lua_all/RTADataManager.lua:282-329 GetGradeIdByRankAndScore(rank, score)：
+//   - 按段位 ID 升序（最高段位 1 -> 最低段位 8）逐档检查；
+//   - 命中条件：score >= gradeUpPoint && (gradeUpRank == 0 || (rank > 0 && rank <= gradeUpRank))；
+//   - 无一命中（例如负分）时回退最低段位（最大 ID = 8）。
+func rtaGradeForRankAndScore(rank, score int32) int32 {
+	raw := config.AllRealtimeArenaGrades()
+	if len(raw) == 0 {
+		return 0
+	}
+	grades := make([]config.RealtimeArenaGradeEntry, len(raw))
+	copy(grades, raw)
+	sort.Slice(grades, func(i, j int) bool {
+		return grades[i].ID < grades[j].ID
+	})
+	for _, g := range grades {
+		if score >= g.GradeUpPoint && (g.GradeUpRank == 0 || (rank > 0 && rank <= g.GradeUpRank)) {
+			return g.ID
+		}
+	}
+	return grades[len(grades)-1].ID
+}
+
 // ---- 300000 GetRTAServerInfo ----
 
 // HandleServerInfo 处理 300000：下发 RTA 战斗服地址与本赛季状态。
@@ -94,9 +118,12 @@ func rtaGradeForScore(score int32) int32 {
 // 成功分支必须写满，失败分支只回 errorCode（客户端会走 ErrorMessageHandler）。
 func (h *RTAHandler) HandleServerInfo(uid int32, body []byte) []byte {
 	// 赛季/段位/积分以存档为准；赛季表 RealtimearenaseasonData_Xls 已转入
-	// server/data/config（config/rta_config.go 加载），存档缺赛季时按赛季表补齐。
+	// server/data/config（config/rta_config.go 加载），存档缺赛季时按赛季表补齐；
+	// 跨赛季时按 RealtimearenaseasonData.seasonRewardGrade1..8 幂等补发上赛季段位奖励。
 	if h.liveCoord() != nil {
 		h.ensureInitializedRTA(uid)
+	} else {
+		h.settleRTASeasonTransitionIfNeeded(uid, time.Now().Unix())
 	}
 	rta, _ := h.rtaSnapshot(uid)
 	var seasonID, rank, score int32
@@ -150,6 +177,57 @@ func (h *RTAHandler) rtaSnapshot(uid int32) (*model.RTAState, error) {
 	return st.RTA, nil
 }
 
+// settleRTASeasonTransitionIfNeeded 在 RTA 玩家赛季切换时（oldSeasonID > 0 且 != active.ID）
+// 原子推进至当前生效赛季，并在锁外幂等发放上赛季 RealtimearenaseasonData.seasonRewardGrade1..8 奖励。
+func (h *RTAHandler) settleRTASeasonTransitionIfNeeded(uid int32, now int64) {
+	if h == nil || h.store == nil || h.cfg == nil || uid <= 0 {
+		return
+	}
+	active, ok := h.cfg.ActiveRTASeason(now)
+	if !ok || active == nil || active.ID <= 0 {
+		return
+	}
+	var (
+		prevSeasonID    int32
+		prevScore       int32
+		prevRank        int32
+		prevPlaceNum    int32
+		prevPlaceAll    int32
+		didSeasonSwitch bool
+	)
+	_, err := h.store.WithCombat(uid, func(c *model.CombatState, p *model.Player) error {
+		rta := storage.EnsureRTALocked(p)
+		if rta.SeasonID == 0 {
+			rta.SeasonID = active.ID
+			return nil
+		}
+		if rta.SeasonID != active.ID {
+			didSeasonSwitch = true
+			prevSeasonID = rta.SeasonID
+			prevScore = rta.Score
+			prevRank = rta.Rank
+			prevPlaceNum = rta.PlacementNum
+			prevPlaceAll = rta.PlacementAll
+			rta.SeasonID = active.ID
+			rta.WinNum = 0
+			rta.LoseNum = 0
+			rta.DrawNum = 0
+			rta.RepeatedWinNum = 0
+			rta.PlacementNum = 0
+		}
+		return nil
+	})
+	if err != nil || !didSeasonSwitch || prevSeasonID <= 0 {
+		return
+	}
+	oldSeason, ok := h.cfg.RTASeason(prevSeasonID)
+	if !ok || oldSeason == nil {
+		return
+	}
+	grade := rtaGradeForRankAndScore(prevRank, prevScore)
+	h.store.SettleRTASeasonGradeRewards(uid, h.cfg, oldSeason, grade, prevPlaceNum, prevPlaceAll)
+}
+
 // ---- 300019 SaveIntDatas ----
 
 // HandleSaveIntDatas 处理 300019：保存客户端 integer 偏好位。
@@ -158,10 +236,16 @@ func (h *RTAHandler) rtaSnapshot(uid int32) (*model.RTAState, error) {
 // SaveIntDatas{repeated int32 datas=1} -> SaveIntDatas_S2C{required errorCode=1}。
 // 服务端原样保存整串（客户端 RequestCenter.lua:2480 SendSaveIntDatas(m_List)），
 // 不做语义解释——这是客户端自己的位标志数组，篡改语义会破坏客户端状态。
+const maxRTAIntDatas = 64
+
 func (h *RTAHandler) HandleSaveIntDatas(uid int32, body []byte) []byte {
 	datas, err := pb.SaveIntDatasReq(body)
 	if err != nil {
 		log.Printf("[RTA] 300019 解码失败 uid=%d err=%v", uid, err)
+		return pb.BuildSaveIntDatasS2C(int32(pb.Err_ParamError))
+	}
+	if len(datas) > maxRTAIntDatas {
+		log.Printf("[RTA] 300019 uid=%d datas 长度超限 (%d > %d)，拒绝", uid, len(datas), maxRTAIntDatas)
 		return pb.BuildSaveIntDatasS2C(int32(pb.Err_ParamError))
 	}
 	if _, err := h.store.WithCombat(uid, func(c *model.CombatState, p *model.Player) error {
@@ -261,15 +345,20 @@ func (h *RTAHandler) BuildSettlePush(uid, win, scoreDelta int32, demage []*pb.De
 // server 字段是客户端用于区分分区/服的字符串；本服单区，用战斗服地址常量，
 // 与 300000 下发的地址一致，客户端展示与重连逻辑都自洽。
 func (h *RTAHandler) rtaPlayerCard(uid int32) *pb.RTAPlayerData {
-	p, ok := h.store.GetPlayer(uid)
-	if !ok || p == nil {
+	var name string
+	var icon, headFrame int32
+	if !h.store.WithPlayerRLocked(uid, func(p *model.Player) {
+		name = p.Name
+		icon = p.Icon
+		headFrame = p.HeadFrame
+	}) {
 		return nil
 	}
 	rta, _ := h.rtaSnapshot(uid)
 	host, _ := rtaBattleEndpoint(uid)
 	out := &pb.RTAPlayerData{
 		Server: host,
-		Name:   p.Name,
+		Name:   name,
 		UID:    uid,
 		Rank:   0,
 		Score:  0,
@@ -285,10 +374,8 @@ func (h *RTAHandler) rtaPlayerCard(uid int32) *pb.RTAPlayerData {
 			out.RecentBan = append([]int32(nil), rta.BanList...)
 		}
 	}
-	// 头像/头像框：客户端 UI 显示用存档真实值；NameCard/CommanderBG 在 ChatInfo 里
-	// 有独立字段，RTAPLAYER 只有 head/icon 两个槽，按 storage 卡片口径取 Icon。
 	// 头像/头像框：客户端 UI 显示用存档真实值（RTAPLAYER 只有 head/icon 两个槽）
-	out.Icon = p.Icon
-	out.Head = p.HeadFrame
+	out.Icon = icon
+	out.Head = headFrame
 	return out
 }

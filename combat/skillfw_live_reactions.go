@@ -74,18 +74,17 @@ func (e *CombatEngine) skillFWHitObserversLocked(f skillFWHitObserverFacts) {
 	// t16 H9：15007785「受到攻击后生命值低于最大生命值的40%时，立刻发动「破晓形态」，
 	// 本次战斗一次」——受击结算后判定，真实执行成功才消耗这一次。
 	e.t16DawnFormOnDamagedLocked(target)
-	// b06：15004601 的「本次攻击不会被反击」原文带条件前缀「处于修罗模式时」，
-	// t67 的通用文本门只看句子不看条件（会把非模式施放也判成免反击），此处收紧。
+	// b06 / B-P1-04：15004601 与变体 15004605 的「本次攻击不会被反击」原文均带条件前缀「处于修罗模式时」，
+	// t67 的通用文本门只看句子不看条件（会把非模式施放也判成免反击），此处由 t296AllowCounterLocked
+	// 经 heroBatch06NoCounterHoldsLocked（覆盖 15004601/15004605）统一收紧。
 	// HOOK_B02（组02 t14）：修罗 S3 本次攻击不会被反击（括号收紧，原两项语义不变）。
 	allowCounter := e.t296AllowCounterLocked(actor, sk)
 	if f.ConditionalCounterAllowed != nil {
 		allowCounter = *f.ConditionalCounterAllowed
 	}
 	if allowCounter {
-		// t35：四 profile 持有者反击时执行「裂隙箭雨」本体（锁内 primitive，同周期）。
-		if e.applyLifestealCounterLocked(target, actor) {
-			// 已按原文用本技能反击；仍保留原反击阶段演出数据，不改变既有 t60 语义。
-		}
+		// HERO-P0-02: SP 蕾拉反击（裂隙箭雨）改为在 t60QueueCounterForHitLocked 内经真实反击率掷骰
+		// 与受控校验后唯一派发，不再在此处绕过反击率无条件必发。
 		e.t60QueueCounterForHitLocked(target, actor, landedDamage && dmgType == DmgTypeCrit)
 		// t35/D3：t296 正则匹配不到的三族「原文概率反击」（counter_text_t35.go）。
 		// 必须与其它反击通道同域同点：既继承 t67SkillNoCounter（「本次攻击不会被反击」），
@@ -152,7 +151,7 @@ func (e *CombatEngine) skillFWHitObserversLocked(f skillFWHitObserverFacts) {
 		CounterSuppressed: !allowCounter,
 	})
 	if landedDamage {
-		e.t61PostHitLocked(actor, target)
+		e.t61PostHitWithDeflectLocked(actor, target, deflected)
 		e.t67OnHitLocked(target, sk)
 		// t239/t280（enemy_passive_dispel 增量按文件合并）：敌人被动受击族，
 		// 时点与 t12/t216 相同（真实命中之后、目标存活、异阵营），谓词在族内部。
@@ -269,7 +268,7 @@ func (e *CombatEngine) skillFWCastReactionLocked(ctx *skillFWLiveCastContext) []
 		// 这一唯一偏斜事实，绝不二次掷骰），因此放在段循环结束、res 已收全偏斜记录的收尾点；
 		// 每次施放至多一次（b3L03ChaseDepth 递归门），追加段只入队（Stageparam=4）由 t60 扣血。
 		if len(res.DeflectedUnits) > 0 {
-			e.b3L03DeflectChaseLocked(actor, sk)
+			e.b3L03DeflectChaseLocked(actor, sk, res)
 		}
 		// t182：G4 共用族 7 条（15004385 万天低血全体追击 / 15100203·15100207·15102908·15107098·
 		// 15107198「并有 N% 概率追加使用具名技能」/ 15103003 随机可行动友军援助）。追加段同样只入队。
@@ -299,8 +298,8 @@ func (e *CombatEngine) skillFWCastReactionLocked(ctx *skillFWLiveCastContext) []
 		// 必须排在 t47 的「延长自身全部增益 1 回合」之后，避免新授予的状态被同次延长多算一回合。
 		e.b03L06SiriusKillClauseLocked(actor, sk, directKills)
 		e.b03L06HiddenPassiveLocked(actor, directKills)
-		// B02-G01(t2)：313/314 击杀派发爆裂赋能炮追击（!isExtraAction 域）。
-		e.b02MeierKillChaseLocked(actor, sk, directKills)
+		// B02-G01(t2) / HERO-P1-01b: 313/314 击杀派发爆裂赋能炮追击（同步保留自身推条份额）。
+		e.b02MeierKillChaseLocked(actor, sk, directKills, &postActionProceeding)
 		// t35/D5：击杀子句的原文驱动充能（t47 名单内的 id 在函数内跳过，不双充能）。
 		if ev := e.t35OnKillEnergyWithSkillLocked(actor, sk, directKills); len(ev) > 0 {
 			log.Printf("[COMBAT] t35 击杀充能 actor=%d CP=%d/%d ev=%v",
@@ -359,13 +358,11 @@ func (e *CombatEngine) skillFWCastReactionLocked(ctx *skillFWLiveCastContext) []
 		//    （与 t103/t113 同一注入点：常规行 Proceeding 归零之后再生效）。
 		e.l03TonyStunExtraKnockLocked(actor, sk, targets)
 		postActionProceeding += float32(l03MilvisSelfGauge(sk))
-		// B02-G06（lane06/t12）：15004202/204「延长目标附带的减益状态 N 回合」——原文句序
-		// 「造成伤害，延长…，并击退」，故排在伤害之后、t113 基础击退之前。
-		b02L06ExtendTargetDebuffsLocked(e, actor, sk, targets)
-		t113ApplyCastGaugeCooldown(e, actor, sk, targets, res, &postActionProceeding)
-		// B02-G06（lane06/t12）：15004204「目标身上每有 1 个减益状态，额外击退行动条 10%」——
-		// 只加「额外」部分，基础 30% 仍由上面的 t113（EnemyKnockFor）唯一结算，不重复扣。
-		e.b02L06ExtraKnockByDebuffLocked(actor, sk, targets)
+		// B02-G06（lane06/t12）/ HERO-P1-32：15004202/204「延长目标附带的减益状态 N 回合」——过滤偏斜/闪避并走抗性门。
+		b02L06ExtendTargetDebuffsFilteredLocked(e, actor, sk, targets, ctx.deflectedTargets, ctx.dodgedTargets)
+		t113ApplyCastGaugeCooldownFiltered(e, actor, sk, targets, ctx.deflectedTargets, ctx.dodgedTargets, res, &postActionProceeding)
+		// B02-G06（lane06/t12）/ HERO-P1-32：15004204「目标身上每有 1 个减益状态，额外击退行动条 10%」——过滤偏斜/闪避并走抗性门。
+		e.b02L06ExtraKnockByDebuffFilteredLocked(actor, sk, targets, ctx.deflectedTargets, ctx.dodgedTargets)
 		postActionProceeding += e.b03MichelleAfterSkillLocked(actor, sk, targets, res)
 		e.heroB04NoBuffKnockLocked(actor, sk, targets, res)
 		// B02-G04：15002804「同时击退目标行动条 30%」——通用 t113 因 F1 前向辖域被前句概率条款拦下，
@@ -403,11 +400,28 @@ func (e *CombatEngine) skillFWCastReactionLocked(ctx *skillFWLiveCastContext) []
 		// 与 t47 同一判定域（!isExtraAction），额外行动不触发。
 		e.t311OnAttackCastLocked(actor, sk)
 	}
+	// HERO-P1-04b: SP 蕾拉觉醒 S1（15021504）「暴击时造成速度下降 1 回合」——常规与额外行动均生效。
+	e.t50CastCritSpeedDownLocked(castCrit)
 	// 15600103 has no active-only condition in its original text. Extra actions
 	// do not pass through the tail reset above, so their credited kill lands now.
 	if isExtraAction {
 		if gauge := e.t47QuickChaseGaugeLocked(actor, directKills); gauge > 0 {
 			e.addProceedingLocked(actor, gauge)
+		}
+		// HERO-P2-04: 5 位经典核心战姬原文均未限定常规行动，在额外行动上同样放行：
+		// 千早 S2 暴击减 CD/延长、希里乌斯 EW20/30 击杀隐匿、爱丽丝 S1 lv7 随机友军推条、神乐 S1 基础治疗。
+		if castCritOccurred {
+			if !e.passivesDisabled && !e.fighterHasPassiveLockLocked(actor) {
+				e.b03L02HitoriUnitCDLocked(res, actor, true)
+			}
+			e.b03L02ChihayaCritProlongLocked(actor, sk, targets, true)
+		}
+		e.b03L06HiddenPassiveLocked(actor, directKills)
+		if !e.SkillFWLiveLocked().skillAllOwnsAliceRandomPushLocked(actor, sk) {
+			e.b3L03MarkAliceRandomAllyPush(actor, sk)
+		}
+		if sk != nil && sk.OverviewID == b03KaguraS1 {
+			e.b03KaguraS1CleanseLocked(actor)
 		}
 	}
 	// t125：施放后的原文效果（条件追加施放「万天」/ 条件推进行动条 / 援助者选择与攻击前治疗）。

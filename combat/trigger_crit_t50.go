@@ -276,7 +276,7 @@ func t50ReduceCooldownLocked(f *CombatFighter, skills []*CombatSkill, n int32) i
 	}
 	changed := 0
 	for _, sk := range skills {
-		if sk == nil || sk.CurrentCD <= 0 {
+		if sk == nil || sk.IsPassive || sk.CurrentCD <= 0 {
 			continue
 		}
 		next := sk.CurrentCD - n
@@ -325,26 +325,14 @@ func (e *CombatEngine) t50ApplyTimedStateLocked(src, target *CombatFighter, item
 	if stateID <= 0 {
 		return false
 	}
-	spec := BuffSpecFromConfig(stateID, dur)
-	if spec == nil {
-		return false
-	}
-	def, _ := config.GetConfigManager().GetBuffState(stateID)
-	isDebuff := def != nil && (def.Type == 2 || def.Type == 4)
-	spec.Label = label
-	if src != nil {
-		spec.SourceSide = src.Side
-		spec.SourcePos = src.Position
-	}
-	if isDebuff && src != nil && debuffResisted(src, target, ActiveBuffSpec{
-		ItemShowID: itemShow, StateID: stateID, Probability: 100, Duration: dur, IsDebuff: true,
-	}) {
-		e.queueBuffEffectLocked(buffEffectWire{
-			Side: string(target.Side), Pos: target.Position, EffectID: PseudoBuffEffectResist,
-		})
-		return false
-	}
-	return e.applyBuffLocked(target.Side, target.Position, spec)
+	return e.applyStateWithResistGateLocked(src, target, stateID, 100, dur, stateApplyOptions{
+		ItemShowID:       itemShow,
+		Cause:            label + ":resist",
+		Ordinal:          uint16(target.Position),
+		Label:            label,
+		LegacyHostile:    false, // 仅 bsType=2/4/控制状态（含 bsType=0 控制）走抵抗门
+		QueueResistFloat: true,
+	})
 }
 
 // t50ParsePct 从某 ID 某等级的原文取一个百分比/整数（fail-closed）。
@@ -499,6 +487,30 @@ func (e *CombatEngine) t50OnCastCritLocked(sum *t50CastCrit, res *SkillExecution
 	e.t114OnCastCritLocked(sum)
 }
 
+// t50CastCritSpeedDownLocked 处理 HERO-P1-04b（15021504 SP 蕾拉觉醒 S1）：
+// 「暴击时造成速度下降状态，持续1回合」——仅对本次真实暴击的目标施加（走正常抵抗门），
+// 作为 S1 主动技能本体词条，反击/追击暴击与被动封禁下同样生效。
+func (e *CombatEngine) t50CastCritSpeedDownLocked(sum *t50CastCrit) {
+	if e == nil || sum == nil || sum.Actor == nil || sum.Actor.IsDead || sum.Skill == nil {
+		return
+	}
+	if sum.Skill.OverviewID != 15021504 || len(sum.critVictims) == 0 {
+		return
+	}
+	for _, v := range sum.critVictims {
+		if v == nil || v.IsDead {
+			continue
+		}
+		e.applyStateWithResistGateLocked(sum.Actor, v, 50000049, 100, 1, stateApplyOptions{
+			ItemShowID:       50999209,
+			Cause:            "t50:crit-spddown:15021504:resist",
+			Ordinal:          uint16(v.Position),
+			Label:            "t50:crit-spddown:15021504",
+			QueueResistFloat: true,
+		})
+	}
+}
+
 // 组 2 15106602/15106698「暴击时对目标造成眩晕状态，持续N回合」。
 func (e *CombatEngine) t50CastCritStunLocked(sum *t50CastCrit) {
 	sk := sum.Skill
@@ -551,19 +563,15 @@ func (e *CombatEngine) t50CastChaseLocked(sum *t50CastCrit) {
 		if eCrit <= 0 || !legacyCritRoll(e, target, eCrit) {
 			return
 		}
-		dmg, _ := e.singleHitDamageWithCritLocked(sum.Actor, target, sum.Actor.EffectiveAtk(), rate, true)
-		e.t60Actions = append(e.t60Actions, t60Action{
+		e.queueSingleHitActionLocked(singleHitActionSpec{
 			Stageparam:    4,
-			ActorSide:     sum.Actor.Side,
-			ActorPos:      sum.Actor.Position,
-			TargetSide:    target.Side,
-			TargetPos:     target.Position,
-			DamageValue:   dmg,
-			FinalHp:       target.HP,
-			FinalShield:   target.Shield,
-			SkillSumID:    sk.SumID,
-			SkillBranchID: sk.BranchID,
-			SkillOvID:     sk.OverviewID,
+			Actor:         sum.Actor,
+			Target:        target,
+			Skill:         sk,
+			Rate:          rate,
+			Kind:          oathAttackFollowup,
+			HasForcedCrit: true,
+			ForcedCrit:    true,
 		})
 		penalty += step
 	}
@@ -611,7 +619,7 @@ func (e *CombatEngine) t50CastCritNamedLocked(sum *t50CastCrit) {
 	}
 	// 「有 N% 的概率」才掷骰；「追加使用」没有百分比 ⇒ 100%，不掷骰（概率与
 	// 「次数」互不代偿：掷骰失败就是没这次追加，而不是降级成别的次数）。
-	if prob < 100 && !t50Roll(prob) {
+	if prob < 100 && !e.rollT50PercentLocked(sum.Actor, prob, "t50:critcast:"+itoa32(sk.OverviewID), 0) {
 		return
 	}
 	cast := t50OwnSkillsByNameLocked(sum.Actor, name)
@@ -628,19 +636,13 @@ func (e *CombatEngine) t50CastCritNamedLocked(sum *t50CastCrit) {
 	if rate <= 0 {
 		rate = 1.0
 	}
-	dmg, _ := e.singleHitDamageLocked(sum.Actor, target, sum.Actor.EffectiveAtk(), rate)
-	e.t60Actions = append(e.t60Actions, t60Action{
-		Stageparam:    4,
-		ActorSide:     sum.Actor.Side,
-		ActorPos:      sum.Actor.Position,
-		TargetSide:    target.Side,
-		TargetPos:     target.Position,
-		DamageValue:   dmg,
-		FinalHp:       target.HP,
-		FinalShield:   target.Shield,
-		SkillSumID:    piece.SumID,
-		SkillBranchID: piece.BranchID,
-		SkillOvID:     piece.OverviewID,
+	e.queueSingleHitActionLocked(singleHitActionSpec{
+		Stageparam: 4,
+		Actor:      sum.Actor,
+		Target:     target,
+		Skill:      piece,
+		Rate:       rate,
+		Kind:       oathAttackFollowup,
 	})
 }
 
@@ -739,7 +741,20 @@ func skLevelForT50(sk *CombatSkill) int32 {
 // 直接跳过），由 t50CastCritStunLocked 在真实暴击时按 100% 施加。
 // 只对这两个 ID + 眩晕载体生效；其它技能的眩晕落子（如 15500009）完全不受影响。
 func t50CritOnlySpecGate(overviewID int32, specs []ActiveBuffSpec) []ActiveBuffSpec {
-	if len(specs) == 0 || !t50CritStunSkills[overviewID] {
+	if len(specs) == 0 {
+		return specs
+	}
+	// HERO-P1-04b: 15021504（SP 蕾拉觉醒 S1）「暴击时造成速度下降状态，持续1回合」
+	// 仅在真实暴击时由 t50CastCritSpeedDownLocked 施加，通用 Desc2 落子置 0。
+	if overviewID == 15021504 {
+		for i := range specs {
+			if specs[i].ItemShowID == 50999209 {
+				specs[i].Probability = 0
+			}
+		}
+		return specs
+	}
+	if !t50CritStunSkills[overviewID] {
 		return specs
 	}
 	for i := range specs {

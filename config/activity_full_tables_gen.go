@@ -3,6 +3,9 @@
 package config
 
 import (
+	"errors"
+	"log"
+	"os"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -607,7 +610,14 @@ func newActivityFullManagerEmbedded() *ActivityFullManager {
 
 func (afm *ActivityFullManager) loadOptionalJSONFromDir(dir string) {
 	var pr map[int32]*EventPointRankConfig
-	if err := loadJSONMap(filepath.Join(dir, "TimeeventpointrankData_Xls.json"), &pr); err == nil && len(pr) > 0 {
+	p := filepath.Join(dir, "TimeeventpointrankData_Xls.json")
+	if err := loadJSONMap(p, &pr); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("[CONFIG] TimeeventpointrankData_Xls 加载失败: path=%s err=%v", p, err)
+		}
+		return
+	}
+	if len(pr) > 0 {
 		afm.mu.Lock()
 		for k, v := range pr {
 			if v != nil {

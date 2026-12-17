@@ -180,16 +180,10 @@ var skillsFullModPart02Rules = map[int32]SkillFullModifierRule{
 			hasAtkUp := part01HasInfluence(actor, 1) || part01HasInfluence(actor, 1001)
 			hasDefUp := part01HasInfluence(actor, 2) || part01HasInfluence(actor, 1002)
 			if !hasAtkUp || !hasDefUp {
-				kept := actor.Buffs[:0]
-				for _, b := range actor.Buffs {
-					if b != nil && b.Application.Seq > preSeq {
-						if (!hasAtkUp && b.StateID == 40102144) || (!hasDefUp && b.StateID == 40502124) {
-							continue
-						}
-					}
-					kept = append(kept, b)
-				}
-				actor.Buffs = kept
+				e.removeFighterBuffsLocked(actor, "part02mod:15012803:strip", func(b *CombatBuff) bool {
+					return b.Application.Seq > preSeq &&
+						((!hasAtkUp && b.StateID == 40102144) || (!hasDefUp && b.StateID == 40502124))
+				})
 			}
 			if hasAtkUp {
 				part01ApplySelfBuff(e, actor, 40102144, 2, "part02mod:15012803:pierce")
@@ -236,12 +230,12 @@ var skillsFullModPart02Rules = map[int32]SkillFullModifierRule{
 				if skillAllRollHookForTest != nil {
 					if out, handled := skillAllRollHookForTest(chance); handled {
 						hit = out
-					} else if probabilityRollerCustom {
+					} else if isProbabilityRollerCustom() {
 						hit = probabilityRoller(chance / 10)
 					} else {
 						hit = rt.rollPermilleLocked(foe, chance, SkillFWRollAxisDispel, "part02:15013801:dispel", sourcePath, uint16(foe.Position))
 					}
-				} else if probabilityRollerCustom {
+				} else if isProbabilityRollerCustom() {
 					hit = probabilityRoller(chance / 10)
 				} else {
 					hit = rt.rollPermilleLocked(foe, chance, SkillFWRollAxisDispel, "part02:15013801:dispel", sourcePath, uint16(foe.Position))

@@ -78,7 +78,14 @@ func (e *CombatEngine) t16DawnFormOnDamagedLocked(defender *CombatFighter) bool 
 	if float64(defender.HP)*100 >= float64(defender.MaxHP)*pct {
 		return false
 	}
-	slot := t16SkillSlotOf(defender, t16DawnFormSkillID)
+	// D4-08: 优先匹配航点高难/普通版「破晓形态」(15007784 / 15007782)，再回退玩家版 15007702。
+	var slot, dawnID int32
+	for _, cand := range []int32{15007784, 15007782, t16DawnFormSkillID} {
+		if s := t16SkillSlotOf(defender, cand); s != 0 {
+			slot, dawnID = s, cand
+			break
+		}
+	}
 	if slot == 0 {
 		return false // 没有「破晓形态」本体 ⇒ 不消耗这一次（fail-closed）
 	}
@@ -89,7 +96,7 @@ func (e *CombatEngine) t16DawnFormOnDamagedLocked(defender *CombatFighter) bool 
 		slot:             slot,
 		targetPos:        0,
 		stageparam:       4,
-		key:              t35EventKey("t16:dawn-form", defender.ID, t16DawnFormSkillID),
+		key:              t35EventKey("t16:dawn-form", defender.ID, dawnID),
 	}) {
 		return false
 	}

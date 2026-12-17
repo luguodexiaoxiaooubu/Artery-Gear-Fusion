@@ -19,15 +19,16 @@ import (
 
 // SkillFW 抽样用途轴（RNG_AND_FAILURES §1：各用途分离，使用者各自抽样）。
 const (
-	SkillFWRollAxisAttackHit       = "attack_hit"
-	SkillFWRollAxisTargetSelection = "target_selection"
-	SkillFWRollAxisTrigger         = "trigger"
-	SkillFWRollAxisStatusHit       = "status_hit"
-	SkillFWRollAxisCritical        = "critical"
-	SkillFWRollAxisDeflection      = "deflection"
-	SkillFWRollAxisHeavyStrike     = "heavy_strike"
-	SkillFWRollAxisCount           = "count"
-	SkillFWRollAxisDispel          = "dispel"
+	SkillFWRollAxisAttackHit         = "attack_hit"
+	SkillFWRollAxisTargetSelection   = "target_selection"
+	SkillFWRollAxisTrigger           = "trigger"
+	SkillFWRollAxisStatusHit         = "status_hit"
+	SkillFWRollAxisCritical          = "critical"
+	SkillFWRollAxisDeflection        = "deflection"
+	SkillFWRollAxisHeavyStrike       = "heavy_strike"
+	SkillFWRollAxisCount             = "count"
+	SkillFWRollAxisDispel            = "dispel"
+	SkillFWRollAxisInitialProceeding = "initial_proceeding"
 )
 
 // 分布与算法标识：只登记本实现实际支持的单一 permille 分布与键化算法。
@@ -42,7 +43,8 @@ func skillFWRollAxisKnown(axis string) bool {
 	switch axis {
 	case SkillFWRollAxisAttackHit, SkillFWRollAxisTargetSelection, SkillFWRollAxisTrigger,
 		SkillFWRollAxisStatusHit, SkillFWRollAxisCritical, SkillFWRollAxisCount,
-		SkillFWRollAxisDispel, SkillFWRollAxisDeflection, SkillFWRollAxisHeavyStrike:
+		SkillFWRollAxisDispel, SkillFWRollAxisDeflection, SkillFWRollAxisHeavyStrike,
+		SkillFWRollAxisInitialProceeding:
 		return true
 	}
 	return false

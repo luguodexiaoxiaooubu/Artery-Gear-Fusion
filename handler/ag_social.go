@@ -24,6 +24,8 @@ package handler
 
 import (
 	"errors"
+	"sort"
+	"sync"
 	"time"
 
 	"server/config"
@@ -48,7 +50,14 @@ type AgSocialHandler struct {
 
 // NewAgSocialHandler 构造图鉴社交 handler。
 func NewAgSocialHandler(store *storage.Store) *AgSocialHandler {
-	cfg := config.GetConfigManager()
+	return NewAgSocialHandlerWithConfig(store, config.GetConfigManager())
+}
+
+// NewAgSocialHandlerWithConfig 使用指定 ConfigManager 构造图鉴社交 handler（cfg 为 nil 时回退全局单例）。
+func NewAgSocialHandlerWithConfig(store *storage.Store, cfg *config.ConfigManager) *AgSocialHandler {
+	if cfg == nil {
+		cfg = config.GetConfigManager()
+	}
 	return &AgSocialHandler{store: store, cfg: cfg}
 }
 
@@ -245,18 +254,126 @@ func (h *AgSocialHandler) HandleZanGet(uid int32, body []byte) []byte {
 	return raw
 }
 
-// BuildHandBookShowPush 构造 4037 HandBookShowPush（图鉴展示位全量）。无记录时返回 nil。
-func (h *AgSocialHandler) BuildHandBookShowPush(uid int32) []byte {
-	entries := h.store.AgShowEntries(uid)
-	if len(entries) == 0 {
+// defaultHandBookShowTime 是 4037 HandBookShowPush 默认下发的秒级 Unix 开放时间戳。
+// 真机 HandbookDataManager.CheckAGOpen（work/device_lua_all/HandbookDataManager.lua:269-292）
+// 对 type==1 && open~=1 的战姬检查 TimeCenter.Now() >= m_AGOpenServerData[tableId].showTime，
+// 正整数 1 满足所有当前/正常服务器时钟判定且符合 required int32 showTime 语义。
+const defaultHandBookShowTime int32 = 1
+
+type handBookShowDefaultsCache struct {
+	mu  sync.RWMutex
+	cfg *config.ConfigManager
+	ids []int32
+}
+
+var hbShowDefaults handBookShowDefaultsCache
+
+// defaultHandBookShowTableIDs 从配表选出原版已实装但 ArmorgirlData_Xls.open==0 的普通战姬表 ID（升序）。
+//
+// 权威筛选口径：
+//   - ag.Type == 1（CONST.AG_TYPE.NORMAL）&& ag.Open == 0 && ag.OpenOrder < 999
+//   - 且 config.HandbookAGGroupIDForTableID(ag.ID) 存在（UnlockData_Xls unlockContentType1 拥有图鉴组）
+//
+// 该口径精确命中 47 名后续版本实装战姬（自动排除 openOrder=999 的未实装占位与 1001xxxx 剧情/试用单位，
+// 且不重复下发 open==1 的静态已开放战姬）。配表未加载时安全返回 nil，不 panic。
+func defaultHandBookShowTableIDs(cfg *config.ConfigManager) []int32 {
+	if cfg == nil || !cfg.IsLoaded() {
 		return nil
 	}
-	beans := make([]*pb.HandBookShowWire, 0, len(entries))
-	for _, e := range entries {
-		if e == nil {
+	hbShowDefaults.mu.RLock()
+	if hbShowDefaults.cfg == cfg && len(hbShowDefaults.ids) > 0 {
+		ids := hbShowDefaults.ids
+		hbShowDefaults.mu.RUnlock()
+		return ids
+	}
+	hbShowDefaults.mu.RUnlock()
+
+	candidates, err := cfg.GMRewardCatalogCandidates(nil)
+	if err != nil {
+		return nil
+	}
+	ids := make([]int32, 0, 64)
+	seen := make(map[int32]struct{}, 64)
+	for _, c := range candidates {
+		if c.Domain != config.GMRewardDomainArmorGirl {
 			continue
 		}
-		beans = append(beans, &pb.HandBookShowWire{TableID: e.TableID, IsShow: e.IsShow, ShowTime: e.ShowTime})
+		if _, dup := seen[c.ID]; dup {
+			continue
+		}
+		ag, ok := cfg.GetArmorGirl(c.ID)
+		if !ok || ag == nil {
+			continue
+		}
+		if ag.Type != 1 || ag.Open != 0 || ag.OpenOrder >= 999 {
+			continue
+		}
+		if _, ok := config.HandbookAGGroupIDForTableID(ag.ID); !ok {
+			continue
+		}
+		seen[ag.ID] = struct{}{}
+		ids = append(ids, ag.ID)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if len(ids) > 0 {
+		hbShowDefaults.mu.Lock()
+		hbShowDefaults.cfg = cfg
+		hbShowDefaults.ids = ids
+		hbShowDefaults.mu.Unlock()
+	}
+	return ids
+}
+
+// BuildHandBookShowPush 构造 4037 HandBookShowPush（图鉴战姬动态开放状态全量）。
+//
+// 合并顺序：先写入配表权威筛选的已实装 open==0 战姬（默认 isShow=true, showTime=1），
+// 再按 tableId 合并/覆盖 h.store.AgShowEntries(uid) 中的单账号显式记录，最终按 tableId 升序
+// 输出确定性 wire 字节流。两者皆为空时返回 nil（不发空包）。
+func (h *AgSocialHandler) BuildHandBookShowPush(uid int32) []byte {
+	if h == nil {
+		return nil
+	}
+	cfg := h.cfg
+	if cfg == nil {
+		cfg = config.GetConfigManager()
+	}
+	defaultIDs := defaultHandBookShowTableIDs(cfg)
+	var entries []*storage.AgShowEntry
+	if h.store != nil {
+		entries = h.store.AgShowEntries(uid)
+	}
+	if len(defaultIDs) == 0 && len(entries) == 0 {
+		return nil
+	}
+	merged := make(map[int32]*pb.HandBookShowWire, len(defaultIDs)+len(entries))
+	for _, id := range defaultIDs {
+		merged[id] = &pb.HandBookShowWire{
+			TableID:  id,
+			IsShow:   true,
+			ShowTime: defaultHandBookShowTime,
+		}
+	}
+	for _, e := range entries {
+		if e == nil || e.TableID <= 0 {
+			continue
+		}
+		merged[e.TableID] = &pb.HandBookShowWire{
+			TableID:  e.TableID,
+			IsShow:   e.IsShow,
+			ShowTime: e.ShowTime,
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	ids := make([]int32, 0, len(merged))
+	for id := range merged {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	beans := make([]*pb.HandBookShowWire, 0, len(ids))
+	for _, id := range ids {
+		beans = append(beans, merged[id])
 	}
 	raw, err := pb.MarshalHandBookShowPush(beans)
 	if err != nil {

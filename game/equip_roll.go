@@ -254,6 +254,45 @@ func subAttrRangeUsable(propID, intensify int32) bool {
 	return max > 0
 }
 
+// PickSubAttrPropIDForStarWithRand 在指定星级标准副词条池中，按 targetIntensify 档位与未占用属性集均匀抽一个 propID。
+// 与全局 PickSubAttrPropID 不同，本函数严格按星级隔离候选池（config.SubAttrCandidatesForStar），
+// 防止 2★~6★ 装备重掷时串星级或抽到 7★/8★、序章/NPC 词条行。
+func PickSubAttrPropIDForStarWithRand(star, targetIntensify int32, used map[int32]bool, r *rand.Rand) (propID, propEnum int32, ok bool) {
+	cfg := config.GetConfigManager()
+	cands := cfg.SubAttrCandidatesForStar(star, targetIntensify)
+	if len(cands) == 0 {
+		return 0, 0, false
+	}
+	type eligible struct {
+		pid  int32
+		enum int32
+	}
+	pool := make([]eligible, 0, len(cands))
+	for _, pid := range cands {
+		enum, has := cfg.SubAttrPropEnum(pid)
+		if !has {
+			continue
+		}
+		if used != nil && used[enum] {
+			continue
+		}
+		if !subAttrRangeUsable(pid, targetIntensify) {
+			continue
+		}
+		pool = append(pool, eligible{pid: pid, enum: enum})
+	}
+	if len(pool) == 0 {
+		return 0, 0, false
+	}
+	chosen := pool[subAttrIntnWithRand(r, len(pool))]
+	return chosen.pid, chosen.enum, true
+}
+
+// PickSubAttrPropIDForStar 从指定星级标准副词条池中均匀抽一个未占用的 propID（全局随机源）。
+func PickSubAttrPropIDForStar(star, targetIntensify int32, used map[int32]bool) (propID, propEnum int32, ok bool) {
+	return PickSubAttrPropIDForStarWithRand(star, targetIntensify, used, nil)
+}
+
 // PickSubAttrPropID 从"RegionColour 覆盖 targetIntensify"的候选池中均匀抽一个 propID。
 //
 // 【红线 2 的唯一定义处】候选池必须按目标档位过滤（config.SubAttrCandidates）：

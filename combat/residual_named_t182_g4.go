@@ -203,18 +203,17 @@ func (e *CombatEngine) t182G4DispatchChase(actor *CombatFighter, piece *CombatSk
 		if tgt == nil || tgt.IsDead {
 			continue
 		}
-		dmg, _ := e.singleHitDamageLocked(actor, tgt, actor.EffectiveAtk(), rate)
-		if dmg < 1 {
-			dmg = 1
+		if _, ok := e.queueSingleHitActionLocked(singleHitActionSpec{
+			Stageparam: 4,
+			Actor:      actor,
+			Target:     tgt,
+			Skill:      piece,
+			Rate:       rate,
+			Kind:       oathAttackFollowup,
+			BatchKey:   batchKey,
+		}); ok {
+			sent++
 		}
-		e.t60Actions = append(e.t60Actions, t60Action{
-			Stageparam: 4, ActorSide: actor.Side, ActorPos: actor.Position,
-			TargetSide: tgt.Side, TargetPos: tgt.Position,
-			DamageValue: dmg, FinalHp: tgt.HP, FinalShield: tgt.Shield,
-			SkillSumID: piece.SumID, SkillBranchID: piece.BranchID, SkillOvID: piece.OverviewID,
-			BatchKey: batchKey,
-		})
-		sent++
 	}
 	return sent
 }
@@ -240,7 +239,7 @@ func (e *CombatEngine) t182G4AfterCastLocked(actor *CombatFighter, cast *CombatS
 			log.Printf("[T182G4] %d lv=%d 追加原文解析失败 ⇒ 不追加", cast.OverviewID, cast.SkillLevel)
 		} else if prob <= 0 {
 			log.Printf("[T182G4] %d 追加概率=%d 非法 ⇒ 不追加", cast.OverviewID, prob)
-		} else if prob < 100 && !t50Roll(prob) {
+		} else if prob < 100 && !e.rollT50PercentLocked(actor, prob, "t182g4:probchase:"+itoa32(cast.OverviewID), uint16(actor.Position)) {
 			// 「有 N% 的概率」才掷骰；未命中就是没有这次追加，不降级成别的行为。
 		} else if piece, ok := t182G4HeldSkillForClause(actor, name); ok {
 			// 目标：原文带「优先攻击攻击力最高的敌人」时，追加段也锚到该目标（同一 targetpicker）；

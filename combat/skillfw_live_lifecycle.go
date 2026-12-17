@@ -159,6 +159,7 @@ func (rt *SkillFWLiveRuntime) BeginWaveLocked() bool {
 	e.CurrentActor = nil
 	e.LastSkillRes = nil
 	e.actedThisRound = make(map[string]bool)
+	e.currentActorGaugeConsumed = false
 	e.extraTurnQueue = nil
 	e.currentTurnIsExtra = false
 	e.StoryTriggered = false
@@ -178,8 +179,15 @@ func (rt *SkillFWLiveRuntime) BeginWaveLocked() bool {
 	if e.supportAssistEnterRound > 0 {
 		e.supportAssistEnterRound = 1
 	}
-	// Step 3.3：PvE 换波保留存活角色身上的 Buff/Debuff 剩余回合（随 6014 showbufflist 带入下一波），
-	// 仅将 IsNew 置 false 避免换波重播施加特效；hasStartedFirstTurn 绝不清零。
+	// Step 3.3 + [CALIBRATED-USER-AUTH-20261208] HOLD-ENG-04：
+	// PvE 换波保留存活角色身上的 Buff/Debuff 剩余回合（随 6014 showbufflist 带入下一波），
+	// 仅将 IsNew 置 false 避免换波重播施加特效；同时将我方行动条 Proceeding 归零，
+	// 使新一波与新入场敌军从同一起跑线重新跑条（hasStartedFirstTurn 绝不清零）。
+	for _, pos := range combatPositions() {
+		if p := e.Players[pos]; p != nil {
+			p.Proceeding = 0
+		}
+	}
 	for _, f := range rt.FightersLocked() {
 		if f == nil {
 			continue

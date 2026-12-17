@@ -272,19 +272,22 @@ type phase3bS04NightWitchState struct {
 	morphed map[phase3bS04NightWitchWaveKey]bool
 }
 
-var phase3bS04NightWitchStates sync.Map // *CombatEngine -> *phase3bS04NightWitchState
-
 func phase3bS04NightWitchStateForEngine(e *CombatEngine) *phase3bS04NightWitchState {
-	if v, ok := phase3bS04NightWitchStates.Load(e); ok {
-		return v.(*phase3bS04NightWitchState)
+	if e == nil {
+		return nil
+	}
+	if st := e.phase3bS04NightWitchState.Load(); st != nil {
+		return st
 	}
 	st := &phase3bS04NightWitchState{
 		hits:     make(map[phase3bS04NightWitchKey]int32),
 		lastCast: make(map[phase3bS04NightWitchKey]uint64),
 		morphed:  make(map[phase3bS04NightWitchWaveKey]bool),
 	}
-	actual, _ := phase3bS04NightWitchStates.LoadOrStore(e, st)
-	return actual.(*phase3bS04NightWitchState)
+	if e.phase3bS04NightWitchState.CompareAndSwap(nil, st) {
+		return st
+	}
+	return e.phase3bS04NightWitchState.Load()
 }
 
 func phase3bS04IsNightWitchMorphSkill(ovID int32) bool {
@@ -365,19 +368,14 @@ func phase3bS04NightWitchMorphRule() SkillFullModifierRule {
 // phase3bS04RemoveNightWitchImmortalLocked 摘除 5004 不屈 150902110：
 // 既有 buff 实例 + 被动技能载荷同时清理。后者防的是「换波清 buff 后
 // AttachPassiveSkills 按 f.Skills[*].Passives 原样重挂」这条通道。
-func phase3bS04RemoveNightWitchImmortalLocked(boss *CombatFighter, passiveSk *CombatSkill) {
+func phase3bS04RemoveNightWitchImmortalLocked(e *CombatEngine, boss *CombatFighter, passiveSk *CombatSkill) {
 	if boss == nil {
 		return
 	}
 	if len(boss.Buffs) > 0 {
-		kept := boss.Buffs[:0]
-		for _, b := range boss.Buffs {
-			if b == nil || b.StateID == phase3bS04StateNightWitchImmortal {
-				continue
-			}
-			kept = append(kept, b)
-		}
-		boss.Buffs = kept
+		e.removeFighterBuffsLocked(boss, "night_witch_remove_immortal", func(b *CombatBuff) bool {
+			return b.StateID == phase3bS04StateNightWitchImmortal
+		})
 	}
 	if passiveSk != nil && len(passiveSk.Passives) > 0 {
 		kept := make([]int32, 0, len(passiveSk.Passives))
@@ -465,15 +463,15 @@ func (e *CombatEngine) phase3bS04NightWitchMorphLocked(boss *CombatFighter, pass
 	// 2) 清除自身全部减益状态。
 	e.ExecuteDispelLocked(boss, 2, 0)
 	// 3) 摘除不屈 150902110（buff + 被动载荷）。
-	phase3bS04RemoveNightWitchImmortalLocked(boss, passiveSk)
+	phase3bS04RemoveNightWitchImmortalLocked(e, boss, passiveSk)
 	// 4) 恢复一半生命值（禁疗仍有效：清减益已先行，禁疗为减益会被一并清掉）。
 	maxHP := boss.EffectiveMaxHP()
 	rawHeal := maxHP / 2
 	if rawHeal < 1 {
 		rawHeal = 1
 	}
-	skillFullHealFighterLocked(e, boss, boss, rawHeal, res)
-	// 5) 减少自身冷却时间 + 刷新技能列表，再下发变身舞台。
+	actualHeal := skillFullHealFighterLocked(e, boss, boss, rawHeal, res)
+	// 5) 减少自身冷却时间 + 刷新技能列表，再按调用边界（6018 段内 vs 6016 回合边界）下发变身同步。
 	part04AdjustAllCDsLocked(boss, -1)
 	boss.SkillListPb = BuildSkillListPb(boss, e.Players, e.Enemies)
 
@@ -481,16 +479,37 @@ func (e *CombatEngine) phase3bS04NightWitchMorphLocked(boss *CombatFighter, pass
 	if morphCast == nil || morphSlot == 0 {
 		return true
 	}
-	e.t35RunExtraLocked(t35ExtraReq{
-		actor:            boss.ID,
-		actorRef:         t35ActorRefForEngineLocked(e, boss),
-		actorRefRequired: true,
-		slot:             morphSlot,
-		targetPos:        boss.Position,
-		stageparam:       4,
-		key:              t35EventKey("part04:nightwitch:morph", boss.ID, passiveSk.OverviewID) + "|wave=" + itoa32(e.Wave),
-		skill:            morphCast,
-	})
+	if e.inStage {
+		ran := e.t35RunExtraLocked(t35ExtraReq{
+			actor:            boss.ID,
+			actorRef:         t35ActorRefForEngineLocked(e, boss),
+			actorRefRequired: true,
+			slot:             morphSlot,
+			targetPos:        boss.Position,
+			stageparam:       4,
+			key:              t35EventKey("part04:nightwitch:morph", boss.ID, passiveSk.OverviewID) + "|wave=" + itoa32(e.Wave),
+			skill:            morphCast,
+		})
+		if !ran {
+			e.morphLocked(boss, morphCast, nil)
+		}
+		return true
+	}
+	// B23: 回合结束 HP==1 边界变身发生在 AdvanceTimeline（即将下发 6016 RoundStart_S2C_Push），
+	// 不得将 11902104/11902108 滞留在 6016 不消费的 pendingExtraStages 中（下一回合被击杀会被死人过滤吞掉）。
+	// 直接就地切换形态并写入 6016 Preparebelist(51999998 治疗) + Patchlist(DelayDisplayPatch 重建形态单位)。
+	e.morphLocked(boss, morphCast, nil)
+	if actualHeal > 0 && IsValidBuffEffectID(genericHealBuffEffectID) {
+		e.queueBuffEffectLocked(buffEffectWire{
+			Side:     string(boss.Side),
+			Pos:      boss.Position,
+			EffectID: genericHealBuffEffectID,
+			Param1:   float32(actualHeal),
+			Param2:   float32(boss.HP),
+			Param3:   float32(boss.Shield),
+		})
+	}
+	wave2NpBRecordBoundaryPatchLocked(e, boss)
 	return true
 }
 
@@ -588,7 +607,7 @@ func phase3bS04KrakenNonBalancedRule() SkillFullModifierRule {
 				return 1.0
 			}
 			if mgr := config.GetConfigManager(); mgr != nil {
-				if ag, ok := mgr.GetArmorGirl(target.ID); ok && ag != nil && ag.Career != 2 {
+				if ag, ok := mgr.GetArmorGirl(target.ID); ok && ag != nil && ag.Career != 3 {
 					return 1.50
 				}
 			}
@@ -636,7 +655,9 @@ func phase3bS04SyncScorpionInvincibleLocked(e *CombatEngine, holder *CombatFight
 			phase3bS04ApplyPermanentBuffDirect(e, holder, holder, phase3bS04StateInvinciblePerm, "part04:15902605:invincible")
 		}
 	} else {
-		part04RemoveBuffStateLocked(holder, phase3bS04StateInvinciblePerm)
+		e.removeFighterBuffsLocked(holder, "part04_15902605_remove_invincible", func(b *CombatBuff) bool {
+			return b.StateID == phase3bS04StateInvinciblePerm
+		})
 	}
 }
 
@@ -656,7 +677,9 @@ func phase3bS04SyncUndispellableDefDownLocked(e *CombatEngine, holder *CombatFig
 				phase3bS04ApplyPermanentBuffDirect(e, holder, foe, phase3bS04StateDefDownPerm, "part04:15902429:defdown")
 			}
 		} else {
-			part04RemoveBuffStateLocked(foe, phase3bS04StateDefDownPerm)
+			e.removeFighterBuffsLocked(foe, "part04_15902429_remove_defdown", func(b *CombatBuff) bool {
+				return b.StateID == phase3bS04StateDefDownPerm
+			})
 		}
 	}
 }
@@ -720,18 +743,16 @@ func phase3bS04DispelOneEnemyImmunityLocked(e *CombatEngine, holder *CombatFight
 		return false
 	}
 	tgt := picked[0]
-	kept := tgt.Buffs[:0]
 	removed := false
-	for _, b := range tgt.Buffs {
-		if !removed && b != nil && b.Duration > 0 {
+	e.removeFighterBuffsLocked(tgt, "phase3b_s04_dispel_imm", func(b *CombatBuff) bool {
+		if !removed && b.Duration > 0 {
 			if st, ok := mgr.GetBuffState(b.StateID); ok && st != nil && st.Type != 0 && IsImmunityInfluence(st.Influence) {
 				removed = true
-				continue
+				return true
 			}
 		}
-		kept = append(kept, b)
-	}
-	tgt.Buffs = kept
+		return false
+	})
 	if removed {
 		e.queueBuffEffectLocked(buffEffectWire{Side: string(tgt.Side), Pos: tgt.Position, EffectID: BuffEffectDispelBuff})
 	}
@@ -765,7 +786,8 @@ func (e *CombatEngine) phase3bS04OnTurnEndLocked(actor *CombatFighter) {
 		if holder == nil || holder.IsDead {
 			return
 		}
-		for _, sk := range holder.Skills {
+		for _, slot := range skillFWLiveFighterSlots(holder) {
+			sk := holder.Skills[slot]
 			if sk == nil {
 				continue
 			}
@@ -884,7 +906,7 @@ func phase3bS04EnemyTargetsSlot1(sk *CombatSkill) bool {
 		return false
 	}
 	switch sk.OverviewID {
-	case 15902401, 15902404, 15902405, 15904202, 15904302:
+	case 15017672, 15017675, 15902401, 15902404, 15902405, 15904202, 15904302, 15904305:
 		return true
 	}
 	return false

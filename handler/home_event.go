@@ -42,7 +42,7 @@ func (h *HomeHandler) HandleHomeEventTrigger(uid int32, body []byte) ([]byte, []
 		log.Printf("[HOME] 14017 uid=%d eventIds=%v 拒绝: %v", uid, req.GetEventId(), err)
 		return homeEventTriggerRsp(code), nil
 	}
-	log.Printf("[HOME] 14017 uid=%d 触发母舰事件 %v（本次新增 %v）", uid, req.GetEventId(), newly)
+	log.Printf("[HOME][FLEET] 14017 uid=%d 触发母舰事件 %v（本次新增 %v）", uid, req.GetEventId(), newly)
 	return homeEventTriggerRsp(pb.Err_Success), newly
 }
 

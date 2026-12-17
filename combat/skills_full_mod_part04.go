@@ -50,6 +50,7 @@ type part04RuntimeState struct {
 	// 暴击多个目标也只能减 1 回合 CD，故用 CastID 做施放级幂等门。
 	s5002CritCast        map[part04BattleActorKey]uint64
 	radarBurnUntilEnd    map[part04BattleActorKey]bool
+	radarBurnTurnsLeft   map[part04BattleActorKey]int32
 	puppetStacks         map[part04BattleActorKey]int32
 	s2016CounterRound    map[part04BattleRoundKey]bool
 	s5105CounterRound    map[part04BattleRoundKey]bool
@@ -89,6 +90,7 @@ func (e *CombatEngine) part04RuntimeStateLocked() *part04RuntimeState {
 			threshold30Used:      make(map[part04BattleActorKey]bool),
 			s5002CritCast:        make(map[part04BattleActorKey]uint64),
 			radarBurnUntilEnd:    make(map[part04BattleActorKey]bool),
+			radarBurnTurnsLeft:   make(map[part04BattleActorKey]int32),
 			puppetStacks:         make(map[part04BattleActorKey]int32),
 			s2016CounterRound:    make(map[part04BattleRoundKey]bool),
 			s5105CounterRound:    make(map[part04BattleRoundKey]bool),
@@ -108,6 +110,30 @@ func (e *CombatEngine) part04RuntimeStateLocked() *part04RuntimeState {
 func (e *CombatEngine) resetPart04RuntimeLocked() {
 	if e != nil {
 		e.part04Runtime = nil
+	}
+}
+
+// part04OnActorTurnEndLocked 清理在自身回合结束时到期的 part04 瞬态标记
+// （如 15904104 雷达制导「到下次自身回合结束前」的反击烧伤窗口）。
+func (e *CombatEngine) part04OnActorTurnEndLocked(actor *CombatFighter) {
+	if e == nil || actor == nil || e.part04Runtime == nil {
+		return
+	}
+	st := e.part04Runtime
+	if len(st.radarBurnUntilEnd) == 0 && len(st.radarBurnTurnsLeft) == 0 {
+		return
+	}
+	k := part04Key(e, actor)
+	if !st.radarBurnUntilEnd[k] {
+		delete(st.radarBurnTurnsLeft, k)
+		return
+	}
+	left := st.radarBurnTurnsLeft[k]
+	if left <= 1 {
+		delete(st.radarBurnUntilEnd, k)
+		delete(st.radarBurnTurnsLeft, k)
+	} else {
+		st.radarBurnTurnsLeft[k] = left - 1
 	}
 }
 
@@ -252,10 +278,13 @@ func part04ApplyDebuffWithResist(e *CombatEngine, actor, target *CombatFighter, 
 	if probPct < 100 && !e.rollActiveBuffProbabilityLocked(target, probPct, label+":prob", 0) {
 		return false
 	}
-	if !ignoreResist && e.debuffResistedLocked(actor, target, ActiveBuffSpec{}, label, 0) {
-		return false
-	}
-	return part04ApplyBuffDirect(e, actor, target, stateID, dur, label)
+	return e.applyStateWithResistGateLocked(actor, target, stateID, probPct, dur, stateApplyOptions{
+		Cause:              label,
+		Label:              label,
+		IgnoreResist:       ignoreResist,
+		LegacyHostile:      true,
+		IncludeAtkSnapshot: true,
+	})
 }
 
 func part04AdjustAllCDsLocked(f *CombatFighter, delta int32) {
@@ -497,10 +526,6 @@ func part04RunExtraSkill(e *CombatEngine, actor *CombatFighter, slot int32, sk *
 	})
 }
 
-func part04IsPVP(e *CombatEngine) bool {
-	return e != nil && (e.BattleType == 6 || e.BattleType == 15 || e.BattleType == 18)
-}
-
 func part04SyntheticSkill(ovID, lv, boxType, ta int32, rate float64, _ bool) *CombatSkill {
 	sumID, branchID, skillPos, _ := resolveDisplaySkillSpec(nil, ovID, lv)
 	return &CombatSkill{
@@ -694,32 +719,24 @@ func part04S019703Rule(stepAtk1000, maxCap int32) SkillFullModifierRule {
 	}
 }
 
-func part04StripInfluencesLocked(f *CombatFighter, infs ...int32) {
+func part04StripInfluencesLocked(e *CombatEngine, f *CombatFighter, infs ...int32) {
 	if f == nil || len(f.Buffs) == 0 {
 		return
 	}
 	mgr := config.GetConfigManager()
-	kept := f.Buffs[:0]
-	for _, b := range f.Buffs {
-		if b == nil {
-			continue
-		}
-		match := false
-		if mgr != nil {
-			if st, ok := mgr.GetBuffState(b.StateID); ok && st != nil {
-				for _, inf := range infs {
-					if st.Influence == inf {
-						match = true
-						break
-					}
+	if mgr == nil {
+		return
+	}
+	e.removeFighterBuffsLocked(f, "part04_strip_inf", func(b *CombatBuff) bool {
+		if st, ok := mgr.GetBuffState(b.StateID); ok && st != nil {
+			for _, inf := range infs {
+				if st.Influence == inf {
+					return true
 				}
 			}
 		}
-		if !match {
-			kept = append(kept, b)
-		}
-	}
-	f.Buffs = kept
+		return false
+	})
 }
 
 func part04S022002Rule(cdRounds int32, push10 bool) SkillFullModifierRule {
@@ -762,7 +779,10 @@ func part04S022002Rule(cdRounds int32, push10 bool) SkillFullModifierRule {
 				return false
 			}
 			state.allyLethalLastRound[k] = e.Round
-			part04StripInfluencesLocked(target, 5105, 5114)
+			// BUG-SP-01 (I18nData_Xls_1.lua:2453-2562):
+			// 「该技能仅在触发过自身「驱逐」的被动效果后可使用 1 次」——被动救人触发后解锁 1 次 S2 主动施放。
+			holder.SPSurielS2Charges = 1
+			part04StripInfluencesLocked(e, target, 5105, 5114)
 			part04ApplyBuffDirect(e, holder, target, 50071310, 1, "part04:15022002:save")
 			if push10 {
 				e.addProceedingLocked(holder, 0.10)
@@ -1180,6 +1200,10 @@ func part04S040103Rule(withSplash bool) SkillFullModifierRule {
 			if !withSplash || e == nil || actor == nil || actor.IsDead || target == nil || target.IsDead || target.Side == actor.Side {
 				return
 			}
+			// HERO-P1-25b: 莱莎 EW+10..+30（15400112..14）偏斜时不得触发溅射追伤。
+			if stHA := e.heroAuditState.Load(); stHA != nil && stHA.lastHitDeflected {
+				return
+			}
 			raw := float64(actor.EffectiveAtk()) * 0.424
 			dmg := skillFullMitigatedRawDamage(raw, target.EffectiveDef(), 0.70)
 			if dmg > 0 {
@@ -1317,7 +1341,7 @@ func part04ShieldStateIDForSkill(ovID, lv int32) int32 {
 
 func part04S042604Rule() SkillFullModifierRule {
 	base := part04S042603Rule()
-	base.PostCastAfterReset = func(e *CombatEngine, actor *CombatFighter, sk *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
+	base.PostCastPreSnapshot = func(e *CombatEngine, actor *CombatFighter, sk *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
 		if e == nil || actor == nil || actor.IsDead || sk == nil {
 			return
 		}
@@ -1337,7 +1361,7 @@ func part04RemoveBuffStateLocked(f *CombatFighter, stateID int32) {
 	removeBuffStateLocked(f, stateID)
 }
 
-func part04RemoveBuffsByInfluenceLocked(f *CombatFighter, inf int32) {
+func part04RemoveBuffsByInfluenceLocked(e *CombatEngine, f *CombatFighter, inf int32) {
 	if f == nil || len(f.Buffs) == 0 {
 		return
 	}
@@ -1345,24 +1369,31 @@ func part04RemoveBuffsByInfluenceLocked(f *CombatFighter, inf int32) {
 	if mgr == nil {
 		return
 	}
-	kept := f.Buffs[:0]
-	for _, b := range f.Buffs {
-		if b != nil && b.Duration > 0 {
-			if st, ok := mgr.GetBuffState(b.StateID); ok && st != nil && st.Influence == inf {
-				continue
-			}
+	e.removeFighterBuffsLocked(f, "part04_remove_inf", func(b *CombatBuff) bool {
+		if b.Duration <= 0 {
+			return false
 		}
-		kept = append(kept, b)
-	}
-	f.Buffs = kept
+		st, ok := mgr.GetBuffState(b.StateID)
+		return ok && st != nil && st.Influence == inf
+	})
 }
 
 func part04TriggerS040102Hit(e *CombatEngine, holder, attacker *CombatFighter, passiveSk *CombatSkill) {
 	if e == nil || holder == nil || holder.IsDead || passiveSk == nil {
 		return
 	}
+	// [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-04: 面对多目标 AoE 攻击时，莱莎 S2 (15400102)
+	// 受击 +20 CP 每次敌方技能施放最多触发 1 次（按 castSeq 跟踪，防 4 目标 AoE 一次涨 +80 CP）。
+	if !e.heroAuditClaimCastTriggerLocked(holder, "ryza_15400102") {
+		return
+	}
 	e.t35AddCPLocked(holder, 20)
-	if holder.CP >= 100 && !e.t35Draining {
+	if holder.CP >= 100 {
+		// HERO-P2-09: 在反击/追击排空（t35Draining）期间满 100 能量不得吞掉追击，挂起待排空后立刻补放。
+		if e.t35Draining {
+			e.heroAuditStateLocked().ryzaPendingChase[e.heroAuditActorRefLocked(holder)] = true
+			return
+		}
 		if foes := e.t47LivingFoesLocked(holder); len(foes) > 0 {
 			rate := part04RateByLv040102[part04LvIdx(passiveSk, len(part04RateByLv040102))]
 			syn := part04SyntheticSkill(passiveSk.OverviewID, passiveSk.SkillLevel, 1, -1, rate, holder.Side == SideEnemy)
@@ -1381,12 +1412,15 @@ func part04SelfDestructRule() SkillFullModifierRule {
 			if e == nil || actor == nil || actor.IsDead {
 				return
 			}
+			wasAlive := !actor.IsDead
 			actor.HP = 0
 			actor.IsDead = true
-			if res != nil {
+			counted := e.registerKillLocked(actor, wasAlive)
+			stillDead := e.finishDeathLocked(actor, wasAlive, counted)
+			if stillDead && res != nil {
 				res.DeadUnits = append(res.DeadUnits, DeadUnit{Side: actor.Side, Pos: actor.Position})
+				res.AllEnemiesDead = e.checkVictoryLocked()
 			}
-			e.t226OnUnitDiedLocked(actor)
 		},
 	}
 }
@@ -1430,34 +1464,9 @@ func part04OnHitSelfPush5Rule() SkillFullModifierRule {
 	}
 }
 
-func part04S980442Rule(accBonus int32) SkillFullModifierRule {
-	r := part04ElemAffinityPassiveRule(1, 2, 3, accBonus, false)
-	r.HolderPostCastPreSnapshot = func(e *CombatEngine, actor *CombatFighter, castSk, _ *CombatSkill, targets []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
-		if e == nil || actor == nil || actor.IsDead || castSk == nil || castSk.BoxType != 1 {
-			return
-		}
-		hasElectric := false
-		for _, t := range targets {
-			if t != nil && t.Side != actor.Side && t.Element == 3 {
-				hasElectric = true
-				break
-			}
-		}
-		if !hasElectric {
-			for _, foe := range e.t47LivingFoesLocked(actor) {
-				if foe.Element == 3 {
-					hasElectric = true
-					break
-				}
-			}
-		}
-		if hasElectric {
-			for _, foe := range e.t47LivingFoesLocked(actor) {
-				e.removeFighterBuffsByTypeLocked(foe, 1, -1)
-			}
-		}
-	}
-	return r
+// D1-09: 15980442 / 15980443 攻击时若存在电磁目标的全体增益驱散已迁至伤害前 bossAuditHolderPreCastDispelLocked。
+func part04S980442Rule(hitRateBonus int32) SkillFullModifierRule {
+	return part04ElemAffinityPassiveRule(1, 2, 3, hitRateBonus, false)
 }
 
 func part04S981666Rule(accBonus int32) SkillFullModifierRule {
@@ -1492,21 +1501,18 @@ func part04S981666Rule(accBonus int32) SkillFullModifierRule {
 }
 
 func part04S041103Rule(hasDef, isEW bool, firstTurnDR int32) SkillFullModifierRule {
-	_ = hasDef
-	return SkillFullModifierRule{
-		IncomingDR: func(e *CombatEngine, defender, _ *CombatFighter, _ *CombatSkill, _ *CombatSkill, dmg int32, _ bool, ignoreDR bool) int32 {
-			if !isEW || ignoreDR || dmg <= 0 || defender == nil || firstTurnDR <= 0 {
-				return dmg
-			}
-			if !e.part04RuntimeStateLocked().turnStarted[part04Key(e, defender)] {
-				return part04ScaleDR(dmg, firstTurnDR)
-			}
-			return dmg
-		},
-	}
+	// HERO-P0-09: 鹿目圆 EW 行动前 12%/30% 减伤已并入 t299ReductionPctLocked 共享 max-DR 池
+	//（由 heroAuditMadokaDRPctLocked 驱动，首次行动在 heroAuditOnActorTurnStartLocked 正确置位）。
+	_, _, _ = hasDef, isEW, firstTurnDR
+	return SkillFullModifierRule{}
 }
 
 func part04S041202Rule(threshold int32, probs []int32, trueDmg int32) SkillFullModifierRule {
+	// HERO-P0-11 & HERO-P2-07b:
+	// - 自身技能施放计数触发〈绝对秩序〉移至 heroAuditHomuraOnHolderCastLocked（所有主动技能均计数）；
+	// - 反击冷却按完整大回合 currentCycleRoundLocked 计，非单单位 e.Round；
+	// - 全体 CD+1 补齐状态抵抗检定（抵抗时下发 PseudoBuffEffectResist）。
+	_ = threshold
 	return SkillFullModifierRule{
 		OnAttackedHit: func(e *CombatEngine, defender, attacker *CombatFighter, _ *CombatSkill, passiveSk *CombatSkill, _ int32, _ bool, _ bool, _ bool, res *SkillExecutionResult) {
 			if e == nil || defender == nil || defender.IsDead || attacker == nil || passiveSk == nil || e.executingCounter {
@@ -1520,36 +1526,42 @@ func part04S041202Rule(threshold int32, probs []int32, trueDmg int32) SkillFullM
 			if !attacker.IsDead && attacker.Side != defender.Side {
 				tPos = attacker.Position
 			}
-			state := e.part04RuntimeStateLocked()
-			k := part04WaveKey(e, defender)
 			idx := part04LvIdx(passiveSk, len(part04CdByLv041202))
 			cd := part04CdByLv041202[idx]
-			if last := state.s2ThrottleRound[k]; last != 0 && e.Round-last < cd {
+			curCyc := e.currentCycleRoundLocked()
+			stHA := e.heroAuditStateLocked()
+			ref := e.heroAuditActorRefLocked(defender)
+			if last, ok := stHA.homuraCounterLastCyc[ref]; ok && curCyc-last < cd {
 				return
 			}
-			state.s2ThrottleRound[k] = e.Round
+			stHA.homuraCounterLastCyc[ref] = curCyc
 			rate := part04RateByLv041202[idx]
 			syn := part04SyntheticSkill(passiveSk.OverviewID, passiveSk.SkillLevel, 1, -1, rate, defender.Side == SideEnemy)
 			part04RunExtraSkill(e, defender, 2, syn, tPos, 4, true, false, "part04:15401202:boom")
-			prob := probs[idx]
-			for i, foe := range e.t47LivingFoesLocked(defender) {
-				if e.rollActiveBuffProbabilityLocked(foe, prob, "part04:15401202:cd", uint16(i)) {
-					part04ExtendAllCDsLocked(e, foe, 1)
-				}
-				if trueDmg > 0 {
-					skillFullDealBonusDamageLocked(e, defender, foe, trueDmg, res)
-				}
-			}
 		},
-		PostCastAfterReset: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
-			if e == nil || actor == nil || actor.IsDead || threshold <= 0 {
+		// BUG-WIRE-05: 晓美焰反击附带的全体延 CD、抵抗浮字与 1200 附加真伤必须在反击自身 extra stage 内结算，
+		// 绝不可回写到外层父 MAIN res（否则外层先播扣完真伤的血量，随后反击 stage 播快照旧血量导致客户端回滚）。
+		PostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, sk *CombatSkill, _ []*CombatFighter, _ int, isExtraAction bool, extraRes *SkillExecutionResult) {
+			if e == nil || actor == nil || sk == nil || !isExtraAction {
 				return
 			}
-			state := e.part04RuntimeStateLocked()
-			k := part04Key(e, actor)
-			state.skillTotalCasts[k]++
-			if state.skillTotalCasts[k]%threshold == 0 {
-				part04ApplyBuffDirect(e, actor, actor, 50412210, 2, "part04:15401202:order")
+			idx := part04LvIdx(sk, len(probs))
+			prob := probs[idx]
+			for i, foe := range e.t47LivingFoesLocked(actor) {
+				if e.rollActiveBuffProbabilityLocked(foe, prob, "part04:15401202:cd", uint16(i)) {
+					if e.stateResistBlockLocked(actor, foe, resistGateSpec{LegacyHostile: true}, "part04:15401202:cd-res", uint16(i)) == resistNotBlocked {
+						part04ExtendAllCDsLocked(e, foe, 1)
+					} else {
+						e.queueBuffEffectLocked(buffEffectWire{
+							Side:     string(foe.Side),
+							Pos:      foe.Position,
+							EffectID: PseudoBuffEffectResist,
+						})
+					}
+				}
+				if trueDmg > 0 {
+					skillFullDealBonusDamageLocked(e, actor, foe, trueDmg, extraRes)
+				}
 			}
 		},
 	}
@@ -1776,7 +1788,7 @@ func part04S042603Rule() SkillFullModifierRule {
 			if e == nil || actor == nil || target == nil || target.IsDead || target.Side == actor.Side {
 				return
 			}
-			if !part04IsPVP(e) {
+			if !e.modePolicy().IsPVP {
 				part04ApplyDebuffWithResist(e, actor, target, 40403105, 2, 100, true, "part04:15402603:irres-defdn")
 			}
 		},
@@ -2042,14 +2054,9 @@ func part04S045302Rule(withHot, unconditionalBuffs, extendSelf bool) SkillFullMo
 			preSeq := st.mod111PreSeq[ref]
 			delete(st.mod111PreSeq, ref)
 			// Strip any unconditional Desc2 self ATK/DEF/HOT buffs stamped by active_buffs.go before applying team effects.
-			kept := actor.Buffs[:0]
-			for _, b := range actor.Buffs {
-				if b != nil && b.Application.Seq > preSeq && (b.StateID == 50000001 || b.StateID == 50000005 || b.StateID == 40102124 || b.StateID == 40102134 || b.StateID == 40402154) {
-					continue
-				}
-				kept = append(kept, b)
-			}
-			actor.Buffs = kept
+			e.removeFighterBuffsLocked(actor, "part04:15405302:strip", func(b *CombatBuff) bool {
+				return b.Application.Seq > preSeq && (b.StateID == 50000001 || b.StateID == 50000005 || b.StateID == 40102124 || b.StateID == 40102134 || b.StateID == 40402154)
+			})
 			healRatio := part04HealByLv045302[part04LvIdx(sk, len(part04HealByLv045302))]
 			for _, ally := range part04SortedLivingTeam(e, actor.Side) {
 				if withHot {
@@ -2206,13 +2213,14 @@ func part04ImmortalStunRule(stripAllBuffs, maxCDs bool) SkillFullModifierRule {
 	}
 }
 
-func part04ElemAffinityPassiveRule(weakTo, strong1, strong2, accBonus int32, triggerFirePush bool) SkillFullModifierRule {
+func part04ElemAffinityPassiveRule(weakTo, strong1, strong2, hitRateBonus int32, triggerFirePush bool) SkillFullModifierRule {
 	return SkillFullModifierRule{
-		PassiveDerived: func(_ *CombatEngine, _ *CombatFighter, _ *CombatSkill) []AttrModifier {
-			if accBonus <= 0 {
-				return nil
+		// D1-03: 原文「自身技能命中率额外提高 25%/50%」属物理攻击命中率（HitRateDelta），非状态命中 BuffAttrAcc。
+		HitRateDelta: func(e *CombatEngine, _, _ *CombatFighter, castSk, _ *CombatSkill) int32 {
+			if hitRateBonus <= 0 || (e != nil && e.passivesDisabled) || castSk == nil || castSk.IsPassive {
+				return 0
 			}
-			return []AttrModifier{{Enum: config.BuffAttrAcc, Value: accBonus}}
+			return hitRateBonus
 		},
 		IncomingDR: func(_ *CombatEngine, _, attacker *CombatFighter, _ *CombatSkill, _ *CombatSkill, dmg int32, _ bool, _ bool) int32 {
 			if dmg > 0 && attacker != nil && attacker.Element == weakTo {
@@ -2226,8 +2234,9 @@ func part04ElemAffinityPassiveRule(weakTo, strong1, strong2, accBonus int32, tri
 			}
 			return 1.0
 		},
-		PostCastAfterReset: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
-			if !triggerFirePush || e == nil || actor == nil || actor.IsDead {
+		// D1-02: 15980151/15980152 竖琴师攻击后若存在热熔敌方目标，推进除自身外其余己方 100% 行动条（迁至持有者钩子）。
+		HolderPostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, castSk, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
+			if !triggerFirePush || e == nil || e.passivesDisabled || actor == nil || actor.IsDead || castSk == nil || castSk.IsPassive || castSk.BoxType != 1 {
 				return
 			}
 			hasFireFoe := false
@@ -2285,10 +2294,12 @@ func part04KrakenPassiveRule(noCareer int32, counterAmp, followupAmp bool, clean
 			}
 			return dmg
 		},
-		OnAttackedHit: func(e *CombatEngine, defender, attacker *CombatFighter, castSk, _ *CombatSkill, dealtDmg int32, wasCrit bool, _ bool, _ bool, res *SkillExecutionResult) {
-			if !wasCrit && dealtDmg > 0 && e != nil && attacker != nil && defender != nil && !defender.IsDead && castSk != nil && !castSk.IsPassive {
-				skillFullDealBonusDamageLocked(e, attacker, defender, dealtDmg/2, res)
+		// D2-03 & D2-04: 非暴击受击伤害 +50% 随主伤害在 WasCritIncomingDR 乘区结算，避免击穿血条转阶段时漏伤到 P2。
+		WasCritIncomingDR: func(_ *CombatEngine, defender, _ *CombatFighter, castSk, _ *CombatSkill, dmg int32, _, wasCrit, _ bool) int32 {
+			if !wasCrit && dmg > 0 && defender != nil && castSk != nil && !castSk.IsPassive {
+				return part04ScaleUp(dmg, 50)
 			}
+			return dmg
 		},
 	}
 }
@@ -2472,10 +2483,22 @@ var skillsFullPart04Modifiers = map[int32]SkillFullModifierRule{
 			if e == nil || actor == nil || target == nil || target.IsDead || target.Side == actor.Side {
 				return
 			}
+			// HERO-P1-27: 科洛蒂娅 S3（15400203）偏斜时不得挂破甲或驱散，且驱散全增益须走状态抵抗门。
+			if stHA := e.heroAuditState.Load(); stHA != nil && stHA.lastHitDeflected {
+				return
+			}
 			if part04CountBuffsByType(target, 1) > 0 {
 				part04ApplyDebuffWithResist(e, actor, target, 40403105, 2, 100, false, "part04:15400203:defdn")
+				if e.stateResistBlockLocked(actor, target, resistGateSpec{LegacyHostile: true}, "part04:15400203:dispel-res", uint16(target.Position)) == resistNotBlocked {
+					e.removeFighterBuffsByTypeLocked(target, 1, -1)
+				} else {
+					e.queueBuffEffectLocked(buffEffectWire{
+						Side:     string(target.Side),
+						Pos:      target.Position,
+						EffectID: PseudoBuffEffectResist,
+					})
+				}
 			}
-			e.removeFighterBuffsByTypeLocked(target, 1, -1)
 		},
 	},
 
@@ -3277,9 +3300,13 @@ var skillsFullPart04Modifiers = map[int32]SkillFullModifierRule{
 	15900703: part04EnemyAssistRule("highest-atk"),
 	15900799: part04EnemyAssistRule("highest-atk"),
 	15900706: {
-		PostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, targets []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
+		PostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, targets []*CombatFighter, _ int, _ bool, res *SkillExecutionResult) {
 			for _, t := range targets {
 				if t != nil && !t.IsDead && t.Side != actor.Side {
+					// D3-09: 被闪避或偏斜的目标跳过驱散与眩晕。
+					if p2bPart01TargetDeflectedInRes(res, t) || phase3bS02TargetDodgedOrDeflected(res, t) {
+						continue
+					}
 					e.removeFighterBuffsByTypeLocked(t, 1, -1)
 					part04ApplyDebuffWithResist(e, actor, t, 50000201, 2, 100, false, "part04:15900706:stun")
 				}
@@ -3404,8 +3431,12 @@ var skillsFullPart04Modifiers = map[int32]SkillFullModifierRule{
 		},
 	},
 	15900904: {
-		PassiveDerived: func(_ *CombatEngine, _ *CombatFighter, _ *CombatSkill) []AttrModifier {
-			return []AttrModifier{{Enum: config.BuffAttrAcc, Value: 500}}
+		// D3-05: 仅对 15900904 本技能提供 +50% 攻击命中率（HitRateDelta），不污染 BuffAttrAcc 或 S2/S3。
+		HitRateDelta: func(_ *CombatEngine, _, _ *CombatFighter, castSk, ownerSk *CombatSkill) int32 {
+			if castSk != nil && ownerSk != nil && castSk == ownerSk {
+				return 500
+			}
+			return 0
 		},
 		CastDamageAmp: func(_ *CombatEngine, _, target *CombatFighter, _ *CombatSkill, _ bool) float64 {
 			if target != nil && target.Element != 2 {
@@ -3421,7 +3452,8 @@ var skillsFullPart04Modifiers = map[int32]SkillFullModifierRule{
 			}
 		},
 		PostHit: func(e *CombatEngine, actor, target *CombatFighter, sk *CombatSkill, _ int32, wasCrit bool, _ *SkillExecutionResult) {
-			if e == nil || actor == nil || actor.IsDead || target == nil || target.IsDead || !wasCrit || sk == nil {
+			// D3-05: 15900907 反击期间禁止追加攻击（!e.executingCounter）。
+			if e == nil || e.executingCounter || actor == nil || actor.IsDead || target == nil || target.IsDead || !wasCrit || sk == nil {
 				return
 			}
 			part04RestoreCrit(e, actor)
@@ -3501,9 +3533,24 @@ var skillsFullPart04Modifiers = map[int32]SkillFullModifierRule{
 			return 1.0
 		},
 	},
+	// D3-02: 暗区 2 大铡刀被动 15901009「裂斩」：自身回合攻击后敌方存在 HP<25% 角色时，使用 S1(15901006) 进行追加攻击。
 	15901009: {
-		PostCastAfterReset: func(e *CombatEngine, actor *CombatFighter, sk *CombatSkill, targets []*CombatFighter, _ int, isExtraAction bool, _ *SkillExecutionResult) {
-			if e == nil || isExtraAction || actor == nil || actor.IsDead || sk == nil {
+		HolderPostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, castSk, _ *CombatSkill, targets []*CombatFighter, _ int, isExtraAction bool, _ *SkillExecutionResult) {
+			if e == nil || e.passivesDisabled || isExtraAction || e.t35Draining || actor == nil || actor.IsDead || e.CurrentActor != actor {
+				return
+			}
+			if castSk == nil || castSk.IsPassive || castSk.BoxType != 1 {
+				return
+			}
+			var followSk *CombatSkill
+			if s1 := actor.Skills[1]; s1 != nil && !s1.IsPassive {
+				followSk = s1
+			} else if mgr := config.GetConfigManager(); mgr != nil {
+				if rs := mgr.ResolveSkill(15901006, 1); rs != nil {
+					followSk = skillFromResolved(rs)
+				}
+			}
+			if followSk == nil {
 				return
 			}
 			for _, foe := range e.t47LivingFoesLocked(actor) {
@@ -3512,7 +3559,7 @@ var skillsFullPart04Modifiers = map[int32]SkillFullModifierRule{
 					if tgt == nil {
 						tgt = foe
 					}
-					part04RunExtraSkill(e, actor, 1, sk, tgt.Position, 4, false, false, "part04:15901009:follow")
+					part04RunExtraSkill(e, actor, 1, followSk, tgt.Position, 4, false, false, "part04:15901009:follow")
 					return
 				}
 			}
@@ -3744,22 +3791,34 @@ var skillsFullPart04Modifiers = map[int32]SkillFullModifierRule{
 			}
 		},
 	},
+	// D3-04: 暗区 6 熔火之蛸 S3 15901603：仅对本技能 +50% 命中率（HitRateDelta），伤害后再清除自身全部减益。
 	15901603: {
-		PassiveDerived: func(_ *CombatEngine, _ *CombatFighter, _ *CombatSkill) []AttrModifier {
-			return []AttrModifier{{Enum: config.BuffAttrAcc, Value: 500}}
+		HitRateDelta: func(_ *CombatEngine, _, _ *CombatFighter, castSk, ownerSk *CombatSkill) int32 {
+			if castSk != nil && ownerSk != nil && castSk == ownerSk {
+				return 500
+			}
+			return 0
 		},
 		PreCast: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ *SkillExecutionResult) {
 			if e != nil && actor != nil {
-				e.removeFighterBuffsByTypeLocked(actor, 2, -1)
 				part04PulseCrit(e, actor, 10000)
+			}
+		},
+		PostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
+			if e != nil && actor != nil && !actor.IsDead {
+				e.removeFighterBuffsByTypeLocked(actor, 2, -1)
 			}
 		},
 		PostCastAfterReset: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
 			part04RestoreCrit(e, actor)
 		},
 	},
+	// D3-03: 暗区 5 塞壬回声被动 15901704：对热熔(Element=1)伤害 +50% 须注册在 HolderDamageAmp。
 	15901704: {
-		CastDamageAmp: func(_ *CombatEngine, _, target *CombatFighter, _ *CombatSkill, _ bool) float64 {
+		HolderDamageAmp: func(e *CombatEngine, _, target *CombatFighter, _, _ *CombatSkill, _ bool) float64 {
+			if e != nil && e.passivesDisabled {
+				return 1.0
+			}
 			if target != nil && target.Element == 1 {
 				return 1.50
 			}
@@ -3919,7 +3978,7 @@ var skillsFullPart04Modifiers = map[int32]SkillFullModifierRule{
 					}
 				}
 				if transferred {
-					part04RemoveBuffsByInfluenceLocked(actor, pair[0])
+					part04RemoveBuffsByInfluenceLocked(e, actor, pair[0])
 				}
 			}
 		},
@@ -3957,10 +4016,19 @@ var skillsFullPart04Modifiers = map[int32]SkillFullModifierRule{
 		},
 	},
 	15904104: {
-		DefPierce: func(_ *CombatEngine, _, _ *CombatFighter, _ *CombatSkill) float64 { return 0.50 },
-		PostCastAfterReset: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
+		// 50% 贯穿防御已由 t115/t126 通用贯穿链单一承接，不再重复配置 DefPierce(0.50)。
+		PostCastAfterReset: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, isExtraAction bool, _ *SkillExecutionResult) {
 			if e != nil && actor != nil && !actor.IsDead {
-				e.part04RuntimeStateLocked().radarBurnUntilEnd[part04Key(e, actor)] = true
+				st := e.part04RuntimeStateLocked()
+				k := part04Key(e, actor)
+				st.radarBurnUntilEnd[k] = true
+				// 常规自身回合施放后本回合末先过一次 TurnEnd(2->1)，持续至下一次自身回合结束(1->0)清除；
+				// 若为非自身回合额外行动触发，则至下次自身回合结束(1->0)清除。
+				if !isExtraAction && e.CurrentActor == actor {
+					st.radarBurnTurnsLeft[k] = 2
+				} else {
+					st.radarBurnTurnsLeft[k] = 1
+				}
 			}
 		},
 		OnAttackedHit: func(e *CombatEngine, defender, attacker *CombatFighter, _ *CombatSkill, _ *CombatSkill, _ int32, _ bool, _ bool, _ bool, _ *SkillExecutionResult) {
@@ -4022,7 +4090,8 @@ var skillsFullPart04Modifiers = map[int32]SkillFullModifierRule{
 			}
 		},
 	},
-	15904207: part04KrakenPassiveRule(2, true, false, false),
+	// D2-02: 黄章鱼 P1 被动 15904207：敌方无均衡型(Career=3) 时自身防御力 +30%。
+	15904207: part04KrakenPassiveRule(3, true, false, false),
 	15904208: part04KrakenPassiveRule(1, false, false, true),
 	15904303: {
 		OnAttackedHit: func(e *CombatEngine, defender, attacker *CombatFighter, _ *CombatSkill, _ *CombatSkill, _ int32, _ bool, _ bool, _ bool, _ *SkillExecutionResult) {
@@ -4204,17 +4273,27 @@ var skillsFullPart04Modifiers = map[int32]SkillFullModifierRule{
 		},
 	},
 	15905103: {
-		PostCastAfterReset: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, targets []*CombatFighter, _ int, isExtraAction bool, _ *SkillExecutionResult) {
+		PostCastAfterReset: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, targets []*CombatFighter, _ int, isExtraAction bool, res *SkillExecutionResult) {
 			if e == nil || isExtraAction || actor == nil || actor.IsDead {
 				return
 			}
 			killed := 0
 			for _, ally := range part04SortedLivingTeam(e, actor.Side) {
 				if ally != actor {
+					wasAlive := !ally.IsDead
 					ally.HP = 0
 					ally.IsDead = true
-					killed++
+					counted := e.registerKillLocked(ally, wasAlive)
+					if e.finishDeathLocked(ally, wasAlive, counted) {
+						killed++
+						if res != nil {
+							res.DeadUnits = append(res.DeadUnits, DeadUnit{Side: ally.Side, Pos: ally.Position})
+						}
+					}
 				}
+			}
+			if res != nil && killed > 0 {
+				res.AllEnemiesDead = e.checkVictoryLocked()
 			}
 			tgt := part04FirstLivingEnemy(e, actor, targets)
 			if tgt == nil {
@@ -4375,7 +4454,7 @@ var skillsFullPart04Modifiers = map[int32]SkillFullModifierRule{
 			}
 		},
 	},
-	15981806: {DefPierce: func(_ *CombatEngine, _, _ *CombatFighter, _ *CombatSkill) float64 { return 0.50 }},
+	// 15981806 的 50% 贯穿防御已由 t115/t126 通用贯穿链单一承接，不再重复叠加 DefPierce(0.50)。
 	15981821: part04Extra30AmpRule(),
 	15981822: part04Extra30AmpRule(),
 	15981823: part04Extra30AmpRule(),
@@ -4647,18 +4726,23 @@ func part04HarpS1Rule() SkillFullModifierRule {
 				if helper := part04PickAssistAlly(e, actor, "random"); helper != nil {
 					part04RunAssistSlot1(e, helper, tgt, "part04:1598011x:assist")
 				}
-				if part04HasInfluence(tgt, 5998) {
-					if s3 := actor.Skills[3]; s3 != nil {
-						var concerto *CombatSkill
-						if !s3.IsPassive {
-							concerto = s3
-						} else if s3.OverviewID >= 15980131 && s3.OverviewID <= 15980137 {
-							concerto = skillFWCloneLiveSkill(s3)
-							concerto.IsPassive = false
-						}
-						if concerto != nil {
-							part04RunExtraSkill(e, actor, 3, concerto, tgt.Position, 4, false, false, "part04:1598011x:concerto")
-						}
+			}
+			// D1-08: 遍历全部受击目标，只要任一目标存在〈诅咒〉(5998) 即触发「悼亡协奏曲」。
+			for _, t := range targets {
+				if t == nil || t.IsDead || t.Side == actor.Side || !part04HasInfluence(t, 5998) {
+					continue
+				}
+				if s3 := actor.Skills[3]; s3 != nil {
+					var concerto *CombatSkill
+					if !s3.IsPassive {
+						concerto = s3
+					} else if s3.OverviewID >= 15980131 && s3.OverviewID <= 15980137 {
+						concerto = skillFWCloneLiveSkill(s3)
+						concerto.IsPassive = false
+					}
+					if concerto != nil {
+						part04RunExtraSkill(e, actor, 3, concerto, t.Position, 4, false, false, "part04:1598011x:concerto")
+						return
 					}
 				}
 			}
@@ -4667,7 +4751,8 @@ func part04HarpS1Rule() SkillFullModifierRule {
 }
 
 func part04ShareAllyCounterRule(sharePct, counterProb int32, trackStack bool) SkillFullModifierRule {
-	return SkillFullModifierRule{
+	_ = sharePct // 30% 友军分担由 residual_named_t182.go bossAuditSharePct 承接（D1-05）。
+	rule := SkillFullModifierRule{
 		OnAttackedHit: func(e *CombatEngine, defender, attacker *CombatFighter, _ *CombatSkill, _ *CombatSkill, _ int32, _ bool, isGroup, _ bool, _ *SkillExecutionResult) {
 			if e == nil || defender == nil || defender.IsDead || attacker == nil || attacker.IsDead || isGroup || e.executingCounter {
 				return
@@ -4679,10 +4764,25 @@ func part04ShareAllyCounterRule(sharePct, counterProb int32, trackStack bool) Sk
 					}
 				}
 			}
-			_ = sharePct
-			_ = trackStack
 		},
 	}
+	if trackStack {
+		// D1-05: 15981656 每次触发反击叠加 +15% 攻击命中率与 +15% 状态命中（上限 10 层），下次攻击后由 bossAuditAfterAttackCompleteLocked 清除。
+		rule.PassiveDerived = func(e *CombatEngine, holder *CombatFighter, _ *CombatSkill) []AttrModifier {
+			stacks := e.bossAudit15981656StacksLocked(holder)
+			if stacks <= 0 {
+				return nil
+			}
+			return []AttrModifier{{Enum: config.BuffAttrAcc, Value: stacks * 150}}
+		}
+		rule.HitRateDelta = func(e *CombatEngine, actor, _ *CombatFighter, castSk, _ *CombatSkill) int32 {
+			if castSk == nil || castSk.IsPassive {
+				return 0
+			}
+			return e.bossAudit15981656StacksLocked(actor) * 150
+		}
+	}
+	return rule
 }
 
 func part04S980316Rule() SkillFullModifierRule {
@@ -4696,16 +4796,17 @@ func part04S980316Rule() SkillFullModifierRule {
 	}
 }
 
+// D1-10: 人马 S3 15980331..37「对敌方全体造成伤害，清除自身所有减益状态」：自清减益须在伤害与电击引爆之后执行。
 func part04S980331Rule() SkillFullModifierRule {
 	return SkillFullModifierRule{
-		PreCast: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ *SkillExecutionResult) {
-			if e != nil && actor != nil {
-				e.removeFighterBuffsByTypeLocked(actor, 2, -1)
-			}
-		},
 		PostHit: func(e *CombatEngine, actor, target *CombatFighter, _ *CombatSkill, _ int32, _ bool, res *SkillExecutionResult) {
 			if e != nil && actor != nil && target != nil && !target.IsDead && target.Side != actor.Side {
 				part04DetonateShockLocked(e, actor, target, 1.0, res)
+			}
+		},
+		PostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
+			if e != nil && actor != nil && !actor.IsDead {
+				e.removeFighterBuffsByTypeLocked(actor, 2, -1)
 			}
 		},
 	}
@@ -4787,14 +4888,23 @@ func part04TwinWhitePassiveRule(defPermille, hitPct int32, withBelow50Extra, wit
 
 func part04TwinBlackPassiveRule(debuffThresh, dmgThreshold int32) SkillFullModifierRule {
 	return SkillFullModifierRule{
-		OnAttackedHit: func(e *CombatEngine, defender, attacker *CombatFighter, _ *CombatSkill, _ *CombatSkill, dealtDmg int32, _ bool, _ bool, _ bool, _ *SkillExecutionResult) {
-			if e == nil || defender == nil || defender.IsDead {
+		// D1-06: 原文「希尔娜存在 >=N 个减益状态时受到攻击，自身对攻击者进行反击」——受击方为白双子希尔娜，挂 AllyOnAttackedHit。
+		AllyOnAttackedHit: func(e *CombatEngine, defender, attacker, holder *CombatFighter, castSk, _ *CombatSkill, _ int32, _, _, landed bool, _ *SkillExecutionResult) {
+			if e == nil || e.passivesDisabled || !landed || holder == nil || holder.IsDead || defender == nil || defender == holder {
 				return
 			}
-			if attacker != nil && !attacker.IsDead && !e.executingCounter && part04CountBuffsByType(defender, 2) >= debuffThresh {
-				if s1 := defender.Skills[1]; s1 != nil && !s1.IsPassive {
-					part04RunExtraSkill(e, defender, 1, s1, attacker.Position, 3, true, false, "part04:15981865:counter")
+			if attacker == nil || attacker.IsDead || attacker.Side == holder.Side || !e.t296AllowCounterLocked(attacker, castSk) || t225HasControl(holder) {
+				return
+			}
+			if bossAuditIsWhiteTwin(defender) && bossAuditCountDebuffs(defender) >= debuffThresh {
+				if s1 := holder.Skills[1]; s1 != nil && !s1.IsPassive {
+					part04RunExtraSkill(e, holder, 1, s1, attacker.Position, 3, true, false, "part04:15981865:counter")
 				}
+			}
+		},
+		OnAttackedHit: func(e *CombatEngine, defender, attacker *CombatFighter, _ *CombatSkill, _ *CombatSkill, dealtDmg int32, _ bool, _ bool, landed bool, _ *SkillExecutionResult) {
+			if e == nil || defender == nil || defender.IsDead {
+				return
 			}
 			if dmgThreshold > 0 && dealtDmg > dmgThreshold && !e.t35Draining {
 				if foes := e.t47LivingFoesLocked(defender); len(foes) > 0 {
@@ -4808,6 +4918,10 @@ func part04TwinBlackPassiveRule(debuffThresh, dmgThreshold int32) SkillFullModif
 				}
 			}
 			if debuffThresh == 1 && dmgThreshold == 18000 {
+				// D1-06: 15981869 受到攻击后若自身存在 >=2 个减益状态，赋予自身隐匿 1 回合。
+				if landed && bossAuditCountDebuffs(defender) >= 2 {
+					part04ApplyBuffDirect(e, defender, defender, phase3bStateStealth, 1, "part04:15981869:stealth")
+				}
 				state := e.part04RuntimeStateLocked()
 				k := part04Key(e, defender)
 				if mhp := defender.EffectiveMaxHP(); !state.onceBelow50Used[k] && mhp > 0 && int64(defender.HP)*2 < int64(mhp) {

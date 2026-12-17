@@ -856,11 +856,6 @@ func (m *ConfigManager) GetSectionSupportAvailable(battleType, sectionID int32) 
 	return cfg.SupportAvailable == 1
 }
 
-// GetSectionRejectionAvailable 判定指定玩法是否允许义肢排异推进（RejectionAvailableForBattleType 别名）。
-func (m *ConfigManager) GetSectionRejectionAvailable(battleType int32) bool {
-	return m.RejectionAvailableForBattleType(battleType)
-}
-
 // ResolveActivitySectionMeta 按关卡 id（及可选子活动 subID=type2）统一解析活动关卡元数据。
 // 当传入 activitySubID > 0 且命中 TimeevntsubData 时优先按对应子玩法表查找；
 // 否则依次查 SectionData(+TimeeventsectionData兜底) / TicketBoss / Unchained / ActivityBoss / ActivitySpire。

@@ -60,8 +60,14 @@ func (e *CombatEngine) t260ApplyAllyHpCostLocked(actor *CombatFighter, res *Skil
 		if loss <= 0 {
 			continue
 		}
+		hpBefore := ally.HP
 		ally.HP -= loss
 		total += loss
+		damageTrace{
+			Engine: e, Source: "hp_cost", Actor: actor, Target: ally,
+			HpBefore: hpBefore, HpAfter: ally.HP,
+		}.emit()
+		e.queuePreStageHPCostWireLocked(ally, loss)
 		res.HpCostRows = append(res.HpCostRows, TargetHit{
 			PosIndex:    ally.Position,
 			DmgType:     t245HpChangeDmgType,

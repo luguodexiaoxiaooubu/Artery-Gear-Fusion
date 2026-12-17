@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 )
@@ -138,16 +140,23 @@ func (m *ConfigManager) loadWorldBossRewardTablesLockedWithOptions(actualDir str
 	itemCosts := m.itemCosts
 	if itemCosts == nil && !skipItemCosts {
 		loaded := map[int32]*ItemCostConfig{}
-		_ = loadShardedJSONMap(actualDir, "ItemcostData", &loaded, true,
-			"ItemcostData_Xls", "ItemcostData_Xls_1", "ItemcostData_Xls_2")
-		itemCosts = loaded
+		if err := loadShardedJSONMap(actualDir, "ItemcostData", &loaded, true,
+			"ItemcostData_Xls", "ItemcostData_Xls_1", "ItemcostData_Xls_2"); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("failed to load WorldBoss ItemcostData: %w", err)
+			}
+		} else {
+			itemCosts = loaded
+		}
 	}
 	openLv := defaultWorldBossLevel
 	fnRows := map[int32]*wbFunctionOpenRow{}
-	if err := loadJSONMap(filepath.Join(actualDir, "FunctionopenData_Xls.json"), &fnRows); err == nil {
-		if row, ok := fnRows[WorldBossFunctionOpenID]; ok && row != nil && row.ConditionType == 1 && row.ConditionParam > 0 {
-			openLv = row.ConditionParam
+	if err := loadJSONMap(filepath.Join(actualDir, "FunctionopenData_Xls.json"), &fnRows); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("failed to load WorldBoss FunctionopenData: %w", err)
 		}
+	} else if row, ok := fnRows[WorldBossFunctionOpenID]; ok && row != nil && row.ConditionType == 1 && row.ConditionParam > 0 {
+		openLv = row.ConditionParam
 	}
 	m.wbExtra = &wbExtraTables{
 		itemCosts: itemCosts,
@@ -173,20 +182,6 @@ func (m *ConfigManager) WorldBossRankRewardForPoint(seasonID, point int32) (*Wor
 		}
 	}
 	return nil, false
-}
-
-// WorldBossRankRewards 返回某赛季全部战斗积分奖励档（按起始分升序，客户端列表展示用）。
-func (m *ConfigManager) WorldBossRankRewards(seasonID int32) []*WorldBossRankRewardConfig {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	ids := m.wbRankRewardIDsBySeason[seasonID]
-	out := make([]*WorldBossRankRewardConfig, 0, len(ids))
-	for _, id := range ids {
-		if c := m.wbRankRewards[id]; c != nil {
-			out = append(out, c)
-		}
-	}
-	return out
 }
 
 // WorldBossSeasonRewardForRank 按赛季 + 名次返回赛季名次奖励档。
@@ -233,14 +228,6 @@ func (m *ConfigManager) WorldBossDailyBattleCount() int32 {
 		return v
 	}
 	return 5
-}
-
-// WorldBossReportWeeks 返回战报保留周数（Systemconfig 99900192.data1，默认 3）。
-func (m *ConfigManager) WorldBossReportWeeks() int32 {
-	if v := m.sysConfigInt(SysCfgWorldBossReportWeeks); v > 0 {
-		return v
-	}
-	return 3
 }
 
 // WorldBossMaxTeams 返回最大编队数量（Systemconfig 99900193.data1，默认 3）。
@@ -418,29 +405,6 @@ type WorldBossResolution struct {
 	BossIdx        int32
 	EffectiveStart int64
 	EffectiveEnd   int64
-}
-
-// WorldBossOverrideIDs 返回当前存在显式 GM 覆写（开启/排期/强制关闭）的赛季 ID 列表。
-func (m *ConfigManager) WorldBossOverrideIDs() []int32 {
-	if m == nil {
-		return nil
-	}
-	ids := m.WorldBossSeasonIDs()
-	m.operationMu.RLock()
-	defer m.operationMu.RUnlock()
-	if !m.operationLoaded {
-		return nil
-	}
-	out := make([]int32, 0)
-	for _, id := range ids {
-		key := operationOverrideKey{kind: operationKindWorldBoss, id: id}
-		sched := m.operationSchedules[key]
-		mode := m.operationModes[key]
-		if sched.Enabled || mode == operationModeOpen || mode == operationModeClosed {
-			out = append(out, id)
-		}
-	}
-	return out
 }
 
 // ResolveWorldBossAt 裁决 now 时刻生效的世界 Boss 赛季、Boss 与状态来源。

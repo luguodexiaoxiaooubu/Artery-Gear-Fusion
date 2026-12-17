@@ -30,9 +30,6 @@ package combat
 // 仍然整行 fail-open。默认开启（与 AGF_TEXT_DAMAGE 同款语义，每次现读环境变量）。
 
 import (
-	"os"
-	"strings"
-
 	"server/skilltext"
 )
 
@@ -41,11 +38,7 @@ const t103TargetHPMixSwitchEnv = "AGF_TARGETHP_MIX"
 
 // t103TargetHPMixEnabled 报告 B 类通道是否生效（默认 true）。
 func t103TargetHPMixEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(t103TargetHPMixSwitchEnv))) {
-	case "0", "false", "no", "off", "n", "disable", "disabled":
-		return false
-	}
-	return true
+	return envSwitchTargetHPMix.enabled()
 }
 
 // t103TargetHPSegSumTolerance 与 t115 同一容差（配表段百分比求和必须为 1）。

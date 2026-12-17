@@ -89,22 +89,39 @@ func spClariceHasDominionState(f *CombatFighter) bool {
 }
 
 // spClariceForceExitLocked 消费 50193320〈塞壬支配〉（bsInfluence=5110，I18n Itemshow_description_50193320:
-// 「强制目标立即退场」）：将仍在场目标置为立即退场（HP=0, IsDead=true），登记击杀与死亡事件。
-// 未证实边界：设备 Lua 与配表未写明 bsInfluence=5110 是否跳过 IsBoss 或与〈不屈〉/〈急救〉交互，
-// 此处按「强制目标立即退场」及同 bsInfluence=5110 的 15905103 口径直接退场，不臆造未证实的豁免。
+// 「强制目标立即退场」）。
+// [CALIBRATED-USER-AUTH-20261208] HOLD-HERO-02（HERO-P2-03）：
+//   - Boss 单位（target.IsBoss）免疫强制立即退场（禁止秒杀讨伐/总力/爬塔首领）；
+//   - 非 Boss 单位携带〈不屈〉(5004) 或〈急救〉(5002) 时先经规范入口剥离保命/复活状态，再经 finishDeathLocked 干净退场。
 func (e *CombatEngine) spClariceForceExitLocked(target *CombatFighter) {
 	if e == nil || target == nil || target.IsDead {
 		return
 	}
+	if target.IsBoss {
+		e.queueImmunityFloatLocked(target)
+		return
+	}
+	mgr := config.GetConfigManager()
+	e.removeFighterBuffsLocked(target, "sp_clarice_force_exit", func(b *CombatBuff) bool {
+		if b == nil {
+			return false
+		}
+		if b.StateID == BuffInfluenceImmortal || b.StateID == BuffInfluenceFirstAid {
+			return true
+		}
+		if mgr != nil {
+			if st, ok := mgr.GetBuffState(b.StateID); ok && st != nil &&
+				(IsImmortalInfluence(st.Influence) || IsFirstAidInfluence(st.Influence)) {
+				return true
+			}
+		}
+		return false
+	})
 	wasAlive := !target.IsDead
 	target.HP = 0
 	target.IsDead = true
-	target.T226ReturnPending = false
-	target.T226ReturnRound = 0
-	e.registerKillLocked(target, wasAlive)
-	if wasAlive {
-		e.onUnitDiedLocked(target)
-	}
+	counted := e.registerKillLocked(target, wasAlive)
+	e.finishDeathLocked(target, wasAlive, counted)
 }
 
 func spLailaHoldsAuraSkill(f *CombatFighter) bool {

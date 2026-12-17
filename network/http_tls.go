@@ -7,10 +7,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,9 +24,19 @@ const (
 	// localTLSProxyHost is the fixed loopback endpoint inside 01_通用游戏客户端.apk's LocalHttpProxy.
 	localTLSProxyHost = "127.0.0.1:40080"
 	// tlsRecordHandshake is the first byte (0x16) of a TLS ClientHello record.
-	tlsRecordHandshake = 0x16
-	dualPeekTimeout    = 10 * time.Second
+	tlsRecordHandshake      = 0x16
+	dualPeekTimeout         = 10 * time.Second
+	defaultHTTPMaxPeekConns = 256
 )
+
+func resolveHTTPMaxPeekConns() int {
+	if raw := strings.TrimSpace(os.Getenv("AGF_HTTP_MAX_PEEK_CONNS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultHTTPMaxPeekConns
+}
 
 // isLocalProxyTLSRequest reports whether r arrived over TLS from the client APK's
 // LocalHttpProxy bridge, so HTTP/CDN URLs stay routed via 127.0.0.1:40080 while
@@ -124,15 +136,18 @@ type dualHTTPListener struct {
 	raw       net.Listener
 	tlsCfg    *tls.Config
 	connCh    chan net.Conn
+	sem       chan struct{}
 	done      chan struct{}
 	closeOnce sync.Once
 }
 
 func newDualHTTPListener(raw net.Listener, tlsCfg *tls.Config) *dualHTTPListener {
+	maxPeek := resolveHTTPMaxPeekConns()
 	dl := &dualHTTPListener{
 		raw:    raw,
 		tlsCfg: tlsCfg,
 		connCh: make(chan net.Conn, 128),
+		sem:    make(chan struct{}, maxPeek),
 		done:   make(chan struct{}),
 	}
 	go dl.acceptLoop()
@@ -146,11 +161,18 @@ func (dl *dualHTTPListener) acceptLoop() {
 			dl.Close()
 			return
 		}
-		go dl.dispatchConn(c)
+		select {
+		case dl.sem <- struct{}{}:
+			go dl.dispatchConn(c)
+		default:
+			log.Printf("[HTTP] WARN dual peek limit reached (%d); closing connection from %v", cap(dl.sem), c.RemoteAddr())
+			_ = c.Close()
+		}
 	}
 }
 
 func (dl *dualHTTPListener) dispatchConn(c net.Conn) {
+	defer func() { <-dl.sem }()
 	_ = c.SetReadDeadline(time.Now().Add(dualPeekTimeout))
 	var first [1]byte
 	n, err := c.Read(first[:])

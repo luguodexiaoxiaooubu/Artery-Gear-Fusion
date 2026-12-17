@@ -374,27 +374,15 @@ func (e *CombatEngine) heroBatch06NashaS1Locked(actor *CombatFighter, sk *Combat
 		return 0
 	}
 	res.textDamageHealDone = true
-	if _, banned := e.buffStateInfluenceLocked(best, IsBanHealInfluence); banned {
-		return 0
-	}
 	amount := int32(float64(damage) * ratio)
 	if amount <= 0 {
 		return 0
 	}
-	hpBefore := best.HP
-	best.HP += e.applyHealReceivedModifiersLocked(best, amount)
-	if best.MaxHP > 0 && best.HP > best.MaxHP {
-		best.HP = best.MaxHP
-	}
-	actual := best.HP - hpBefore
+	actual, _ := e.applyFighterHealLocked(actor, best, sk, amount, "heal")
 	if actual <= 0 {
 		return 0
 	}
 	e.ensureDamageTelLocked().RecordHeal(actor, best, int64(actual))
-	damageTrace{
-		Engine: e, Source: "heal", Actor: actor, Target: best, Skill: sk, DmgType: 5,
-		Heal: true, HpBefore: hpBefore, HpAfter: best.HP,
-	}.emit()
 	res.TargetHits = append(res.TargetHits, e.healHit(best, actual))
 	log.Printf("[Combat] b06 15001901 按伤害回血 battleId=%d ratio=%.3f damage=%d healed=%d target=%s", e.BattleID, ratio, damage, actual, best.Name)
 	return 1
@@ -441,20 +429,12 @@ func (e *CombatEngine) heroBatch06QingjinTurnEndLocked(holder *CombatFighter) in
 		if f.MaxHP <= 0 {
 			continue
 		}
-		if _, banned := e.buffStateInfluenceLocked(f, IsBanHealInfluence); banned {
-			continue
-		}
 		amount := int32(float64(f.EffectiveMaxHP()) * ratio)
 		if amount <= 0 {
 			continue
 		}
-		hpBefore := f.HP
-		f.HP += e.applyHealReceivedModifiersLocked(f, amount)
-		if f.HP > f.MaxHP {
-			f.HP = f.MaxHP
-		}
-		if f.HP > hpBefore {
-			e.ensureDamageTelLocked().RecordHeal(holder, f, int64(f.HP-hpBefore))
+		if actual, _ := e.applyFighterHealLocked(holder, f, sk, amount, "b06_qingjin_turnend"); actual > 0 {
+			e.ensureDamageTelLocked().RecordHeal(holder, f, int64(actual))
 			n++
 		}
 	}
@@ -483,8 +463,10 @@ var b06ShuraFamily = map[int32]bool{
 }
 
 // b06ShuraForm 修罗模式形态技能（S3 施放后 evolSkill 切换到的技能表成员）。
+// HERO-P0-04: 15004607 为变身前觉醒 S3，不属于修罗形态；补全 EW 变身后 S2（15004621..24）。
 var b06ShuraForm = map[int32]bool{
-	15004604: true, 15004605: true, 15004606: true, 15004607: true, 15004608: true,
+	15004604: true, 15004605: true, 15004606: true, 15004608: true,
+	15004621: true, 15004622: true, 15004623: true, 15004624: true,
 }
 
 // b06ShuraModeIconState 玩家修罗模式 UI 常驻展示状态（bsType=0、bsInfluence=20001、
@@ -849,6 +831,8 @@ func (e *CombatEngine) heroBatch06ShuraOnHitCPWithDamageLocked(victim *CombatFig
 	if spent <= 0 {
 		return 0
 	}
+	// B10：受击目标并非当前行动者，须下发 51999019 (beInfluence=11023) 同步其最新 CP 至客户端。
+	e.queueNonActorCPSyncLocked(victim)
 	log.Printf("[Combat] b06 15004603 族受击耗能 holder=%s dmg=%d maxHP=%d cost=%d cp=%d", victim.Name, dmg, maxHP, spent, victim.CP)
 	return spent
 }
@@ -896,7 +880,7 @@ func (e *CombatEngine) heroBatch06ShuraModeTurnStartLocked(actor *CombatFighter)
 	}
 	cdChanged := false
 	for _, slot := range t114SortedSlots(actor) {
-		if s := actor.Skills[slot]; s != nil && s.CurrentCD > 0 {
+		if s := actor.Skills[slot]; s != nil && !s.IsPassive && s.CurrentCD > 0 {
 			s.CurrentCD -= cdDown
 			if s.CurrentCD < 0 {
 				s.CurrentCD = 0

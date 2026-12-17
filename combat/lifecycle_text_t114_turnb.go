@@ -59,7 +59,7 @@ func (e *CombatEngine) t114Chase56Locked(actor *CombatFighter, sk *CombatSkill, 
 			pct = v
 		}
 	}
-	if !t60Roll(pct) {
+	if !e.rollT60PercentLocked(actor, pct, "t114:chase56:"+itoa32(sk.OverviewID), uint16(actor.Position)) {
 		return
 	}
 	slot := int32(0)

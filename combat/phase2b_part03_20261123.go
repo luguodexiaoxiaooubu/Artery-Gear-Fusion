@@ -79,19 +79,14 @@ func part03MaxAppSeqByInf(f *CombatFighter, inf int32) uint64 {
 	return seq
 }
 
-func part03RevertInfluenceUpdate(f *CombatFighter, inf int32, preSeq uint64, preExisted bool, preOldDur int32) {
+func part03RevertInfluenceUpdate(e *CombatEngine, f *CombatFighter, inf int32, preSeq uint64, preExisted bool, preOldDur int32) {
 	if f == nil || len(f.Buffs) == 0 {
 		return
 	}
 	if !preExisted {
-		kept := f.Buffs[:0]
-		for _, b := range f.Buffs {
-			if part03BuffMatchesInfluence(b, inf) && b.Application.Seq > preSeq {
-				continue
-			}
-			kept = append(kept, b)
-		}
-		f.Buffs = kept
+		e.removeFighterBuffsLocked(f, "part03_revert_inf", func(b *CombatBuff) bool {
+			return part03BuffMatchesInfluence(b, inf) && b.Application.Seq > preSeq
+		})
 		return
 	}
 	for _, b := range f.Buffs {
@@ -241,10 +236,10 @@ func part03NanainS2Rule(allyShield bool) SkillFullModifierRule {
 				if gotAtk && gotHit {
 					pick := e.rollUniformIndexLocked(t, 2, SkillFWRollAxisTargetSelection, "part03:150178:oneof2", "part03:150178", 0)
 					if pick == 0 {
-						part03RevertInfluenceUpdate(t, 114, ts.preHitSeq, ts.preHitExisted, ts.preHitOldDur)
+						part03RevertInfluenceUpdate(e, t, 114, ts.preHitSeq, ts.preHitExisted, ts.preHitOldDur)
 						part03EnsureInfluenceMinDur(t, 101, ts.preAtkSeq, 2)
 					} else {
-						part03RevertInfluenceUpdate(t, 101, ts.preAtkSeq, ts.preAtkExisted, ts.preAtkOldDur)
+						part03RevertInfluenceUpdate(e, t, 101, ts.preAtkSeq, ts.preAtkExisted, ts.preAtkOldDur)
 						part03EnsureInfluenceMinDur(t, 114, ts.preHitSeq, 2)
 					}
 					continue
@@ -263,16 +258,12 @@ func part03NanainS2Rule(allyShield bool) SkillFullModifierRule {
 					if pick == 1 {
 						sid = hitStateID
 					}
-					if e.t68FixedResistBlocks(actor, t) || e.debuffResistedLocked(actor, t, ActiveBuffSpec{StateID: sid, IsDebuff: true}, "part03:150178:oneof2:res", 0) {
-						e.queueBuffEffectLocked(buffEffectWire{Side: string(t.Side), Pos: t.Position, EffectID: PseudoBuffEffectResist})
-						continue
-					}
-					if bs := BuffSpecFromConfig(sid, 2); bs != nil {
-						bs.SourceSide = actor.Side
-						bs.SourcePos = actor.Position
-						bs.Label = "part03:150178:oneof2"
-						e.applyBuffLocked(t.Side, t.Position, bs)
-					}
+					e.applyStateWithResistGateLocked(actor, t, sid, 100, 2, stateApplyOptions{
+						Cause:            "part03:150178:oneof2:res",
+						Label:            "part03:150178:oneof2",
+						LegacyHostile:    true,
+						QueueResistFloat: true,
+					})
 				}
 			}
 		},
@@ -306,7 +297,7 @@ func part03KattyS3Rule() SkillFullModifierRule {
 			snap := e.part03RuntimeStateLocked().mod190HOTSnap[part03ActorKey(e, actor)]
 			if !isExtraAction {
 				if part03MaxAppSeqByInf(actor, 10004) > snap.preSeq {
-					part03RevertInfluenceUpdate(actor, 10004, snap.preSeq, snap.preExisted, snap.preOldDur)
+					part03RevertInfluenceUpdate(e, actor, 10004, snap.preSeq, snap.preExisted, snap.preOldDur)
 				}
 				return
 			}
@@ -325,14 +316,15 @@ func part03KattyS3Rule() SkillFullModifierRule {
 
 var phase2bPart03Rules = map[int32]SkillFullModifierRule{
 	15016201: {
-		PostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, sk *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
+		// HERO-P1-28: 改挂 PostCastAfterReset，确保拉莉斯自身那份 +3%/+5% 推条在 Proceeding=0 之后生效不被抹除。
+		PostCastAfterReset: func(e *CombatEngine, actor *CombatFighter, sk *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
 			if e == nil || actor == nil || sk == nil {
 				return
 			}
 			if _, ok := e.buffStateInfluenceLocked(actor, func(inf int32) bool { return inf == 5007 }); !ok {
 				return
 			}
-			// 50162211 is already handled by skillall_part02_rules in after-hit; only fill other bsInfluence=5007 variants (e.g. 50162610).
+			// 50162211 is already handled by skillall_part02_rules in after-action; only fill other bsInfluence=5007 variants (e.g. 50162610).
 			if part03HasState(actor, 50162211) {
 				return
 			}
@@ -397,16 +389,12 @@ var phase2bPart03Rules = map[int32]SkillFullModifierRule{
 				if !e.rollActiveBuffProbabilityLocked(t, needPct, "part03:15017401:defdn", 0) {
 					continue
 				}
-				if e.t68FixedResistBlocks(actor, t) || e.debuffResistedLocked(actor, t, ActiveBuffSpec{StateID: defDownID, IsDebuff: true}, "part03:15017401:defdn:res", 0) {
-					e.queueBuffEffectLocked(buffEffectWire{Side: string(t.Side), Pos: t.Position, EffectID: PseudoBuffEffectResist})
-					continue
-				}
-				if bs := BuffSpecFromConfig(defDownID, 2); bs != nil {
-					bs.SourceSide = actor.Side
-					bs.SourcePos = actor.Position
-					bs.Label = "part03:15017401:defdn"
-					e.applyBuffLocked(t.Side, t.Position, bs)
-				}
+				e.applyStateWithResistGateLocked(actor, t, defDownID, 100, 2, stateApplyOptions{
+					Cause:            "part03:15017401:defdn:res",
+					Label:            "part03:15017401:defdn",
+					LegacyHostile:    true,
+					QueueResistFloat: true,
+				})
 			}
 		},
 		PostCastAfterReset: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {

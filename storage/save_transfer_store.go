@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"server/config"
+	"server/model"
 )
 
 // ExportPlayerTransfer exports uid's complete game data (excluding credentials,
@@ -71,6 +72,45 @@ func (s *Store) PreviewPlayerTransfer(raw []byte) (*TransferPreviewResult, error
 			}
 		}
 		s.mu.RUnlock()
+	}
+	if config.StrictLegalEquipEnabled() {
+		if equipCfg := config.GetConfigManager(); equipCfg != nil && equipCfg.IsLoaded() {
+			flagged := 0
+			for _, eq := range bundle.Equips {
+				if eq == nil {
+					continue
+				}
+				cp := *eq
+				if eq.MainAttrs != nil {
+					ma := *eq.MainAttrs
+					cp.MainAttrs = &ma
+				}
+				if len(eq.ExtraAttrs) > 0 {
+					cp.ExtraAttrs = append([]model.EquipSubAttr(nil), eq.ExtraAttrs...)
+				}
+				if changed, _ := SanitizeEquipStrictLegal(&cp, equipCfg); changed {
+					flagged++
+				}
+			}
+			if bundle.Shard != nil && bundle.Shard.Players != nil {
+				if p := bundle.Shard.Players[bundle.SourceUID]; p != nil && p.PendingRemouldEquip != nil {
+					cp := *p.PendingRemouldEquip
+					if p.PendingRemouldEquip.MainAttrs != nil {
+						ma := *p.PendingRemouldEquip.MainAttrs
+						cp.MainAttrs = &ma
+					}
+					if len(p.PendingRemouldEquip.ExtraAttrs) > 0 {
+						cp.ExtraAttrs = append([]model.EquipSubAttr(nil), p.PendingRemouldEquip.ExtraAttrs...)
+					}
+					if changed, _ := SanitizeEquipStrictLegal(&cp, equipCfg); changed {
+						flagged++
+					}
+				}
+			}
+			if flagged > 0 {
+				warnings = append(warnings, fmt.Sprintf("严格合法装备模式已开启：检测到 %d 件超模/非法装备，导入时将自动校准至 6★ 合法上限", flagged))
+			}
+		}
 	}
 	return &TransferPreviewResult{
 		Valid:    true,
@@ -166,7 +206,9 @@ func (s *Store) ImportPlayerTransfer(targetUID int32, raw []byte, backupDir stri
 	s.clearPlayerDomainsLocked(targetUID)
 
 	// Install rekeyed per-UID domains into Store.
-	s.installImportedPlayerDomainsLocked(targetUID, rekeyedShard, now, nowMS)
+	if domainWarnings := s.installImportedPlayerDomainsLocked(targetUID, rekeyedShard, now, nowMS); len(domainWarnings) > 0 {
+		warnings = append(warnings, domainWarnings...)
+	}
 
 	// Safely handle cross-server / cross-account guild references.
 	if guildWarn := s.reconcileImportedGuildLocked(targetUID, bundle.SourceUID, bundle.SourceGuildID); guildWarn != "" {
@@ -397,8 +439,12 @@ func (s *Store) clearPlayerDomainsLocked(uid int32) {
 	delete(s.taskCounters, uid)
 }
 
-func (s *Store) installImportedPlayerDomainsLocked(uid int32, shard *storeSnapshot, now int64, nowMS string) {
+func (s *Store) installImportedPlayerDomainsLocked(uid int32, shard *storeSnapshot, now int64, nowMS string) []string {
 	s.ensureShardMergeMaps()
+	var warnings []string
+	strictLegal := config.StrictLegalEquipEnabled()
+	reasonCounts := make(map[string]int)
+	sanitizedEquips := 0
 
 	// Merge all per-UID fields (note: shard has no Accounts/PlayerByAccount/PlayerByName/TokenToUID/AccountTokens).
 	// Install equips & supercatballs before ArmorGirls so refreshCombatLocked uses the new gear.
@@ -412,6 +458,14 @@ func (s *Store) installImportedPlayerDomainsLocked(uid int32, shard *storeSnapsh
 			NormalizeEquipSuitID(e, equipCfg)
 			NormalizeEquipMainAttrs(e, equipCfg)
 			NormalizeEquipExtraQuality(e, equipCfg)
+			if strictLegal && equipCfg != nil && equipCfg.IsLoaded() {
+				if changed, reasons := SanitizeEquipStrictLegal(e, equipCfg); changed {
+					sanitizedEquips++
+					for _, r := range reasons {
+						reasonCounts[r]++
+					}
+				}
+			}
 		}
 		s.playerEquips[uid] = equips
 	}
@@ -434,13 +488,29 @@ func (s *Store) installImportedPlayerDomainsLocked(uid int32, shard *storeSnapsh
 	s.mergeShardLocked(shard)
 
 	if p := s.players[uid]; p != nil {
-		if p.PendingRemouldEquip != nil && p.PendingRemouldEquip.UpdateTime == "" {
-			p.PendingRemouldEquip.UpdateTime = s.NextEquipUpdateTime()
+		if p.PendingRemouldEquip != nil {
+			if p.PendingRemouldEquip.UpdateTime == "" {
+				p.PendingRemouldEquip.UpdateTime = s.NextEquipUpdateTime()
+			}
+			if strictLegal {
+				if equipCfg := config.GetConfigManager(); equipCfg != nil && equipCfg.IsLoaded() {
+					if changed, reasons := SanitizeEquipStrictLegal(p.PendingRemouldEquip, equipCfg); changed {
+						p.PendingRemouldEquip.UpdateTime = s.NextEquipUpdateTime()
+						sanitizedEquips++
+						for _, r := range reasons {
+							reasonCounts[r]++
+						}
+					}
+				}
+			}
 		}
 		normalizeLegacyProfileOwned(p)
 		if !normalizePlayerLevelExpLocked(p) && p.MaxExp == 0 && p.Level <= 1 {
 			p.MaxExp = defaultCommanderInitMaxExp
 		}
+	}
+	if sanitizedEquips > 0 {
+		warnings = append(warnings, fmt.Sprintf("严格合法装备模式已自动校准 %d 件超模/非法装备至 6★ 合法上限（%s）", sanitizedEquips, summarizeSanitizeReasons(reasonCounts)))
 	}
 	if pve := s.playerPveStates[uid]; pve != nil {
 		pve.UID = uid
@@ -496,6 +566,7 @@ func (s *Store) installImportedPlayerDomainsLocked(uid int32, shard *storeSnapsh
 			ag.UpdateTime = ts
 		}
 	}
+	return warnings
 }
 
 func (s *Store) reconcileImportedGuildLocked(targetUID, sourceUID, sourceGuildID int32) string {

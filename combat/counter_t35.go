@@ -25,7 +25,8 @@ func t35LifestealProfileSlot(f *CombatFighter) (int32, int32) {
 	if f == nil {
 		return 0, 0
 	}
-	for slot, sk := range f.Skills {
+	for _, slot := range skillFWLiveFighterSlots(f) {
+		sk := f.Skills[slot]
 		if sk == nil {
 			continue
 		}
@@ -44,7 +45,10 @@ func t35IsAlive(f *CombatFighter) bool {
 // 用锁内 primitive executeSkillLocked，保证与主施放同一 6018 周期；
 // 走 t35RunExtraLocked 的事件队列（无层数上限，同因果事件按 key 幂等）。
 func (e *CombatEngine) applyLifestealCounterLocked(victim, attacker *CombatFighter) bool {
-	if e == nil || !t35IsAlive(victim) || !t35IsAlive(attacker) {
+	if e == nil || e.passivesDisabled || !t35IsAlive(victim) || !t35IsAlive(attacker) {
+		return false
+	}
+	if e.fighterHasPassiveLockLocked(victim) || t225HasControl(victim) {
 		return false
 	}
 	_, slot := t35LifestealProfileSlot(victim)
@@ -74,12 +78,16 @@ func t35AppendChance(ovID int32) int32 {
 }
 
 // t35AppendRollFn 追加攻击掷骰（测试可替换；默认走 t52Roll，与既有概率口径一致）。
-var t35AppendRollFn = func(pct int32) bool { return t52Roll(pct) }
+var t35AppendRollFn = t52Roll
 
 // SetT35AppendRollForTest 仅供测试。
 func SetT35AppendRollForTest(fn func(pct int32) bool) (restore func()) {
 	prev := t35AppendRollFn
-	t35AppendRollFn = fn
+	if fn == nil {
+		t35AppendRollFn = t52Roll
+	} else {
+		t35AppendRollFn = fn
+	}
 	return func() { t35AppendRollFn = prev }
 }
 
@@ -87,7 +95,10 @@ func SetT35AppendRollForTest(fn func(pct int32) bool) (restore func()) {
 // 主体 = 持有 profile 的单位自身；触发条件 = 本次施放是**普通攻击**（槽1），
 // 且本次不是 profile 技能本身（防自触发无限链）；概率逐 ID 取 t35AppendChance，一次 cast 一掷。
 func (e *CombatEngine) applyLifestealAppendLocked(actor *CombatFighter, sk *CombatSkill) bool {
-	if e == nil || !t35IsAlive(actor) || sk == nil {
+	if e == nil || e.passivesDisabled || !t35IsAlive(actor) || sk == nil {
+		return false
+	}
+	if e.fighterHasPassiveLockLocked(actor) {
 		return false
 	}
 	if sk.OverviewID != 0 && t35LifestealProfiles[sk.OverviewID] {
@@ -101,10 +112,20 @@ func (e *CombatEngine) applyLifestealAppendLocked(actor *CombatFighter, sk *Comb
 		return false
 	}
 	pct := t35AppendChance(ov)
-	if pct <= 0 || !t35AppendRollFn(pct) {
+	if pct <= 0 || !e.rollT35AppendPercentLocked(actor, pct, "t35:append:"+itoa32(ov), uint16(actor.Position)) {
 		return false
 	}
-	target := e.t35FirstLivingEnemyLocked(actor)
+	// HERO-P1-04: 优先追击本次普攻的实际目标（e.curTargetPos），目标阵亡时回落首个存活敌方。
+	var target *CombatFighter
+	if e.curTargetPos > 0 {
+		oppTeam := e.opposingTeamForSideLocked(actor.Side)
+		if cand := oppTeam[e.curTargetPos]; cand != nil && t35IsAlive(cand) {
+			target = cand
+		}
+	}
+	if target == nil {
+		target = e.t35FirstLivingEnemyLocked(actor)
+	}
 	if target == nil {
 		return false
 	}
@@ -389,7 +410,11 @@ func (e *CombatEngine) t35RunExtraLocked(req t35ExtraReq) bool {
 		return true // 由外层 drain 消费
 	}
 	e.t35Draining = true
-	defer func() { e.t35Draining = false }()
+	defer func() {
+		e.t35Draining = false
+		// HERO-P2-09: 排空结束后立刻补放期间挂起的莱莎 S2 满能追击。
+		e.heroAuditFlushPendingRyzaChaseLocked()
+	}()
 	ran := false
 	for len(e.t35Queue) > 0 {
 		cur := e.t35Queue[0]

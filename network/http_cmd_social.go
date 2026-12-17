@@ -185,16 +185,18 @@ func (g *HTTPGateway) serveGroup62GuildCreate(call *httpCall) {
 		g.sendError(call.w, int32(pb.Err_TokenError))
 		return
 	}
-	// 17001/17012/17021/17022/17024/17029/20001/20004/20005/20007 均可能扣费或发奖，
+	// 17001/17012/17021/17022/17024/17029/20001/20004/20005/20007/230030 均可能扣费或发奖，
 	// 统一在进入前捕获快照并在 trailingPushes 追加 10011 PlayerChangeInfo；
 	// 所有公会域请求均捕获 GuildPlayer 快照，变更时合并下发 10011 PlayerChangeInfo.GuildPlayer，
-	// 并在 17003/17005/17006/17014 后向受影响在线同盟成员实时推送 10011。
+	// 并保证客户端收到 230000(initial) -> main -> 10011 -> 17000 -> 17035 的严格顺序，
+	// 同时向受影响的在线目标及同盟其他在线成员实时经 TCP 推送对应状态。
+	cmd := pb.CmdEnum(call.req.MsgID)
 	var needDelta bool
-	switch pb.CmdEnum(call.req.MsgID) {
+	switch cmd {
 	case pb.Cmd_GuildCreate, pb.Cmd_GuildChange, pb.Cmd_GuildPassInviteMe, pb.Cmd_GetGuildInfo,
 		pb.Cmd_GuildSign, pb.Cmd_GuildBuild, pb.Cmd_GuildSupport, pb.Cmd_GuildGetTaskReward,
 		pb.Cmd_BuyChallengeCount, pb.Cmd_GuildBossTaskReward, pb.Cmd_GuildBossTaskAllRewards,
-		pb.Cmd_GuildBossSettleAccounts:
+		pb.Cmd_GuildBossSettleAccounts, pb.Cmd_GuildGvgSettleAccounts:
 		needDelta = true
 	}
 	beforeGuild := g.mGuildHandler.SnapshotGuildPlayer(uid)
@@ -204,7 +206,7 @@ func (g *HTTPGateway) serveGroup62GuildCreate(call *httpCall) {
 		before.TrackGuild = true
 		before.GuildPlayer = beforeGuild
 	}
-	guildRsp, guildPushes, peerUIDs, guildHandled, guildErr := g.mGuildHandler.HandleGuildWithPeers(uid, pb.CmdEnum(call.req.MsgID), call.req.BodyBytes)
+	guildRsp, guildPushes, peerUIDs, guildHandled, guildErr := g.mGuildHandler.HandleGuildWithPeers(uid, cmd, call.req.BodyBytes)
 	if guildErr != nil {
 		log.Printf("[HTTP] HandleGuild error: %v", guildErr)
 		g.sendError(call.w, 9998)
@@ -215,21 +217,23 @@ func (g *HTTPGateway) serveGroup62GuildCreate(call *httpCall) {
 		g.sendError(call.w, 9998)
 		return
 	}
-	for _, gp := range guildPushes {
-		pushes := call.trailingPushes
-		if gp.Cmd == pb.CmdEnum_CmdEnum_GuildGvgPush {
-			// UIGuildHome evaluates its GVG button state synchronously while the
-			// 17031/17001 main response opens the panel. Seed 230000 first.
-			if call.initialPushes == nil {
-				call.initialPushes = &pb.PushMsg2Client{}
-			}
-			pushes = call.initialPushes
+	preMain, postDelta := splitGuildCallerPushes(cmd, guildPushes)
+	if len(preMain) > 0 {
+		// UIGuildHome evaluates its GVG button state synchronously while the
+		// 17031/17001/17009 response or trailing 17000 opens the panel. Seed 230000 first.
+		if call.initialPushes == nil {
+			call.initialPushes = &pb.PushMsg2Client{}
 		}
-		pushes.PushBodys = append(pushes.PushBodys, &pb.PushBody{
-			Header:    proto.Int32(int32(gp.Cmd)),
-			BodyBytes: gp.Body,
-		})
+		for _, gp := range preMain {
+			call.initialPushes.PushBodys = append(call.initialPushes.PushBodys, &pb.PushBody{
+				Header:    proto.Int32(int32(gp.Cmd)),
+				BodyBytes: gp.Body,
+			})
+		}
 	}
+	// CRITICAL ORDERING: 10011 PlayerChangeInfo.guildPlayer MUST precede 17000 GuildPush
+	// so UINoGuildCtrl.OnGuildPushCallBack -> UIGuildHomeCtrl.SetData() reads populated
+	// m_guildPlayerData before opening UIGuildHome.
 	if needDelta {
 		g.appendPlayerDelta(call.trailingPushes, uid, before)
 	} else if afterGuild := g.mGuildHandler.SnapshotGuildPlayer(uid); !beforeGuild.Equal(afterGuild) {
@@ -240,12 +244,13 @@ func (g *HTTPGateway) serveGroup62GuildCreate(call *httpCall) {
 			})
 		}
 	}
-	if len(peerUIDs) > 0 {
-		pushGuildPlayerChangeToStorePeers(g.store, g.mGuildHandler, peerUIDs)
-		if pb.CmdEnum(call.req.MsgID) == pb.Cmd_GuildPassJoinApply {
-			pushGuildGvgToStorePeers(g.store, g.mGuildHandler, peerUIDs)
-		}
+	for _, gp := range postDelta {
+		call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+			Header:    proto.Int32(int32(gp.Cmd)),
+			BodyBytes: gp.Body,
+		})
 	}
+	pushGuildMutationToStorePeers(g.store, g.mGuildHandler, uid, cmd, guildRsp, beforeGuild.GuildID, peerUIDs)
 	call.mainMsgBody = guildRsp
 
 	g.finish(call)

@@ -217,7 +217,7 @@ func (h *StoreHandler) goodsPb(uid, storeID int32, g *config.GoodsConfig, positi
 	// 商品在周期切换后会一直显示 soldout、点了也没反应（购买不生效）。
 	// t11：体力商品取消每日购买次数限制，配合客户端热更实现真正无限体力购买；
 	// 协议层如实下发真实购买次数 realBuyNum，不再做 buyNum=19 伪装。
-	realBuyNum := h.store.PurchaseCountForCycle(uid, storeID, g.ID, storage.PurchaseCycleOf(g.RefreshType))
+	realBuyNum := h.store.PurchaseCountForCycle(uid, purchaseLedgerStoreID(storeID), g.ID, storage.PurchaseCycleOf(g.RefreshType))
 	return &pb.Goods{
 		ID:           g.ID,
 		Position:     position,
@@ -643,7 +643,7 @@ func (h *StoreHandler) HandleBuyGoods(uid int32, req *pb.BuyGoods) (*pb.BuyGoods
 	effectiveTimesLimit := goods.Times
 
 	newBuyNum, actualCost, atomicRes, _, _ := h.store.BuyStoreGoodsAtomicWithStagedCost(
-		uid, storeCfg.ID, goods.ID, num, effectiveTimesLimit,
+		uid, purchaseLedgerStoreID(storeCfg.ID), goods.ID, num, effectiveTimesLimit,
 		storage.PurchaseCycleOf(goods.RefreshType),
 		currencyID,
 		func(alreadyBought int32) (int32, bool) {
@@ -726,6 +726,19 @@ func (h *StoreHandler) HandleBuyGoods(uid int32, req *pb.BuyGoods) (*pb.BuyGoods
 		merged = append(merged, agSkipped...)
 		merged = append(merged, settledPost...)
 		rewards = merged
+	}
+	// HOLD-CFG-07 (SpecialgoodsData_Xls): 随机商店 63004001 购得 SpecialgoodsData[1] 随机装备池
+	// 装备时，按 SpecialgoodsData[3]（金色词条权重 50/25/25）与 [4]（品质 5）施加权威词条品质。
+	if storeCfg.ID == 63004001 && h.cfg != nil && h.cfg.IsSpecialGoodsEquipID(goods.ItemID) {
+		mintedEquipIDs := make([]int32, 0, len(rewards))
+		for _, rw := range rewards {
+			if rw != nil && rw.GetExtral() > 0 && h.cfg.IsSpecialGoodsEquipID(rw.GetDefId()) {
+				mintedEquipIDs = append(mintedEquipIDs, rw.GetExtral())
+			}
+		}
+		if len(mintedEquipIDs) > 0 {
+			h.store.ApplySpecialGoodsGoldAffixes(uid, mintedEquipIDs, h.cfg, nil)
+		}
 	}
 	// 时装伴生头像（FashionData_Xls.showAvatar）：购买/解锁时装时同步解锁对应头像。
 	for _, rw := range rewards {

@@ -128,11 +128,6 @@ func (m *ConfigManager) ExclusiveWeaponChangeForLevel(weaponID, level int32) (Ex
 	return ExclusiveWeaponChange{}, false
 }
 
-// GetExclusiveWeaponChangeForLevel 全局便捷入口（配置未初始化时返回 false）。
-func GetExclusiveWeaponChangeForLevel(weaponID, level int32) (ExclusiveWeaponChange, bool) {
-	return GetConfigManager().ExclusiveWeaponChangeForLevel(weaponID, level)
-}
-
 // ExclusiveWeaponMilestoneChanges 返回该专武全部 milestone 替换（按等级升序）。
 // 用于「通用技能升级链」核对：before/after 必须首尾相连、等阶严格 0..3 递增。
 func (m *ConfigManager) ExclusiveWeaponMilestoneChanges(weaponID int32) []ExclusiveWeaponChange {
@@ -192,13 +187,4 @@ func (m *ConfigManager) ExclusiveWeaponBasePassives(weaponID, level, skillLevel 
 		return nil
 	}
 	return out
-}
-
-// ExclusiveWeaponVersionPassiveSlot 报告版本技能的替换槽位与其是否被动（配表真值）。
-func (m *ConfigManager) ExclusiveWeaponVersionPassiveSlot(weaponID, level int32) (slot int32, passive bool, ok bool) {
-	ov, _, ok := m.ExclusiveWeaponVersionSkill(weaponID, level)
-	if !ok || ov == nil {
-		return 0, false, false
-	}
-	return ov.SkillPos, ov.IsPassive == 1, true
 }

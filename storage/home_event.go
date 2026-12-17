@@ -272,3 +272,30 @@ func (s *Store) HomeTriggeredEventIDs(uid int32) []int32 {
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
 	return out
 }
+
+// IsHomeEventHandbookEligible 按 eventNum（不匹配 HomeeventData 短行号 id）判定
+// 该 ID 是否属于母舰事件表，以及玩家是否已触发或当前满足房间/等级/好感前置条件。
+func (s *Store) IsHomeEventHandbookEligible(uid, eventNum int32, cfg *config.ConfigManager) (known bool, eligible bool) {
+	if cfg == nil || eventNum <= 0 {
+		return false, false
+	}
+	var ev *config.HomeEventConfig
+	for _, candidate := range cfg.HomeEvents() {
+		if candidate != nil && candidate.EventNum == eventNum {
+			ev = candidate
+			break
+		}
+	}
+	if ev == nil {
+		return false, false
+	}
+	if s == nil {
+		return true, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if homeEventTriggered(s.homeStates[uid], ev.EventNum) {
+		return true, true
+	}
+	return true, s.homeEventEligibleLocked(uid, ev, cfg)
+}

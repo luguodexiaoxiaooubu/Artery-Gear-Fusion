@@ -121,7 +121,13 @@ func (s *SkillFWLiveState) CommitCast(c SkillFWCastCommit) (SkillFWCommitOutcome
 		case SkillFWCommitCP:
 			f.CP -= l.Amount
 		case SkillFWCommitHP:
+			hpBefore := f.HP
 			f.HP -= l.Amount
+			damageTrace{
+				Engine: e, Source: "hp_cost", Actor: f, Target: f,
+				HpBefore: hpBefore, HpAfter: f.HP,
+			}.emit()
+			e.queuePreStageHPCostWireLocked(f, hpBefore-f.HP)
 		case SkillFWCommitSupportEnergy:
 			e.supportPt -= l.Amount
 		case SkillFWCommitCD:
@@ -458,10 +464,7 @@ func (s *SkillFWLiveState) applyLineLocked(f *CombatFighter, d SkillFWStateDelta
 	case SkillFWFieldDamage:
 		rest := int32(l.Value)
 		if !l.BypassShield {
-			absorb := min(rest, f.Shield)
-			f.Shield -= absorb
-			rest -= absorb
-			e.clipShieldBuffsLocked(f)
+			_, rest = e.absorbShieldLocked(f, rest, "skillfw_damage")
 		}
 		f.HP = max(0, f.HP-rest)
 		if f.HP == 0 {
@@ -482,10 +485,14 @@ func (s *SkillFWLiveState) applyLineLocked(f *CombatFighter, d SkillFWStateDelta
 		}
 		f.HP = int32(min(int64(f.EffectiveMaxHP()), int64(f.HP)+int64(heal)))
 	case SkillFWFieldShield:
+		before := f.Shield
 		if l.Op == SkillFWDeltaSet {
 			f.Shield = int32(l.Value) + f.ShieldBuffBacked
 		} else {
 			f.Shield += int32(l.Value)
+		}
+		if f.Shield != before {
+			e.logShieldEventLocked("grant", f, before, f.Shield, 0, "skillfw_shield")
 		}
 	case SkillFWFieldGauge:
 		amount := float32(l.Value) / 1000

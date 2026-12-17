@@ -28,22 +28,9 @@ package game
 // ============================================================================
 
 import (
-	"sort"
-
 	"server/model"
 	"server/pb"
-
-	"google.golang.org/protobuf/proto"
 )
-
-// coreAttrChannelByTable 恒返回 nil（核心属性通道当前不下发任何值），供没有完整
-// model.ArmorGirl 的关卡支援/试用装配点（network/tcp_section_content.go）复用。
-//
-// 【t51 起停用 REMOULD 下发，勿改回】：UITeamInfoCtrl.RefreshRankBuff 只拷贝 1..28，
-// 9999 会触发 Lua nil 算术崩溃。
-func coreAttrChannelByTable(tableID int32) map[int32]int32 {
-	return nil
-}
 
 // CoreAttrsPropVals 把核心属性通道转成下发列表（升序 propEnum，保证回包稳定）。
 //
@@ -56,27 +43,10 @@ func CoreAttrsPropVals(ag *model.ArmorGirl) []*pb.PropVal {
 }
 
 // CoreAttrsPropValsFor 与 CoreAttrsPropVals 同源，按 ArmorgirlData tableID 取。
+// 【t51 起停用 REMOULD 下发，勿改回】：UITeamInfoCtrl.RefreshRankBuff 只拷贝 1..28，
+// 9999 会触发 Lua nil 算术崩溃。
 func CoreAttrsPropValsFor(tableID int32) []*pb.PropVal {
-	m := coreAttrChannelByTable(tableID)
-	if len(m) == 0 {
-		return []*pb.PropVal{}
-	}
-	keys := make([]int32, 0, len(m))
-	for k, v := range m {
-		if v == 0 {
-			continue
-		}
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-	out := make([]*pb.PropVal, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, &pb.PropVal{PropEnum: proto.Int32(k), Value: proto.Int32(m[k])})
-	}
-	if len(out) == 0 {
-		return []*pb.PropVal{}
-	}
-	return out
+	return []*pb.PropVal{}
 }
 
 // SkillAttrsPropVals 缺证：客户端无构造器、配表无「技能→属性」列，按空列表下发。

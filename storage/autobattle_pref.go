@@ -11,7 +11,7 @@ import (
 // 登录/进程重载由 Load 恢复。账号隔离由 players map 的 uid 键天然保证；老存档缺键即 0（默认关）。
 //
 // 旧版独立 JSON 文件 data/autobattle_pref.json 已彻底下线：运行期不读不写、
-// 不再导入（2026-11-04「全面换代」，见 autobattle_paths.go）。
+// 不再导入（2026-11-04「全面换代」）。
 //
 // 语义表：
 // | 事件 | 连接态 state.autoBattle | 玩家记录 | 说明 |
@@ -22,9 +22,6 @@ import (
 // | 重新进图 sectionId!=0 | 复位后按记录恢复 | 保持 | 6001 现状已接线 |
 // | 重连 sectionId==0 | 保留连接态 | 保持 | 偏好不参与 |
 // | 进程重启 | 新连接 false -> 6001 恢复 | 从 SQLite 读回 | 单测覆盖写入->冷加载 |
-//
-// 单测兼容：SetAutobattlePrefPathForTest 只记录一个名义路径（不触发 IO）；
-// ResetAutobattlePrefCacheForTest 保留为 no-op（偏好无独立缓存可清，读的始终是 store）。
 
 // autobattlePrefCode 把布尔偏好编码为玩家记录三态值（1=关，2=开）。
 func autobattlePrefCode(enabled bool) int8 {
