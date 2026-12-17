@@ -12,7 +12,7 @@ import (
 
 // handbookUnlockGroupIDs 是客户端 UnlockData_Xls 中 contentType 含 AG
 // 且 unlockContentType1 非空的全部行 id（195 个），即所有战姬的图鉴解锁组。
-// 私服开发期直接全解锁：新客户端 GetDataByType 为空时也是全解锁同一口径。
+// 社区服务器开发期直接全解锁：新客户端 GetDataByType 为空时也是全解锁同一口径。
 //
 // t9：这 195 组是「AG 图鉴」基线，与图鉴事件组（contentType 含 11、id == 关卡
 // sectionId）交集为空（work/_gen_handbook_unlock.py 已核对），所以二者可以安全

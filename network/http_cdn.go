@@ -134,7 +134,7 @@ func (g *HTTPGateway) handlePathGet(w http.ResponseWriter, r *http.Request) {
 
 	writeJSONResponse(w, pathGetResponse{
 		Status: 1,
-		Notice: "机动战姬重构私服连接成功",
+		Notice: "机动战姬社区服务器连接成功",
 		URL:    []string{apiURL},
 		Chat:   chatHost,
 		Port:   int(config.PublicTCPPort()),

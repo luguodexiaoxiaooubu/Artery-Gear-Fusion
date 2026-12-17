@@ -27,7 +27,7 @@ func GuildBossSectionsByDifficulty(activityID int32) []GuildBossSectionEntry {
 // CurrentGuildBossStageSetID 返回当前代公会 Boss 的关卡集合 id。
 //
 // 配表本身没有“当前活动”标记（GuildbosssectionData 只有 activityId 分组），
-// 且服务端为单进程本地私服：取 activityId 最大的一代作为当前代（当前为 600，
+// 且服务端为单进程本地社区服务器：取 activityId 最大的一代作为当前代（当前为 600，
 // 关卡 241..244）。新代活动只需在配表中追加更高 activityId 的行即可自然切换。
 func CurrentGuildBossStageSetID() (int32, []GuildBossSectionEntry) {
 	var latest int32

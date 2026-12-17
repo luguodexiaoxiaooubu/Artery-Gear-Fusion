@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Original APK Client Patcher for AGFNEW Private Server (GPL-3.0, pure source).
+Original APK Client Patcher for AGFNEW Community Server (GPL-3.0, pure source).
 
 Transforms the user's own legitimately obtained original Artery Gear: Fusion
-Android APK (e.g. official Bilibili `jdzjjb.apk`) into a private-server client
+Android APK (e.g. official Bilibili `jdzjjb.apk`) into a community-server client
 APK that supports:
   - PC Android emulators (10.0.2.2)
   - Same-device loopback servers (127.0.0.1)
-  - Wi-Fi LAN / WAN / reverse-proxy private servers (interactive LanBridge dialog)
+  - Wi-Fi LAN / WAN / reverse-proxy community servers (interactive LanBridge dialog)
 
 What it does (preserving original AndroidManifest.xml, resources.arsc, res/,
 lib/, and ZIP_STORED alignment verbatim):
@@ -305,7 +305,7 @@ def ensure_keystore(tc: Dict[str, str], ks_path: Path, ks_alias: str, ks_pass: s
             "-alias", ks_alias,
             "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
             "-storepass", ks_pass, "-keypass", ks_pass,
-            "-dname", "CN=AGFNEW Local, OU=PrivateServer, O=SelfHosted, L=Local, ST=Local, C=CN",
+            "-dname", "CN=AGFNEW Local, OU=CommunityServer, O=SelfHosted, L=Local, ST=Local, C=CN",
         ],
         env=make_tool_env(tc),
     )
@@ -553,7 +553,7 @@ def main() -> int:
         description="Patch an original Artery Gear: Fusion APK to connect to your self-hosted AGFNEW server."
     )
     ap.add_argument("--apk", required=True, help="Path to the original game APK (e.g. jdzjjb.apk)")
-    ap.add_argument("--out", default="agf_private_client.apk", help="Output patched APK path")
+    ap.add_argument("--out", default="agf_community_client.apk", help="Output patched APK path")
     ap.add_argument("--apktool", default="", help="Path to apktool JAR (optional if in tools/ or APKTOOL_JAR)")
     ap.add_argument("--android-sdk", default="", help="Path to Android SDK root (optional if ANDROID_HOME is set)")
     ap.add_argument("--android-jar", default="", help="Explicit path to android.jar (optional if ANDROID_HOME/ANDROID_JAR is set)")

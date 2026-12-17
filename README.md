@@ -2,11 +2,11 @@
 
 > **免责声明 / Disclaimer**
 >
-> 本仓库仅包含个人学习与研究用途的 Go 服务端源代码及开发/部署工具链。**本仓库不包含任何原版游戏客户端、APK、美术/音频资源、热更数据包（CDN）、游戏数值配表（JSON/Lua）或玩家存档数据**。运行与维护完整私人服务器请使用您合法自备的游戏数据包（BYOD）。
+> 本仓库仅包含个人学习与研究用途的 Go 服务端源代码及开发/部署工具链。**本仓库不包含任何原版游戏客户端、APK、美术/音频资源、热更数据包（CDN）、游戏数值配表（JSON/Lua）或玩家存档数据**。运行与维护完整社区服务器请使用您合法自备的游戏数据包（BYOD）。
 
-基于 Go 编写的《机动战姬：聚变》（Artery Gear: Fusion）服务端重实现源码，采用 **GNU General Public License v3.0 (GPL-3.0)** 开源协议。
+基于 Go 编写的《机动战姬：聚变》（Artery Gear: Fusion）社区服务端重实现源码，采用 **GNU General Public License v3.0 (GPL-3.0)** 开源协议。
 
-只要你拥有配套的游戏数据包（**客户端 APK + 完整热更数据包 `files/ag_game/`**），即可通过本仓库完全独立地**部署私人服务器、二次开发服务端/客户端功能、制作热更补丁并长期维护**。
+只要你拥有配套的游戏数据包（**客户端 APK + 完整热更数据包 `files/ag_game/`**），即可通过本仓库完全独立地**部署社区服务器、二次开发服务端/客户端功能、制作热更补丁并长期维护**。
 
 ---
 
@@ -16,8 +16,9 @@
 - **桌面控制台与运维**：`cmd/desktop/`（Windows 图形化控制台）、`cmd/dbmaintain/`（存档维护工具）、`updatepkg/`（可选 Ed25519 签名更新客户端）
 - **自备数据与开发工具链**：
   - `tools/extract_apk_data.py`：从数据包（APK + `files/ag_game/`）一键提取全部服务端 JSON/Lua 配表并生成 10 份外置衍生表（`data/config/generated/*.json.gz`）
-  - `tools/patch_client_apk.py` & `tools/wireless_apk_src/`：将原版 APK 修补重签名为支持自定义服务器地址（模拟器 / 局域网 / 公网）的客户端
-  - `tools/lua_crypt.py`：客户端热更 Lua 脚本 XOR 加解密与 `files`/`version` 清单同步工具
+  - `tools/patch_client_apk.py` & `tools/wireless_apk_src/`：将原版 APK 修补重签名为支持自定义服务器地址（模拟器 / 局域网 / 公网）的社区客户端
+  - `tools/android_server_src/`：Android 独立运行服务端的控制面板 APP 外壳源码（配合 `android_jni.go` / `libagfserver.so`）
+  - `tools/lua_crypt.py`：客户端热更 Lua 脚本 XOR 加解密、全量批量解包索引（`dump-all`）与 `files`/`version` 清单同步工具
   - `tools/generate_proto.ps1` / `tools/generate_proto.sh`：从 `proto/*.proto` 重新生成 `pb/*.pb.go`
   - `tools/update_signer/`：自建 Ed25519 增量更新签名的密钥生成与签名工具
 - **完整二次开发与维护手册**：见 [docs/DEV_GUIDE.md](docs/DEV_GUIDE.md)
@@ -86,16 +87,16 @@ go build -o ../../agf-desktop.exe .
 CGO_ENABLED=0 go test -count=1 ./config ./storage ./gm ./pb
 ```
 
-### 3. 连接客户端（或从原版 APK 重新生成私服客户端）
+### 3. 连接客户端（或从原版 APK 重新生成社区客户端）
 
-- 如果你的数据包里已经带有配套的通用客户端 APK，直接安装并在启动弹窗中填入服务端地址即可连接。
-- 如果你需要从**原版未修改 APK** 生成私服客户端，或修改了 `tools/wireless_apk_src/` 中的代理/界面代码：
+- 如果你的数据包里已经带有配套的通用客户端 APK，直接安装并在启动弹窗中填入社区服务器地址即可连接。
+- 如果你需要从**原版未修改 APK** 生成社区客户端，或修改了 `tools/wireless_apk_src/` 中的代理/界面代码：
 
 ```bash
 python tools/patch_client_apk.py \
   --apk /path/to/original_jdzjjb.apk \
   --apktool /path/to/apktool.jar \
-  --out ./agf_private_client.apk
+  --out ./agf_community_client.apk
 ```
 
 ---

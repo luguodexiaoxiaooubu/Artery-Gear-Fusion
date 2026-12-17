@@ -1,6 +1,6 @@
 # AGFNEW Server 二次开发与长期维护指南
 
-本文面向**已持有游戏数据包（APK + `cdn/go.OtakuGames.ArteryGear.bilibili/files/ag_game/`）**、希望自主二次开发、修 Bug、加功能、发补丁并长期维护私人服务器的开发者。
+本文面向**已持有游戏数据包（APK + `cdn/go.OtakuGames.ArteryGear.bilibili/files/ag_game/`）**、希望自主二次开发、修 Bug、加功能、发补丁并长期维护社区服务器的开发者。
 
 ---
 
@@ -123,7 +123,13 @@ CGO_ENABLED=0 go test -count=1 ./config ./storage ./gm ./pb
 客户端热更脚本位于 `cdn/go.OtakuGames.ArteryGear.bilibili/files/ag_game/Data/<md5_or_hash>`，采用 8 字节循环异或（key: `8967452301efcdab`）：
 
 ```bash
-# 1. 解密目标 Lua 脚本
+# 0. 批量解密全部 Lua 并自动生成 模块名 -> hash 索引（_index.json），方便检索定位
+python tools/lua_crypt.py dump-all \
+  cdn/go.OtakuGames.ArteryGear.bilibili/files/ag_game \
+  ./work_lua_dump \
+  --apk /path/to/client.apk
+
+# 1. 解密单个目标 Lua 脚本
 python tools/lua_crypt.py dec \
   cdn/go.OtakuGames.ArteryGear.bilibili/files/ag_game/Data/<hash> \
   ./tmp_script.lua
@@ -152,7 +158,7 @@ python tools/lua_crypt.py enc \
 python tools/patch_client_apk.py \
   --apk /path/to/jdzjjb.apk \
   --apktool /path/to/apktool.jar \
-  --out ./agf_private_client.apk
+  --out ./agf_community_client.apk
 ```
 
 ---
@@ -181,7 +187,7 @@ go run ./tools/update_signer keygen -out ./my_update_key.json -key-id my-server-
 go run ./tools/update_signer sign -key ./my_update_key.json -in ./manifest.json -out ./manifest.signed.json
 ```
 
-### 4.3 Android 进程内共享库 (`libagfserver.so`)
+### 4.3 Android 进程内共享库 (`libagfserver.so`) 与安卓服务端外壳
 
 需配置 Android NDK（`CC` 指向 `aarch64-linux-android24-clang` 等）：
 
@@ -190,6 +196,8 @@ CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
   CC=/path/to/aarch64-linux-android24-clang \
   go build -buildmode=c-shared -o libagfserver.so .
 ```
+
+配套的 Android 独立服务端控制面板外壳源码（`MainActivity`、前台保活 `ServerService`、`NativeServer` JNI 绑定、内置 GM 悬浮窗与数据包解压器）位于 `tools/android_server_src/`，可与 `libagfserver.so` 及自备的 `server_bundle.zip` 一起用 Android SDK（`aapt2` / `javac` / `d8` / `zipalign` / `apksigner`）打包为手机端独立运行的社区服务端 APK。
 
 ### 4.4 存档数据库维护 (`cmd/dbmaintain`)
 
