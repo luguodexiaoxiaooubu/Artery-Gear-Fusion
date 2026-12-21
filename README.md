@@ -1,4 +1,4 @@
-# AGFNEW Server
+# Artery Gear: Fusion
 
 > **免责声明 / Disclaimer**
 >
