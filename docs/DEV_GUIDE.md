@@ -1,4 +1,4 @@
-# AGFNEW Server 二次开发与长期维护指南
+# Artery Gear: Fusion 社区服务端二次开发与长期维护指南
 
 本文面向**已持有游戏数据包（APK + `cdn/go.OtakuGames.ArteryGear.bilibili/files/ag_game/`）**、希望自主二次开发、修 Bug、加功能、发补丁并长期维护社区服务器的开发者。
 

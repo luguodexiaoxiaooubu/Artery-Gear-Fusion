@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 部署与使用交流 / Setup Q&A & Discussions
+    url: https://github.com/luguodexiaoxiaooubu/Artery-Gear-Fusion/discussions
+    about: 环境配置、数据包提取、二次开发讨论请前往 Discussions / Ask setup and usage questions in Discussions

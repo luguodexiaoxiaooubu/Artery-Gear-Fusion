@@ -40,6 +40,7 @@
 /.agfnew_desktop_cache/
 /.agfnew_desktop_prefs.json
 /.agfnew_desktop_version.json
+/.agfnew_update_staging/
 
 # Logs and temporary files
 /logs/
@@ -47,6 +48,8 @@
 *.log.prev
 *.tmp
 .DS_Store
+__pycache__/
+*.py[cod]
 
 # Local backups, scratch dirs and runtime GM state/secrets
 *.bak*

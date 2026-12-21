@@ -1,6 +1,18 @@
 # Artery Gear: Fusion
 
+<p align="left">
+  <strong>简体中文</strong> | <a href="README_EN.md">English</a>
+</p>
+
+<p align="left">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
+  <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27+-00ADD8.svg?logo=go&logoColor=white" alt="Go 1.27+"></a>
+  <img src="https://img.shields.io/badge/Source-Pure--Source%20%2F%20BYOD-2ea44f.svg" alt="Pure-Source BYOD">
+</p>
+
 > **免责声明 / Disclaimer**
+>
+> 本项目为**非官方开源社区服务端重实现**（Unofficial Open-Source Community Server），与《机动战姬：聚变》（Artery Gear: Fusion）原版开发商及发行商无任何关联。
 >
 > 本仓库仅包含个人学习与研究用途的 Go 服务端源代码及开发/部署工具链。**本仓库不包含任何原版游戏客户端、APK、美术/音频资源、热更数据包（CDN）、游戏数值配表（JSON/Lua）或玩家存档数据**。运行与维护完整社区服务器请使用您合法自备的游戏数据包（BYOD）。
 
@@ -123,11 +135,12 @@ python tools/patch_client_apk.py \
 
 ---
 
-## 二次开发与持续维护
+## 二次开发、社区与安全
 
-关于双通道协议架构、修改 Protobuf、新增业务 Handler、加解密客户端 Lua 热更脚本、构建 Android JNI `.so`、搭建自有 Ed25519 签名更新源以及存档库维护，请阅读完整指南：
-
-👉 **[docs/DEV_GUIDE.md](docs/DEV_GUIDE.md)**
+- **完整二次开发与维护指南**（双通道架构、Protobuf、业务 Handler、客户端 Lua 热更、Android JNI `.so`、Ed25519 更新源、存档维护）：[docs/DEV_GUIDE.md](docs/DEV_GUIDE.md)
+- **参与贡献**：提交 PR 或反馈前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)（严禁上传游戏原版资源、配表、APK 或玩家存档）
+- **问题交流**：部署互助与使用讨论请前往 [GitHub Discussions](https://github.com/luguodexiaoxiaooubu/Artery-Gear-Fusion/discussions)；明确的代码缺陷请提交 [Issues](https://github.com/luguodexiaoxiaooubu/Artery-Gear-Fusion/issues)
+- **安全规范与漏洞反馈**：见 [SECURITY.md](SECURITY.md)
 
 ---
 

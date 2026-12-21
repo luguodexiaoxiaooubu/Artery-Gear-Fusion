@@ -1,0 +1,43 @@
+name: Bug 反馈 / Bug Report
+description: 反馈服务端代码、战斗引擎、协议或工具链中的可复现缺陷 / Report a reproducible bug
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **合规提醒**：请勿在 Issue 中上传游戏原版 APK、配表 JSON/Lua、美术音频资源、CDN 文件或包含隐私数据的完整玩家存档。
+        **Notice**: Do NOT attach copyrighted game APKs, config tables, CDN assets, or raw player databases.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / Bug Description
+      description: 清晰描述实际现象与预期行为。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to Reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. 观察到 ...
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: 提交版本与运行环境 / Commit & Environment
+      placeholder: "例如：commit e347f12 / Go 1.27 / Windows 11 / CLI 或 Desktop"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志片段（已脱敏） / Relevant Sanitized Logs
+      description: 仅粘贴报错附近的少量日志或相关 CmdID，勿粘贴敏感信息。
+      render: text

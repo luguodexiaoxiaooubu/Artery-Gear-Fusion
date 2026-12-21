@@ -1,0 +1,27 @@
+name: 功能建议 / Feature Request
+description: 提出新玩法还原、协议支持、运维工具或文档改进建议 / Suggest a feature or improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 需求概述 / Summary
+      description: 描述你希望新增或改进的功能。
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 使用场景与依据 / Motivation & References
+      description: 说明该功能解决什么问题；如涉及游戏业务规则，可简述对应的协议 CmdID 或原版逻辑背景（请勿附带受版权保护的原始资源文件）。
+    validations:
+      required: false
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 预期方案 / Proposed Solution
+      description: 可选：你期望的实现思路或配置方式。
+    validations:
+      required: false
