@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server-go:
+    name: Go Server Build & Zero-Data Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Build all packages
+        env:
+          CGO_ENABLED: "0"
+        run: go build ./...
+
+      - name: Run go vet
+        env:
+          CGO_ENABLED: "0"
+        run: go vet ./...
+
+      - name: Run zero-data unit tests
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 -v ./config ./storage ./gm ./pb
+
+  desktop-windows:
+    name: Windows Desktop Console Build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cmd/desktop/go.mod
+          cache-dependency-path: cmd/desktop/go.sum
+
+      - name: Build desktop console
+        working-directory: cmd/desktop
+        run: go build ./...
+
+  python-tools:
+    name: Python Toolchain Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile-check Python scripts
+        run: python -m py_compile tools/extract_apk_data.py tools/lua_crypt.py tools/patch_client_apk.py
