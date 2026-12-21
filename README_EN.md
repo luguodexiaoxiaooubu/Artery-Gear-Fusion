@@ -6,6 +6,7 @@
 
 <p align="left">
   <a href="https://github.com/luguodexiaoxiaooubu/Artery-Gear-Fusion/actions/workflows/ci.yml"><img src="https://github.com/luguodexiaoxiaooubu/Artery-Gear-Fusion/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/luguodexiaoxiaooubu/Artery-Gear-Fusion/releases/latest"><img src="https://img.shields.io/github/v/release/luguodexiaoxiaooubu/Artery-Gear-Fusion?label=Release" alt="Latest Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27+-00ADD8.svg?logo=go&logoColor=white" alt="Go 1.27+"></a>
   <img src="https://img.shields.io/badge/Source-Pure--Source%20%2F%20BYOD-2ea44f.svg" alt="Pure-Source BYOD">
@@ -73,6 +74,8 @@ python tools/extract_apk_data.py \
 > **Base APK only (experimental)**: Omitting `--hotfix-dir` enables fallback degradation for missing hotfix tables, though late-version characters, stories, and modes still require the full hotfix pack.
 
 ### 2. Build & Run the Server
+
+> Prefer prebuilt binaries? Download pure-source builds for Windows (Desktop GUI & CLI), Linux, and macOS along with SHA256SUMS.txt from [Releases](https://github.com/luguodexiaoxiaooubu/Artery-Gear-Fusion/releases/latest).
 
 ```bash
 # 1. Verify all packages compile

@@ -6,6 +6,7 @@
 
 <p align="left">
   <a href="https://github.com/luguodexiaoxiaooubu/Artery-Gear-Fusion/actions/workflows/ci.yml"><img src="https://github.com/luguodexiaoxiaooubu/Artery-Gear-Fusion/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/luguodexiaoxiaooubu/Artery-Gear-Fusion/releases/latest"><img src="https://img.shields.io/github/v/release/luguodexiaoxiaooubu/Artery-Gear-Fusion?label=Release" alt="Latest Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27+-00ADD8.svg?logo=go&logoColor=white" alt="Go 1.27+"></a>
   <img src="https://img.shields.io/badge/Source-Pure--Source%20%2F%20BYOD-2ea44f.svg" alt="Pure-Source BYOD">
@@ -74,6 +75,8 @@ python tools/extract_apk_data.py \
 > **仅基础 APK 模式（实验性）**：若手里暂时只有原版基础 APK 而无后期热更数据包，可省略 `--hotfix-dir`；服务端对后期热更表做了缺失降级，但后期新增角色、剧情与玩法（肉鸽/猫球难题/RTA/誓约/新通行证/专武等）仍依赖完整热更数据包。
 
 ### 2. 编译并启动服务端
+
+> 如果不想手动配置 Go 编译环境，也可以直接前往 [Releases](https://github.com/luguodexiaoxiaooubu/Artery-Gear-Fusion/releases/latest) 下载多平台预编译的纯源码程序（含 Windows 桌面控制台与 SHA256SUMS.txt）。
 
 ```bash
 # 1. 编译检查全部包
