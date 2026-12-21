@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-server:
+    name: Build Server (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: windows
+            goarch: amd64
+            ext: ".exe"
+            archive: zip
+          - goos: linux
+            goarch: amd64
+            ext: ""
+            archive: tar.gz
+          - goos: linux
+            goarch: arm64
+            ext: ""
+            archive: tar.gz
+          - goos: darwin
+            goarch: amd64
+            ext: ""
+            archive: tar.gz
+          - goos: darwin
+            goarch: arm64
+            ext: ""
+            archive: tar.gz
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Build and package CLI server
+        env:
+          TAG: ${{ github.ref_name }}
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          EXT: ${{ matrix.ext }}
+          ARCHIVE: ${{ matrix.archive }}
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          PKG_NAME="agf-server-${TAG}-${GOOS}-${GOARCH}"
+          STAGE="out/${PKG_NAME}"
+          mkdir -p "${STAGE}/data/config"
+
+          go build -trimpath -ldflags "-s -w" -o "${STAGE}/agf-server${EXT}" .
+          go build -trimpath -ldflags "-s -w" -o "${STAGE}/agf-dbmaintain${EXT}" ./cmd/dbmaintain
+
+          cp server.env.example README.md README_EN.md LICENSE "${STAGE}/"
+          cp data/config/function_open_override.json "${STAGE}/data/config/"
+
+          mkdir -p dist
+          if [ "${ARCHIVE}" = "zip" ]; then
+            (cd out && zip -rq "../dist/${PKG_NAME}.zip" "${PKG_NAME}")
+          else
+            tar -C out -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          fi
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: server-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+
+  build-desktop-windows:
+    name: Build Windows Desktop Console (windows/amd64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: cmd/desktop/go.mod
+          cache-dependency-path: cmd/desktop/go.sum
+
+      - name: Build and package Windows desktop console
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgName = "agf-desktop-$($env:TAG)-windows-amd64"
+          $stage = Join-Path (Get-Location) "out\$pkgName"
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "data\config") | Out-Null
+
+          Push-Location cmd/desktop
+          go build -trimpath -ldflags "-s -w -H=windowsgui" -o (Join-Path $stage "agf-desktop.exe") .
+          Pop-Location
+
+          Copy-Item server.env.example, README.md, README_EN.md, LICENSE -Destination $stage
+          Copy-Item data\config\function_open_override.json -Destination (Join-Path $stage "data\config")
+
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Compress-Archive -Path $stage -DestinationPath "dist\$pkgName.zip" -CompressionLevel Optimal
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-windows-amd64
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-server, build-desktop-windows]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            LC_ALL=C ls -1 *.zip *.tar.gz | xargs sha256sum > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+          cat > release_notes.md <<'EOF'
+          ## Artery Gear: Fusion Community Server (`__TAG__`)
+
+          > **纯源码 / BYOD 声明 | Pure-Source / BYOD Notice**
+          >
+          > 本次发布仅包含由本仓库纯源码编译生成的可执行程序与配置模板，**不包含任何原版游戏客户端 APK、美术/音频资源、CDN 热更数据、游戏配表或玩家存档**。使用前请先通过源码仓库中的 `tools/extract_apk_data.py` 从您合法自备的游戏数据包提取配表与衍生表。
+          >
+          > This release contains only compiled binaries built from pure open-source code and configuration templates. **No original game APK, assets, CDN hotfix files, config tables, or player saves are included.** Extract your configs first using `tools/extract_apk_data.py` with your own legally obtained data pack (BYOD).
+
+          ### 发布产物 / Release Assets
+
+          - **Windows 桌面一体化控制台（推荐本地/桌面用户）**：`agf-desktop-__TAG__-windows-amd64.zip`（含 `agf-desktop.exe`、内嵌服务端与 Web GM 控制台）
+          - **多平台命令行服务端 + 存档维护工具**：
+            - Windows x64：`agf-server-__TAG__-windows-amd64.zip`
+            - Linux x64 / ARM64：`agf-server-__TAG__-linux-amd64.tar.gz`、`agf-server-__TAG__-linux-arm64.tar.gz`
+            - macOS Intel / Apple Silicon：`agf-server-__TAG__-darwin-amd64.tar.gz`、`agf-server-__TAG__-darwin-arm64.tar.gz`
+          - **校验文件**：`SHA256SUMS.txt`（下载后可用 `sha256sum -c SHA256SUMS.txt` 或 PowerShell `Get-FileHash` 核验完整性）
+
+          ### 快速使用 / Quick Start
+
+          1. 准备自备数据包，运行 `tools/extract_apk_data.py` 生成 `data/config/` 与 `data/config/generated/*.json.gz`（详见 [README.md](https://github.com/luguodexiaoxiaooubu/Artery-Gear-Fusion/blob/__TAG__/README.md) / [README_EN.md](https://github.com/luguodexiaoxiaooubu/Artery-Gear-Fusion/blob/__TAG__/README_EN.md)）。
+          2. 将对应平台的压缩包解压到数据目录，按需复制 `server.env.example` 为 `server.env` 并修改参数。
+          3. 运行 `agf-desktop.exe`（Windows 桌面版）或 `./agf-server`（命令行版）。
+
+          ### 开源协议 / License
+
+          Licensed under **GNU General Public License v3.0 (GPL-3.0)**.
+          EOF
+          sed -i "s/__TAG__/${TAG}/g" release_notes.md
+
+          PRERELEASE_FLAG=""
+          if [[ "${TAG}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          gh release create "${TAG}" dist/* \
+            --title "Artery Gear: Fusion ${TAG}" \
+            --notes-file release_notes.md \
+            ${PRERELEASE_FLAG}
