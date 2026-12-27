@@ -190,6 +190,8 @@ type GetRTAServerInfo_S2C struct {
 	Rank          *int32                 `protobuf:"varint,5,opt,name=rank" json:"rank,omitempty"`
 	Score         *int32                 `protobuf:"varint,6,opt,name=score" json:"score,omitempty"`
 	IsUnlock      *bool                  `protobuf:"varint,9,opt,name=isUnlock" json:"isUnlock,omitempty"`
+	SeasonStart   *int32                 `protobuf:"varint,10,opt,name=seasonStart" json:"seasonStart,omitempty"`
+	SeasonEnd     *int32                 `protobuf:"varint,11,opt,name=seasonEnd" json:"seasonEnd,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -271,6 +273,20 @@ func (x *GetRTAServerInfo_S2C) GetIsUnlock() bool {
 		return *x.IsUnlock
 	}
 	return false
+}
+
+func (x *GetRTAServerInfo_S2C) GetSeasonStart() int32 {
+	if x != nil && x.SeasonStart != nil {
+		return *x.SeasonStart
+	}
+	return 0
+}
+
+func (x *GetRTAServerInfo_S2C) GetSeasonEnd() int32 {
+	if x != nil && x.SeasonEnd != nil {
+		return *x.SeasonEnd
+	}
+	return 0
 }
 
 type RTALogin struct {
@@ -507,6 +523,8 @@ type RTAMain_S2C struct {
 	DrawNum        *int32                 `protobuf:"varint,10,opt,name=drawNum" json:"drawNum,omitempty"`
 	InRoom         *bool                  `protobuf:"varint,11,opt,name=inRoom" json:"inRoom,omitempty"`
 	LastBattleTime *int32                 `protobuf:"varint,12,opt,name=lastBattleTime" json:"lastBattleTime,omitempty"`
+	SeasonStart    *int32                 `protobuf:"varint,13,opt,name=seasonStart" json:"seasonStart,omitempty"`
+	SeasonEnd      *int32                 `protobuf:"varint,14,opt,name=seasonEnd" json:"seasonEnd,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -621,6 +639,20 @@ func (x *RTAMain_S2C) GetInRoom() bool {
 func (x *RTAMain_S2C) GetLastBattleTime() int32 {
 	if x != nil && x.LastBattleTime != nil {
 		return *x.LastBattleTime
+	}
+	return 0
+}
+
+func (x *RTAMain_S2C) GetSeasonStart() int32 {
+	if x != nil && x.SeasonStart != nil {
+		return *x.SeasonStart
+	}
+	return 0
+}
+
+func (x *RTAMain_S2C) GetSeasonEnd() int32 {
+	if x != nil && x.SeasonEnd != nil {
+		return *x.SeasonEnd
 	}
 	return 0
 }
@@ -2815,7 +2847,7 @@ const file_RTA_proto_rawDesc = "" +
 	"\fplacementNum\x18\n" +
 	" \x01(\x05R\fplacementNum\x12\"\n" +
 	"\fplacementAll\x18\v \x01(\x05R\fplacementAll\"\x12\n" +
-	"\x10GetRTAServerInfo\"\xbe\x01\n" +
+	"\x10GetRTAServerInfo\"\xfe\x01\n" +
 	"\x14GetRTAServerInfo_S2C\x12\x1c\n" +
 	"\terrorCode\x18\x01 \x02(\x05R\terrorCode\x12\x12\n" +
 	"\x04host\x18\x02 \x01(\tR\x04host\x12\x12\n" +
@@ -2823,7 +2855,10 @@ const file_RTA_proto_rawDesc = "" +
 	"\bseasonId\x18\x04 \x01(\x05R\bseasonId\x12\x12\n" +
 	"\x04rank\x18\x05 \x01(\x05R\x04rank\x12\x14\n" +
 	"\x05score\x18\x06 \x01(\x05R\x05score\x12\x1a\n" +
-	"\bisUnlock\x18\t \x01(\bR\bisUnlock\"4\n" +
+	"\bisUnlock\x18\t \x01(\bR\bisUnlock\x12 \n" +
+	"\vseasonStart\x18\n" +
+	" \x01(\x05R\vseasonStart\x12\x1c\n" +
+	"\tseasonEnd\x18\v \x01(\x05R\tseasonEnd\"4\n" +
 	"\bRTALogin\x12\x10\n" +
 	"\x03uid\x18\x01 \x02(\x05R\x03uid\x12\x16\n" +
 	"\x06server\x18\x02 \x02(\tR\x06server\"D\n" +
@@ -2833,7 +2868,7 @@ const file_RTA_proto_rawDesc = "" +
 	"\tRTALogout\"-\n" +
 	"\rRTALogout_S2C\x12\x1c\n" +
 	"\terrorCode\x18\x01 \x02(\x05R\terrorCode\"\t\n" +
-	"\aRTAMain\"\xeb\x02\n" +
+	"\aRTAMain\"\xab\x03\n" +
 	"\vRTAMain_S2C\x12\x1c\n" +
 	"\terrorCode\x18\x01 \x02(\x05R\terrorCode\x12&\n" +
 	"\x0erepeatedWinNum\x18\x02 \x01(\x05R\x0erepeatedWinNum\x12\x16\n" +
@@ -2847,7 +2882,9 @@ const file_RTA_proto_rawDesc = "" +
 	"\adrawNum\x18\n" +
 	" \x01(\x05R\adrawNum\x12\x16\n" +
 	"\x06inRoom\x18\v \x01(\bR\x06inRoom\x12&\n" +
-	"\x0elastBattleTime\x18\f \x01(\x05R\x0elastBattleTime\"\n" +
+	"\x0elastBattleTime\x18\f \x01(\x05R\x0elastBattleTime\x12 \n" +
+	"\vseasonStart\x18\r \x01(\x05R\vseasonStart\x12\x1c\n" +
+	"\tseasonEnd\x18\x0e \x01(\x05R\tseasonEnd\"\n" +
 	"\n" +
 	"\bRTAMatch\"\x10\n" +
 	"\x0eRTACancelMatch\"2\n" +

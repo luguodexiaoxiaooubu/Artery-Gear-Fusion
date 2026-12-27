@@ -237,7 +237,7 @@ func (e *CombatEngine) applySkillPassivesLocked(actor *CombatFighter, sk *Combat
 	shuraPermanentMode := heroBatch06ShuraModeS3Overview(sk.OverviewID)
 	mgr := config.GetConfigManager()
 	for _, stateID := range sk.Passives {
-		if stateID <= 0 {
+		if stateID <= 0 || isLobeliaStoryCounterPassive(sk.OverviewID, stateID) || isKaguraRedundantPomoPassive(sk.OverviewID, stateID) {
 			continue
 		}
 		dur := duration
@@ -300,6 +300,23 @@ func (e *CombatEngine) applySkillPassivesLocked(actor *CombatFighter, sk *Combat
 		}
 	}
 	return applied
+}
+
+// isKaguraRedundantPomoPassive 识别玩家神乐觉醒/专武 S3 在 lvNPassive 中配置的冗余内部标记
+// （50081330 觉醒敌方回合开始自推标记 / 50081340 专武敌方回合结束推友军标记）。
+// 二者均为无图标、无展示、无数值的隐藏载体（buffItemShow=0, bsIcon="", bsInfluence=20001）；
+// 玩家神乐 S3 已通过 lvNDesc2 挂出可见〈破魔〉50081310，引擎内所有破魔推条/吸血/S1回血逻辑
+// 均以 50081310 为唯一判据，不消费 50081330/50081340。跳过挂载可消除隐形 Buff 垫刀与幽灵飘字。
+// 保留 15008107（魔化神乐敌方 Boss S3，其 lv1Desc2 不含 50081310，15008105 按 50081330 判定）。
+func isKaguraRedundantPomoPassive(ovID, stateID int32) bool {
+	if stateID != 50081330 && stateID != 50081340 {
+		return false
+	}
+	switch ovID {
+	case 15008104, 15008111, 15008112, 15008113, 15008114:
+		return true
+	}
+	return false
 }
 
 func fighterHasPermanentBuffState(f *CombatFighter, stateID int32) bool {

@@ -119,44 +119,40 @@ func t54CritResPassivePermyriad(f *CombatFighter) int32 {
 	return pct * 100 // % → 万分比（30 → 3000），与 EffectiveCritRes 同刻度
 }
 
-// t54ScaleSegmentValues 把逐段伤害按比例重标到 total（末段轧差），
-// 保证 Σ段值 == 本次上报的 FinalValue。
+// t54ScaleSegmentValues 把逐段伤害按比例重标到 total（末个正权重段轧差），
+// 非空段列合计为 max(total, 0)。没有正权重时沿用末段兜底。
 //
 // 为什么要重标：客户端 CombatActorBase.OnHit（work/device_lua_all/CombatActorBase.lua:1024-1090）
 // 用 stagedmgvalue(=FinalValue) × 段百分比 逐段飘字，**不读服务端段值**（proto
 // TargetUnitDatabag 无 SegValues 字段）。因此只要 FinalValue 被夹取，飘字总额就正确；
 // 段值同步重标是为了服务端内部口径（Σ段值 == 总额，既有伤害日志/断言一直依赖这一关系）。
 func t54ScaleSegmentValues(segValues []int32, total int32) []int32 {
-	if total <= 0 || len(segValues) == 0 {
-		return segValues
-	}
-	sum := int32(0)
-	for _, v := range segValues {
-		sum += v
-	}
-	if sum == total {
+	if len(segValues) == 0 {
 		return segValues
 	}
 	out := make([]int32, len(segValues))
-	if sum <= 0 {
+	if total <= 0 {
+		return out
+	}
+	var sum int64
+	last := -1
+	for i, v := range segValues {
+		if v > 0 {
+			sum += int64(v)
+			last = i
+		}
+	}
+	if last < 0 {
 		out[len(out)-1] = total
 		return out
 	}
-	acc := int32(0)
-	for i, v := range segValues {
-		if i == len(segValues)-1 {
-			out[i] = total - acc
-			break
+	left := total
+	for i, v := range segValues[:last] {
+		if v > 0 {
+			out[i] = int32(int64(v) * int64(total) / sum)
+			left -= out[i]
 		}
-		nv := int32(int64(v) * int64(total) / int64(sum))
-		if nv < 0 {
-			nv = 0
-		}
-		out[i] = nv
-		acc += nv
 	}
-	if out[len(out)-1] < 0 {
-		out[len(out)-1] = 0
-	}
+	out[last] = left
 	return out
 }

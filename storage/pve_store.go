@@ -377,6 +377,7 @@ func clonePlayerPveStateDeep(src *model.PlayerPveState) *model.PlayerPveState {
 				continue
 			}
 			rcp := *r
+			rcp.DamageRecords = append([]model.BattleDamageRecord(nil), r.DamageRecords...)
 			rcp.Section = clonePlayerSectionDeep(r.Section)
 			if r.Rewards != nil {
 				rcp.Rewards = append([]model.SettleReceiptReward(nil), r.Rewards...)

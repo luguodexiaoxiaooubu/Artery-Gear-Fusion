@@ -730,19 +730,17 @@ func phase3bRemoveBuffsByInfluenceLocked(e *CombatEngine, target *CombatFighter,
 	for _, inf := range influences {
 		want[inf] = true
 	}
-	kept := target.Buffs[:0]
 	removed := 0
-	for _, b := range target.Buffs {
+	e.discardBuffsLocked(target, func(b *CombatBuff) bool {
 		if b == nil {
-			continue
+			return true
 		}
 		if st, ok := mgr.GetBuffState(b.StateID); ok && st != nil && want[st.Influence] {
 			removed++
-			continue
+			return true
 		}
-		kept = append(kept, b)
-	}
-	target.Buffs = kept
+		return false
+	})
 	if removed > 0 {
 		e.syncShieldAfterBuffLossLocked(target)
 	}

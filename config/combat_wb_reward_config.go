@@ -167,11 +167,12 @@ func (m *ConfigManager) loadWorldBossRewardTablesLockedWithOptions(actualDir str
 
 // WorldBossRankRewardForPoint 按赛季 + 积分定位战斗奖励档（battlePoint 闭区间）。
 //
-// 与客户端 GetPtRewardByPt（WorldBossDataManager.lua:336）同一判定：取第一个
-// start <= pt <= end 的档；没有命中的档返回 false（不发奖，也不编造）。
+// 优先取第一个 start <= pt <= end 的档；若积分超出该赛季最高档的 battlePointEnd，
+// 封顶命中最高档（避免超高分溢出丢失全部 Type=0 积分档宝箱）；低于最低档或该赛季无档位返回 false。
 func (m *ConfigManager) WorldBossRankRewardForPoint(seasonID, point int32) (*WorldBossRankRewardConfig, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	var top *WorldBossRankRewardConfig
 	for _, id := range m.wbRankRewardIDsBySeason[seasonID] {
 		c := m.wbRankRewards[id]
 		if c == nil {
@@ -180,6 +181,12 @@ func (m *ConfigManager) WorldBossRankRewardForPoint(seasonID, point int32) (*Wor
 		if c.BattlePointStart <= point && point <= c.BattlePointEnd {
 			return c, true
 		}
+		if top == nil || c.BattlePointEnd > top.BattlePointEnd {
+			top = c
+		}
+	}
+	if top != nil && point > top.BattlePointEnd {
+		return top, true
 	}
 	return nil, false
 }

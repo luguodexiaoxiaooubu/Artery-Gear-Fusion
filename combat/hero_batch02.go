@@ -441,8 +441,11 @@ func h2IsNonAttackCast(sk *CombatSkill) bool {
 }
 
 // h2YuiS2OnAnyCastLocked S2 event on any non-attack cast. Caller holds e.mu.
+// 原文（15009702/11..14）：「任意敌人使用非攻击技能时，自身获得 40 能量值。任意人释放非攻击技能时，
+// 若自身能量为 100，则消耗全部能量，使自身获得〈追加回合〉，并为自身清除全部减益状态。」
+// 必须限定仅非攻击技能触发，杜绝 S1/S3 攻击技误触发满能清零与追加回合。
 func (e *CombatEngine) h2YuiS2OnAnyCastLocked(caster *CombatFighter, sk *CombatSkill) {
-	if e == nil || caster == nil || sk == nil {
+	if e == nil || caster == nil || sk == nil || !h2IsNonAttackCast(sk) {
 		return
 	}
 	for _, team := range []map[int32]*CombatFighter{e.Players, e.Enemies} {
@@ -455,7 +458,7 @@ func (e *CombatEngine) h2YuiS2OnAnyCastLocked(caster *CombatFighter, sk *CombatS
 			if hs == nil {
 				continue
 			}
-			if caster.Side != h.Side && h2IsNonAttackCast(sk) {
+			if caster.Side != h.Side {
 				if n, ok := t12MatchInt(hs.OverviewID, hs.SkillLevel, reH2YuiEnemyEnergy); ok && n > 0 {
 					e.t47AddEnergyLocked(h, n)
 				}

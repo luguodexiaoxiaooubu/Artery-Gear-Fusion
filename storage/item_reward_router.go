@@ -160,6 +160,12 @@ func (s *Store) IsDeliverableRewardID(defID int32, cfg *config.ConfigManager) bo
 
 // grantSingleRewardLocked 在持写锁内将 (defID, count) 权威路由到对应持久化域，不触发 saveLocked。
 func (s *Store) grantSingleRewardLocked(uid, defID, count int32, cfg *config.ConfigManager, rnd *mathrand.Rand, out *GrantResult) bool {
+	return s.grantSingleRewardWithSpecLocked(uid, defID, count, cfg, nil, rnd, out)
+}
+
+// grantSingleRewardWithSpecLocked 在持写锁内将 (defID, count) 权威路由到对应持久化域，
+// 对装备支持传入可选 EquipMintSpec（动员令 goldNumberMin 保底 / 随机商店 63004001 槽位兑现）。
+func (s *Store) grantSingleRewardWithSpecLocked(uid, defID, count int32, cfg *config.ConfigManager, equipSpec *EquipMintSpec, rnd *mathrand.Rand, out *GrantResult) bool {
 	if defID <= 0 || count <= 0 {
 		return false
 	}
@@ -204,9 +210,13 @@ func (s *Store) grantSingleRewardLocked(uid, defID, count int32, cfg *config.Con
 	// 3. 装备实例（EquiplistData_Xls）
 	if cfg != nil {
 		if _, isEquip := cfg.GetEquip(defID); isEquip {
+			var spec EquipMintSpec
+			if equipSpec != nil {
+				spec = *equipSpec
+			}
 			grantedAny := false
 			for i := int32(0); i < count; i++ {
-				e := s.mintDropEquipLocked(uid, cfg, defID, rnd)
+				e := s.mintDropEquipWithSpecLocked(uid, cfg, defID, spec, rnd)
 				if e == nil {
 					continue
 				}
@@ -407,6 +417,12 @@ func (s *Store) SettleSpecialRewardsPostGrant(uid int32, rewards []*pb.Reward, c
 // 奖励切片：单件装备/唯一实体会就地回填 rw.Extral（新铸造实例 ID）、IsNew/Type/Quality/UpdateTime；
 // 批量购买多件装备/战姬/猫球时，展开返回每件独立实例对应的 *pb.Reward（各自携带独立 Extral）。
 func (s *Store) SettleSpecialRewardsPostGrantExpanded(uid int32, rewards []*pb.Reward, cfg *config.ConfigManager) []*pb.Reward {
+	return s.SettleSpecialRewardsPostGrantWithSpecs(uid, rewards, cfg, nil)
+}
+
+// SettleSpecialRewardsPostGrantWithSpecs 与 SettleSpecialRewardsPostGrantExpanded 同口径，
+// 额外接受按装备模板 tableID 索引的 EquipMintSpec，用于在商店原子成交后按精确规格铸造装备。
+func (s *Store) SettleSpecialRewardsPostGrantWithSpecs(uid int32, rewards []*pb.Reward, cfg *config.ConfigManager, equipSpecs map[int32]EquipMintSpec) []*pb.Reward {
 	if len(rewards) == 0 {
 		return rewards
 	}
@@ -439,8 +455,14 @@ func (s *Store) SettleSpecialRewardsPostGrantExpanded(uid int32, rewards []*pb.R
 				}
 			}
 		}
+		var specPtr *EquipMintSpec
+		if equipSpecs != nil {
+			if sp, ok := equipSpecs[defID]; ok {
+				specPtr = &sp
+			}
+		}
 		var gr GrantResult
-		s.grantSingleRewardLocked(uid, defID, cnt, cfg, nil, &gr)
+		s.grantSingleRewardWithSpecLocked(uid, defID, cnt, cfg, specPtr, nil, &gr)
 		changed = true
 		if len(gr.Rewards) == 0 {
 			expanded = append(expanded, rw)

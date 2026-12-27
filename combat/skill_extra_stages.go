@@ -105,7 +105,21 @@ func extraStageHasFriendlyChangesLocked(actorSide UnitSide, postEffects []buffEf
 	return false
 }
 
-// executeExtraSkillStageLocked preserves the enclosing cast while settling one queued action.
+// These follow-ups resolve in the current cast, even during an active FIFO
+// drain. Re-queuing them could merge distinct attempts or delay their effects.
+func (e *CombatEngine) executeImmediateFollowUpLocked(actor *CombatFighter, ref SkillFWActorRef, slot, targetPos int32) *SkillExecutionResult {
+	if actor == nil || ref == (SkillFWActorRef{}) {
+		return nil
+	}
+	if live, ok := e.SkillFWLiveLocked().LiveActorRefLocked(actor); !ok || live != ref {
+		return nil
+	}
+	return e.executeExtraSkillStageLocked(t35ExtraReq{
+		actor: actor.ID, actorRef: ref, actorRefRequired: true, slot: slot, targetPos: targetPos, stageparam: 4,
+	})
+}
+
+// executeExtraSkillStageLocked preserves the enclosing cast while settling one extra action.
 // The returned stage contains settled HP values; publishing it never applies damage again.
 func (e *CombatEngine) executeExtraSkillStageLocked(req t35ExtraReq) *SkillExecutionResult {
 	actor, actorOK := e.t35ResolveExtraActorLocked(req)

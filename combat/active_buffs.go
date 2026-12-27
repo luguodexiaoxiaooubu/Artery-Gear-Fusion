@@ -897,6 +897,18 @@ func activeBuffSpecsForSkill(overviewID int32, level int32, t272FollowUp bool) [
 		}
 		out = filtered
 	}
+	// The duration for a shield can differ from the adjacent burn/resist clause.
+	for i := range out {
+		if out[i].ItemShowID != 50999701 {
+			continue
+		}
+		switch overviewID {
+		case 15003203, 15003204, 15003283: // Skilloverview, 轻便装甲
+			out[i].Duration = 3
+		case 15014302, 15018302, 15018304: // 灼心复燃、冰点尾刃
+			out[i].Duration = 2
+		}
+	}
 	activeBuffSpecsCache.Store(key, out)
 	return cloneActiveBuffSpecs(out)
 }
@@ -1131,6 +1143,11 @@ var activeDispelExclusiveOwned = map[int32]bool{
 	15004213:       true, // HERO-P0-16: 洛贝莉亚 EW S3 攻击前清除 1 增益移至 Slot 2 PreDispel 独占
 	15004214:       true, // HERO-P0-16: 洛贝莉亚 EW S3 攻击前清除 1 增益移至 Slot 2 PreDispel 独占
 	15008102:       true, // HERO-P1-18: 神乐 S2 治疗前清除全体己方 2 减益移至 Slot 2 PreDispel 独占
+	15004607:       true, // 觉醒修罗 S3（变身前）施放前清除自身全部减益由 morphLocked 独占，避免伤害后二次误净
+	15004608:       true, // 觉醒修罗 S3（修罗态）施放前清除自身全部减益由 heroBatch06ShuraS3PreCleanseLocked (Slot 2 PreDispel) 独占
+	15106104:       true, // 暗区 8 伴生小怪蔷薇姬 S2 治疗前清除傀儡师全部减益由 rosePrincessPreCleanseLocked (Slot 2 PreDispel) 独占
+	15022203:       true, // 世隙观者狸鞠 S3 清除全体敌方 2 增益移至 PreCast（先于〈时序封锁〉与伤害）独占
+	15022204:       true, // 世隙观者狸鞠觉醒 S3 同上
 }
 
 func (e *CombatEngine) applyActiveSkillBuffsWithHitsExLocked(actor *CombatFighter, sk *CombatSkill, targets []*CombatFighter, result *SkillExecutionResult, skipTargetFallback bool) int {
@@ -1205,6 +1222,8 @@ func (e *CombatEngine) applyActiveDispelPipelineLocked(actor *CombatFighter, sk 
 	e.h2JiajiaS204DispelLocked(actor, sk, liveTargets)
 	// B02-G06（lane06/t12）：15004305「将目标附带的 1 个增益状态转移至自身」。
 	e.b02L06TransferGainToSelfLocked(actor, sk, liveTargets)
+	// B02-G06：15004404 女仆猫梅可觉醒 S3「若目标处于〈标记〉状态…并解除目标 2 个增益状态」。
+	e.b02L06MeikoS3AwakeDispelLocked(actor, sk, liveTargets)
 	if activeDispelExclusiveOwned[sk.OverviewID] {
 		return false
 	}
@@ -1413,7 +1432,9 @@ func (e *CombatEngine) applyOneActiveBuffSpecLocked(actor *CombatFighter, sk *Co
 	if t11301ProbBonus > 0 {
 		prob = min(prob+t11301ProbBonus, 100)
 	}
-	perTargetRoll := t173DebuffPerTargetRoll(sk, sp)
+	// 独立多层持续伤害在每层内掷概率，不能先用同一概率筛掉整组。
+	perTargetRoll := t173DebuffPerTargetRoll(sk, sp) ||
+		(sp.IsDebuff && independentDOTSkill(sk.OverviewID, sp.StateID))
 	if prob < 100 && !perTargetRoll {
 		if prob <= 0 {
 			return 0
@@ -1466,6 +1487,22 @@ func (e *CombatEngine) applyOneActiveBuffSpecLocked(actor *CombatFighter, sk *Co
 	return e.applyActiveAllyBuffSpecLocked(rt, actorRef, actor, sk, liveTargets, skipTargetFallback, sp, dur, shieldVal, shieldState, injectedMods, singleTarget, label)
 }
 
+func activeDebuffInstanceCount(sk *CombatSkill, sp ActiveBuffSpec) int32 {
+	if want, ok := b03T14StateInstanceCount(sk.OverviewID, sk.SkillLevel, sp.StateID); ok && want > 1 {
+		return int32(want)
+	}
+	return 0
+}
+
+// 白狐银河的电击与帕芙妮丝的烧伤，每份独立掷概率和抵抗。
+func independentDOTSkill(id, state int32) bool {
+	switch id {
+	case 15007601, 15007612, 15007613, 15007614, 15005303, 15005304, 15005311:
+		return isDOTBuffState(state)
+	}
+	return false
+}
+
 func (e *CombatEngine) applyActiveDebuffSpecLocked(rt *SkillFWLiveRuntime, actorRef SkillFWActorRef, actor *CombatFighter, sk *CombatSkill, liveTargets []*CombatFighter, result *SkillExecutionResult, sp ActiveBuffSpec, prob, dur, shieldVal int32, shieldState bool, injectedMods []AttrModifier, singleTarget, perTargetRoll, t11301IgnoreResist bool, ordinal uint16, label string) int {
 	// HERO-P0-06/07: 死亡苏利尔 S2/觉醒（15010202/04）总计随机分配 2/4 个〈烧伤〉（非每人 2/4 个），
 	// 并把 +25%/层自推延迟至行动条归零后结算。
@@ -1495,20 +1532,14 @@ func (e *CombatEngine) applyActiveDebuffSpecLocked(rt *SkillFWLiveRuntime, actor
 		(sk.OverviewID == 15011102 && sp.ItemShowID == 50999203) ||
 		heroBatch06ShuraS2IgnoresResistLocked(actor, sk) ||
 		t11301IgnoreResist
-	var topUpWant int32
-	if want, ok := b03T14StateInstanceCount(sk.OverviewID, sk.SkillLevel, sp.StateID); ok && want > 1 {
-		topUpWant = int32(want)
-	}
-	// HERO-P2-05: 白狐银河 S1/EW（15007601/15007611..14）双〈电击〉每份独立掷概率与抵抗，不再单掷克隆。
-	independentMultiShock := topUpWant > 1 &&
-		(sk.OverviewID == 15007601 || (sk.OverviewID >= 15007611 && sk.OverviewID <= 15007614)) &&
-		isDOTBuffState(sp.StateID)
+	topUpWant := activeDebuffInstanceCount(sk, sp)
+	independentMultiDOT := topUpWant > 1 && independentDOTSkill(sk.OverviewID, sp.StateID)
 	applied := 0
 	for _, rc := range recipients {
 		if rc == nil || rc.IsDead {
 			continue
 		}
-		if independentMultiShock {
+		if independentMultiDOT {
 			for inst := int32(0); inst < topUpWant; inst++ {
 				instOrd := ordinal*16 + uint16(inst)
 				if prob < 100 {
@@ -1631,7 +1662,7 @@ func (e *CombatEngine) applyActiveAllyBuffSpecLocked(rt *SkillFWLiveRuntime, act
 	if spIsPavlisS2(sk.OverviewID) {
 		recipients = t16AllLivingAllies(e, actor)
 	}
-	if spIsMilvusS2(sk.OverviewID) && (sp.ItemShowID == 50999701 || isShieldBuffState(sp.StateID)) {
+	if (spIsMilvusS2(sk.OverviewID) || sk.OverviewID == rosePrincessS2P1) && (sp.ItemShowID == 50999701 || isShieldBuffState(sp.StateID)) {
 		recipients = t16AllLivingAllies(e, actor)
 	}
 	if spIsMilvusS3(sk.OverviewID) {
@@ -1832,6 +1863,20 @@ func buildActiveSpecAdjustRules() map[int32]activeSpecAdjustPolicy {
 		{[]int32{15015704}, activeSpecAdjustPolicy{dropItemShows: []int32{50999002, 50999701}}},
 		// 薇拉 S3：全队〈防御力上升〉无条件 100% 持续 1 回合，不被挑衅概率串染。
 		{[]int32{15015703}, activeSpecAdjustPolicy{overrides: []activeSpecFieldOverride{{itemShow: 50999002, setProb: 100, minDur: 1}}}},
+		// 刀狩行光 S3（15005103）：〈共感领域〉(50999613→50051310) 须在攻击前对主目标外随机 1 名敌方施加，
+		// 由 skills_full_mod_part02 PreCast 独占，禁止通用 Slot 6 伤害后挂给主目标。
+		{[]int32{15005103}, activeSpecAdjustPolicy{dropItemShows: []int32{50999613}}},
+		// 世隙观者狸鞠 S3 / 觉醒 S3（15022203/04）：〈时序封锁〉(50999610→50222310) 须在伤害前由 part04S022203Rule PreCast 施加，
+		// 仅保留〈束缚〉(50999609) 在 Slot 6 伤害后结算。
+		{[]int32{15022203, 15022204}, activeSpecAdjustPolicy{dropItemShows: []int32{50999610}}},
+		// 短角蜥戴恩觉醒 S3（15003004）：〈持续恢复〉(50999804) 仅在击杀敌人时由 t47KillHotLocked 赋予，
+		// 禁止通用 Slot 6 无条件挂载（同时保留 batch8_awake_state_t278 解析规则供 t47NamedSpecs 复用）。
+		{[]int32{15003004}, activeSpecAdjustPolicy{dropItemShows: []int32{50999804}}},
+		// 绀紫之心 S1：〈裂电激雷〉(50451110) 由 skills_full_mod_part04 Slot 4 独占，防止 Slot 6 双挂独立 DOT。
+		{[]int32{15405101}, activeSpecAdjustPolicy{dropItemShows: []int32{50451110}}},
+		// 女神候补生 S3 / 觉醒 S3：按敌方人数分支的〈攻击力下降〉/〈攻击力大幅下降〉由 part04S045303Rule 独占，
+		// 禁止通用 Slot 6 无条件追加 50999201 导致单敌双降攻或 2~4 敌重复施加。
+		{[]int32{15405303, 15405304}, activeSpecAdjustPolicy{dropItemShows: []int32{50999201}}},
 		// 绀紫之心 S3：〈裂电激雷〉由 part04S045103Rule 独占；自身〈速度上升〉100% 持续 2 回合。
 		{[]int32{15405103}, activeSpecAdjustPolicy{
 			dropItemShows: []int32{50451110},

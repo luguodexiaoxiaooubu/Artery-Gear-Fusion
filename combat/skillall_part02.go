@@ -245,35 +245,10 @@ func skillAllPart02ComputedEffects(key SkillFWSkillKey) ([]SkillAllEffect, bool)
 			Count:     -1,
 		}}, true
 	case 15017202, 15017204, 15017211, 15017212, 15017213, 15017214:
-		if key.Space != SkillFWSpaceSkillOverview || key.Level < 1 || key.Level > 6 {
-			return nil, false
-		}
-		gain := [...]int32{5, 7, 7, 7, 10, 10}[key.Level-1]
-		effects := []SkillAllEffect{{
-			Source:    skillAllPart02I18nEvidence(key.ID, key.Level, "有增益状态的友军攻击时，为自身增加"+itoa32(gain)+"能量值"),
-			Phase:     "event",
-			Event:     "after-cast",
-			OwnerRole: "actor-ally",
-			Audience:  "self",
-			Condition: SkillAllCondition{Subject: "event-actor", Kind: "has-buff", Value: 0, And: &SkillAllCondition{Subject: "self", Kind: "attack"}},
-			Chance:    1000,
-			Action:    SkillFWOpResource,
-			Value:     SkillAllValue{Basis: "flat", Numerator: int64(gain), Denominator: 1},
-		}}
-		if key.ID == 15017213 || key.ID == 15017214 {
-			effects = append(effects, SkillAllEffect{
-				Source:    skillAllPart02I18nEvidence(key.ID, key.Level, "除自身外友方目标受到单体攻击时，推进自身行动条10%"),
-				Phase:     "event",
-				Event:     "hit",
-				OwnerRole: "target-other-ally",
-				Audience:  "self",
-				Condition: SkillAllCondition{Subject: "self", Kind: "design-single"},
-				Chance:    1000,
-				Action:    SkillFWOpGauge,
-				Value:     SkillAllValue{Basis: "flat", Numerator: 100, Denominator: 1},
-			})
-		}
-		return effects, true
+		// The same observer sequence also applies when state specs are
+		// unavailable. Keep the existing exact-space/level gate in one place.
+		effects := skillAllPart02ActiveObserverEffects(key)
+		return effects, len(effects) > 0
 	case 15016103:
 		if key.Space != SkillFWSpaceSkillOverview || key.Level < 1 || key.Level > 3 {
 			return nil, false
@@ -303,28 +278,29 @@ func skillAllPart02ComputedEffects(key SkillFWSkillKey) ([]SkillAllEffect, bool)
 		}
 		gain := [...]int64{50, 50, 60, 60, 80, 80}[key.Level-1]
 		dispelChance := [...]int32{750, 750, 850, 850, 1000, 1000}[key.Level-1]
-		return []SkillAllEffect{{
-			Source: skillAllPart02I18nEvidence(key.ID, key.Level, "若目标不处于增益状态，则推进自身行动条"+itoa32(int32(gain/10))+"%"),
-			// Phase must be after-action, not after-hit: a regular (non-extra) action sets
-			// actor.Proceeding = 0 at the cast tail (skillfw_live_cast.go:905-906) and only
-			// after-action typed ops land behind that reset (skillfw_live_cast.go:165-169,
-			// skillall_shared.go:299-306). An after-hit self push would be written and then
-			// wiped in the same frame, i.e. no real effect at all.
-			Phase:     "after-action",
-			Audience:  "self",
-			Condition: SkillAllCondition{Subject: "selected", Kind: "lacks-any-gain"},
-			Chance:    1000,
-			Action:    SkillFWOpGauge,
-			Value:     SkillAllValue{Basis: "flat", Numerator: gain, Denominator: 1},
-		}, {
-			Source:    skillAllPart02I18nEvidence(key.ID, key.Level, "若目标处于增益状态，则有"+itoa32(dispelChance/10)+"%的概率解除全体目标1个增益状态"),
-			Phase:     "after-action",
-			Audience:  "primary",
-			Condition: SkillAllCondition{Subject: "selected", Kind: "has-any-gain"},
-			Chance:    dispelChance,
-			Action:    SkillFWOpDispel,
-			Count:     1,
-		}}, true
+		return skillAllMustSequence(
+			skillAllWhen("no-gain-push", SkillAllCondition{Subject: "selected", Kind: "lacks-any-gain"}, SkillAllEffect{
+				Source: skillAllPart02I18nEvidence(key.ID, key.Level, "若目标不处于增益状态，则推进自身行动条"+itoa32(int32(gain/10))+"%"),
+				// Phase must be after-action, not after-hit: a regular (non-extra) action sets
+				// actor.Proceeding = 0 at the cast tail (skillfw_live_cast.go:905-906) and only
+				// after-action typed ops land behind that reset (skillfw_live_cast.go:165-169,
+				// skillall_shared.go:299-306). An after-hit self push would be written and then
+				// wiped in the same frame, i.e. no real effect at all.
+				Phase:    "after-action",
+				Audience: "self",
+				Chance:   1000,
+				Action:   SkillFWOpGauge,
+				Value:    SkillAllValue{Basis: "flat", Numerator: gain, Denominator: 1},
+			}),
+			skillAllWhen("gain-dispel", SkillAllCondition{Subject: "selected", Kind: "has-any-gain"}, SkillAllEffect{
+				Source:   skillAllPart02I18nEvidence(key.ID, key.Level, "若目标处于增益状态，则有"+itoa32(dispelChance/10)+"%的概率解除全体目标1个增益状态"),
+				Phase:    "after-action",
+				Audience: "primary",
+				Chance:   dispelChance,
+				Action:   SkillFWOpDispel,
+				Count:    1,
+			}),
+		), true
 	case 15013803:
 		// Original I18nData_Xls.lua:28880-28885, six cells with the same value:
 		// "延长全体目标所有技能冷却时间1回合". ArmorgirlData 10000138 grants
@@ -357,30 +333,31 @@ func skillAllPart02ComputedEffects(key SkillFWSkillKey) ([]SkillAllEffect, bool)
 		if !ok {
 			return nil, false
 		}
-		return []SkillAllEffect{{
-			Source:    skillAllPart02ConfigEvidence(15017694, 1, "自身受到攻击触发暴击时，有20%概率解除自身1个增益"),
-			Phase:     "event",
-			Event:     "hit",
-			OwnerRole: "target",
-			Audience:  "self",
-			Condition: SkillAllCondition{Subject: "self", Kind: "critical", Value: 0},
-			Chance:    200,
-			Action:    SkillFWOpDispel,
-			Count:     1,
-		}, {
-			Source:       skillAllPart02I18nEvidence(15017694, 1, "自身受到攻击后，为除自身外全体友军赋予状态命中上升、状态抵抗上升、暴击率上升和免疫状态中的1种，持续2回合，该效果每2回合只能发生1次"),
-			Phase:        "event",
-			Event:        "hit",
-			OwnerRole:    "target",
-			Audience:     "other-allies",
-			Condition:    SkillAllCondition{Subject: "self", Kind: "always"},
-			Chance:       1000,
-			Action:       SkillFWOpApplyStatus,
-			StateChoices: choices,
-			Duration:     2,
-			TriggerClock: "round",
-			Cooldown:     2,
-		}}, true
+		return skillAllMustSequence(
+			skillAllWhen("critical-dispel", SkillAllCondition{Subject: "self", Kind: "critical", Value: 0}, SkillAllEffect{
+				Source:    skillAllPart02ConfigEvidence(15017694, 1, "自身受到攻击触发暴击时，有20%概率解除自身1个增益"),
+				Phase:     "event",
+				Event:     "hit",
+				OwnerRole: "target",
+				Audience:  "self",
+				Chance:    200,
+				Action:    SkillFWOpDispel,
+				Count:     1,
+			}),
+			skillAllWhen("ally-status", SkillAllCondition{Subject: "self", Kind: "always"}, SkillAllEffect{
+				Source:       skillAllPart02I18nEvidence(15017694, 1, "自身受到攻击后，为除自身外全体友军赋予状态命中上升、状态抵抗上升、暴击率上升和免疫状态中的1种，持续2回合，该效果每2回合只能发生1次"),
+				Phase:        "event",
+				Event:        "hit",
+				OwnerRole:    "target",
+				Audience:     "other-allies",
+				Chance:       1000,
+				Action:       SkillFWOpApplyStatus,
+				StateChoices: choices,
+				Duration:     2,
+				TriggerClock: "round",
+				Cooldown:     2,
+			}),
+		), true
 	case 15980402:
 		if key.Level != 1 {
 			return nil, false
@@ -465,15 +442,14 @@ func skillAllPart02ComputedEffects(key SkillFWSkillKey) ([]SkillAllEffect, bool)
 	if stateID == 0 {
 		return nil, false
 	}
-	return []SkillAllEffect{{
+	return skillAllMustSequence(skillAllPerState("burn-push", stateID, 250, SkillAllEffect{
 		Source:    skillAllPart02I18nEvidence(key.ID, key.Level, "每成功添加 1 个〈烧伤〉状态，推进自身行动条 25%"),
 		Phase:     "after-state",
 		Audience:  "self",
 		Condition: SkillAllCondition{Subject: "self", Kind: "always", Value: 0},
 		Chance:    1000,
 		Action:    SkillFWOpGauge,
-		Value:     SkillAllValue{Basis: "applied-count", AppliedState: stateID, Numerator: 250, Denominator: 1},
-	}}, true
+	})), true
 }
 
 // skillAllPart02StateEffects resolves only the same-cell Desc2 state identity.
@@ -491,31 +467,31 @@ func skillAllPart02ActiveObserverEffects(key SkillFWSkillKey) []SkillAllEffect {
 		return nil
 	}
 	gain := [...]int32{5, 7, 7, 7, 10, 10}[key.Level-1]
-	effects := []SkillAllEffect{{
+	cp := skillAllWhen("ally-attack", SkillAllCondition{Subject: "event-actor", Kind: "has-buff", Value: 0, And: &SkillAllCondition{Subject: "self", Kind: "attack"}}, SkillAllEffect{
 		Source:    skillAllPart02I18nEvidence(key.ID, key.Level, "有增益状态的友军攻击时，为自身增加"+itoa32(gain)+"能量值"),
 		Phase:     "event",
 		Event:     "after-cast",
 		OwnerRole: "actor-ally",
 		Audience:  "self",
-		Condition: SkillAllCondition{Subject: "event-actor", Kind: "has-buff", Value: 0, And: &SkillAllCondition{Subject: "self", Kind: "attack"}},
 		Chance:    1000,
 		Action:    SkillFWOpResource,
 		Value:     SkillAllValue{Basis: "flat", Numerator: int64(gain), Denominator: 1},
-	}}
+	})
 	if key.ID == 15017213 || key.ID == 15017214 {
-		effects = append(effects, SkillAllEffect{
-			Source:    skillAllPart02I18nEvidence(key.ID, key.Level, "除自身外友方目标受到单体攻击时，推进自身行动条10%"),
-			Phase:     "event",
-			Event:     "hit",
-			OwnerRole: "target-other-ally",
-			Audience:  "self",
-			Condition: SkillAllCondition{Subject: "self", Kind: "design-single"},
-			Chance:    1000,
-			Action:    SkillFWOpGauge,
-			Value:     SkillAllValue{Basis: "flat", Numerator: 100, Denominator: 1},
-		})
+		return skillAllMustSequence(cp,
+			skillAllWhen("single-hit", SkillAllCondition{Subject: "self", Kind: "design-single"}, SkillAllEffect{
+				Source:    skillAllPart02I18nEvidence(key.ID, key.Level, "除自身外友方目标受到单体攻击时，推进自身行动条10%"),
+				Phase:     "event",
+				Event:     "hit",
+				OwnerRole: "target-other-ally",
+				Audience:  "self",
+				Chance:    1000,
+				Action:    SkillFWOpGauge,
+				Value:     SkillAllValue{Basis: "flat", Numerator: 100, Denominator: 1},
+			}),
+		)
 	}
-	return effects
+	return skillAllMustSequence(cp)
 }
 
 func skillAllPart02StateEffects(key SkillFWSkillKey) ([]SkillAllEffect, bool) {

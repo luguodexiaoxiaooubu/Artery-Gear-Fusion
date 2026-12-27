@@ -201,6 +201,10 @@ func (s *TCPServer) handleEquipCompose(conn net.Conn, pkt *TCPPacket, state *tcp
 		return
 	}
 	composeRsp, composeSync := s.equipExtHandler.HandleEquipComposeWithSync(state.uid, composeReq)
+	if composeRsp != nil && composeRsp.ErrorCode != int32(pb.Err_Success) {
+		log.Printf("[TCP] EquipCompose(4023) rejected uid=%d master=%d slave=%d type=%d inherit=%v errCode=%d",
+			state.uid, composeReq.Master, composeReq.Slave, composeReq.Type, composeReq.Inherit, composeRsp.ErrorCode)
+	}
 	composeBytes, err := pb.MarshalEquipComposeRsp(composeRsp)
 	if err != nil {
 		log.Printf("[TCP] Failed to marshal EquipCompose_S2C: %v", err)

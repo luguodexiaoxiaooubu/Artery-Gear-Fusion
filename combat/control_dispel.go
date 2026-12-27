@@ -118,6 +118,7 @@ func (e *CombatEngine) removeDowntimeOnDamageLocked(f *CombatFighter) []int32 {
 	for _, b := range f.Buffs {
 		if b != nil && isDowntimeBuffState(b.StateID) {
 			removed = append(removed, b.StateID)
+			e.forgetBuffLocked(b)
 			continue
 		}
 		kept = append(kept, b)
@@ -247,6 +248,35 @@ func (e *CombatEngine) removeFighterBuffsByTypeLocked(target *CombatFighter, tar
 	return removeFighterBuffsInternal(target, targetType, count, e)
 }
 
+// dispellableBuffConfig 判定单个状态实例是否可被按类型驱散/净化（1=增益, 2=减益）。
+// 口径：Duration>0、玩家界面可见（排除 !isDisplayableBuffState 的内部脚本载体）、
+// 类型匹配（增益含护盾，减益含控制，排除 bsType==3 标记）且非固定不可解除（!isUnchangingBuffState）。
+func dispellableBuffConfig(mgr *config.ConfigManager, b *CombatBuff, targetType int32) (*config.BuffStateConfig, bool) {
+	if mgr == nil || b == nil || b.Duration <= 0 {
+		return nil, false
+	}
+	if !isDisplayableBuffState(b.StateID) {
+		return nil, false
+	}
+	cfg, ok := cachedBuffStateConfig(mgr, b.StateID)
+	if !ok || cfg == nil {
+		return nil, false
+	}
+	// 注意：配表中防护罩(bsInfluence=5099)的 bsType 为 0，但在玩法语义上属于己方增益，归属 targetType == 1；
+	// 弱化状态定义：bsType == 2 (Debuff) 与 bsType == 4 (Control) 或 isControlBuffState；
+	// 标记状态定义：bsType == 3 (Mark)，不可驱散，不得误驱。
+	var isBuffMatch bool
+	if targetType == 1 {
+		isBuffMatch = (cfg.Type == 1 || isShieldBuffState(b.StateID)) && cfg.Type != 3
+	} else if targetType == 2 {
+		isBuffMatch = (cfg.Type == 2 || cfg.Type == 4 || isControlBuffState(b.StateID)) && cfg.Type != 3
+	}
+	if !isBuffMatch || isUnchangingBuffState(b.StateID) {
+		return nil, false
+	}
+	return cfg, true
+}
+
 // removeFighterBuffsInternal 驱散核心实现。
 func removeFighterBuffsInternal(target *CombatFighter, targetType int32, count int, eng *CombatEngine) []*CombatBuff {
 	if target == nil || len(target.Buffs) == 0 {
@@ -268,35 +298,9 @@ func removeFighterBuffsInternal(target *CombatFighter, targetType int32, count i
 		if b == nil {
 			continue
 		}
-		// 1. Duration <= 0 的被动或永久状态绝对不驱散
-		if b.Duration <= 0 {
-			kept = append(kept, b)
-			continue
-		}
-
-		cfg, ok := cachedBuffStateConfig(mgr, b.StateID)
-		if !ok || cfg == nil {
-			kept = append(kept, b)
-			continue
-		}
-
-		// 2. 检查是否匹配目标类型 (1=Buff, 2=Debuff)
-		// 注意：配表中防护罩(bsInfluence=5099)的 bsType 为 0，但在玩法语义上属于己方增益，归属 targetType == 1
-		// 弱化状态定义：bsType == 2 (Debuff) 与 bsType == 4 (Control) 或 isControlBuffState；
-		// 标记状态定义：bsType == 3 (Mark)，不可驱散；不得误驱
-		var isBuffMatch bool
-		if targetType == 1 {
-			isBuffMatch = (cfg.Type == 1 || isShieldBuffState(b.StateID)) && cfg.Type != 3
-		} else if targetType == 2 {
-			isBuffMatch = (cfg.Type == 2 || cfg.Type == 4 || isControlBuffState(b.StateID)) && cfg.Type != 3
-		}
-		if !isBuffMatch {
-			kept = append(kept, b)
-			continue
-		}
-
-		// 3. 检查是否属于固定不可解除状态
-		if isUnchangingBuffState(b.StateID) {
+		// 1-3. 复用单源驱散资格判定（Duration>0、可见、类型匹配、非不可解除）
+		cfg, ok := dispellableBuffConfig(mgr, b, targetType)
+		if !ok {
 			kept = append(kept, b)
 			continue
 		}
@@ -314,6 +318,7 @@ func removeFighterBuffsInternal(target *CombatFighter, targetType int32, count i
 				combatLogCtx(eng), target.Name, target.Side, target.Position, b.StateID, cfg.Type, b.Label)
 			if eng != nil {
 				eng.logBuffEventLocked("dispel", target, b, "")
+				eng.forgetBuffLocked(b)
 			}
 		} else {
 			kept = append(kept, b)
@@ -321,6 +326,7 @@ func removeFighterBuffsInternal(target *CombatFighter, targetType int32, count i
 	}
 
 	target.Buffs = kept
+	t85SyncFrozenStacks(target)
 
 	// 5. 若移除了护盾 buff，触发盾量联动重算
 	if shieldRemoved && eng != nil {
@@ -418,6 +424,16 @@ func stripNonGainStateWords(s string) string {
 	return s
 }
 
+// stripDispelFlavorWords removes non-dispel flavor phrases containing "净化"
+// (e.g. 15002601 "戈雅用烈焰净化邪恶", 15109901/02 "净化者小怪") so legacy purify
+// detection never treats attack flavor text as self-cleanse.
+func stripDispelFlavorWords(s string) string {
+	for _, tok := range []string{"净化邪恶", "净化污秽", "净化者"} {
+		s = strings.ReplaceAll(s, tok, "")
+	}
+	return s
+}
+
 func parseDispelSpecFromDescUncached(desc string) DispelSpec {
 	clean := stripDispelPassiveAndTurnTriggers(stripSkillTextTags(desc))
 	if clean == "" {
@@ -425,7 +441,7 @@ func parseDispelSpecFromDescUncached(desc string) DispelSpec {
 	}
 	spec := DispelSpec{}
 	// —— 旧口径逐字保留：解除 / 驱散 / 净化 + 原有短语表 ——
-	cleanForLegacy := stripNonGainStateWords(stripDispelNegatedTokens(clean))
+	cleanForLegacy := stripDispelFlavorWords(stripNonGainStateWords(stripDispelNegatedTokens(clean)))
 	if strings.Contains(cleanForLegacy, "解除") || strings.Contains(cleanForLegacy, "驱散") || strings.Contains(cleanForLegacy, "净化") {
 		if strings.Contains(cleanForLegacy, "解除强化") || strings.Contains(cleanForLegacy, "驱散强化") ||
 			strings.Contains(cleanForLegacy, "解除目标强化") || strings.Contains(cleanForLegacy, "解除敌方强化") ||
@@ -510,7 +526,7 @@ func hasDispelVerbInClause(cl string) bool {
 	if containsAnySub(cl, []string{"延长", "缩短"}) {
 		return false
 	}
-	stripped := stripDispelNegatedTokens(cl)
+	stripped := stripDispelFlavorWords(stripDispelNegatedTokens(cl))
 	return containsAnySub(stripped, []string{"解除", "驱散", "清除", "移除", "消除", "净化"})
 }
 
@@ -583,7 +599,7 @@ func (e *CombatEngine) ExecuteDispelLocked(target *CombatFighter, targetType int
 }
 
 // hasDispellableBuffOfType 检查目标当前是否至少持有 1 个可被驱散/净化的指定类型状态（1=增益, 2=减益），
-// 严格沿用 removeFighterBuffsInternal 的 Duration>0、bsType 与 isUnchangingBuffState 判定。
+// 严格复用 dispellableBuffConfig 的 Duration>0、可见、bsType 与 isUnchangingBuffState 判定。
 func hasDispellableBuffOfType(target *CombatFighter, targetType int32) bool {
 	if target == nil || len(target.Buffs) == 0 {
 		return false
@@ -593,23 +609,9 @@ func hasDispellableBuffOfType(target *CombatFighter, targetType int32) bool {
 		return false
 	}
 	for _, b := range target.Buffs {
-		if b == nil || b.Duration <= 0 {
-			continue
+		if _, ok := dispellableBuffConfig(mgr, b, targetType); ok {
+			return true
 		}
-		cfg, ok := cachedBuffStateConfig(mgr, b.StateID)
-		if !ok || cfg == nil {
-			continue
-		}
-		var isBuffMatch bool
-		if targetType == 1 {
-			isBuffMatch = (cfg.Type == 1 || isShieldBuffState(b.StateID)) && cfg.Type != 3
-		} else if targetType == 2 {
-			isBuffMatch = (cfg.Type == 2 || cfg.Type == 4 || isControlBuffState(b.StateID)) && cfg.Type != 3
-		}
-		if !isBuffMatch || isUnchangingBuffState(b.StateID) {
-			continue
-		}
-		return true
 	}
 	return false
 }

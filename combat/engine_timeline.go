@@ -66,6 +66,9 @@ func (rt *SkillFWLiveRuntime) AdvanceTimelineLocked() *CombatFighter {
 	if extra := e.popExtraTurnLocked(); extra != nil {
 		return rt.selectActorWithExtraLocked(extra, true)
 	}
+	if opener := e.t311NextPendingReviveOpenerLocked(); opener != nil {
+		return rt.selectActorLocked(opener)
+	}
 
 	// Everyone alive has acted -> new round.
 	//
@@ -182,22 +185,35 @@ func (e *CombatEngine) highestCharged() *CombatFighter {
 	return best
 }
 
-// fastestPending returns the fastest eligible unit as a stall-prevention fallback.
-// Prefers units not yet marked in actedThisRound when speeds are tied/zero so
-// zero-speed fixtures still rotate fairly through every living unit. Callers must hold e.mu.
+// The normal charge loop never advances a stopped bar (5112). If every
+// eligible unit is stopped, keep the legacy deadlock escape: a nil actor
+// would terminate an offline battle. The predictor uses the same order.
+type fallbackPriority struct {
+	stopped, acted bool
+	speed          int32
+}
+
+func (p fallbackPriority) ahead(other fallbackPriority) bool {
+	if p.stopped != other.stopped {
+		return !p.stopped
+	}
+	if p.acted != other.acted {
+		return !p.acted
+	}
+	return p.speed > other.speed
+}
+
 func (e *CombatEngine) fastestPending() *CombatFighter {
 	var best *CombatFighter
-	bestSpd := int32(-1)
-	bestPending := false
+	var rank fallbackPriority
 	consider := func(m map[int32]*CombatFighter) {
 		for _, u := range sortedFighters(m) {
 			if u.IsDead || e.wave2NpBHasFrozenGauge(u) {
 				continue
 			}
-			spd := u.EffectiveSpd()
-			pending := !e.actedThisRound[e.actorKeyLocked(u)]
-			if best == nil || (pending && !bestPending) || (pending == bestPending && spd > bestSpd) {
-				best, bestSpd, bestPending = u, spd, pending
+			next := fallbackPriority{stopped: fighterHasActionBarFreeze(u), acted: e.actedThisRound[e.actorKeyLocked(u)], speed: u.EffectiveSpd()}
+			if best == nil || next.ahead(rank) {
+				best, rank = u, next
 			}
 		}
 	}
@@ -224,6 +240,10 @@ func (rt *SkillFWLiveRuntime) selectActorLocked(u *CombatFighter) *CombatFighter
 
 func (rt *SkillFWLiveRuntime) selectActorWithExtraLocked(u *CombatFighter, isExtra bool) *CombatFighter {
 	e := rt.Engine
+	// A new selection invalidates the previous owner's periodic window even
+	// when the newly selected actor is dead and will not settle statuses.
+	rt.periodicOwner = nil
+	rt.periodicStartSeq = 0
 	// [CALIBRATED-USER-AUTH-20261208] HOLD-ENG-06：统一追加回合与常规回合的个体回合结束边界，
 	// 与 6019 RunActorRoundEndLocked 对齐：无论是否同单位追加回合（isExtra && prev == u），
 	// 上一行动结束时均触发 onActorTurnEndLocked(prev)，避免 buff tick 与 SkillAll "turn-end" 割裂。
@@ -231,6 +251,7 @@ func (rt *SkillFWLiveRuntime) selectActorWithExtraLocked(u *CombatFighter, isExt
 		prevBoundary := e.inBoundarySettlement
 		e.inBoundarySettlement = true
 		e.onActorTurnEndWithExtraLocked(prev, isExtra)
+		rt.runActorTurnEndFallbackLocked(prev)
 		e.inBoundarySettlement = prevBoundary
 	}
 	e.currentTurnIsExtra = isExtra
@@ -244,6 +265,7 @@ func (rt *SkillFWLiveRuntime) selectActorWithExtraLocked(u *CombatFighter, isExt
 	e.CurrentActor = u
 	e.State = StateTurnReady
 	e.roundStartTurnID++
+	rt.traceSelectTurn(u, isExtra)
 	// t11 51300006「绝不气馁！」：自身回合开始时重新开始计算受到攻击次数。
 	// 51300012/20/41/58 的 SuperCatReduceStacks 为整场战斗叠层/衰减计数，绝不可在回合初清零。
 	if u != nil && superCatCanonicalID(u.SuperCatBallID) == 51300006 {
@@ -261,6 +283,8 @@ func (rt *SkillFWLiveRuntime) selectActorWithExtraLocked(u *CombatFighter, isExt
 	// 语义是**任意单位**（含敌方）回合开始都重算一次，且是覆盖写（不叠加），
 	// 因此临时暴击率/暴伤加成会在下一次任意回合开始时才折算进攻击力。
 	e.refreshCritConversionsLocked()
+	// t299：纱卡布拉 15001502/04「每 1 点能量提升自身 1% 攻击力，任意角色回合开始时刷新」。
+	e.t299RefreshCPAtkLocked()
 	// Step 2：CD -1 迁至自己回合开始；首次自己回合开始跳过自然 -1 以保留配表 initCD（跨波不重置）。
 	if u != nil {
 		if !u.hasStartedFirstTurn {
@@ -275,6 +299,8 @@ func (rt *SkillFWLiveRuntime) selectActorWithExtraLocked(u *CombatFighter, isExt
 		e.arenaFieldRuleOnTurnStartLocked()
 		if !u.IsDead {
 			rt.SettleActorStatusesLocked(u)
+			rt.periodicOwner = u
+			rt.periodicStartSeq = e.buffApplySeq
 		}
 		e.inBoundarySettlement = prevBoundary
 		if wasAlive && u.IsDead {
@@ -303,25 +329,57 @@ func (e *CombatEngine) currentCycleRoundLocked() int32 {
 	return 1
 }
 
+// A slot can be reused before the grant is consumed. Keep its original
+// occupant even when the replacement has the same template ID.
+type queuedExtraTurn struct {
+	reviveSeq uint64
+	key       string
+	owner     *CombatFighter
+}
+
+func newQueuedExtraTurn(f *CombatFighter) queuedExtraTurn {
+	return queuedExtraTurn{key: actorKey(f), owner: f, reviveSeq: f.reviveSeq}
+}
+
+func (q queuedExtraTurn) live(e *CombatEngine) bool {
+	f := q.owner
+	if f == nil || f.IsDead || f.reviveSeq != q.reviveSeq || actorKey(f) != q.key {
+		return false
+	}
+	if f.Side == SideEnemy {
+		return e.Enemies[f.Position] == f
+	}
+	return e.Players[f.Position] == f
+}
+
+func (e *CombatEngine) hasLiveExtraTurnLocked() bool {
+	for _, q := range e.extraTurnQueue {
+		if q.live(e) {
+			return true
+		}
+	}
+	return false
+}
+
 // queueExtraTurnLocked 追加回合唯一入口（调用方持 e.mu）。
 // 5115 禁制结界（自身）与 5116 绝对秩序（对侧敌方）均拦截入队；到期/无结界照常入队；
 // 死者不入队。消费通道 popExtraTurnLocked 不受影响（t151）。
 func (e *CombatEngine) queueExtraTurnLocked(actor *CombatFighter) {
 	if actor != nil && !actor.IsDead && !e.FighterForbidsExtraTurnLocked(actor) {
-		e.extraTurnQueue = append(e.extraTurnQueue, actorKey(actor))
+		e.extraTurnQueue = append(e.extraTurnQueue, newQueuedExtraTurn(actor))
+		e.traceTurnQueued(actor)
 	}
 }
 
 func (e *CombatEngine) popExtraTurnLocked() *CombatFighter {
 	for len(e.extraTurnQueue) > 0 {
-		key := e.extraTurnQueue[0]
+		q := e.extraTurnQueue[0]
+		e.extraTurnQueue[0] = queuedExtraTurn{}
 		e.extraTurnQueue = e.extraTurnQueue[1:]
-		for _, team := range []map[int32]*CombatFighter{e.Players, e.Enemies} {
-			for _, actor := range team {
-				if actor != nil && actorKey(actor) == key && !actor.IsDead {
-					return actor
-				}
-			}
+		live := q.live(e)
+		e.traceTurnPopped(live)
+		if live {
+			return q.owner
 		}
 	}
 	return nil
@@ -424,6 +482,35 @@ func (e *CombatEngine) addProceedingWithOptionsLocked(actor *CombatFighter, amou
 		EffectID: proceedingEffectID,
 		Param1:   wireProceeding,
 	})
+	e.logGaugeEventLocked(actor, amount, before, actor.Proceeding, wireProceeding)
+}
+
+// stripPreResetSelfGaugeEffectsLocked 移除当前行动者在行动条清零前写给自身的过时 51158241 条目，
+// 避免回合内受击反击等在归零前产生的推进值泄漏到客户端 RoundEnd 滑条动画。
+func (e *CombatEngine) stripPreResetSelfGaugeEffectsLocked(actor *CombatFighter) {
+	if e == nil || actor == nil {
+		return
+	}
+	side := string(actor.Side)
+	pos := actor.Position
+	filter := func(in []buffEffectWire) []buffEffectWire {
+		if len(in) == 0 {
+			return in
+		}
+		out := in[:0]
+		for _, w := range in {
+			if w.EffectID == proceedingEffectID && w.Side == side && w.Pos == pos {
+				continue
+			}
+			out = append(out, w)
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+	e.stagePostEffects = filter(e.stagePostEffects)
+	e.pendingEffects = filter(e.pendingEffects)
 }
 
 // initTeamProceedingLocked 在战斗/波次/接力初始化时为指定阵营每名单位按 SkillFWBattleRNG

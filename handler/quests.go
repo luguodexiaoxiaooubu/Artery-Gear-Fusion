@@ -79,6 +79,19 @@ func trainingClaimGate(st *storage.Store, cfg *config.ConfigManager, uid int32, 
 	// 复用 10028 的同一套装配：buildTaskInfo 内部走 trainingProgress，
 	// 因此「可领」判定与客户端在面板上看到的 state==1 完全同源。
 	h := &ExperienceHandler{store: st, cfg: cfg}
+	// Gate against the same stage locks as 10028, before granting the batch.
+	// Opening a stage in this claim does not authorize its tasks in the same batch.
+	available := make(map[int32]bool)
+	for _, expID := range cfg.ExperienceConfigIDs() {
+		for stage, tasks := range cfg.ExperienceStageTaskIDs(expID) {
+			if h.stageUnlocked(expID, stage, claimed) {
+				for _, tid := range tasks {
+					available[tid] = true
+				}
+			}
+		}
+	}
+	view := trainingView{h: h, uid: uid}
 	var bad []int32
 	for _, id := range ids {
 		if id <= 0 {
@@ -90,8 +103,8 @@ func trainingClaimGate(st *storage.Store, cfg *config.ConfigManager, uid int32, 
 			// The gate only judges completion for unclaimed tasks; claimed tasks are not "not up to condition".
 			continue
 		}
-		info := h.buildTaskInfo(uid, id, claimed)
-		if info == nil || info.State != int32(model.TaskStateCanGet) {
+		info := view.taskInfo(id, claimed)
+		if !available[id] || info == nil || info.State != int32(model.TaskStateCanGet) {
 			bad = append(bad, id)
 		}
 	}

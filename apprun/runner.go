@@ -108,6 +108,16 @@ func envBool(key string) bool {
 	return strings.EqualFold(v, "1") || strings.EqualFold(v, "true")
 }
 
+func resolveGMLoopbackNoAuth(goos string, allowLAN bool) bool {
+	if goos != "android" || allowLAN {
+		return false
+	}
+	if envBool("AGF_GM_REQUIRE_PASSWORD") {
+		return false
+	}
+	return true
+}
+
 func resolveAllowPortFallback(opts RunOptions) bool {
 	if opts.AllowPortFallback != nil {
 		return *opts.AllowPortFallback
@@ -479,10 +489,37 @@ func BuildGMRuntimeStats(store *storage.Store, tcpServer *network.TCPServer) gm.
 	}
 }
 
+func allowEmptySkillTextOnStartup() bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv("AGF_ALLOW_EMPTY_SKILLTEXT")))
+	return v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+func validateStartupSkillText(rateTbl *skilltext.RateTable, descTbl *skilltext.DescTable) error {
+	rateUsable, rateEntries := 0, 0
+	if rateTbl != nil {
+		rateUsable, rateEntries = rateTbl.Usable(), rateTbl.Entries()
+	}
+	descUsable, descEntries := 0, 0
+	if descTbl != nil {
+		descUsable, descEntries = descTbl.Usable(), descTbl.Entries()
+	}
+	if rateUsable > 0 && descUsable > 0 {
+		return nil
+	}
+	if allowEmptySkillTextOnStartup() {
+		log.Printf("[PREWARM][WARN] skilltext 为空（rates=%d/%d, descs=%d/%d），因 AGF_ALLOW_EMPTY_SKILLTEXT 已开启而继续启动；文案倍率与文案驱动被动将失效",
+			rateUsable, rateEntries, descUsable, descEntries)
+		return nil
+	}
+	return fmt.Errorf("[PREWARM][FATAL] 技能文案表未加载（skilltext rates=%d/%d, descs=%d/%d）：缺少 I18nData_Xls*.lua，将导致全员文案倍率与文案驱动被动失效；请先使用 tools/extract_apk_data.py 提取配表至 data/config/（或 data/config/lua/），或通过 AGF_I18N_LUA 指定路径（仅离线调试可设 AGF_ALLOW_EMPTY_SKILLTEXT=1）",
+		rateUsable, rateEntries, descUsable, descEntries)
+}
+
 // prewarmStartupTables eagerly initializes lazy read-only tables (I18n skill rate/desc
 // indices and AG growth tables) before network listeners open so the first battle or
-// growth request incurs zero disk-scan latency.
-func prewarmStartupTables() {
+// growth request incurs zero disk-scan latency, and refuses silent degraded startup
+// when I18n skilltext tables are missing.
+func prewarmStartupTables() error {
 	start := time.Now()
 	rateTbl := skilltext.DefaultTable()
 	descTbl := skilltext.DefaultDescTable()
@@ -491,10 +528,11 @@ func prewarmStartupTables() {
 	if growthErr != nil {
 		log.Printf("[PREWARM] skilltext(rates=%d/%d, descs=%d/%d) agGrowth=err(%v) elapsed=%dms",
 			rateTbl.Usable(), rateTbl.Entries(), descTbl.Usable(), descTbl.Entries(), growthErr, elapsedMS)
-		return
+	} else {
+		log.Printf("[PREWARM] skilltext(rates=%d/%d, descs=%d/%d) agGrowth=%v elapsed=%dms",
+			rateTbl.Usable(), rateTbl.Entries(), descTbl.Usable(), descTbl.Entries(), growthCfg != nil, elapsedMS)
 	}
-	log.Printf("[PREWARM] skilltext(rates=%d/%d, descs=%d/%d) agGrowth=%v elapsed=%dms",
-		rateTbl.Usable(), rateTbl.Entries(), descTbl.Usable(), descTbl.Entries(), growthCfg != nil, elapsedMS)
+	return validateStartupSkillText(rateTbl, descTbl)
 }
 
 // RunServer initializes logging, storage, configs, TCP/HTTP/GM listeners, blocks until ctx is
@@ -545,7 +583,10 @@ func RunServer(ctx context.Context, opts RunOptions) error {
 		store = storage.GetStore()
 	}
 	cfgMgr := config.GetConfigManager()
-	prewarmStartupTables()
+	if err := prewarmStartupTables(); err != nil {
+		log.Println(err)
+		return err
+	}
 	runStartupMigrations(store, cfgMgr)
 
 	gmDataDir, gmIconDir := resolveGMDataDirs()
@@ -576,7 +617,9 @@ func RunServer(ctx context.Context, opts RunOptions) error {
 	}
 
 	// 1. Start TCP Socket Server (default :40007)
+	offlineMOH := network.NewOfflineMOHManager(store)
 	tcpServer := network.NewTCPServer(tcpAddr, store)
+	tcpServer.SetOfflineMOHManager(offlineMOH)
 	tcpPort, tcpFellBack, err := tcpServer.StartWithFallback(
 		allowTCPPortFallback,
 		tcpRetries,
@@ -604,6 +647,12 @@ func RunServer(ctx context.Context, opts RunOptions) error {
 
 	// 2. Start HTTP Gateway (default :40080)
 	httpGateway := network.NewHTTPGateway(httpAddr, store)
+	httpGateway.SetOfflineMOHManager(offlineMOH)
+	httpGateway.SetSelfMailOptions(network.SelfMailOptions{
+		IconDir:    gmIconDir,
+		AuditPath:  filepath.Join(gmDataDir, "self_mail_audit.jsonl"),
+		NotifyMail: tcpServer.GMNotifyMail,
+	})
 	httpCfgPort, httpActualPort, httpFellBack, err := httpGateway.StartWithFallback(
 		allowHTTPPortFallback,
 		httpRetries,
@@ -653,12 +702,14 @@ func RunServer(ctx context.Context, opts RunOptions) error {
 		gmAuditPath := envOrDefault("GM_AUDIT_PATH", filepath.Join(gmDataDir, "audit.jsonl"))
 		gmAddr := envOrDefault("AGF_GM_ADDR", defaultGMAddr)
 		gmAllowLAN := envBool("AGF_GM_ALLOW_LAN")
+		gmLoopbackNoAuth := resolveGMLoopbackNoAuth(goruntime.GOOS, gmAllowLAN)
 		allowGMPortFallback := resolveAllowPortFallback(opts)
 
 		var gmErr error
 		gmServer, gmErr = gm.NewServer(store, cfgMgr, gm.Options{
 			ListenAddr:        gmAddr,
 			AllowLAN:          gmAllowLAN,
+			LoopbackNoAuth:    gmLoopbackNoAuth,
 			AllowPortFallback: &allowGMPortFallback,
 			CredentialPath:    filepath.Join(gmDataDir, "password.json"),
 			BackupDir:         gmBackupDir,
@@ -687,6 +738,35 @@ func RunServer(ctx context.Context, opts RunOptions) error {
 			NotifyMailResult: tcpServer.GMNotifyMail,
 			NotifyOperations: tcpServer.GMNotifyOperations,
 			NotifyFleetPlan:  tcpServer.GMNotifyFleetPlan,
+			GetLoginAllowlist: func() gm.LoginAllowlistSnapshot {
+				return convertNetworkAllowlistSnapshot(network.DefaultLoginGate().GetAllowlistSnapshot())
+			},
+			UpdateLoginAllowlistSettings: func(req gm.LoginAllowlistSettingsRequest) (gm.LoginAllowlistSnapshot, error) {
+				snap, err := network.DefaultLoginGate().UpdateAllowlistSettings(
+					req.Enabled,
+					req.AllowOpenRegister,
+					req.RequireDeviceID,
+					req.DefaultMaxDevices,
+				)
+				return convertNetworkAllowlistSnapshot(snap), err
+			},
+			UpsertLoginAllowlistAccount: func(req gm.LoginAllowlistAccountRequest) (gm.LoginAllowlistSnapshot, error) {
+				snap, err := network.DefaultLoginGate().UpsertAllowlistAccount(req.Account, network.LoginAllowAccount{
+					Note:           req.Note,
+					Disabled:       req.Disabled,
+					MaxDevices:     req.MaxDevices,
+					AllowedDevices: req.AllowedDevices,
+				})
+				return convertNetworkAllowlistSnapshot(snap), err
+			},
+			DeleteLoginAllowlistAccount: func(account string, clearBindings bool) (gm.LoginAllowlistSnapshot, error) {
+				snap, err := network.DefaultLoginGate().DeleteAllowlistAccount(account, clearBindings)
+				return convertNetworkAllowlistSnapshot(snap), err
+			},
+			ClearLoginAllowlistDevices: func(account, deviceID string) (gm.LoginAllowlistSnapshot, error) {
+				snap, err := network.DefaultLoginGate().ClearAccountDeviceBindings(account, deviceID)
+				return convertNetworkAllowlistSnapshot(snap), err
+			},
 		})
 		if gmErr != nil {
 			log.Printf("[GM] initialization failed: %v", gmErr)
@@ -707,10 +787,15 @@ func RunServer(ctx context.Context, opts RunOptions) error {
 				gmActual = gmAddr
 			}
 			log.Printf("[GM] Web console listening on http://%s", gmActual)
+			if gmLoopbackNoAuth {
+				log.Println("[GM] Android loopback-only passwordless mode enabled (LAN GM still requires password)")
+			}
 		}
 	}
 
 	log.Println("Game Server initialized successfully. Waiting for connections...")
+	// 恢复上次停机前磁盘上残留的离线代理作战会话（配表与双网关已就绪）。
+	offlineMOH.ResumePersistedSessions()
 	if opts.OnReady != nil {
 		opts.OnReady(ServerRuntimeInfo{
 			TCPAddr:      boundTCPAddr,
@@ -753,6 +838,7 @@ func RunServer(ctx context.Context, opts RunOptions) error {
 	if tcpStopErr != nil {
 		log.Printf("[TCP] graceful shutdown failed: %v", tcpStopErr)
 	}
+	offlineMOH.StopAll()
 	httpStopErr := httpGateway.StopWithTimeout(httpDrainTimeout)
 	if httpStopErr != nil {
 		log.Printf("[HTTP] graceful shutdown failed; saving the current store snapshot: %v", httpStopErr)
@@ -778,4 +864,61 @@ func RunServer(ctx context.Context, opts RunOptions) error {
 		log.Println("Server exited cleanly.")
 	}
 	return nil
+}
+
+func convertNetworkAllowlistDevices(src []network.BoundDeviceRecord) []gm.LoginAllowlistDevice {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]gm.LoginAllowlistDevice, 0, len(src))
+	for _, d := range src {
+		out = append(out, gm.LoginAllowlistDevice{
+			DeviceID:    d.DeviceID,
+			DeviceModel: d.DeviceModel,
+			BoundAt:     d.BoundAt,
+			LastSeenAt:  d.LastSeenAt,
+			LastIP:      d.LastIP,
+		})
+	}
+	return out
+}
+
+func convertNetworkAllowlistSnapshot(src network.AllowlistSnapshot) gm.LoginAllowlistSnapshot {
+	out := gm.LoginAllowlistSnapshot{
+		Configured:        src.Configured,
+		FilePath:          src.FilePath,
+		BindingsPath:      src.BindingsPath,
+		OnlineStrict:      src.OnlineStrict,
+		Posture:           src.Posture,
+		Error:             src.Error,
+		Enabled:           src.Enabled,
+		AllowOpenRegister: src.AllowOpenRegister,
+		DefaultMaxDevices: src.DefaultMaxDevices,
+		RequireDeviceID:   src.RequireDeviceID,
+		Accounts:          make([]gm.LoginAllowlistAccountView, 0, len(src.Accounts)),
+	}
+	for _, a := range src.Accounts {
+		item := gm.LoginAllowlistAccountView{
+			Account:             a.Account,
+			Note:                a.Note,
+			Disabled:            a.Disabled,
+			EffectiveMaxDevices: a.EffectiveMaxDevices,
+			BoundDevices:        convertNetworkAllowlistDevices(a.BoundDevices),
+		}
+		if a.MaxDevices != nil {
+			v := *a.MaxDevices
+			item.MaxDevices = &v
+		}
+		if len(a.AllowedDevices) > 0 {
+			item.AllowedDevices = append([]string(nil), a.AllowedDevices...)
+		}
+		out.Accounts = append(out.Accounts, item)
+	}
+	if len(src.UnlistedBindings) > 0 {
+		out.UnlistedBindings = make(map[string][]gm.LoginAllowlistDevice, len(src.UnlistedBindings))
+		for k, v := range src.UnlistedBindings {
+			out.UnlistedBindings[k] = convertNetworkAllowlistDevices(v)
+		}
+	}
+	return out
 }

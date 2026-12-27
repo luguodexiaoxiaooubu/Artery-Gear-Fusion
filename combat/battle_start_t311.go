@@ -39,6 +39,7 @@ const (
 	t311SaltAoe         int32 = 122000000
 	t311SaltRevive      int32 = 123000000
 	t311SaltCounterBase int32 = 124000000
+	t311SaltReviveArm   int32 = 125000000
 )
 
 // ---- Desc2 载体键（query_config.py 全 shard 实测，见 REPORT_T311 §2）----
@@ -291,7 +292,7 @@ func (e *CombatEngine) t311CDReduceLocked(f *CombatFighter) {
 		if !t311LegalLevel(sk.OverviewID, sk.SkillLevel) {
 			return
 		}
-		if e.skillFWLive != nil && e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(f, sk, "battle-start", SkillFWOpCD) {
+		if e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(f, sk, "battle-start", SkillFWOpCD) {
 			return
 		}
 		n, ok := t216IntOf(sk.OverviewID, sk.SkillLevel, reT311CDReduce)
@@ -338,11 +339,14 @@ func (e *CombatEngine) t311BossStartLocked(f *CombatFighter) {
 
 // t311ShieldStartLocked 15018304 战初全体护盾（MaxHP×N%，持续按原文）。
 func (e *CombatEngine) t311ShieldStartLocked(f *CombatFighter) {
+	if e.retainedWaveAlly(f) {
+		return
+	}
 	t311EachSkill(f, func(sk *CombatSkill) {
 		if !t311LegalLevel(sk.OverviewID, sk.SkillLevel) {
 			return
 		}
-		if e.skillFWLive != nil && e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(f, sk, "battle-start", SkillFWOpShield, SkillFWOpApplyStatus) {
+		if e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(f, sk, "battle-start", SkillFWOpShield, SkillFWOpApplyStatus) {
 			return
 		}
 		pct, ok := t216FltOf(sk.OverviewID, sk.SkillLevel, reT311ShieldSt)
@@ -354,7 +358,7 @@ func (e *CombatEngine) t311ShieldStartLocked(f *CombatFighter) {
 			return
 		}
 		if e.t216BattleStartStampOnce(f, sk.OverviewID+t311SaltShield, 'w') {
-			e.t311ShieldGrantLocked(f, sk, pct, dur)
+			e.t311ShieldGrantLocked(f, sk, pct, dur, e.livingAlliesOrderedLocked(f, false)...)
 		}
 	})
 }
@@ -485,7 +489,7 @@ func (e *CombatEngine) t311TastyLocked(f *CombatFighter) {
 		if !t311LegalLevel(sk.OverviewID, sk.SkillLevel) {
 			return
 		}
-		if e.skillFWLive != nil && e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(f, sk, "battle-start", SkillFWOpApplyStatus) {
+		if e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(f, sk, "battle-start", SkillFWOpApplyStatus) {
 			return
 		}
 		dur, ok := t216IntOf(sk.OverviewID, sk.SkillLevel, reT311Tasty)
@@ -549,7 +553,7 @@ func (e *CombatEngine) t311PushDodgeLocked(f *CombatFighter) {
 			return
 		}
 		if e.t216BattleStartStampOnce(f, sk.OverviewID+t311SaltPushDg, 'w') {
-			if e.skillFWLive == nil || !e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(f, sk, "battle-start", SkillFWOpGauge) {
+			if !e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(f, sk, "battle-start", SkillFWOpGauge) {
 				e.addProceedingLocked(f, float32(push)/100.0)
 			}
 			if dur, ok := t216IntOf(sk.OverviewID, sk.SkillLevel, reT311DodgeUp); ok {
@@ -740,11 +744,11 @@ func (e *CombatEngine) t311AoeStartLocked(f *CombatFighter) {
 	})
 }
 
-// t311ReviveStartLocked 15901703 战初：复活己方全部阵亡（满血，见下）→
-// 真实施放全体伤害 → 清除敌方全部增益。
-// 复活血量：原文只写「复活己方全部个单位」，无血量分句；与 t42 单体复活
-// （15010103 恢复全部生命）同口径取满血，并在台账注明为显式裁决。
-// 自身速度下降：Desc2 为空、passive 为空，无载体 → narrow unknown（见台账）。
+// t311ReviveStartLocked 15901703 战初挂起（原版暗区 5 湛蓝剧场口径）：
+// 进场 6014 全员存活满血（不提前在 6014 前静默杀随从/扣玩家血，避免客户端看不到随从扣血与开场技演出，
+// 也避免开场全灭时 6014 缺少已阵亡玩家）；为持有者推满初始行动条（对齐 15901704.lv1Passive 150000013），
+// 在第 1 回合首动（AdvanceTimeline → onActorTurnStartLocked → 6016）先令己方存活随从扣满血阵亡，
+// 再由同一回合 6018 正常施放 15901703（场上仅 Boss 存活 → 全体伤害 + 清敌方增益 → 满血复活全部随从 + 自身减速 1 回合 + 进入满 CD）。
 func (e *CombatEngine) t311ReviveStartLocked(f *CombatFighter) {
 	t311EachSkill(f, func(sk *CombatSkill) {
 		if !t311LegalLevel(sk.OverviewID, sk.SkillLevel) {
@@ -753,28 +757,65 @@ func (e *CombatEngine) t311ReviveStartLocked(f *CombatFighter) {
 		if _, ok := t12Match(sk.OverviewID, sk.SkillLevel, reT311Revive); !ok {
 			return
 		}
-		if e.t216BattleStartStampOnce(f, sk.OverviewID+t311SaltRevive, 'w') {
-			for _, pos := range combatPositions() {
-				if a := e.teamForSideLocked(f.Side)[pos]; a != nil && a != f && a.IsDead {
-					e.t42ReviveFighterLocked(a, a.MaxHP, nil)
-				}
+		if e.t216BattleStartStampOnce(f, sk.OverviewID+t311SaltReviveArm, 'w') {
+			f.T311PendingReviveStartOvID = sk.OverviewID
+			f.T311PendingReviveStartWave = e.Wave
+			if f.Proceeding < 1.0 {
+				f.Proceeding = 1.0
 			}
-			e.t311AutoCastLocked(f, sk.OverviewID, 1)
-			var foes map[int32]*CombatFighter
-			if f.Side == SideEnemy {
-				foes = e.Players
-			} else {
-				foes = e.Enemies
-			}
-			for _, pos := range combatPositions() {
-				if t := foes[pos]; t != nil && !t.IsDead {
-					e.removeFighterBuffsByTypeLocked(t, 1, 0)
-				}
-			}
-			t311LogOnce("t311-revive-spddown:"+itoa32(sk.OverviewID),
-				"[Combat] t311 15901703 速度下降无 Desc2/passive 载体，narrow unknown")
 		}
 	})
+}
+
+// t311NextPendingReviveOpenerLocked 返回当前波次尚未触发战初 15901703 开场技的存活持有者。
+// 由 AdvanceTimelineLocked 在常规 highestCharged 之前优先调度，确保开局首动固定归属该 Boss。
+func (e *CombatEngine) t311NextPendingReviveOpenerLocked() *CombatFighter {
+	if e == nil || e.passivesDisabled {
+		return nil
+	}
+	for _, team := range []map[int32]*CombatFighter{e.Enemies, e.Players} {
+		for _, pos := range combatPositions() {
+			if f := team[pos]; f != nil && !f.IsDead &&
+				f.T311PendingReviveStartOvID > 0 && f.T311PendingReviveStartWave == e.Wave {
+				return f
+			}
+		}
+	}
+	return nil
+}
+
+// t311TriggerPendingReviveStartLocked 在持有者开局首回合开始边界（6016 打包前）执行：
+// 己方其余存活随从扣满血死亡，经 6016.preparebelist (51999003) + 6016.deathlist 下发客户端，
+// 并开启本回合的开场技施放窗口（随后 6018 施放 15901703 伤害→清增益→复活随从→自身减速 1 回合→进满 CD）。
+func (e *CombatEngine) t311TriggerPendingReviveStartLocked(actor *CombatFighter) {
+	if e == nil || actor == nil || actor.IsDead || e.passivesDisabled {
+		return
+	}
+	ovID := actor.T311PendingReviveStartOvID
+	if ovID <= 0 || actor.T311PendingReviveStartWave != e.Wave {
+		return
+	}
+	actor.T311PendingReviveStartOvID = 0
+	if !e.t216BattleStartStampOnce(actor, ovID+t311SaltRevive, 'w') {
+		return
+	}
+	actor.T311OpeningReviveCastOvID = ovID
+	team := e.teamForSideLocked(actor.Side)
+	for _, pos := range combatPositions() {
+		a := team[pos]
+		if a == nil || a == actor || a.IsDead {
+			continue
+		}
+		dmg := a.HP
+		if dmg <= 0 {
+			dmg = a.MaxHP
+		}
+		a.HP = 0
+		e.clearSacrificeShieldsLocked(a)
+		a.IsDead = true
+		e.queueHPCostWireLocked(a, dmg)
+		e.recordBoundaryDeathLocked(a)
+	}
 }
 
 // ---- 回合开始分发（由 onActorTurnStartLocked 调用）----
@@ -789,6 +830,7 @@ func (e *CombatEngine) t311TurnStartLocked(actor *CombatFighter) {
 		e.T311FirstTurnBattle = e.BattleID
 		e.t311FirstTurnGrantsLocked()
 	}
+	e.t311TriggerPendingReviveStartLocked(actor)
 	e.t311SelfStartCleanseLocked(actor)
 }
 
@@ -840,7 +882,7 @@ func (e *CombatEngine) t311TurnEndLocked(actor *CombatFighter) {
 		if !t311LegalLevel(sk.OverviewID, sk.SkillLevel) {
 			return
 		}
-		if e.skillFWLive != nil && e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(actor, sk, "turn-end", SkillFWOpShield, SkillFWOpApplyStatus) {
+		if e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(actor, sk, "turn-end", SkillFWOpShield, SkillFWOpApplyStatus) {
 			return
 		}
 		pct, ok := e.t216FltOfLocked(sk.OverviewID, sk.SkillLevel, reT311ShieldEnd)

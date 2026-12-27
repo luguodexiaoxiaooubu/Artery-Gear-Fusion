@@ -2,6 +2,7 @@ package combat
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"strconv"
 	"strings"
@@ -140,7 +141,10 @@ func (e *CombatEngine) applyLifestealAppendLocked(actor *CombatFighter, sk *Comb
 // applyLifestealAdditionLocked 援助（stage4）：被 1206 类机制选中的援助者若持有 profile，
 // 则用「裂隙箭雨」本体执行（原文「自身将会使用裂隙箭雨进行援助攻击」）。
 func (e *CombatEngine) applyLifestealAdditionLocked(helper, enemy *CombatFighter) bool {
-	if e == nil || !t35IsAlive(helper) || !t35IsAlive(enemy) {
+	if e == nil || e.passivesDisabled || !t35IsAlive(helper) || !t35IsAlive(enemy) {
+		return false
+	}
+	if e.fighterHasPassiveLockLocked(helper) {
 		return false
 	}
 	_, slot := t35LifestealProfileSlot(helper)
@@ -297,6 +301,9 @@ func (e *CombatEngine) t35ApplyLifestealRatesLocked(holder *CombatFighter, sk *C
 // key 是**事件身份**：只对「同一因果事件」去重（同一来源、同一对 actor/target、同一回合），
 // 不同合法后续伤害事件（不同 actor/target/来源）各自保留，不做层数裁剪。
 type t35ExtraReq struct {
+	queuedLife       uint64
+	lifeBound        bool
+	traceParent      uint64
 	actor            int32
 	actorRef         SkillFWActorRef
 	actorRefRequired bool
@@ -348,7 +355,7 @@ func (e *CombatEngine) t35ResolveExtraActorLocked(req t35ExtraReq) (*CombatFight
 	}
 	if req.actorRef != (SkillFWActorRef{}) {
 		actor, ok := e.SkillFWLiveLocked().FighterLocked(req.actorRef)
-		if !ok || !t35IsAlive(actor) || actor.ID != req.actor {
+		if !ok || !t35IsAlive(actor) || actor.ID != req.actor || (req.lifeBound && req.queuedLife != actor.reviveSeq) {
 			return nil, false
 		}
 		return actor, true
@@ -377,6 +384,10 @@ func (e *CombatEngine) t35RunExtraLocked(req t35ExtraReq) bool {
 			return false
 		}
 	}
+	req.queuedLife, req.lifeBound = actor.reviveSeq, true
+	if actor.reviveSeq != 0 {
+		req.key += fmt.Sprintf("|revive=%d", actor.reviveSeq)
+	}
 	req.key += fmt.Sprintf("|actor=%d:%d:%d", req.actorRef.Side, req.actorRef.Pos, req.actorRef.Gen)
 	// 去重作用域 = **一次 settlement（一次顶层推进）**，不是整个战斗、也不是整个回合：
 	// 同一 settlement 内同一因果事件重复投递只执行一次（幂等）；
@@ -389,7 +400,8 @@ func (e *CombatEngine) t35RunExtraLocked(req t35ExtraReq) bool {
 		// The head remains in the queue while this request executes, so this also
 		// covers reentrant hits during its own AoE. Failed execution can retry.
 		for _, pending := range e.t35Queue {
-			if pending.awake16004Holder == req.awake16004Holder && pending.slot == req.slot {
+			if pending.awake16004Holder == req.awake16004Holder && pending.slot == req.slot && pending.queuedLife == req.queuedLife {
+				e.traceExtra(req, "reserved")
 				return false
 			}
 		}
@@ -398,6 +410,7 @@ func (e *CombatEngine) t35RunExtraLocked(req t35ExtraReq) bool {
 			e.t35Seen = make(map[string]bool)
 		}
 		if e.t35Seen[req.key] {
+			e.traceExtra(req, "duplicate")
 			return false // 同一 settlement 内同一因果事件重复投递：幂等
 		}
 		e.t35Seen[req.key] = true
@@ -405,15 +418,42 @@ func (e *CombatEngine) t35RunExtraLocked(req t35ExtraReq) bool {
 	// 排队捕获 counter 身份：父 191 的 executeExtraSkillStageLocked defer 会在 drain
 	// 消费子请求前把 e.executingCounter 还原，故入队时把当前 counter 域固化到 req。
 	req.counter = req.counter || e.executingCounter
+	req.traceParent = e.traceExtra(req, "queued")
 	e.t35Queue = append(e.t35Queue, req)
 	if e.t35Draining {
 		return true // 由外层 drain 消费
 	}
+	return e.t35DrainExtraLocked(e.executeExtraSkillStageLocked)
+}
+
+// Reentrant attacks append to this FIFO. Only the outer owner drains it.
+// Keep the awake16004 head visible until execution returns, as its holder
+// guards an entire area attack. An interrupted drain must not feed the next
+// chain or trigger another skill while the stack is unwinding.
+func (e *CombatEngine) t35DrainExtraLocked(execute func(t35ExtraReq) *SkillExecutionResult) bool {
+	var pendingBefore map[SkillFWActorRef]bool
+	var chaseBefore map[SkillFWActorRef]uint64
+	if t := e.traceBook(); t != nil && len(t.chases) > 0 {
+		chaseBefore = maps.Clone(t.chases)
+	}
+	if st := e.heroAuditState.Load(); st != nil && len(st.ryzaPendingChase) != 0 {
+		pendingBefore = maps.Clone(st.ryzaPendingChase)
+	}
 	e.t35Draining = true
+	complete := false
 	defer func() {
 		e.t35Draining = false
-		// HERO-P2-09: 排空结束后立刻补放期间挂起的莱莎 S2 满能追击。
-		e.heroAuditFlushPendingRyzaChaseLocked()
+		if !complete {
+			e.traceRollbackDrain(chaseBefore)
+		}
+		e.t35Queue = nil
+		if complete {
+			// HERO-P2-09: 排空结束后立刻补放期间挂起的莱莎 S2 满能追击。
+			e.heroAuditFlushPendingRyzaChaseLocked()
+		} else if st := e.heroAuditState.Load(); st != nil {
+			clear(st.ryzaPendingChase)
+			maps.Copy(st.ryzaPendingChase, pendingBefore)
+		}
 	}()
 	ran := false
 	for len(e.t35Queue) > 0 {
@@ -421,24 +461,32 @@ func (e *CombatEngine) t35RunExtraLocked(req t35ExtraReq) bool {
 		if cur.awake16004Holder == nil {
 			e.t35Queue = e.t35Queue[1:]
 		}
-		res := e.executeExtraSkillStageLocked(cur)
+		res := e.traceRunExtra(cur, execute)
 		if cur.awake16004Holder != nil {
 			e.t35Queue = e.t35Queue[1:]
 		}
 		if res != nil {
-			t35LastExtraRes = res
+			if probe := t35ExtraProbeForTest; probe != nil {
+				probe.observe(e, res)
+			}
 			ran = ran || res.ErrorCode == 0
 		}
 	}
+	complete = true
 	return ran
 }
 
-// t35LastExtraRes 是最近一次「额外行动」子施放的结算结果，**仅供测试读取**。
-//
-// 为什么需要它：by_damage 回血发生在子施放内部（executeSkillLocked → 目标循环之后），
-// 外层只能拿到 bool；要断言「真正非零回血 = 伤害 × 原文比例」就必须拿到子施放的
-// 命中载荷（TargetHits）与治疗 hit。生产路径只写一个包级指针，没有任何业务分支依赖它。
-var t35LastExtraRes *SkillExecutionResult
+// The overlay installs an observer during test initialization. A server
+// neither retains a battle result nor writes shared state on this path.
+var t35ExtraProbeForTest interface {
+	observe(*CombatEngine, *SkillExecutionResult)
+	last() *SkillExecutionResult
+}
 
-// T35LastExtraResForTest 返回最近一次额外行动子施放的结算结果（测试专用）。
-func T35LastExtraResForTest() *SkillExecutionResult { return t35LastExtraRes }
+// T35LastExtraResForTest returns the last sequential fixture result.
+func T35LastExtraResForTest() *SkillExecutionResult {
+	if probe := t35ExtraProbeForTest; probe != nil {
+		return probe.last()
+	}
+	return nil
+}

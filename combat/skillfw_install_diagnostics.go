@@ -28,6 +28,9 @@ func (e *CombatEngine) SkillFWInstallReady() bool {
 }
 
 func (e *CombatEngine) skillFWLogInstallIssuesLocked(issues []SkillFWIssue) {
+	if e == nil || e.shadowSim {
+		return
+	}
 	blocking, nonblocking, first := 0, 0, -1
 	for i, iss := range issues {
 		if iss.Blocking {

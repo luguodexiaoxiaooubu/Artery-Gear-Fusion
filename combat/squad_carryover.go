@@ -38,6 +38,7 @@ type UnitCarryover struct {
 // SquadCarryoverSnapshot 承载同图跨坐标遇敌点的整队续战快照。
 // 严格绑定 SectionID + PlaySessionID + BattleType，防止跨关或跨轮污染。
 type SquadCarryoverSnapshot struct {
+	Encounter        *EncounterSnapshot
 	SectionID        int32
 	PlaySessionID    string
 	BattleType       int32
@@ -185,7 +186,9 @@ func ExportSquadCarryover(e *CombatEngine, sectionID int32, playSessionID string
 		return levelDone[i].wave < levelDone[j].wave
 	})
 
+	e.traceEncounterSupportLocked("export", sectionID)
 	return &SquadCarryoverSnapshot{
+		Encounter:        e.captureEncounterLocked(),
 		SectionID:        sectionID,
 		PlaySessionID:    playSessionID,
 		BattleType:       e.BattleType,
@@ -354,7 +357,9 @@ func NewCombatEngineFromSquadWithCarryover(sessionID string, battleID int32, uid
 			}
 		}
 	}
-	e.OnBattleStartPassivesLocked()
+	if !e.resumeEncounterStatusesLocked(carryover.Encounter) {
+		e.OnBattleStartPassivesLocked()
+	}
 	// 防御性收口：确保开战前已阵亡的单位不会被任何开战被动误复活或写回进度，存活单位血量不越有效上限。
 	for pos := int32(1); pos <= 4; pos++ {
 		p := e.Players[pos]
@@ -442,8 +447,27 @@ func (e *CombatEngine) ApplyPostConfigCarryover(carryover *SquadCarryoverSnapsho
 		if e.supportMax > 0 && pt > e.supportMax {
 			pt = e.supportMax
 		}
+		beforePt := e.supportPt
 		e.supportPt = pt
+		e.restoreEncounterSupportLocked(carryover.Encounter)
+		e.observeSupportLocked("resume", beforePt)
 	}
+	e.traceEncounterSupportLocked("resume", carryover.SectionID)
+}
+
+// Support configuration is logged before the carryover is applied. Record
+// the actual state at both boundaries without identifiers from the session.
+func (e *CombatEngine) traceEncounterSupportLocked(phase string, sectionID int32) {
+	if !e.supportEnabled {
+		return
+	}
+	var active []int32
+	for _, u := range e.supportUnits {
+		if u != nil && u.Active {
+			active = append(active, u.SupportID)
+		}
+	}
+	log.Printf("[COMBAT] encounter=%s section=%d battle=%d round=%d support=%v energy=%d/%d nextStrike=%d", phase, sectionID, e.BattleID, e.Round, active, e.supportPt, e.supportMax, e.supportNextStrikeRound)
 }
 
 func rejectionOnlyBuffStateBag(side UnitSide, pos int32, hasRejection bool) *pb.UnitBuffStateDataBag {
@@ -623,6 +647,7 @@ func ApplyCarryoverToBattleSquad(baseSquad *pb.BattleSquad, carryover *SquadCarr
 			ag.Cp = proto.Int32(cu.CP)
 			ag.Life = proto.Int32(1)
 			ag.Showbufflist = rejectionOnlyBuffStateBag(side, pos, cu.HasRejectionBuff)
+			carryover.projectEncounterPlayer(ag, cu, side, pos)
 		}
 		for _, skPb := range ag.Skilllist {
 			if skPb == nil {
@@ -668,4 +693,21 @@ func (e *CombatEngine) BuildBattleEndSupportEnergy() []*pb.SupportGirlEnergy {
 		})
 	}
 	return []*pb.SupportGirlEnergy{entry}
+}
+
+func (s *SquadCarryoverSnapshot) projectEncounterPlayer(ag *pb.CombatUnitDataBag, cu *UnitCarryover, side UnitSide, pos int32) {
+	if s.Encounter == nil {
+		return
+	}
+	p, ok := s.Encounter.Players[pos]
+	if !ok || p.ID != cu.TableID || p.GUID != cu.GUID {
+		return
+	}
+	var buffs []*CombatBuff
+	for _, v := range p.Statuses {
+		buffs = append(buffs, v.copyBuff())
+	}
+	f := &CombatFighter{ID: p.ID, Side: side, Position: pos, Buffs: buffs, supportRogueShields: p.SupportShields}
+	ag.Shield = proto.Int32(p.Shield)
+	ag.Showbufflist = showBufflistFor(f)
 }

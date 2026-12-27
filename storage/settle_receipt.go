@@ -27,14 +27,15 @@ func CloneSettleReceipt(r *model.SettleReceipt) *model.SettleReceipt {
 		return nil
 	}
 	out := &model.SettleReceipt{
-		SessionID: r.SessionID,
-		SectionID: r.SectionID,
-		IsWin:     r.IsWin,
-		ChapterID: r.ChapterID,
-		Section:   ClonePlayerSection(r.Section),
-		PowerCost: r.PowerCost,
-		Exp:       r.Exp,
-		CreatedAt: r.CreatedAt,
+		DamageRecords: append([]model.BattleDamageRecord(nil), r.DamageRecords...),
+		SessionID:     r.SessionID,
+		SectionID:     r.SectionID,
+		IsWin:         r.IsWin,
+		ChapterID:     r.ChapterID,
+		Section:       ClonePlayerSection(r.Section),
+		PowerCost:     r.PowerCost,
+		Exp:           r.Exp,
+		CreatedAt:     r.CreatedAt,
 	}
 	if r.Rewards != nil {
 		out.Rewards = make([]model.SettleReceiptReward, len(r.Rewards))

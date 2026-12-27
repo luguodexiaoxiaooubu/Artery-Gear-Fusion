@@ -571,6 +571,9 @@ func (h *PveHandler) handleChoiceSectionAt(uid int32, req *pb.ChoiceSection, now
 			isTrial,
 			acceptedUsePowerItem,
 		)
+		if req.MultipleOffline != nil {
+			h.store.SetMOHContinueOffline(uid, req.GetMultipleOffline())
+		}
 	}
 
 	return &pb.ChoiceSection_S2C{
@@ -933,18 +936,18 @@ func (h *PveHandler) HandleSettleAccounts(uid int32, req *pb.SettleAccounts) (*p
 	// UIBattleSettlement 对 weeklyBoss（BattleType=10）不消费 chapters。
 	pbChapters := buildSettleChapters(config.GetConfigManager(), h.store.PeekPlayerPveState(uid), ch, sectionID)
 
-	// Replay uses the legal empty fallback and never consumes telemetry for a
-	// different gameplay instance.
+	// Keep first delivery and retries bound to exactly the same session.
+	// Legacy replays without a report retain the legal placeholder below.
 	var demageInfo []*pb.DemageInfo
-	if outcome.Replayed {
-		demageInfo = settleDemageInfo()
-	} else {
+	if outcome.Receipt != nil {
+		demageInfo = settleDemageInfo(outcome.Receipt.DamageRecords...)
+	} else if !outcome.Replayed {
 		demageRecords := h.store.ConsumeBattleDamageRecords(uid, sectionID)
 		demageInfo = settleDemageInfo(demageRecords...)
 	}
 	if len(demageInfo) == 0 {
 		// 主线/日常 2003 结算客户端 UIBattlePaperCtrl / UIBattleSettlementCtrl 会直接访问
-		// demageInfo[1]；当遥测为空或重放回包时补 1 条合法零值占位行，2010 非战斗分支仍保持空切片。
+		// demageInfo[1]；当遥测为空或旧收据缺少战报时补 1 条合法零值占位行，2010 非战斗分支仍保持空切片。
 		demageInfo = []*pb.DemageInfo{{
 			Id:     proto.Int32(0),
 			Demage: proto.Int32(0),
@@ -1233,48 +1236,30 @@ func mapSkipRewardErrorCode(err error) int32 {
 	}
 }
 
-// HandleGetMopUpReward (MsgID: 16001) - 异化航点自动扫荡（t12）。
+// HandleGetMopUpReward (MsgID: 16001) - 异化航点跨周自动扫荡领奖。
 //
 // 客户端契约（已精读）：
 //   - 触发：UIWeekBossCtrl.lua:257-261，2005 里 mopup>0 时 Start() 立刻发 16001；
-//     领完 PveDataManager.ResetTempWeeklyBossMopUp()（PveDataManager.lua:338-340）
-//     把本地 mopup 置 -1，服务端下一次 2005 也因 MopupClaimed 命中而发 0。
-//   - 消费：DataManager.lua:4403-4413，errorCode==Success 才 ResetTempWeeklyBossMopUp，
+//     UICopyMainCtrl.lua:993 判 GetWeeklyBossMopUp()>1 亮红点，故有待领扫荡时下发
+//     目标扫荡关 ID（1005..13005）。领完 PveDataManager.ResetTempWeeklyBossMopUp()
+//     把本地 mopup 置 -1，服务端同步清 PendingMopupLevel 并推 2006（mopup=0）。
+//   - 消费：DataManager.lua:4564-4574，errorCode==Success 才 ResetTempWeeklyBossMopUp，
 //     否则 ErrorMessageHandler(errorCode) 弹错误；rewards 由
 //     UIWeekBossCtrl.lua:189-213 ShowMopUpReward 直接展示（#rewards==0 则静默返回）。
 //
-// 真实语义：把「本周历史最高关」WeeklybossData_Xls.mopupReward 里配的奖池
-// 逐池 RollRewardPool 抽取并真实入账（storage.BuildWeeklyBossMopupRewards
-// 内部走 GrantRewardsLocked 并落盘），同一关只发一次。
+// 真实语义：跨周重置时若历史最高通关关满足 WeeklybossData_Xls.mopupLevel > 0，
+// 服务端自动将 1..sweptMaxGroup 计入本周已通关并挂起 PendingMopupLevel；16001 一次性
+// 发放被扫荡范围的关卡奖励（mopupReward 或逐关 serverRewardid）与航点全通额外奖励
+// （WeeklybossgroupData_Xls.pointRewardId），经 14 域路由真实入账并落盘，每周至多领一次。
 //
-// 【t16 D1：拒绝分支回真实错误码，不再一律 Success】
-//
-// 旧实现在所有拒绝分支都回 Err_Success + 空 rewards，把「配表没配奖池」
-// 「本周没进度」「已经领过」这三种完全不同的结果压成同一个「成功但什么都没给」，
-// 玩家与日志都无法区分，也无法据此收敛客户端状态。
-//
-// 现在按真实语义回**非 Success**，每个码在客户端都有现成通路与 i18n 文案：
-//   - UIWeekBossCtrl.lua:189-194 OnGetMopUpRewardCallBack 只在 Success 时
-//     调 ShowMopUpReward 并 ResetTempWeeklyBossMopUp；非 Success 不开面板
-//     （所以不会出现「弹了空奖励面板」）。
-//   - DataManager.lua:4403-4413 非 Success 走 ErrorMessageHandler
-//     -> NetErrorMsgManager.lua:4-14 ShowErrorMsg -> 弹
-//     "Neterrormsg_msg_<code>"，文案见
-//     client_dump/lua/Game/Excel/I18nData_Xls.lua:13816(11000 奖励已领取)、
-//     :13828(13003 该等级没有奖励)、:13841(14001 数据异常，请重启游戏)。
-//
-// 本客户端**没有 16001 专用**文案，所以只能用这三个通用码（不发明新码）。
-//
-// 映射（与 storage 侧哨兵注释一一对应）：
+// 错误码映射（客户端无 16001 专用码，复用既有 i18n 通用码）：
 //
 //	ErrWeeklyBossNoConfig / NoProgress / NothingToMopup -> 14001 数据异常
 //	ErrWeeklyBossMopupClaimed                            -> 11000 奖励已领取
 //	ErrWeeklyBossNoMopupPool                             -> 13003 该等级没有奖励
-//	    （配表事实：group11-15 的 50 个关卡没配 mopupReward；
-//	     是「该组没配奖池」，不是「玩法禁止扫荡」）
 //
-// 拒绝时**不消耗任何状态**：storage 侧所有 error 分支都在写 MopupClaimed 与
-// saveLocked 之前，玩家修正/下周重置后可重试。
+// 拒绝时**不消耗任何状态**：storage 侧所有 error 分支都在清 PendingMopupLevel / 写 MopupClaimed
+// 与 saveLocked 之前。
 func (h *PveHandler) HandleGetMopUpReward(uid int32, req *pb.GetMopUpReward) (*pb.GetMopUpReward_S2C, error) {
 	rewards, granted, err := h.store.BuildWeeklyBossMopupRewards(uid)
 	if err != nil {

@@ -637,6 +637,54 @@ func (m *ConfigManager) SubAttrCandidatesForStar(star, targetIntensify int32) []
 	return fallback
 }
 
+// SubAttrPropIDForStarAndEnum 返回指定星级（1..6；>6 钳制到 6★）与属性枚举对应的
+// 标准副词条配表行 ID（位于 CanonicalSubAttrStarRange(star) 内）。
+// 仅当精简测试配置缺失标准星级行段时，安全回退到严格合法且不含 7★/8★ 的匹配行。
+func (m *ConfigManager) SubAttrPropIDForStarAndEnum(star, propEnum int32) (int32, bool) {
+	if m == nil || star <= 0 || propEnum <= 0 {
+		return 0, false
+	}
+	minID, maxID, ok := CanonicalSubAttrStarRange(star)
+	if !ok {
+		return 0, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	rangePresent := false
+	for id := minID; id <= maxID; id++ {
+		row, exists := m.equipExtraProps[id]
+		if !exists || row == nil {
+			continue
+		}
+		rangePresent = true
+		if PropStringEnum[row.Prop] == propEnum {
+			return id, true
+		}
+	}
+	if rangePresent {
+		return 0, false
+	}
+
+	canonMax := m.canonicalSubAttrMaxMapLocked()
+	var best int32
+	for id, row := range m.equipExtraProps {
+		if id >= 50000474 && id <= 50000803 {
+			continue
+		}
+		if row == nil || PropStringEnum[row.Prop] != propEnum {
+			continue
+		}
+		if !m.isStrictLegalSubAttrRowLocked(row, canonMax) {
+			continue
+		}
+		if best == 0 || id < best {
+			best = id
+		}
+	}
+	return best, best > 0
+}
+
 // SubAttrCandidates 返回在 targetIntensify 档位【可产出合法值】的全部 propID（升序）。
 //
 // 入池条件（两条同时满足，任一不满足即剔除）：

@@ -4,19 +4,29 @@ import (
 	"fmt"
 	"log"
 	"reflect"
+	"slices"
 )
 
 // SkillFWLiveRuntime owns orchestration metadata for exactly one CombatEngine.
 // No SkillFWBattleState is constructed here. All methods require Engine.mu held
 // exclusively; they never reacquire it or call a public locking engine API.
 type SkillFWLiveRuntime struct {
-	allLimits                             map[skillAllLimitKey]skillAllLimitStamp
-	allRoundClock                         uint64
-	ownerTurns                            map[SkillFWActorRef]uint64
-	currentInvocation                     uint64
-	currentResult                         *SkillFWLiveResult        // active orchestration frame, restored after nested cast
-	installIssues                         []SkillFWIssue            // latest candidate diagnostics; readiness derives from Blocking
-	allEvents                             map[skillAllEventKey]bool // event delivery identities, no business state
+	trace         *skillFWTrace
+	eventFrames   map[skillFWEventFrame]map[skillAllEventKey]bool
+	allLimits     map[skillAllLimitKey]skillAllLimitStamp
+	allRoundClock uint64
+	ownerTurns    map[SkillFWActorRef]uint64
+	// periodicOwner and periodicStartSeq bound the buff applications eligible
+	// for the currently selected owner's periodic window. The pointer carries
+	// selection presence because sequence zero is a valid cutoff.
+	periodicOwner    *CombatFighter
+	periodicStartSeq uint64
+	skillFWOperationCursor
+	pendingRequests []skillFWRequestID
+	reactionDepth   int
+	currentResult   *SkillFWLiveResult // active orchestration frame, restored after nested cast
+	installIssues   []SkillFWIssue     // latest candidate diagnostics; readiness derives from Blocking
+
 	allStartEmitted                       map[skillAllStartKey]bool // battle-start / wave-start per-(owner,effect,wave) guard
 	Engine                                *CombatEngine
 	State                                 *SkillFWLiveState
@@ -36,13 +46,22 @@ type SkillFWLiveRuntime struct {
 	supportSeq                            uint64
 	castSeq, settlementSeq, invocationSeq uint64
 	eventSeq                              int64
+	lastTurnEndEmitTurnID                 uint64
+	lastTurnEndEmitActor                  SkillFWActorRef
 	gens                                  map[skillFWSlotKey]uint32
 	casts                                 map[string]SkillFWLiveResult
 	settlements                           map[string]SkillFWLiveResult
 	superCatNextAtkArmedFrame             *SkillFWLiveResult
 	activeCompatSeq                       uint64
-	lastActiveInv                         uint64
-	activeOpSubSeq                        uint16
+}
+
+// afterPeriodicStart reports whether seq belongs to the current selected
+// owner's periodic window: the owner must still be selected and the buff
+// application sequence must be strictly after that selection's turn-start
+// settlement cutoff. A zero cutoff is valid; the owner pointer, not the
+// sequence, carries selection presence.
+func (rt *SkillFWLiveRuntime) afterPeriodicStart(owner *CombatFighter, seq uint64) bool {
+	return rt != nil && owner != nil && rt.periodicOwner == owner && seq > rt.periodicStartSeq
 }
 
 // SkillFWLiveLocked returns the persistent runtime. Constructors/ingress call
@@ -63,8 +82,10 @@ func (e *CombatEngine) SkillFWLiveLocked() *SkillFWLiveRuntime {
 	// #21：本场战斗 RNG 种子只打一次 —— 同 battleId 重开是否 reroll 全靠这里可审计。
 	// SessionID 含登录 token，只下发长度与摘要（不可还原），完整实例 ID 见
 	// network 层 "BattleStart bound play instance" 日志。
-	log.Printf("[COMBAT] rng seed battleId=%d uid=%d sessionLen=%d sessionDigest=%08x seed=%#x",
-		e.BattleID, e.UID, len(e.SessionID), uint32(skillFWStringHash(e.SessionID)), rt.RNG.SkillFWSeed())
+	if !e.shadowSim {
+		log.Printf("[COMBAT] rng seed battleId=%d uid=%d sessionLen=%d sessionDigest=%08x seed=%#x",
+			e.BattleID, e.UID, len(e.SessionID), uint32(skillFWStringHash(e.SessionID)), rt.RNG.SkillFWSeed())
+	}
 	for _, f := range rt.FightersLocked() {
 		rt.ActorLocked(f)
 	}
@@ -202,18 +223,52 @@ func (rt *SkillFWLiveRuntime) runLocked(req SkillFWLiveRequest, settle bool, pre
 	}
 	// Must precede all current-state checks, preparation, identity allocation/RNG.
 	if previous, ok := ledger[req.Key]; ok {
+		if previous.ingressSkill != nil && req.Skill == *previous.ingressSkill {
+			req.Skill = previous.Request.Skill
+		}
 		if !reflect.DeepEqual(previous.Request, req) {
+			rt.traceMismatch(req.Actor, 0)
 			return SkillFWLiveResult{Request: req, Terminal: SkillFWTerminalAborted, Issues: skillFWLiveIssue(SkillFWCodeIdemKeyMismatch, "request key reused with a different payload")}
 		}
+		rt.traceCached(&previous)
 		previous.Replayed = true
 		return previous
 	}
 	res := SkillFWLiveResult{Request: req, Terminal: SkillFWTerminalAborted, ApplicationStart: rt.Engine.buffApplySeq}
-	res.Request.Targets = append([]SkillFWActorRef(nil), req.Targets...)
+	res.Request.Targets = slices.Clone(req.Targets)
+	var traceOp skillFWTraceScope
+	if rt.trace != nil {
+		kind := "cast"
+		if settle {
+			kind = "settlement"
+		}
+		request := rt.traceOpen(SkillFWTraceEntry{Kind: kind, Actor: req.Actor})
+		defer func() {
+			if traceOp.book != nil {
+				traceOp.close("interrupted", nil)
+			}
+			if f := request.entry(); f != nil {
+				f.CastID, f.SettlementID = res.CastID, res.SettlementID
+				f.Effect.Skill = res.Request.Skill
+			}
+			request.close(string(res.Terminal), res.Issues)
+		}()
+	}
 	if req.Key == "" {
 		res.Issues = skillFWLiveIssue(SkillFWCodeMissingRow, "live request requires a stable ingress key")
 		return res
 	}
+	kind := liveCastRequest
+	if settle {
+		kind = liveSettlementRequest
+	}
+	id := skillFWRequestID{kind, req.Key}
+	if issues := rt.admissionIssue(id); len(issues) > 0 {
+		res.Issues = issues
+		return res
+	}
+	rt.pendingRequests = append(rt.pendingRequests, id)
+	defer rt.leaveRequestLocked()
 	if settle != (req.Boundary == SkillFWBoundaryRoundAdvance) {
 		res.Issues = skillFWLiveIssue(SkillFWCodeUnknownDomain, "cast and settlement boundaries cannot be interchanged")
 		ledger[req.Key] = res
@@ -240,6 +295,10 @@ func (rt *SkillFWLiveRuntime) runLocked(req SkillFWLiveRequest, settle bool, pre
 	res.Plan, res.Issues = prepare(rt, res.Request)
 	if res.Plan.Binding.BindingGen != 0 {
 		res.BindingGen = res.Plan.Binding.BindingGen
+		if req.Skill != res.Plan.Definition.Key {
+			original := req.Skill
+			res.ingressSkill = &original
+		}
 		res.Request.Skill = res.Plan.Definition.Key
 	}
 	if skillFWHasBlockingIssue(res.Issues) {
@@ -263,43 +322,56 @@ func (rt *SkillFWLiveRuntime) runLocked(req SkillFWLiveRequest, settle bool, pre
 		}
 	}
 	res.Terminal = SkillFWTerminalCompleted
-	previousInvocation := rt.currentInvocation
-	previousResult := rt.currentResult
-	rt.currentResult = &res
-	defer func() { rt.currentResult = previousResult; rt.currentInvocation = previousInvocation }()
-	for _, op := range res.Plan.Operations {
-		rt.invocationSeq++
-		invocation := rt.invocationSeq
-		rt.currentInvocation = invocation
-		res.Operations = append(res.Operations, SkillFWOp{Seq: uint16(len(res.Operations) + 1), Kind: op.Kind, Effect: op.Effect, InvocationID: invocation, Targets: append([]SkillFWActorRef(nil), op.Targets...)})
-		issues := execute(rt, op, &res)
-		res.Issues = append(res.Issues, issues...)
-		rt.eventSeq++
-		ev := SkillFWEventRecord{Seq: rt.eventSeq, CastID: res.CastID, Actor: req.Actor, TriggerOwner: req.Actor, Source: op.Effect,
-			CausalKey: fmt.Sprintf("%s:%s:%d", res.Origin.Kind, req.Key, invocation), ExecutorID: "live:" + string(op.Kind)}
-		if len(op.Targets) > 0 {
-			ev.PrimaryTarget = op.Targets[0]
-			ev.CurrentTarget = op.Targets[len(op.Targets)-1]
+	parent, cursor := rt.currentResult, rt.skillFWOperationCursor
+	rt.currentResult, rt.skillFWOperationCursor = &res, skillFWOperationCursor{}
+	// A panic after commitment still consumes the ingress key. Preserve partial
+	// facts without swallowing the panic or executing projection a second time.
+	finished := false
+	defer func() {
+		rt.currentResult, rt.skillFWOperationCursor = parent, cursor
+		if !finished {
+			res.Terminal = SkillFWTerminalPartialAbort
+			res.Issues = append(res.Issues, skillFWLiveIssue(SkillFWCodeInvocationAborted, "interrupted after commitment")...)
+			ledger[req.Key] = res
 		}
-		res.Events = append(res.Events, ev)
+	}()
+	for _, op := range res.Plan.Operations {
+		if len(res.Operations) >= skillFWMaxOperationSeq {
+			res.Issues = append(res.Issues, skillFWLiveIssue(SkillFWCodeInvocationAborted, "operation sequence exhausted")...)
+			res.Terminal = SkillFWTerminalPartialAbort
+			break
+		}
+		entry := rt.beginOpLocked(&res, op)
+		if rt.trace != nil {
+			traceOp = rt.traceOperation(&res, op, entry)
+		}
+		issues := execute(rt, op, &res)
+		if rt.trace != nil {
+			traceOp.finishOperation(rt, &res, entry.InvocationID, issues)
+			traceOp = skillFWTraceScope{}
+		}
+		res.Issues = append(res.Issues, issues...)
+		rt.finishOpLocked(&res, req.Actor, entry, fmt.Sprintf("%s:%s:%d", res.Origin.Kind, req.Key, entry.InvocationID), "live:"+string(op.Kind), true)
 		if skillFWHasBlockingIssue(issues) {
 			res.Terminal = SkillFWTerminalPartialAbort
 			break
 		}
 	}
 	// Project partial facts as well. It must not run another business operation.
-	res.Issues = append(res.Issues, project(rt, &res)...)
+	projectionIssues := project(rt, &res)
+	res.Issues = append(res.Issues, projectionIssues...)
 	if skillFWHasBlockingIssue(res.Issues) {
 		res.Terminal = SkillFWTerminalPartialAbort
 	}
 	ledger[req.Key] = res
+	finished = true
 	return res
 }
 
 // DeltaLocked fills the active operation's origin and invocation once. Resource
 // gains belong to effects (SkillFWFieldCP), never to CastCommit.
 func (rt *SkillFWLiveRuntime) DeltaLocked(res *SkillFWLiveResult, target SkillFWActorRef, batch uint16, lines []SkillFWDeltaLine) SkillFWStateDelta {
-	op := res.Operations[len(res.Operations)-1]
+	op := rt.operationLocked(res)
 	id, scope := res.CastID, SkillFWIdemScopeCast
 	if res.SettlementID != 0 {
 		id, scope = res.SettlementID, SkillFWIdemScopeSettlement
@@ -324,7 +396,7 @@ func (rt *SkillFWLiveRuntime) ActiveBuffDeltaLocked(actor, target *CombatFighter
 	}
 	var key SkillFWDeltaIdemKey
 	if res := rt.currentResult; res != nil && len(res.Operations) > 0 {
-		op := res.Operations[len(res.Operations)-1]
+		op := rt.operationLocked(res)
 		id, scope := res.CastID, SkillFWIdemScopeCast
 		if res.SettlementID != 0 {
 			id, scope = res.SettlementID, SkillFWIdemScopeSettlement

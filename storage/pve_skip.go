@@ -77,6 +77,12 @@ func counterfeitEquipReward(tableID int32, e *model.PlayerEquip) *pb.Reward {
 	}
 	if e != nil {
 		rw.Extral = proto.Int32(e.ID)
+		if e.Quality > 0 {
+			rw.Quality = proto.Int32(e.Quality)
+		}
+		if e.UpdateTime != "" {
+			rw.UpdateTime = proto.String(e.UpdateTime)
+		}
 	}
 	return rw
 }

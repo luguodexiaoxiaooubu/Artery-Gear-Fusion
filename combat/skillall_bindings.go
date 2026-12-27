@@ -233,7 +233,7 @@ func skillAllPayloadIdentity(e *SkillAllEffect) string {
 	return b.String()
 }
 func skillAllCompileRule(in SkillFWCompileSkillInput, rule SkillAllRule) SkillFWCompileSkillInput {
-	if len(rule.Effects) == 0 {
+	if len(rule.Effects) == 0 || skillAllDependencies(len(rule.Effects), func(i int) *SkillAllEffect { return &rule.Effects[i] }) != "" {
 		in.UnknownDomain = true
 		return in
 	}
@@ -244,18 +244,11 @@ func skillAllCompileRule(in SkillFWCompileSkillInput, rule SkillAllRule) SkillFW
 		src := e.Source
 		// Detailed per-target predicates are evaluated by the typed operation. The
 		// compiler's unconditional gate only admits that explicit executor contract.
-		kind := SkillFWEffectStatus
-		switch e.Action {
-		case SkillFWOpDamage:
-			kind = SkillFWEffectDamage
-		case SkillFWOpHeal:
-			kind = SkillFWEffectHeal
-		case SkillFWOpShield:
-			kind = SkillFWEffectShield
-		case SkillFWOpGauge:
-			kind = SkillFWEffectGauge
-		case SkillFWOpDispel, SkillFWOpCleanse:
-			kind = SkillFWEffectDispel
+		rule, known := skillAllActions[e.Action]
+		kind := rule.kind
+		if !known {
+			kind = SkillFWEffectStatus
+			in.UnknownDomain = true
 		}
 		if skillAllValidate(e, in.Key) != "" {
 			in.UnknownDomain = true
@@ -276,15 +269,20 @@ func skillAllCompileRule(in SkillFWCompileSkillInput, rule SkillAllRule) SkillFW
 // authoring-shape probe may omit it; only the checked structural rules apply
 // then, and the same-skill identity is enforced when the rule is compiled.
 func skillAllValidate(e SkillAllEffect, ownerKey ...SkillFWSkillKey) string {
+	if skillAllConditionCycle(&e.Condition) || skillAllConditionCycle(&e.Candidate) {
+		return "condition cycle"
+	}
+	return skillAllValidateAcyclic(e, ownerKey...)
+}
+
+func skillAllValidateAcyclic(e SkillAllEffect, ownerKey ...SkillFWSkillKey) string {
 	if (!combatSlimMeta && e.Source.Path == "") || e.Source.State != SkillFWEvVerified {
 		return "missing verified per-effect source"
 	}
 	if e.Chance < 0 || e.Chance > 1000 {
 		return "chance outside permille domain"
 	}
-	switch e.Phase {
-	case "before-hit", "after-hit", "after-state", "after-action", "event":
-	default:
+	if e.Phase != "event" && skillAllPhaseIndex(e.Phase) < 0 {
 		return "unknown phase"
 	}
 	if e.Phase == "event" {
@@ -306,31 +304,12 @@ func skillAllValidate(e SkillAllEffect, ownerKey ...SkillFWSkillKey) string {
 	default:
 		return "unknown audience"
 	}
-	switch e.Condition.Subject {
-	case "selected", "self", "target", "event-actor", "event-target":
-	default:
-		return "missing condition subject"
+	if why := skillAllValidateChain(&e.Condition, ownerKey...); why != "" {
+		return why
 	}
-	switch e.Condition.Kind {
-	case "has-corrosion-stacks", "enemy-any-corrosion-stacks":
-		if e.Condition.Value <= 0 {
-			return "corrosion condition requires a positive stack count"
-		}
-	case "always", "not-self", "hp-below", "hp-at-most", "hp-above", "hp-at-least", "hp-equals-points", "cp-at-least", "cp-below", "has-state", "lacks-state", "landed", "critical", "deflected", "not-critical", "not-deflected-or-dodged", "damage-positive", "enemy-damage-positive", "normal-action", "extra-action", "basic-attack", "normal-group-attack", "non-basic-attack", "aoe-attack", "single-extra-or-reaction", "has-buff", "has-debuff", "has-any-gain", "lacks-any-gain", "lacks-debuff", "lacks-buff", "lacks-shield", "has-immortal", "has-shield", "has-influence", "has-state-influence", "target-debuff-count-at-least", "self-buff-count-at-least", "self-debuff-count-at-least", "target-buff-count-at-least", "attack", "design-single", "direct-kill", "hp-positive", "hp-before-below", "speed-below", "applied-state", "cd-ready", "cd-on-cooldown", "ally-has-buff", "ally-has-debuff", "other-ally-has-debuff", "enemy-any-has-debuff", "enemy-any-debuff-count-at-least", "ally-has-state", "other-ally-has-state", "ally-has-influence", "ally-all-have-influence", "ally-all-lack-debuff", "enemy-any-has-state", "enemy-none-has-state", "enemy-all-have-state", "enemy-any-has-influence", "enemy-all-have-influence", "rank-at-least", "target-is-boss", "lacks-influence", "other-ally-alive-count-at-least", "other-ally-alive-count-below", "knockback-landed-at-least":
-	default:
-		return "unknown condition"
-	}
-	if e.Condition.And != nil {
-		c := e
-		c.Candidate = SkillAllCondition{}
-		c.Condition = *e.Condition.And
-		if why := skillAllValidate(c, ownerKey...); why != "" {
+	if e.Candidate != (SkillAllCondition{}) {
+		if why := skillAllValidateChain(&e.Candidate, ownerKey...); why != "" {
 			return why
-		}
-	}
-	if e.Condition.Kind == "cd-ready" || e.Condition.Kind == "cd-on-cooldown" {
-		if len(SkillFWValidateSkillKey(e.Condition.Skill)) != 0 {
-			return "invalid named condition skill"
 		}
 	}
 	if e.ChanceGroup != "" && (e.Action != SkillFWOpApplyStatus || e.Event != "" || e.Phase != "after-state") {
@@ -338,14 +317,6 @@ func skillAllValidate(e SkillAllEffect, ownerKey ...SkillFWSkillKey) string {
 	}
 	if e.TargetCount < 0 || (e.Audience == "random-allies" || e.Audience == "random-other-allies" || e.Audience == "random-enemies") && e.TargetCount <= 0 {
 		return "missing exact random target count"
-	}
-	if e.Candidate.Kind != "" {
-		c := e
-		c.Candidate = SkillAllCondition{}
-		c.Condition = e.Candidate
-		if why := skillAllValidate(c, ownerKey...); why != "" {
-			return why
-		}
 	}
 	if e.MaxTriggers < 0 || e.Cooldown < 0 || e.Period < 0 {
 		return "invalid trigger limit"
@@ -405,7 +376,7 @@ func skillAllValidate(e SkillAllEffect, ownerKey ...SkillFWSkillKey) string {
 		if e.CDMode != "" && e.CDMode != "adjust" && e.CDMode != "reset" {
 			return "unknown CD mode"
 		}
-		if e.CDSkill != (SkillFWSkillKey{}) && len(SkillFWValidateSkillKey(e.CDSkill)) != 0 {
+		if e.CDSkill != (SkillFWSkillKey{}) && (!skillAllReferenceKey(e.CDSkill) || (e.Audience == "self" && len(ownerKey) > 0 && e.CDSkill.Space != ownerKey[0].Space)) {
 			return "invalid named CD skill"
 		}
 		if e.CDMode != "reset" && (e.Value.Denominator <= 0 || e.Value.Basis != "flat") {
@@ -522,7 +493,7 @@ func skillAllValidate(e SkillAllEffect, ownerKey ...SkillFWSkillKey) string {
 			return "missing exact derived attribute"
 		}
 	case SkillFWOpAppendCast:
-		if len(SkillFWValidateSkillKey(e.AppendSkill)) != 0 {
+		if !skillAllReferenceKey(e.AppendSkill) {
 			return "missing exact append skill identity"
 		}
 		if len(ownerKey) > 0 && e.AppendSkill != ownerKey[0] {
@@ -544,6 +515,40 @@ func skillAllValidate(e SkillAllEffect, ownerKey ...SkillFWSkillKey) string {
 		}
 	default:
 		return "unsupported typed action"
+	}
+	return ""
+}
+
+// Named actions resolve held combat skills, never a state, presentation,
+// or other non-skill key. The offline catalog checks the upper level bound.
+func skillAllReferenceKey(k SkillFWSkillKey) bool {
+	return (k.Space == SkillFWSpaceSkillOverview || k.Space == SkillFWSpaceEnemy) && k.ID > 0 && k.Level > 0
+}
+
+// Call only after checking both linked lists for cycles. A non-empty
+// candidate with an empty head must not hide an invalid tail.
+func skillAllValidateChain(head *SkillAllCondition, ownerKey ...SkillFWSkillKey) string {
+	for c := head; c != nil; c = c.And {
+		switch c.Subject {
+		case "selected", "self", "target", "event-actor", "event-target":
+		default:
+			return "missing condition subject"
+		}
+		switch c.Kind {
+		case "has-corrosion-stacks", "enemy-any-corrosion-stacks":
+			if c.Value <= 0 {
+				return "corrosion condition requires a positive stack count"
+			}
+		case "always", "not-self", "hp-below", "hp-at-most", "hp-above", "hp-at-least", "hp-equals-points", "cp-at-least", "cp-below", "has-state", "lacks-state", "landed", "critical", "deflected", "not-critical", "not-deflected-or-dodged", "damage-positive", "enemy-damage-positive", "normal-action", "extra-action", "basic-attack", "normal-group-attack", "non-basic-attack", "aoe-attack", "single-extra-or-reaction", "has-buff", "has-debuff", "has-any-gain", "lacks-any-gain", "lacks-debuff", "lacks-buff", "lacks-shield", "has-immortal", "has-shield", "has-influence", "has-state-influence", "has-frozen-5", "target-debuff-count-at-least", "self-buff-count-at-least", "self-debuff-count-at-least", "target-buff-count-at-least", "attack", "design-single", "direct-kill", "hp-positive", "hp-before-below", "speed-below", "applied-state", "cd-ready", "cd-on-cooldown", "ally-has-buff", "ally-has-debuff", "other-ally-has-debuff", "enemy-any-has-debuff", "enemy-any-debuff-count-at-least", "ally-has-state", "other-ally-has-state", "ally-has-influence", "ally-all-have-influence", "ally-all-lack-debuff", "enemy-any-has-state", "enemy-none-has-state", "enemy-all-have-state", "enemy-any-has-influence", "enemy-all-have-influence", "rank-at-least", "target-is-boss", "lacks-influence", "other-ally-alive-count-at-least", "other-ally-alive-count-below", "knockback-landed-at-least":
+		default:
+			return "unknown condition"
+		}
+		if c.Kind == "cd-ready" || c.Kind == "cd-on-cooldown" {
+			if !skillAllReferenceKey(c.Skill) || (c.Subject == "self" && len(ownerKey) > 0 && c.Skill.Space != ownerKey[0].Space) {
+				return "invalid named condition skill"
+			}
+		}
+
 	}
 	return ""
 }

@@ -18,6 +18,7 @@ type part02RuntimeState struct {
 	mod109CleanseRound map[SkillFWActorRef]int32
 	mod109CleanseUsed  map[SkillFWActorRef]bool
 	mod111PreSeq       map[SkillFWActorRef]uint64
+	karumiaDetonated   map[SkillFWActorRef]bool
 }
 
 // part02RuntimeStateLocked returns state owned by this battle. Callers already
@@ -36,6 +37,7 @@ func (e *CombatEngine) part02RuntimeStateLocked() *part02RuntimeState {
 			mod109CleanseRound: make(map[SkillFWActorRef]int32),
 			mod109CleanseUsed:  make(map[SkillFWActorRef]bool),
 			mod111PreSeq:       make(map[SkillFWActorRef]uint64),
+			karumiaDetonated:   make(map[SkillFWActorRef]bool),
 		}
 	}
 	return e.part02Runtime
@@ -482,9 +484,22 @@ func part02DetonateBurnLocked(e *CombatEngine, actor, target *CombatFighter, dmg
 
 func part02KarumiaS1Rule(hasS3Passive, requireGainForS3 bool, detonateMul float64) SkillFullModifierRule {
 	rule := SkillFullModifierRule{
-		// 在 PostCastPreSnapshot（ApplyActiveSkillBuffsLocked 挂完新〈烧伤〉之后）引爆〈烧伤〉。
+		PreCast: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ *SkillExecutionResult) {
+			if e == nil || actor == nil {
+				return
+			}
+			delete(e.part02RuntimeStateLocked().karumiaDetonated, t35ActorRefForEngineLocked(e, actor))
+		},
+		// 保留 PostCastPreSnapshot 兼容直接单测调用；完整施放路径已在 Slot 6（早于 Slot 8 15014302 追击）
+		// 经 part02KarumiaPreReactionDetonateLocked 消费并置位 karumiaDetonated，避免回溯引爆追击刚挂的烧伤。
 		PostCastPreSnapshot: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, targets []*CombatFighter, _ int, _ bool, res *SkillExecutionResult) {
 			if e == nil || actor == nil || actor.IsDead {
+				return
+			}
+			ref := t35ActorRefForEngineLocked(e, actor)
+			st := e.part02RuntimeStateLocked()
+			if st.karumiaDetonated[ref] {
+				delete(st.karumiaDetonated, ref)
 				return
 			}
 			if part01CountGainBuffs(actor) <= 0 {
@@ -503,6 +518,12 @@ func part02KarumiaS1Rule(hasS3Passive, requireGainForS3 bool, detonateMul float6
 			if castSk.OverviewID != 15014303 && castSk.OverviewID != 15014304 {
 				return
 			}
+			ref := t35ActorRefForEngineLocked(e, actor)
+			st := e.part02RuntimeStateLocked()
+			if st.karumiaDetonated[ref] {
+				delete(st.karumiaDetonated, ref)
+				return
+			}
 			if requireGainForS3 && part01CountGainBuffs(actor) <= 0 {
 				return
 			}
@@ -512,6 +533,51 @@ func part02KarumiaS1Rule(hasS3Passive, requireGainForS3 bool, detonateMul float6
 		}
 	}
 	return rule
+}
+
+// part02KarumiaPreReactionDetonateLocked 在 Slot 6（S1 自身〈烧伤〉已挂完、Slot 8 15014302「灼心复燃」
+// 追击尚未触发之前）执行地底恶龙烧伤引爆，并登记 karumiaDetonated 防止 Slot 9 二次/回溯引爆。
+func (e *CombatEngine) part02KarumiaPreReactionDetonateLocked(actor *CombatFighter, sk *CombatSkill, targets []*CombatFighter, res *SkillExecutionResult) {
+	if e == nil || actor == nil || actor.IsDead || sk == nil || sk.IsPassive {
+		return
+	}
+	detonateMul := 0.0
+	requireGain := true
+	matched := false
+	switch sk.OverviewID {
+	case 15014301, 15014311, 15014312:
+		matched, detonateMul, requireGain = true, 1.0, true
+	case 15014313, 15014314:
+		matched, detonateMul, requireGain = true, 1.30, true
+	case 15014303, 15014304:
+		if !e.passivesDisabled {
+			for _, slot := range skillFWLiveFighterSlots(actor) {
+				hs := actor.Skills[slot]
+				if hs == nil {
+					continue
+				}
+				switch hs.OverviewID {
+				case 15014312:
+					matched, detonateMul, requireGain = true, 1.0, true
+				case 15014313:
+					matched, detonateMul, requireGain = true, 1.30, true
+				case 15014314:
+					matched, detonateMul, requireGain = true, 1.30, false
+				}
+			}
+		}
+	}
+	if !matched {
+		return
+	}
+	ref := t35ActorRefForEngineLocked(e, actor)
+	e.part02RuntimeStateLocked().karumiaDetonated[ref] = true
+	if requireGain && part01CountGainBuffs(actor) <= 0 {
+		return
+	}
+	for _, t := range targets {
+		part02DetonateBurnLocked(e, actor, t, detonateMul, res)
+	}
 }
 
 func part02IsPierceAttack(e *CombatEngine, attacker, defender *CombatFighter, castSk *CombatSkill) bool {

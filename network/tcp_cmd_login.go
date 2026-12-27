@@ -9,6 +9,7 @@ import (
 
 	"server/config"
 	"server/handler"
+	"server/model"
 	"server/pb"
 	"server/storage"
 )
@@ -173,8 +174,20 @@ func (s *TCPServer) handleSocketLogin(conn net.Conn, pkt *TCPPacket, state *tcpC
 	// L1（t26 复审）：战斗遥测是"这一次进图"的服务端事实，换号/重登必须清空，
 	// 否则上一号残留的编队/阵亡数会被当成本号的星级判定依据（假满星）。
 	s.store.ClearBattleTelemetry(state.uid)
-	if bSess, ok := s.store.GetActiveBattleSessionByUID(state.uid); ok && bSess != nil {
-		isBattle = true
+	// 判型：
+	// 1) 未创角 TempSession 已在上方置 isBattle=true，绝不改判 chat；
+	// 2) HTTP 10002 PlayerLoginGetInfo 刚下发后的首条非 TempSession TCP 5001 是客户端
+	//    OnPlayerInfoCallBack 立即发起的 SocketType.chat 握手（DataManager.lua:1030-1032），
+	//    即使存在未结算 BattleSession 或离线代理作战也必须先判 chat(3) 以完成 ChatDataManager.SetLogin；
+	//    消费一次性标记后，后续确认重连战局或 2002 进图的 5001 仍判 battle(2)。
+	// 3) 仅当 ActiveSession 存在且未结算（State != BattleSessionSettled）时判 battle(2)；
+	//    已结算会话仅保留作 2003 幂等/MOH 编队继承残影，绝不能把后续聊天连接误判为 battle(2)。
+	chatHandshake := !isBattle && s.store.ConsumeChatLoginPending(state.uid)
+	if !isBattle && !chatHandshake {
+		if bSess, ok := s.store.GetActiveBattleSessionByUID(state.uid); ok && bSess != nil &&
+			bSess.State != model.BattleSessionSettled {
+			isBattle = true
+		}
 	}
 	serverType := int32(3) // chat (3) —— 原版客户端仅建 1 条非战斗长连（SocketType.chat），见 EventDispatcher.lua:18 / DataManager.lua:1030-1032
 	if isBattle {

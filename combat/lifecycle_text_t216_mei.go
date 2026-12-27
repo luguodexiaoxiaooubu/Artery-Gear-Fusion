@@ -235,9 +235,8 @@ func (e *CombatEngine) t216MeiBonusHitLocked(actor *CombatFighter, sk *CombatSki
 	}
 	hpBefore := target.HP
 	shieldAbsorb, dmg := e.absorbShieldLocked(target, dmg, "mei_extra")
-	target.HP -= dmg
-	if target.HP <= 0 {
-		target.HP = 0
+	target.HP = settleDamage(target.HP, dmg).After
+	if target.HP == 0 {
 		wasAlive := !target.IsDead
 		target.IsDead = true
 		counted := e.registerKillLocked(target, wasAlive)

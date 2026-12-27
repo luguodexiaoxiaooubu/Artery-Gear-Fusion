@@ -525,3 +525,212 @@ func gmMailExpiredAt(mail *model.PlayerMail, now int64) bool {
 func gmMailVisibleAt(mail *model.PlayerMail, now int64) bool {
 	return mail != nil && !gmMailExpiredAt(mail, now)
 }
+
+// SelfMailRecipientInfo summarizes a verified player recipient for the self-service mail portal.
+type SelfMailRecipientInfo struct {
+	UID            int32
+	FakeUID        string
+	AccountID      string
+	Nickname       string
+	TotalMails     int
+	UnclaimedMails int
+}
+
+// SelfMailLookupStatus classifies the outcome of resolving a self-service mail recipient.
+type SelfMailLookupStatus int
+
+const (
+	SelfMailLookupNotFound SelfMailLookupStatus = iota
+	SelfMailLookupFound
+	SelfMailLookupNoCharacter
+	SelfMailLookupAmbiguous
+)
+
+// SelfMailLookupResult is the structured result of LookupSelfMailRecipientDetailed.
+type SelfMailLookupResult struct {
+	Recipient SelfMailRecipientInfo
+	Status    SelfMailLookupStatus
+	MatchedBy string
+}
+
+// normalizeSelfMailInput trims spaces, removes invisible copy/paste characters
+// (zero-width spaces / BOM), and converts full-width ASCII digits/letters/underscore to half-width.
+func normalizeSelfMailInput(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		switch r {
+		case '\u200b', '\u200c', '\u200d', '\ufeff':
+			continue
+		}
+		if r >= 0xFF10 && r <= 0xFF19 { // full-width 0-9
+			r = '0' + (r - 0xFF10)
+		} else if r >= 0xFF21 && r <= 0xFF3A { // full-width A-Z
+			r = 'A' + (r - 0xFF21)
+		} else if r >= 0xFF41 && r <= 0xFF5A { // full-width a-z
+			r = 'a' + (r - 0xFF41)
+		} else if r == 0xFF3F { // full-width _
+			r = '_'
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// LookupSelfMailRecipient resolves a player recipient by login account, numeric UID,
+// legacy 9-digit FakeUID, or exact character nickname.
+// Read-only; returns ok=false when no unique created player matches.
+func (s *Store) LookupSelfMailRecipient(accountOrUID string) (SelfMailRecipientInfo, bool) {
+	res := s.LookupSelfMailRecipientDetailed(accountOrUID)
+	return res.Recipient, res.Status == SelfMailLookupFound
+}
+
+// LookupSelfMailRecipientDetailed resolves a player recipient with explicit diagnostic status:
+//  1. Exact playerByAccount[input] or canonical stripped account (e.g. "SakuraNight" or "4_SakuraNight")
+//  2. Direct positive numeric UID (e.g. "100001")
+//  3. Legacy 9-digit (or leading-zero-dropped 8-digit) client FakeUID (e.g. "857571351", "039313195")
+//  4. Channel-prefix-stripped or case-insensitive unique match over playerByAccount
+//  5. Exact in-game character nickname (playerByName)
+//  6. Account-without-character check over s.accounts (SelfMailLookupNoCharacter)
+func (s *Store) LookupSelfMailRecipientDetailed(accountOrUID string) SelfMailLookupResult {
+	var empty SelfMailLookupResult
+	if s == nil {
+		return empty
+	}
+	input := normalizeSelfMailInput(accountOrUID)
+	if input == "" {
+		return empty
+	}
+	canonical := CanonicalAccountID(input, "")
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	buildFound := func(player *model.Player, matchedBy string) SelfMailLookupResult {
+		now := s.mailBroadcastNow()
+		total, unclaimed := 0, 0
+		for _, m := range s.playerMails[player.UID] {
+			if !gmMailVisibleAt(m, now) {
+				continue
+			}
+			total++
+			if m.Status == 0 && m.Receive == 0 {
+				unclaimed++
+			}
+		}
+		return SelfMailLookupResult{
+			Recipient: SelfMailRecipientInfo{
+				UID:            player.UID,
+				FakeUID:        EncodeFakeUID(player.UID),
+				AccountID:      player.AccountID,
+				Nickname:       strings.TrimSpace(player.Name),
+				TotalMails:     total,
+				UnclaimedMails: unclaimed,
+			},
+			Status:    SelfMailLookupFound,
+			MatchedBy: matchedBy,
+		}
+	}
+
+	// 1. Exact account key or channel-stripped canonical account key.
+	if uid, ok := s.playerByAccount[input]; ok && uid > 0 {
+		if p := s.players[uid]; p != nil {
+			return buildFound(p, "account")
+		}
+	}
+	if canonical != "" && canonical != input {
+		if uid, ok := s.playerByAccount[canonical]; ok && uid > 0 {
+			if p := s.players[uid]; p != nil {
+				return buildFound(p, "account")
+			}
+		}
+	}
+
+	// 2. Numeric UID (real internal UID first, then legacy 8/9-digit client FakeUID).
+	if uid64, err := strconv.ParseInt(input, 10, 32); err == nil && uid64 > 0 {
+		if p := s.players[int32(uid64)]; p != nil {
+			return buildFound(p, "uid")
+		}
+	}
+	if decodedUID, ok := DecodeFakeUID(input); ok && decodedUID > 0 {
+		if p := s.players[decodedUID]; p != nil {
+			return buildFound(p, "legacy_fake_uid")
+		}
+	}
+
+	// 3. Fallback scan over playerByAccount: strip any "<channel>_" prefix or match case-insensitively.
+	matchUIDs := func(fold bool) (matchedUID int32, ambiguous bool) {
+		for acctKey, uid := range s.playerByAccount {
+			if uid <= 0 || s.players[uid] == nil {
+				continue
+			}
+			cand := acctKey
+			if idx := strings.IndexByte(acctKey, '_'); idx > 0 && idx+1 < len(acctKey) {
+				cand = acctKey[idx+1:]
+			}
+			hit := false
+			if !fold {
+				hit = cand == input || (canonical != "" && cand == canonical)
+			} else {
+				hit = strings.EqualFold(acctKey, input) ||
+					strings.EqualFold(cand, input) ||
+					(canonical != "" && (strings.EqualFold(acctKey, canonical) || strings.EqualFold(cand, canonical)))
+			}
+			if !hit {
+				continue
+			}
+			if matchedUID == 0 {
+				matchedUID = uid
+			} else if matchedUID != uid {
+				return 0, true
+			}
+		}
+		return matchedUID, false
+	}
+	if uid, amb := matchUIDs(false); amb {
+		return SelfMailLookupResult{Status: SelfMailLookupAmbiguous}
+	} else if uid > 0 {
+		return buildFound(s.players[uid], "account")
+	}
+	if uid, amb := matchUIDs(true); amb {
+		return SelfMailLookupResult{Status: SelfMailLookupAmbiguous}
+	} else if uid > 0 {
+		return buildFound(s.players[uid], "account")
+	}
+
+	// 4. Exact in-game character nickname (server-wide unique).
+	if uid, ok := s.playerByName[input]; ok && uid > 0 {
+		if p := s.players[uid]; p != nil {
+			return buildFound(p, "nickname")
+		}
+	}
+
+	// 5. Diagnostic: distinguish logged-in account without character from completely unknown input.
+	if acc, ok := s.accounts[input]; ok && acc != nil {
+		return SelfMailLookupResult{Status: SelfMailLookupNoCharacter}
+	}
+	if canonical != "" && canonical != input {
+		if acc, ok := s.accounts[canonical]; ok && acc != nil {
+			return SelfMailLookupResult{Status: SelfMailLookupNoCharacter}
+		}
+	}
+	for acctKey, acc := range s.accounts {
+		if acc == nil {
+			continue
+		}
+		cand := acctKey
+		if idx := strings.IndexByte(acctKey, '_'); idx > 0 && idx+1 < len(acctKey) {
+			cand = acctKey[idx+1:]
+		}
+		if strings.EqualFold(acctKey, input) || strings.EqualFold(cand, input) ||
+			(canonical != "" && (strings.EqualFold(acctKey, canonical) || strings.EqualFold(cand, canonical))) {
+			return SelfMailLookupResult{Status: SelfMailLookupNoCharacter}
+		}
+	}
+
+	return empty
+}

@@ -342,7 +342,8 @@ func configDirCandidates(dir string) []string {
 	return out
 }
 
-// standaloneLuaCandidates returns packaged data/config/lua/<fileName> paths
+// standaloneLuaCandidates returns packaged runtime Lua paths
+// (<cfgDir>/<fileName> from online updates, then <cfgDir>/lua/<fileName> from full archives)
 // ahead of dev-workspace work/device_lua_all and client_dump/configs_lua paths.
 func standaloneLuaCandidates(dir, fileName string) []string {
 	var out []string
@@ -358,6 +359,7 @@ func standaloneLuaCandidates(dir, fileName string) []string {
 		out = append(out, p)
 	}
 	for _, cfgDir := range configDirCandidates(dir) {
+		add(filepath.Join(cfgDir, fileName))
 		add(filepath.Join(cfgDir, "lua", fileName))
 	}
 	if dir != "" {

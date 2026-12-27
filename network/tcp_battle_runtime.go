@@ -191,25 +191,9 @@ func filterSlotsByBossOnly(engine *combat.CombatEngine, bossOnly bool, slots []c
 	return out
 }
 
-// pickAutoSkill 统一自动选招入口：有保存方案走方案（bossOnly 剔除必杀槽），
-// 无方案也必须消费 bossOnly（此前这里直接 ChooseSkillFor，整个开关被绕过）。
-// 无 Boss 时排除 SkillPos==3；排除后无技能可用时 ChooseSkillForExcluding 会退回普攻。
-//
-// 条件求值需要敌我两池（2001xxxx/1008xxxx/1011xxxx 等敌方条件），因此这里把
-// engine.Players 与 engine.Enemies 一并传给 ChooseSkillForWithPlan。
 func pickAutoSkill(actor *combat.CombatFighter, engine *combat.CombatEngine, bossOnly bool, slots []combat.SkillPlanSlot) *combat.CombatSkill {
-	var players, enemies map[int32]*combat.CombatFighter
-	if engine != nil {
-		players = engine.Players
-		enemies = engine.Enemies
-	}
-	if len(slots) > 0 {
-		return combat.ChooseSkillForWithPlan(actor, filterSlotsByBossOnly(engine, bossOnly, slots), players, enemies)
-	}
-	if bossOnly && !engineHasAliveBoss(engine) {
-		return combat.ChooseSkillForWithAllies(actor, players, 3)
-	}
-	return combat.ChooseSkillForWithAllies(actor, players, 0)
+	return pickAutoSkillTrace(actor, engine, bossOnly, slots, nil)
+
 }
 
 // engineHasAliveBoss 判断敌方池里是否还有存活 BOSS（客户端 hasAliveBoss 的服务端同源实现）。
@@ -225,69 +209,102 @@ func engineHasAliveBoss(e *combat.CombatEngine) bool {
 	return false
 }
 
-// resolveAutoTargetPos 为自动战斗的一次出手选定 targetPos 锚点。
-//
-// 优先次序（2026-11-30 修复：此前 selectAutoPriority 与 6025 集火完全未接线）：
-//
-//  1. 6025 手动集火（state.autoTargetSide/autoTargetPos）：仅当该点位于本次技能的
-//     合法目标池、阵营字符串匹配且仍存活时采用（客户端 CombatMainController.lua:2487-2495
-//     同口径：手动集火优先于所有优先级）；
-//  2. 技能槽位 selectAutoPriority > 0：combat.ChooseTargetsBySelectPriority 全表策略
-//     （血量比例 / Boss / 站位 / 属性克制 / 增减益与状态等）。己方技能（BoxType != 1）
-//     同样按该优先级在友方池里选，治疗技能才能优先残血队友；
-//  3. 全局 BossFilter（仅 BoxType == 1 且技能优先级为 0 时兜底，保持 t5 既有行为）；
-//  4. 默认顺位（位置升序，沿用 combat.ChooseTargets）。
-//
-// slots 是本次出手实际使用的方案槽位（已按 bossOnly 过滤；由调用方通过
-// storage.GetAutoSkillPlanSlotsSelectedForForm 按战姬当前形态解析），用于取该技能的
-// Priority —— 变身后 selectAutoPriority 因此与变身后方案完全同源。
-// manualSide/manualPos 为空/<=0 表示玩家没有设置集火。
 func resolveAutoTargetPos(engine *combat.CombatEngine, uid int32, actor *combat.CombatFighter, sk *combat.CombatSkill, slots []combat.SkillPlanSlot, manualSide string, manualPos int32) (targetPos, bossFilter int32, prio combat.TargetPriority) {
+	return resolveTurnTarget(engine, storage.GetAutoBattleBossFilter(uid), actor, sk, slots, manualSide, manualPos)
+}
+
+func resolveTurnTarget(engine *combat.CombatEngine, filter int32, actor *combat.CombatFighter, sk *combat.CombatSkill, slots []combat.SkillPlanSlot, manualSide string, manualPos int32) (targetPos, bossFilter int32, prio combat.TargetPriority) {
+	return resolveTurnTargetObserved(engine, filter, actor, sk, slots, manualSide, manualPos, nil)
+}
+
+// Observe only the branches actually taken. Never evaluate a fallback or draw twice.
+func resolveTurnTargetObserved(engine *combat.CombatEngine, filter int32, actor *combat.CombatFighter, sk *combat.CombatSkill, slots []combat.SkillPlanSlot, manualSide string, manualPos int32, capture func(string, int32)) (targetPos, bossFilter int32, prio combat.TargetPriority) {
 	targetPos = int32(1)
 	if engine == nil || actor == nil || sk == nil {
 		return targetPos, 0, combat.TargetPriorityNone
 	}
 	if combat.IsSelfOnlySkill(sk) {
+		if capture != nil {
+			capture("self", 0)
+		}
 		return actor.Position, bossFilter, prio
+	}
+	if len(slots) == 0 {
+		slots = combat.EquippedAutoPlan(actor)
+	}
+	selectPrio := combat.SkillPlanTargetPriority(slots, sk.SkillPos)
+	if u := engine.AutoReviveTarget(actor, sk, manualSide, manualPos, selectPrio); u != nil {
+		if capture != nil {
+			capture("revive", selectPrio)
+		}
+		return u.Position, 0, prio
 	}
 	pool := combat.TargetPoolForSkill(sk, actor.Side, actor.Position, engine.Players, engine.Enemies)
 	if sk.BoxType == 1 {
 		pool = combat.MaskHiddenTargetPool(sk, pool)
 	}
 	prio = combat.TargetPriorityNone
-	selectPrio := combat.SkillPlanTargetPriority(slots, sk.SkillPos)
 
 	// 1. 6025 手动集火：只认落在本次技能合法目标池、阵营一致且存活的点位。
 	if manualPos > 0 && manualSide != "" {
 		if u, ok := pool[manualPos]; ok && u != nil && !u.IsDead && string(u.Side) == manualSide {
 			log.Printf("[TCP] Player auto: manual focus target applied id=%d skill=%d pos=%d side=%q",
 				actor.ID, sk.SkillPos, manualPos, manualSide)
+			if capture != nil {
+				capture("focus", 0)
+			}
 			return u.Position, bossFilter, prio
 		}
 	}
 
-	// 2. 技能槽位 selectAutoPriority（0 = 未配置，保持旧行为）。
+	// 2. Only filter single-enemy anchors. If the preferred class is absent,
+	// keep the full legal pool for the skill's ranking and base fallback.
+	if sk.BoxType == 1 && sk.TargetAmount == 1 {
+		bossFilter = filter
+		prio = combat.TargetPriorityFromBossFilter(filter)
+		if prio != combat.TargetPriorityNone {
+			preferred := make(map[int32]*combat.CombatFighter)
+			for pos, u := range pool {
+				if u != nil && !u.IsDead && u.IsBoss == (prio == combat.TargetPriorityBoss) {
+					preferred[pos] = u
+				}
+			}
+			if len(preferred) > 0 {
+				pool = preferred
+				if capture != nil {
+					capture("boss", filter)
+				}
+			}
+		}
+	}
+	// 3. Rank inside the selected class, including saved and built-in priorities.
 	if selectPrio > 0 {
 		if picks := combat.ChooseTargetsBySelectPriority(pool, sk.TargetAmount, selectPrio, actor); len(picks) > 0 && picks[0] != nil {
 			log.Printf("[TCP] Player auto: selectAutoPriority applied id=%d skill=%d prio=%d target=%d",
 				actor.ID, sk.SkillPos, selectPrio, picks[0].Position)
+			if capture != nil {
+				capture("custom", selectPrio)
+			}
 			return picks[0].Position, bossFilter, prio
 		}
 	}
 
-	picks := combat.ChooseTargets(pool, sk.TargetAmount)
-	// 3. 全局 BossFilter 兜底：仅敌方单体技能且技能自身未配置优先级。
-	if sk.BoxType == 1 && selectPrio <= 0 {
-		bossFilter = storage.GetAutoBattleBossFilter(uid)
-		prio = combat.TargetPriorityFromBossFilter(bossFilter)
-		if prio != combat.TargetPriorityNone {
-			picks = combat.ChooseTargetsByPriority(pool, sk.TargetAmount, prio)
+	if u, policy := engine.AutoBaseTargetWithPolicy(actor, sk, pool); u != nil {
+		if capture != nil {
+			capture("base", policy)
 		}
+		return u.Position, bossFilter, prio
 	}
-	// 4. 默认顺位。
+	picks := combat.ChooseTargets(pool, sk.TargetAmount)
 	if len(picks) > 0 && picks[0] != nil {
+		if capture != nil {
+			capture("fallback", 0)
+		}
 		targetPos = picks[0].Position
 	} else if sk.BoxType != 1 {
+		if capture != nil {
+			capture("actor", 0)
+		}
 		targetPos = actor.Position
 	}
 	return targetPos, bossFilter, prio
@@ -313,54 +330,13 @@ func tcpRunPlayerAutoTurn(store *storage.Store, conn net.Conn, state *tcpConnSta
 		pushEmptyRoundSkill(conn, state)
 		return
 	}
-	// t5 代打消费已保存方案：有方案按方案选招（1007 生效），无方案走默认 autoOrder 链。
-	// 6032 的 bossOnly 必须两条路径都消费：无方案时此前完全绕过，导致开关打开仍放必杀。
-	prefer := autoSkillPreferForBattle(store, state.uid, state.battleType, state.squadPb.GetId())
-	// 2026-11-30：按战姬当前形态（combat.CombatFormChange：0=基础/1=变身）取方案。
-	// 编队 autoSkillIndex 是客户端原始 planID 1..8，storage 内部先映射 4 格按钮再按
-	// form 选 x / x+4；变身后（修罗/菲蒂/辛迪）因此能命中 change=1 方案，
-	// resolveAutoTargetPos 的 selectAutoPriority 也来自同一套变身后方案。
-	form := combat.CombatFormChange(actor)
-	slots := storage.GetAutoSkillPlanSlotsSelectedForForm(state.uid, actor.ID, prefer[actor.ID], form)
-	bossOnly := storage.GetAutoBattleBossOnly(state.uid) == 1
-	sk := pickAutoSkill(actor, state.combatEngine, bossOnly, slots)
-	if sk == nil {
-		log.Printf("[TCP] Player auto: no usable skill (id=%d pos=%d) -> push empty 6018", actor.ID, actor.Position)
+	turn := executeAutoTurn(store, state.uid, state.battleType, state.squadPb.GetId(), state.combatEngine, actor, state.autoTargetSide, state.autoTargetPos)
+	if turn.result == nil || turn.result.ErrorCode != 0 {
+		log.Printf("[TCP] Player auto: no usable result id=%d", actor.ID)
 		pushEmptyRoundSkill(conn, state)
 		return
 	}
-	// 目标：敌方池里按技能 TargetAmount（-1 = 全体，>0 = 前排 N 个）取第一个存活单位
-	// 作为 targetPos 交给 ExecuteSkill。真正的多目标分摊由引擎的 SelectSkillTargets
-	// 按同一个 sk.TargetAmount 完成，这里只需要一个合法的锚点位置。
-	// （与 EnemyAct 同源：那里恒传 1，靠 SelectSkillTargets 的 fallback 兜底；
-	//   自动战斗改用 ChooseTargets 显式取存活目标，避免 pos1 阵亡后目标漂移。）
-	// t5：6032 AutoConf.bossFilter 在这里真正生效（此前只落库、只回显）。
-	// 仅单体目标技能（BoxType==1）按优先级选锚点；AoE/全体技能的 targetPos 不参与
-	// 目标分摊（客户端 CombatMainController.lua:2548-2550 同样只在单体技能时改 targetPos）。
-	// bossFilter 语义：0=不介入（保持既有位置升序），1=优先头目，2=优先傀儡；
-	// 头目判据沿用 CombatFighter.IsBoss（EnemywaveData.bossMark），不引入新来源。
-	// 6025 手动集火与技能槽位 selectAutoPriority 在 resolveAutoTargetPos 内优先于 bossFilter。
-	targetPos, bossFilter, prio := resolveAutoTargetPos(
-		state.combatEngine, state.uid, actor, sk, slots, state.autoTargetSide, state.autoTargetPos)
-	res := state.combatEngine.ExecuteSkillForActor(actor, sk.SkillPos, targetPos)
-	if (res == nil || res.ErrorCode != 0) && sk.SkillPos != 1 {
-		if basic := actor.Skills[1]; basic != nil && !basic.IsPassive {
-			fbPos, fbFilter, fbPrio := resolveAutoTargetPos(
-				state.combatEngine, state.uid, actor, basic, slots, state.autoTargetSide, state.autoTargetPos)
-			log.Printf("[TCP] Player auto: skill %d refused (res=%v) -> fallback to basic skill 1 (id=%d target=%d)",
-				sk.SkillPos, res, actor.ID, fbPos)
-			if fbRes := state.combatEngine.ExecuteSkillForActor(actor, basic.SkillPos, fbPos); fbRes != nil && fbRes.ErrorCode == 0 {
-				sk = basic
-				targetPos, bossFilter, prio = fbPos, fbFilter, fbPrio
-				res = fbRes
-			}
-		}
-	}
-	if res == nil || res.ErrorCode != 0 {
-		log.Printf("[TCP] Player auto: skill %d produced no usable result (id=%d res=%v) -> push empty 6018", sk.SkillPos, actor.ID, res)
-		pushEmptyRoundSkill(conn, state)
-		return
-	}
+	sk, res, targetPos, bossFilter, prio := turn.skill, turn.result, turn.target, turn.filter, turn.priority
 	// t252：浮空支援周期攻击随玩家这一包一起下发（同包 APPEND stage）。
 	// The live support operation already ran before the first frozen Project.
 	push := state.combatEngine.BuildRoundSkillPush()

@@ -225,9 +225,42 @@ func tokenDigest(token string) [sha256.Size]byte {
 	return sha256.Sum256([]byte(token))
 }
 
+func (s *Server) writeLoopbackNoAuthSession(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-AGF-Version", logging.VersionSummary())
+	if !s.hasSession(r) {
+		_ = s.createSessionCookie(w, r)
+	}
+	if s.passwords == nil {
+		writeJSON(w, http.StatusOK, map[string]bool{
+			"authenticated": true,
+			"passwordless":  true,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Authenticated  bool   `json:"authenticated"`
+		SetupRequired  bool   `json:"setupRequired"`
+		Passwordless   bool   `json:"passwordless,omitempty"`
+		BuildVersion   string `json:"buildVersion"`
+		BuildCommit    string `json:"buildCommit"`
+		VersionSummary string `json:"versionSummary"`
+	}{
+		Authenticated:  true,
+		SetupRequired:  false,
+		Passwordless:   true,
+		BuildVersion:   logging.BuildVersion,
+		BuildCommit:    logging.BuildCommit,
+		VersionSummary: logging.VersionSummary(),
+	})
+}
+
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		if s.isLoopbackNoAuthRequest(r) {
+			s.writeLoopbackNoAuthSession(w, r)
+			return
+		}
 		authenticated := s.hasSession(r)
 		w.Header().Set("X-AGF-Version", logging.VersionSummary())
 		if s.passwords == nil {
@@ -237,6 +270,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, struct {
 			Authenticated  bool   `json:"authenticated"`
 			SetupRequired  bool   `json:"setupRequired"`
+			Passwordless   bool   `json:"passwordless,omitempty"`
 			BuildVersion   string `json:"buildVersion"`
 			BuildCommit    string `json:"buildCommit"`
 			VersionSummary string `json:"versionSummary"`
@@ -248,6 +282,10 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 			VersionSummary: logging.VersionSummary(),
 		})
 	case http.MethodPost:
+		if s.isLoopbackNoAuthRequest(r) {
+			s.writeLoopbackNoAuthSession(w, r)
+			return
+		}
 		s.login(w, r)
 	case http.MethodDelete:
 		s.logout(w, r)

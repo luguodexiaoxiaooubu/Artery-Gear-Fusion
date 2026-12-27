@@ -347,7 +347,7 @@ func (h *PlayerHandler) HandleGetAgAutoSkill(uid int32, req *pb.GetAgAutoSkillRe
 	}
 	sort.Slice(indices, func(i, j int) bool { return indices[i] < indices[j] })
 	return pb.MarshalGetAgAutoSkillRsp(int32(pb.Err_Success), req.AgTableID,
-		buildAutoSkillEntries(uid, req.AgTableID, indices, names))
+		buildAutoSkillEntries(h.store, uid, req.AgTableID, indices, names))
 }
 
 // HandleSetAgAutoSkillIndexName 处理 CmdID 1008（技能预设改名）。返回已编码 S2C。

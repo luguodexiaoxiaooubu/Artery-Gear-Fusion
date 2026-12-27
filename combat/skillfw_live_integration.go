@@ -114,7 +114,17 @@ func (rt *SkillFWLiveRuntime) prepareSupportLocked(action int32) (*SupportUnit, 
 // RunSupportLocked owns Prepare -> support-pool Commit -> typed state/damage ->
 // Project. A rejected preparation is pure. A duplicate never pays or attacks.
 func (rt *SkillFWLiveRuntime) RunSupportLocked(key string, action int32) (*pb.CombatRoundDataBag, int32) {
+	if key == "" {
+		return nil, supportErrorCode
+	}
 	if previous, ok := rt.supportActions[key]; ok {
+		if rt.trace != nil {
+			state := "replayed"
+			if previous.Action != action {
+				state = "mismatch"
+			}
+			rt.traceOpen(SkillFWTraceEntry{Kind: "support", SupportID: previous.ID}).close(state, nil)
+		}
 		if previous.Action != action {
 			return nil, supportErrorCode
 		}
@@ -123,11 +133,31 @@ func (rt *SkillFWLiveRuntime) RunSupportLocked(key string, action int32) (*pb.Co
 		}
 		return nil, previous.Error
 	}
+	id := skillFWRequestID{liveSupportRequest, key}
+	if len(rt.admissionIssue(id)) != 0 {
+		return nil, supportErrorCode
+	}
+	rt.pendingRequests = append(rt.pendingRequests, id)
+	defer rt.leaveRequestLocked()
 	if rt.supportActions == nil {
 		rt.supportActions = make(map[string]skillFWLiveSupportResult)
 	}
 	rt.supportSeq++
 	result := skillFWLiveSupportResult{ID: rt.supportSeq, Action: action, Error: supportErrorCode}
+	var traceOp skillFWTraceScope
+	if rt.trace != nil {
+		request := rt.traceOpen(SkillFWTraceEntry{Kind: "support", SupportID: result.ID})
+		defer func() {
+			state := "completed"
+			if traceOp.book != nil {
+				traceOp.close("interrupted", nil)
+			}
+			if result.Error != int32(pb.Err_Success) {
+				state = "aborted"
+			}
+			request.close(state, nil)
+		}()
+	}
 	unit, cost, ops := rt.prepareSupportLocked(action)
 	if unit == nil {
 		rt.supportActions[key] = result
@@ -137,10 +167,22 @@ func (rt *SkillFWLiveRuntime) RunSupportLocked(key string, action int32) (*pb.Co
 	rt.State.commitSupportEnergyLocked(cost)
 	result.Cost = cost
 	result.Committed = true
+	// Energy has already been debited. If a handler unwinds, remember the
+	// refusal without publishing an incomplete support bag or charging again.
+	finished := false
+	defer func() {
+		if !finished {
+			result.Bag = nil
+			result.Error = supportErrorCode
+			rt.supportActions[key] = result
+		}
+	}()
 	e := rt.Engine
 	for _, op := range ops {
-		rt.invocationSeq++
-		result.Operations = append(result.Operations, SkillFWOp{Seq: uint16(len(result.Operations) + 1), Kind: op.Kind, InvocationID: rt.invocationSeq})
+		entry := rt.recordOpLocked(&result.Operations, op)
+		if rt.trace != nil {
+			traceOp = rt.traceOpen(SkillFWTraceEntry{Kind: "operation", SupportID: result.ID, InvocationID: entry.InvocationID, Effect: entry.Effect, Operation: op.Kind})
+		}
 		switch step := op.Data.(type) {
 		case skillFWLiveSupportState:
 			if step.Action == SupportActionRecall {
@@ -152,7 +194,17 @@ func (rt *SkillFWLiveRuntime) RunSupportLocked(key string, action int32) (*pb.Co
 		case skillFWLiveSupportDamage:
 			result.Bag = e.buildSupportFirepowerBagLocked(step.Unit, step.Action)
 		case skillFWLiveSupportPending:
-			e.pendingSupport = &pendingSupportAction{unit: step.Unit, action: step.Action}
+			next := &pendingSupportAction{unit: step.Unit, action: step.Action}
+			// 连续空行动可能攒满下一次入场所需的战术点。异位退场不能丢；
+			// 同位重入则合并为新入场，避免 SPSKILL 把刚 PREPARE 的支援关掉。
+			if old := e.pendingSupport; old.automaticExit() && old.unit != nil && old.unit.Pos != step.Unit.Pos {
+				next.priorExit = old
+			}
+			e.pendingSupport = next
+		}
+		if rt.trace != nil {
+			traceOp.close("completed", nil)
+			traceOp = skillFWTraceScope{}
 		}
 	}
 	result.Error = int32(pb.Err_Success)
@@ -160,6 +212,7 @@ func (rt *SkillFWLiveRuntime) RunSupportLocked(key string, action int32) (*pb.Co
 		result.Bag = proto.Clone(result.Bag).(*pb.CombatRoundDataBag)
 	}
 	rt.supportActions[key] = result
+	finished = true
 	if result.Bag != nil {
 		return proto.Clone(result.Bag).(*pb.CombatRoundDataBag), result.Error
 	}
@@ -167,7 +220,10 @@ func (rt *SkillFWLiveRuntime) RunSupportLocked(key string, action int32) (*pb.Co
 }
 
 func (s *SkillFWLiveState) commitSupportEnergyLocked(amount int32) {
-	s.Runtime.Engine.supportPt -= amount
+	e := s.Runtime.Engine
+	before := e.supportPt
+	e.supportPt -= amount
+	e.observeSupportLocked("cost", before)
 	s.commandSeq++
 	s.nextSnapshot()
 }
@@ -371,8 +427,10 @@ func (rt *SkillFWLiveRuntime) replayNativeLocked(key string, input SkillFWLiveCa
 		return nil, false
 	}
 	if !reflect.DeepEqual(previous.Request.CastInput, &input) {
+		rt.traceMismatch(input.ActorRef, input.ActorID)
 		return &SkillExecutionResult{ErrorCode: 1001}, true
 	}
+	rt.traceCached(&previous)
 	return previous.Native, true
 }
 

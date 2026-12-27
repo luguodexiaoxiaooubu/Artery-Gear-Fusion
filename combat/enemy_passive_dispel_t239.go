@@ -440,7 +440,9 @@ func (e *CombatEngine) t239OnHitGrantSelfLocked(victim *CombatFighter) {
 			stateIDs = []int32{150980412, 150980413}
 		}
 		for _, stateID := range stateIDs {
-			bs := BuffSpecFromConfig(stateID, 99)
+			// 事件驱动解除（「直到自身行动后解除」）：使用引擎无回合约定 Duration=0，
+			// 客户端图标不显示伪回合数 99，也不走自然回合递减，由 t239ClearHitGrantsLocked 精确清除。
+			bs := BuffSpecFromConfig(stateID, 0)
 			if bs == nil {
 				continue
 			}

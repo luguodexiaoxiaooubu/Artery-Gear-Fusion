@@ -38,6 +38,7 @@ func (s *Server) registerOperations(mux *http.ServeMux) {
 	mux.HandleFunc("/api/catalog/operations", s.handleCatalogOperations)
 	mux.HandleFunc("/api/operations/state", s.handleOperationState)
 	mux.HandleFunc("/api/operations/fleet-plan", s.handleFleetPlanOperation)
+	mux.HandleFunc("/api/operations/rta", s.handleRTAOperation)
 	mux.HandleFunc("/api/operations/pools/open-all", s.handleOpenAllPools)
 	mux.HandleFunc("/api/operations/pools/close-all", s.handleCloseAllPools)
 	mux.HandleFunc("/api/operations/activities/open-all", s.handleOpenAllActivities)

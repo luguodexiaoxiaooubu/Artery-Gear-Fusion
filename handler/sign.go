@@ -146,9 +146,19 @@ func (h *SignHandler) HandleSign(uid int32, req *pb.SignReq) (*pb.SignRsp, *Hand
 	if row == nil {
 		return &pb.SignRsp{ErrorCode: int32(pb.Err_ParamError)}, nil
 	}
-	// 已领取？
+	// 已领取？对 28 日每日签到，若上一轮已领满且已跨至新服务日，允许第 1 档原子重置开启新周期。
+	resetGroup := false
 	if _, signed := h.store.SignRecord(uid, req.ID, req.Day); signed {
-		return &pb.SignRsp{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_AlreadySign)}, nil
+		if isAutoDailySignGroup(signCfg) && req.Day == 1 {
+			ids := h.cfg.SigninRewardIDsForSign(req.ID)
+			claimed, signedToday := h.claimedBySign(uid)
+			if !signedToday[req.ID] && nextAutoSignDay(claimed[req.ID], int32(len(ids))) == 0 {
+				resetGroup = true
+			}
+		}
+		if !resetGroup {
+			return &pb.SignRsp{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_AlreadySign)}, nil
+		}
 	}
 	rewards := signRewards(row)
 	if len(rewards) == 0 {
@@ -170,6 +180,7 @@ func (h *SignHandler) HandleSign(uid int32, req *pb.SignReq) (*pb.SignRsp, *Hand
 		Day:        req.Day,
 		Rewards:    rewards,
 		ClaimDay:   signClaimDay(),
+		ResetGroup: resetGroup,
 	})
 	switch result {
 	case storage.SignCommitOK:
@@ -290,6 +301,16 @@ func (h *SignHandler) signGroupState(uid int32, signCfg *config.SigninConfig, cl
 		if nextDay == 0 {
 			nextDay = day
 		}
+	}
+	if nextDay == 0 && !signedToday && isAutoDailySignGroup(signCfg) {
+		// 28 日每日签到领满一轮后跨至新服务日：展示新周期首档可领，旧轮次已领清空。
+		st.Get = nil
+		st.Can = append(st.Can, ids[0])
+		st.CanDay = 1
+		if row, ok := h.cfg.GetSigninReward(ids[0]); ok && row != nil {
+			st.CanRewa = signRewards(row)
+		}
+		return st, true
 	}
 	if nextDay > 0 && !signedToday {
 		st.Can = append(st.Can, ids[nextDay-1])
@@ -412,9 +433,12 @@ func nextAutoSignDay(claimed map[int32]bool, total int32) int32 {
 // 服务端再不主动结算，奖励就永远发不出去（2026-11-06 11:38:52 存档实测：
 // 该次登录前后 100004 分片除 token 外零变更，无任何签到记录）。
 //
-// 【档位推进】按「已领最大档 + 1」顺序推进（与 UI30DayCell:56-73 的
-// DayID ~= signdata.get[#signdata.get] + 1 判定一致），一轮领满（day > 档位数）
-// 即停，不做跨轮重置 —— 配表没有轮次/重置字段，编造重置日反而会多送奖励。
+// 【档位推进与满轮刷新】按「已领最大档 + 1」顺序推进（与 UI30DayCell:56-73 的
+// DayID ~= signdata.get[#signdata.get] + 1 判定一致）。28 日每日签到（model=2,
+// Type=1）在领满最后一档的当天保持全满展示（signedToday==true 不提前重置）；
+// 跨至下一个 05:00 CST 服务日（!signedToday 且 nextAutoSignDay==0）时，在同一
+// 事务内清空本组旧周期记录并自动开启下一周期第 1 档。7 日卡（model=1）与推广
+// 7 日签到（SyncPromotionSignGrant）仍为一次性活动，领满即停不重置。
 //
 // 【一天一档】同组今天已有记录（5 点切日，signClaimDay）就跳过，重复登录不重复发。
 //
@@ -441,9 +465,11 @@ func (h *SignHandler) SyncDailySignGrant(uid int32) []SignGrantedDay {
 		if len(ids) == 0 {
 			continue
 		}
+		resetGroup := false
 		day := nextAutoSignDay(claimed[signCfg.ID], int32(len(ids)))
 		if day == 0 {
-			continue
+			day = 1
+			resetGroup = true
 		}
 		row, ok := h.cfg.GetSigninReward(ids[day-1])
 		if !ok || row == nil {
@@ -454,10 +480,11 @@ func (h *SignHandler) SyncDailySignGrant(uid int32) []SignGrantedDay {
 			continue
 		}
 		res, rec := h.store.CommitSign(uid, storage.SignDebit{
-			SignID:   signCfg.ID,
-			Day:      day,
-			Rewards:  rewards,
-			ClaimDay: today,
+			SignID:     signCfg.ID,
+			Day:        day,
+			Rewards:    rewards,
+			ClaimDay:   today,
+			ResetGroup: resetGroup,
 		})
 		if res != storage.SignCommitOK || rec == nil {
 			continue

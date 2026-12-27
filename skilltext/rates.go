@@ -263,30 +263,59 @@ func i18nCandidates() []string {
 		return []string{p}
 	}
 	// t46:真机优先的 base/_1.._4 分片 Desc 加载，client_dump 同源兜底。
-	// 顺序固定：device base,_1,_2,_3,_4 → client_dump base,_1,_2,_3,_4。
 	// 同key保留首值（见 MergeEntriesFirstWins），禁止后片静默覆盖。
+	//
+	// 在线更新源（updates/latest.json）将 33 份运行时 Lua 扁平落盘至 data/config/<shard>，
+	// 完整 ZIP/APK 打包至 data/config/lua/<shard>；每个配置目录先探扁平路径再探 lua/ 子目录，
+	// 既让单文件控制台冷启动在线初始化开箱即用，也让老包在线更新后新版 Lua 覆盖旧包。
 	shards := []string{"I18nData_Xls.lua", "I18nData_Xls_1.lua", "I18nData_Xls_2.lua", "I18nData_Xls_3.lua", "I18nData_Xls_4.lua"}
 	roots := []string{"", "..", "../..", "../../.."}
-	out := make([]string, 0, len(shards)*4+len(roots)*len(shards)*2)
+	out := make([]string, 0, len(shards)*10+len(roots)*len(shards)*4)
+	seen := make(map[string]struct{}, 64)
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	addCfgDir := func(cfgDir string) {
+		cfgDir = strings.TrimSpace(cfgDir)
+		if cfgDir == "" {
+			return
+		}
+		for _, s := range shards {
+			add(filepath.Join(cfgDir, s))
+		}
+		for _, s := range shards {
+			add(filepath.Join(cfgDir, "lua", s))
+		}
+	}
+	if envCfg := strings.TrimSpace(os.Getenv("AGF_CONFIG_DIR")); envCfg != "" {
+		addCfgDir(envCfg)
+	}
+	if envData := strings.TrimSpace(os.Getenv("AGF_DATA_DIR")); envData != "" {
+		addCfgDir(filepath.Join(envData, "config"))
+	}
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		exeDir := filepath.Dir(exe)
+		addCfgDir(filepath.Join(exeDir, "data", "config"))
+	}
+	for _, r := range roots {
+		addCfgDir(filepath.Join(r, "data", "config"))
+	}
+	for _, r := range roots {
 		for _, s := range shards {
-			out = append(out, filepath.Join(exeDir, "data", "config", "lua", s))
+			add(filepath.Join(r, "work/device_lua_all/"+s))
 		}
 	}
 	for _, r := range roots {
 		for _, s := range shards {
-			out = append(out, filepath.Join(r, "data", "config", "lua", s))
-		}
-	}
-	for _, r := range roots {
-		for _, s := range shards {
-			out = append(out, filepath.Join(r, "work/device_lua_all/"+s))
-		}
-	}
-	for _, r := range roots {
-		for _, s := range shards {
-			out = append(out, filepath.Join(r, "client_dump/configs_lua/"+s))
+			add(filepath.Join(r, "client_dump/configs_lua/"+s))
 		}
 	}
 	return out

@@ -655,7 +655,12 @@ func t31MergeHealRules(castRules, ownerRules []damageHealRule) []damageHealRule 
 // （0 = 无规则/条件不满足/无伤害/全被禁疗）。
 //
 // 调用方持 e.mu，且在目标伤害循环之后、段后 buff 快照之前调用。
-func (e *CombatEngine) applyTextDamageHealLocked(actor *CombatFighter, sk *CombatSkill, damage int32, directKills int, res *SkillExecutionResult) int {
+func (e *CombatEngine) applyTextDamageHealLocked(actor *CombatFighter, sk *CombatSkill, damage int64, directKills int, res *SkillExecutionResult) int {
+	return e.applyTextHitHealLocked(actor, sk, damage, directKills, res, false)
+}
+
+// A fully absorbed hit can pay a max-HP heal, but earns no lifesteal.
+func (e *CombatEngine) applyTextHitHealLocked(actor *CombatFighter, sk *CombatSkill, damage int64, directKills int, res *SkillExecutionResult, absorbed bool) int {
 	if e == nil || actor == nil || sk == nil || res == nil {
 		return 0
 	}
@@ -672,13 +677,9 @@ func (e *CombatEngine) applyTextDamageHealLocked(actor *CombatFighter, sk *Comba
 			return e.t31ApplyLostHPSelfHealLocked(actor, sk, rule, res)
 		}
 	}
-	if damage <= 0 || (sk.IsPassive && !t35LifestealProfiles[sk.OverviewID]) {
+	if (damage <= 0 && !absorbed) || (sk.IsPassive && !t35LifestealProfiles[sk.OverviewID]) {
 		return 0
 	}
-	// 置位时机保持与既有实现一致（入口即置，即使本次无规则），
-	// 以维持与 heroBatch06NashaS1Locked 的既有互斥语义不变。
-	res.textDamageHealDone = true
-
 	// t27：规则来源 = cast 级（本次施放技能自己的原文）∪ owner 级（持有者真实拥有的
 	// 15006013/15006014「获得被动」条款）。原句「获得被动：…攻击可为自身恢复…」的
 	// 主语是无限定的「攻击」而非「本次攻击」，因此持有者本人的**其它攻击**（S1 等）同样适用；
@@ -688,7 +689,22 @@ func (e *CombatEngine) applyTextDamageHealLocked(actor *CombatFighter, sk *Comba
 	if e.skillFWLive == nil || !e.skillFWLive.SkillAllOwnsActiveHealLocked(SkillFWLiveSkillKey(actor.usesEnemySkillDefinitions(), sk.OverviewID, sk.SkillLevel)) {
 		castRules, _ = damageHealRulesFromText(sk.OverviewID, sk.SkillLevel)
 	}
-	ownerRules := b3L03OwnerScopedHealRules(actor, e.passivesDisabled)
+	var ownerRules []damageHealRule
+	if damage > 0 {
+		ownerRules = b3L03OwnerScopedHealRules(actor, e.passivesDisabled)
+	} else {
+		var independent []damageHealRule
+		for _, rule := range castRules {
+			if rule.Ratio == t31RatioByTextMaxHP {
+				independent = append(independent, rule)
+			}
+		}
+		if len(independent) == 0 {
+			return 0
+		}
+		castRules = independent
+	}
+	res.textDamageHealDone = true
 	rules := t31MergeHealRules(castRules, ownerRules)
 	if len(rules) == 0 {
 		return 0
@@ -701,7 +717,7 @@ func (e *CombatEngine) applyTextDamageHealLocked(actor *CombatFighter, sk *Comba
 		// t16：哨兵规则不在伤害量上求值，改为逐目标用 HealAmountForSkill 定值（下面 target 循环内解析）。
 		amount := int32(0)
 		if rule.Ratio != t31RatioByTextMaxHP {
-			amount = int32(float64(damage) * rule.Ratio)
+			amount = boundedCombatInt32(float64(damage) * rule.Ratio)
 			if amount <= 0 {
 				continue
 			}

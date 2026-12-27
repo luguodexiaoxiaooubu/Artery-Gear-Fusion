@@ -78,21 +78,14 @@ func (e *CombatEngine) grantSupportRogueShieldLocked(f *CombatFighter, amount in
 	f.supportRogueShields = kept
 	// Preserve the direct-shield layer instead of charging it at expiration.
 	shieldBefore := f.Shield
-	nonBuff := f.Shield - f.ShieldBuffBacked
-	if nonBuff < 0 {
-		nonBuff = 0
-	}
-	if amount > f.ShieldBuffBacked {
-		f.ShieldBuffBacked = amount
-	}
-	f.Shield = nonBuff + f.ShieldBuffBacked
+	f.replaceShieldBacking(max(f.ShieldBuffBacked, amount))
 	if f.Shield != shieldBefore {
 		e.logShieldEventLocked("grant", f, shieldBefore, f.Shield, 0, "support_rogue_shield")
 	}
 	e.queueBuffEffectLocked(buffEffectWire{Side: string(f.Side), Pos: f.Position, EffectID: PseudoBuffEffectShield, Param1: float32(f.Shield)})
 }
 
-func (e *CombatEngine) tickSupportRogueShieldsLocked(f *CombatFighter) {
+func (e *CombatEngine) tickSupportRogueShieldsLocked(f *CombatFighter, out *SkillFWLifecycleOutcome) {
 	if f == nil || len(f.supportRogueShields) == 0 {
 		return
 	}
@@ -100,13 +93,13 @@ func (e *CombatEngine) tickSupportRogueShieldsLocked(f *CombatFighter) {
 	kept := make([]supportRogueShield, 0, len(f.supportRogueShields))
 	for _, s := range f.supportRogueShields {
 		if supportRogueShieldOwned(s) {
-			if s.SkipFirstTick {
-				s.SkipFirstTick = false
-				kept = append(kept, s)
-				continue
+			step := stepStatusClock(s.Turns, s.SkipFirstTick, false, true)
+			if !s.SkipFirstTick && s.Remaining <= 0 {
+				step.expired = true
 			}
-			s.Turns--
-			if s.Turns <= 0 || s.Remaining <= 0 {
+			s.Turns, s.SkipFirstTick = step.remaining, false
+			step.record(out)
+			if step.expired {
 				expired = true
 				continue
 			}

@@ -398,7 +398,7 @@ func (g *HTTPGateway) serveExperienceTaskGetReward(call *httpCall) {
 	before := g.snapshotPlayerDelta(puid)
 	call.mainMsgBody = g.profileHandler.HandleClaimExpTask(puid, call.req.BodyBytes)
 	if homeOK(call.mainMsgBody) {
-		g.appendPlayerDelta(call.trailingPushes, puid, before)
+		g.appendTrainingClaimSync(call, puid, before)
 	}
 
 	g.finish(call)
@@ -415,7 +415,7 @@ func (g *HTTPGateway) serveExperienceGetReward(call *httpCall) {
 	before := g.snapshotPlayerDelta(puid)
 	call.mainMsgBody = g.profileHandler.HandleClaimExpScore(puid, call.req.BodyBytes)
 	if homeOK(call.mainMsgBody) {
-		g.appendPlayerDelta(call.trailingPushes, puid, before)
+		g.appendTrainingClaimSync(call, puid, before)
 	}
 
 	g.finish(call)

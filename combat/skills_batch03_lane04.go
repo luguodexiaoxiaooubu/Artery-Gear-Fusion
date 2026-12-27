@@ -349,13 +349,7 @@ func l04SiegeExtraHit(actor, target *CombatFighter, level int32) int32 {
 		return 0
 	}
 	def := float64(target.EffectiveDef()) * (1.0 - l04XindiSiegeExtraPierce)
-	if def < 0 {
-		def = 0
-	}
-	mit := 1.0 - def/(def+500.0)
-	if mit < 0 {
-		mit = 0
-	}
+	mit := DefenseMitigation(def)
 	bonus := int32(float64(actor.EffectiveAtk()) * pct / 100.0 * mit)
 	if bonus < 1 {
 		bonus = 1
@@ -466,35 +460,43 @@ func (e *CombatEngine) l04BunnyS1PostLocked(actor *CombatFighter, sk *CombatSkil
 	}
 	prob := l04PickI(l04BunnyDispelProb, sk.SkillLevel)
 	for _, t := range targets {
-		if t == nil || t.IsDead {
+		if t == nil {
 			continue
 		}
-		if prob > 0 && e.rollActiveBuffProbabilityLocked(t, prob, "l04:bunny:s1:dispel", uint16(t.Position)) {
+		if !t.IsDead && prob > 0 && e.rollActiveBuffProbabilityLocked(t, prob, "l04:bunny:s1:dispel", uint16(t.Position)) {
 			e.ExecuteDispelLocked(t, 1, 1)
 		}
 		if !t16IsDuelCarrier(actor) {
 			continue
 		}
-		if !e.rollActiveBuffProbabilityLocked(t, l04BunnyChaseProb, "l04:bunny:s1:chase", uint16(t.Position)) {
+		chaseTarget := t
+		if chaseTarget.IsDead {
+			foes := e.t47LivingFoesLocked(actor)
+			if len(foes) == 0 {
+				continue
+			}
+			chaseTarget = foes[e.rollUniformIndexLocked(actor, int32(len(foes)), SkillFWRollAxisTargetSelection, "l04:bunny:s1:chase-retarget", "l04:bunny:s1:chase-retarget", 0)]
+		}
+		if !e.rollActiveBuffProbabilityLocked(chaseTarget, l04BunnyChaseProb, "l04:bunny:s1:chase", uint16(chaseTarget.Position)) {
 			continue
 		}
 		// B03-G04（t25）：追击是「决斗狂热」三来源之一（专武 912/913 +10%、914 +20%）。
-		out, ok := e.l04DuelStrikeLocked(actor, t, l04DuelSrcChase)
+		out, ok := e.l04DuelStrikeLocked(actor, chaseTarget, l04DuelSrcChase)
 		if !ok || out.Dmg <= 0 {
 			continue
 		}
-		e.l04ApplyExtraHitOutcomeLocked(actor, t, out)
+		e.l04ApplyExtraHitOutcomeLocked(actor, chaseTarget, out)
 		res.TargetHits = append(res.TargetHits, TargetHit{
-			PosIndex:    t.Position,
+			PosIndex:    chaseTarget.Position,
 			DmgType:     out.DmgType,
 			DamageValue: out.Dmg,
-			FinalHp:     t.HP,
-			FinalShield: t.Shield,
+			FinalHp:     chaseTarget.HP,
+			FinalShield: chaseTarget.Shield,
 			SegCount:    1,
 			SegValues:   []int32{out.Dmg},
 			MainTarget:  false,
-			Side:        t.Side,
-			IsDead:      t.IsDead,
+			Side:        chaseTarget.Side,
+			IsDead:      chaseTarget.IsDead,
 		})
 	}
 }
@@ -516,6 +518,12 @@ func (e *CombatEngine) l04BunnyWeekS1PostLocked(actor *CombatFighter, sk *Combat
 		}
 		if prob > 0 && e.rollActiveBuffProbabilityLocked(t, prob, "l04:bunnyweek:s1:dispel", uint16(t.Position)) {
 			e.ExecuteDispelLocked(t, 1, 1)
+		}
+	}
+	if chaseTarget == nil {
+		foes := e.t47LivingFoesLocked(actor)
+		if len(foes) > 0 {
+			chaseTarget = foes[e.rollUniformIndexLocked(actor, int32(len(foes)), SkillFWRollAxisTargetSelection, "l04:bunnyweek:s1:chase-retarget", "l04:bunnyweek:s1:chase-retarget", 0)]
 		}
 	}
 	if chaseTarget == nil || !t16IsDuelCarrier(actor) || !e.rollActiveBuffProbabilityLocked(chaseTarget, l04BunnyChaseProb, "l04:bunnyweek:s1:chase", uint16(chaseTarget.Position)) {
@@ -557,9 +565,8 @@ func (e *CombatEngine) l04ApplyExtraHitOutcomeLocked(actor, target *CombatFighte
 		return
 	}
 	hpBefore := target.HP
-	target.HP -= dmg
-	if target.HP <= 0 {
-		target.HP = 0
+	target.HP = settleDamage(target.HP, dmg).After
+	if target.HP == 0 {
 		target.IsDead = true
 		counted := e.registerKillLocked(target, true)
 		e.finishDeathLocked(target, true, counted)
@@ -875,16 +882,17 @@ func l04ConnorClauseFor(ovID, level int32) (hidden int32, cd int32, ok bool) {
 	return 0, 0, false
 }
 
-// b03L04OnProvenDodgeLocked 已证必定闪避（5052）发生时的后置消费者。
+// b03L04OnProvenDodgeLocked 已证必定闪避（5052）或自然回避（influence==0，由自然闪避/偏斜路径触发）发生时的后置消费者。
 //
-// 唯一调用点：engine_skill.go 的 t117 消费处（同一次命中、同一个受击者、紧接着消费实例），
-// 因此不是孤岛调用；buff 走 applyBuffLocked、冷却走 6018 cdlist 的既有下发通道。
+// 只认已证的「必闪」5052 与自然回避 0；5054 原文 float 是「替罪羊」（专题 §1.2），机制未证，继续拦截。
 func (e *CombatEngine) b03L04OnProvenDodgeLocked(defender *CombatFighter, influence int32, res *SkillExecutionResult) {
 	if e == nil || defender == nil || res == nil || defender.IsDead {
 		return
 	}
-	// 只认已证的「必闪」5052；5054 原文 float 是「替罪羊」（专题 §1.2），机制未证。
-	if influence != BuffInfluenceGuaranteedDodge52 {
+	if influence != 0 && influence != BuffInfluenceGuaranteedDodge52 {
+		return
+	}
+	if e.passivesDisabled || e.fighterHasPassiveLockLocked(defender) {
 		return
 	}
 	sk := t12SkillByOverview(defender, l04ConnorPassive)

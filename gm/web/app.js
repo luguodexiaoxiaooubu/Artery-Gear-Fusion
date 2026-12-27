@@ -24,38 +24,39 @@
     overview: {
       title: "总览与运维",
       kicker: "运行",
-      subtitle: "每 5 秒读取服务端快照，仅在当前页面可见时轮询。"
+      subtitle: "每 5 秒同步快照"
     },
     players: {
       title: "玩家",
       kicker: "玩家",
-      subtitle: "浏览全部玩家资产、战姬、卡池保底与章节进度，并支持一键定向发奖。"
+      subtitle: "查看玩家资产并定向操作"
     },
     "equip-grant": {
       title: "装备发放",
-      kicker: "定制发装",
-      subtitle: "按真实配表筛选装备模板，自定义强化等级、主属性、副词条数与数值并实时推送。"
+      kicker: "发装",
+      subtitle: "定制装备属性并实时推送"
     },
     mail: {
       title: "邮件与补偿",
       kicker: "邮件",
-      subtitle: "发送单人邮件或全服补偿。全服发送需要再次输入确认词。"
+      subtitle: "单人发信或全服补偿"
     },
     operations: {
       title: "卡池与活动",
-      kicker: "运营控制",
-      subtitle: "开放时间由 GM 排期决定，修改后立即推送在线会话。"
+      kicker: "排期",
+      subtitle: "实时调整排期并推送在线会话"
     },
     events: {
       title: "日志与审计",
-      kicker: "实时日志",
-      subtitle: "通过 SSE 实时接收服务端日志与 GM 审计记录。"
+      kicker: "日志",
+      subtitle: "分类日志、审计与实时事件"
     }
   };
 
   const state = {
     authenticated: false,
     setupRequired: false,
+    passwordless: false,
     currentPage: "overview",
     overviewTimer: null,
     overviewPollIntervalMs: OVERVIEW_POLL_INTERVAL_MS,
@@ -72,6 +73,12 @@
     playerOnlineOnly: false,
     playerOnlineMap: new Map(),
     selectedPlayerMeta: null,
+    allowlist: {
+      data: null,
+      loading: false,
+      saving: false,
+      query: ""
+    },
     onlinePlayers: {
       list: [],
       totalOnline: 0,
@@ -127,6 +134,10 @@
     fleetPlanCatalog: null,
     fleetPlanSearch: "",
     fleetPlanTierFilter: "all",
+    rtaCatalog: null,
+    rtaDraftBanIds: [],
+    rtaHeroSearch: "",
+    rtaHeroFilter: "all",
     operationsView: "pools",
     operationsSearch: "",
     operationsStatus: "all",
@@ -834,6 +845,12 @@
     if (overlay || params.get("mobile") === "1" || window.matchMedia("(pointer: coarse)").matches) {
       document.documentElement.dataset.mobileMode = "1";
     }
+    const playerParam = params.get("player");
+    if (playerParam === "1") {
+      document.documentElement.dataset.playerMode = "1";
+    } else if (playerParam === "0") {
+      delete document.documentElement.dataset.playerMode;
+    }
   }
 
   function bindMobileViewport() {
@@ -880,6 +897,7 @@
       state.equipGrant.pageSize = MOBILE_CATALOG_PAGE_SIZE;
     }
     initTheme();
+    initLiquidGlassOptics();
     bindGlobalImageFallbackListener();
     bindThemeEvents();
     bindWin10WorkspaceControls();
@@ -889,6 +907,7 @@
     bindKeyboardShortcuts();
     bindOverviewEvents();
     bindOnlinePlayersEvents();
+    bindAllowlistEvents();
     bindPlayerEvents();
     bindSaveTransferEvents();
     bindItemPickers();
@@ -900,20 +919,40 @@
     bindLogsCenterEvents();
     bindEventStreamEvents();
     renderPlayerCurrencyIcons();
+    syncPlayerModeLayout();
+    window.addEventListener("agf:player-mode-change", syncPlayerModeLayout);
+    window.__agfSetTheme = (nextTheme) => {
+      if (nextTheme === "dark" || nextTheme === "light") {
+        applyTheme(nextTheme, { persist: true });
+      }
+    };
+    window.__agfSetPlayerMode = (enabled) => {
+      if (enabled) {
+        document.documentElement.dataset.playerMode = "1";
+      } else {
+        delete document.documentElement.dataset.playerMode;
+      }
+      syncPlayerModeLayout();
+    };
     void restoreSession();
   }
 
   function initTheme() {
-    let saved = "dark";
-    try {
-      const candidate = window.localStorage.getItem("agf_gm_theme");
-      if (candidate === "dark" || candidate === "light") {
-        saved = candidate;
+    const urlTheme = new URLSearchParams(window.location.search).get("theme");
+    let saved = "light";
+    if (urlTheme === "dark" || urlTheme === "light") {
+      saved = urlTheme;
+    } else {
+      try {
+        const candidate = window.localStorage.getItem("agf_gm_theme");
+        if (candidate === "dark" || candidate === "light") {
+          saved = candidate;
+        }
+      } catch (_error) {
+        saved = "light";
       }
-    } catch (_error) {
-      saved = "dark";
     }
-    applyTheme(saved, { persist: false });
+    applyTheme(saved, { persist: urlTheme === "dark" || urlTheme === "light" });
   }
 
   function applyTheme(theme, options = {}) {
@@ -922,7 +961,7 @@
     document.documentElement.dataset.theme = next;
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
-      meta.setAttribute("content", next === "dark" ? "#121216" : "#eef2f6");
+      meta.setAttribute("content", next === "dark" ? "#0c0b17" : "#e7e7f4");
     }
     document.querySelectorAll("[data-theme-toggle]").forEach((button) => {
       const isDark = next === "dark";
@@ -942,6 +981,188 @@
     }
   }
 
+  const RING_SECTORS = [
+    { page: "overview", cn: "总览", en: "OVERVIEW" },
+    { page: "players", cn: "玩家", en: "PLAYERS" },
+    { page: "equip-grant", cn: "发装", en: "EQUIP" },
+    { page: "mail", cn: "邮件", en: "MAIL" },
+    { page: "operations", cn: "排期", en: "EVENTS" },
+    { page: "events", cn: "日志", en: "AUDIT" }
+  ];
+
+  function initLiquidGlassOptics() {
+    // 1. Pre-bake radial spherical displacement map on offscreen canvas for #lg-refract-ring
+    const feImg = byId("lg-img-ring");
+    if (feImg && typeof document.createElement === "function") {
+      try {
+        const size = 96;
+        const cv = document.createElement("canvas");
+        cv.width = size;
+        cv.height = size;
+        const ctx = cv.getContext("2d");
+        if (ctx) {
+          const img = ctx.createImageData(size, size);
+          const d = img.data;
+          const c = (size - 1) / 2;
+          for (let y = 0; y < size; y += 1) {
+            for (let x = 0; x < size; x += 1) {
+              const nx = (x - c) / c;
+              const ny = (y - c) / c;
+              const r = Math.hypot(nx, ny);
+              const idx = (y * size + x) * 4;
+              if (r > 1 || r < 0.001) {
+                d[idx] = 128;
+                d[idx + 1] = 128;
+                d[idx + 2] = 128;
+                d[idx + 3] = 255;
+              } else {
+                const mag = Math.pow(r, 2.5);
+                d[idx] = Math.round(128 + (nx / r) * mag * 127);
+                d[idx + 1] = Math.round(128 + (ny / r) * mag * 127);
+                d[idx + 2] = 128;
+                d[idx + 3] = 255;
+              }
+            }
+          }
+          ctx.putImageData(img, 0, 0);
+          feImg.setAttribute("href", cv.toDataURL("image/png"));
+        }
+      } catch (_err) {
+        // Fallback silently if canvas unavailable
+      }
+    }
+
+    // 2. Interactive pointer-following liquid specular glint
+    document.addEventListener(
+      "pointermove",
+      (event) => {
+        if (event.pointerType && event.pointerType !== "mouse") {
+          return;
+        }
+        const target =
+          event.target && typeof event.target.closest === "function"
+            ? event.target.closest(".lg-glint")
+            : null;
+        if (!target) {
+          return;
+        }
+        const rect = target.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) {
+          return;
+        }
+        target.style.setProperty("--mx", `${(((event.clientX - rect.left) / rect.width) * 100).toFixed(1)}%`);
+        target.style.setProperty("--my", `${(((event.clientY - rect.top) / rect.height) * 100).toFixed(1)}%`);
+      },
+      { passive: true }
+    );
+
+    // 3. Build 6 interactive glass sector petals in the spherical telemetry hub
+    renderTelemetryRingSectors("overview");
+  }
+
+  function renderTelemetryRingSectors(activePage) {
+    const group = byId("lg-ring-sectors");
+    if (!group) {
+      return;
+    }
+    const NS = "http://www.w3.org/2000/svg";
+    clearNode(group);
+    const cx = 140;
+    const cy = 140;
+    const rOut = 124;
+    const rIn = 91;
+    const gap = 3.6;
+    const polar = (r, deg) => {
+      const rad = ((deg - 90) * Math.PI) / 180;
+      return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
+    };
+
+    RING_SECTORS.forEach((item, idx) => {
+      const a0 = idx * 60 - 30 + gap / 2;
+      const a1 = (idx + 1) * 60 - 30 - gap / 2;
+      const mid = (a0 + a1) / 2;
+      const [x1, y1] = polar(rOut, a0);
+      const [x2, y2] = polar(rOut, a1);
+      const [x3, y3] = polar(rIn, a1);
+      const [x4, y4] = polar(rIn, a0);
+      const [tx, ty] = polar((rOut + rIn) / 2, mid);
+
+      const g = document.createElementNS(NS, "g");
+      const path = document.createElementNS(NS, "path");
+      path.setAttribute(
+        "d",
+        `M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${rOut} ${rOut} 0 0 1 ${x2.toFixed(1)} ${y2.toFixed(1)} L ${x3.toFixed(1)} ${y3.toFixed(1)} A ${rIn} ${rIn} 0 0 0 ${x4.toFixed(1)} ${y4.toFixed(1)} Z`
+      );
+      path.setAttribute("class", item.page === activePage ? "r-sector is-active" : "r-sector");
+      path.addEventListener("click", () => {
+        navigateTo(item.page);
+      });
+
+      const txt = document.createElementNS(NS, "text");
+      txt.setAttribute("class", "r-txt");
+      txt.setAttribute("x", tx.toFixed(1));
+      txt.setAttribute("y", (ty - 1).toFixed(1));
+      txt.textContent = item.cn;
+
+      const sub = document.createElementNS(NS, "text");
+      sub.setAttribute("class", "r-sub");
+      sub.setAttribute("x", tx.toFixed(1));
+      sub.setAttribute("y", (ty + 9).toFixed(1));
+      sub.textContent = item.en;
+
+      g.append(path, txt, sub);
+      group.appendChild(g);
+    });
+  }
+
+  function updateTelemetryRing(data) {
+    const tagNode = byId("lg-ring-tag");
+    const uptimeNode = byId("lg-ring-uptime");
+    const subNode = byId("lg-ring-sub");
+    const arcOnline = byId("lg-ring-arc-online");
+    const arcHeap = byId("lg-ring-arc-heap");
+    const arcGo = byId("lg-ring-arc-go");
+    if (!uptimeNode || !subNode) {
+      return;
+    }
+    if (tagNode) {
+      tagNode.textContent = "ONLINE";
+    }
+    const secs = Number(data && data.uptimeSeconds);
+    clearNode(uptimeNode);
+    if (Number.isFinite(secs) && secs >= 0) {
+      if (secs >= 3600) {
+        const hrs = Math.floor(secs / 3600);
+        uptimeNode.append(document.createTextNode(String(hrs)), createNode("small", "", "小时"));
+      } else if (secs >= 60) {
+        const mins = Math.floor(secs / 60);
+        uptimeNode.append(document.createTextNode(String(mins)), createNode("small", "", "分钟"));
+      } else {
+        uptimeNode.append(document.createTextNode(String(Math.floor(secs))), createNode("small", "", "秒"));
+      }
+    } else {
+      uptimeNode.textContent = "—";
+    }
+    const heapLabel = data && hasDisplayValue(data.heapBytes) ? formatBytes(data.heapBytes) : "—";
+    const goLabel = data && hasDisplayValue(data.goroutines) ? `${formatNumber(data.goroutines)} GO` : "— GO";
+    subNode.textContent = `${heapLabel} · ${goLabel}`;
+
+    const players = Math.max(1, Number(data && data.playerCount) || 1);
+    const online = Math.max(0, Number(data && data.onlineCount) || 0);
+    const onlineRatio = Math.max(0.18, Math.min(0.92, online / players + 0.16));
+    const heapRatio = Math.max(0.22, Math.min(0.92, (Number(data && data.heapBytes) || 0) / (256 * 1024 * 1024) + 0.22));
+    const goRatio = Math.max(0.26, Math.min(0.92, (Number(data && data.goroutines) || 0) / 220 + 0.26));
+    if (arcOnline) {
+      arcOnline.setAttribute("stroke-dasharray", `${(490 * onlineRatio).toFixed(0)} 490`);
+    }
+    if (arcHeap) {
+      arcHeap.setAttribute("stroke-dasharray", `${(434 * heapRatio).toFixed(0)} 434`);
+    }
+    if (arcGo) {
+      arcGo.setAttribute("stroke-dasharray", `${(377 * goRatio).toFixed(0)} 377`);
+    }
+  }
+
   function bindThemeEvents() {
     document.querySelectorAll("[data-theme-toggle]").forEach((button) => {
       button.addEventListener("click", () => {
@@ -957,21 +1178,21 @@
       return;
     }
     const uid = selectedPlayerUid();
+    const isCompactViewport =
+      document.documentElement.dataset.overlayMode === "1" ||
+      window.innerWidth <= 680 ||
+      window.innerHeight <= 520;
     if (!isValidUid(uid)) {
       chip.classList.remove("is-locked");
-      text.textContent = "未锁定 UID";
+      text.textContent = isCompactViewport ? "未锁定" : "未锁定 UID";
       return;
     }
     chip.classList.add("is-locked");
     const player = state.selectedPlayer;
     const nick =
       player && hasDisplayValue(player.nickname) ? String(player.nickname) : "";
-    const isCompactOverlay =
-      document.documentElement.dataset.overlayMode === "1" ||
-      window.innerWidth < 420 ||
-      window.innerHeight <= 520;
-    if (isCompactOverlay) {
-      text.textContent = `UID:${uid}`;
+    if (isCompactViewport) {
+      text.textContent = nick ? `${uid}·${nick}` : `UID:${uid}`;
     } else if (nick) {
       text.textContent = `UID ${uid} · ${nick}`;
     } else {
@@ -1229,12 +1450,55 @@
     return Boolean(target.isContentEditable);
   }
 
+  function isPlayerMode() {
+    return document.documentElement.dataset.playerMode === "1";
+  }
+
+  function defaultPage() {
+    return isPlayerMode() ? "players" : "overview";
+  }
+
+  function playerModeTitle(page) {
+    if (!isPlayerMode()) {
+      return PAGE_META[page] ? PAGE_META[page].title : "";
+    }
+    const map = {
+      players: "角色与资源",
+      "equip-grant": "装备定制",
+      mail: "邮件补给",
+      operations: "卡池与活动"
+    };
+    return map[page] || (PAGE_META[page] ? PAGE_META[page].title : "");
+  }
+
+  function syncPlayerModeLayout() {
+    const simple = isPlayerMode();
+    document.querySelectorAll("details.catalog-extra").forEach((el) => {
+      el.open = !simple;
+    });
+    if (state.authenticated) {
+      if (simple && (state.currentPage === "overview" || state.currentPage === "events")) {
+        navigateTo("players");
+        return;
+      }
+      const meta = PAGE_META[state.currentPage];
+      if (meta && !document.body.classList.contains("desk-mode") && !document.body.classList.contains("desk-gm-offline")) {
+        const t = state.currentPage === "players" && state.saveTransfer.pickingPlayer
+          ? "选择要迁移的玩家"
+          : playerModeTitle(state.currentPage);
+        byId("page-title").textContent = t;
+      }
+    }
+  }
+
   function bindKeyboardShortcuts() {
-    const pageOrder = ["overview", "players", "equip-grant", "mail", "operations", "events"];
     document.addEventListener("keydown", (event) => {
       if (!state.authenticated) {
         return;
       }
+      const pageOrder = isPlayerMode()
+        ? ["players", "equip-grant", "mail", "operations"]
+        : ["overview", "players", "equip-grant", "mail", "operations", "events"];
       if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") {
         event.preventDefault();
         const quickSearch = byId("global-quick-search");
@@ -1281,7 +1545,12 @@
         if (state.currentPage === "overview") {
           inputId = "global-quick-search";
         } else if (state.currentPage === "players") {
-          inputId = state.playersSubView === "online" ? "online-players-search" : "player-query";
+          inputId =
+            state.playersSubView === "online"
+              ? "online-players-search"
+              : state.playersSubView === "allowlist"
+                ? "allowlist-search"
+                : "player-query";
         } else if (state.currentPage === "equip-grant") {
           inputId = "equip-template-search";
         } else if (state.currentPage === "mail") {
@@ -1514,6 +1783,8 @@
 
   function applySessionResponse(response, message = "") {
     updateServerVersionBadge(response);
+    state.passwordless = Boolean(response && response.passwordless === true);
+    setHidden("logout-button", state.passwordless);
     if (response && response.authenticated === true) {
       loginSuccess();
       return;
@@ -1533,7 +1804,8 @@
     byId("confirm-password-input").value = "";
     setHidden("login-view", true);
     setHidden("app-view", false);
-    setStatus("session-state", "会话已连接", "positive");
+    setHidden("logout-button", state.passwordless);
+    setStatus("session-state", state.passwordless ? "本机免密已连接" : "会话已连接", "positive");
     setFeedback("login-feedback", "");
 
     const page = pageFromHash();
@@ -1560,7 +1832,9 @@
   function showLogin(message = "", tone = "info") {
     state.authenticated = false;
     state.setupRequired = false;
+    state.passwordless = false;
     state.sessionExpiring = false;
+    setHidden("logout-button", false);
     state.eventsPaused = false;
     state.eventsBuffer = [];
     stopOverviewPolling();
@@ -1593,7 +1867,9 @@
   function showSetup(message = "", tone = "info") {
     state.authenticated = false;
     state.setupRequired = true;
+    state.passwordless = false;
     state.sessionExpiring = false;
+    setHidden("logout-button", false);
     stopOverviewPolling();
     stopOnlinePlayersPolling();
     stopLogTailPolling();
@@ -1683,10 +1959,16 @@
 
   function pageFromHash() {
     const candidate = location.hash.startsWith("#") ? location.hash.slice(1) : "";
-    return PAGE_META[candidate] ? candidate : "overview";
+    if (isPlayerMode() && (candidate === "overview" || candidate === "events")) {
+      return "players";
+    }
+    return PAGE_META[candidate] ? candidate : defaultPage();
   }
 
   function navigateTo(page) {
+    if (isPlayerMode() && (page === "overview" || page === "events")) {
+      page = "players";
+    }
     if (!PAGE_META[page] || !state.authenticated) {
       return;
     }
@@ -1698,6 +1980,9 @@
   }
 
   function showPage(page, options = {}) {
+    if (isPlayerMode() && (page === "overview" || page === "events")) {
+      page = "players";
+    }
     if (!state.authenticated || !PAGE_META[page]) {
       return;
     }
@@ -1721,15 +2006,16 @@
 
     state.currentPage = page;
     const meta = PAGE_META[page];
+    const displayTitle = playerModeTitle(page);
     byId("page-title").textContent = page === "players" && state.saveTransfer.pickingPlayer
       ? "选择要迁移的玩家"
-      : meta.title;
+      : displayTitle;
     byId("page-kicker").textContent = meta.kicker;
     const subtitle = byId("page-subtitle");
     if (subtitle) {
       subtitle.textContent = meta.subtitle || "";
     }
-    document.title = `${meta.title} · AGFNEW GM`;
+    document.title = `${displayTitle} · AGFNEW GM`;
 
     document.querySelectorAll(".nav-button").forEach((button) => {
       const active = button.dataset.page === page;
@@ -1763,9 +2049,14 @@
     } else if (page === "players") {
       cancelPlayerFilterTimer();
       ensurePickerCatalog(state.pickers.get("reward"));
+      if (isPlayerMode() && state.playersSubView !== "directory") {
+        setPlayersSubView("directory", { load: false });
+      }
       if (state.playersSubView === "online") {
         void loadOnlinePlayers();
         startOnlinePlayersPolling();
+      } else if (state.playersSubView === "allowlist") {
+        void loadAllowlist();
       } else if (!state.playerDirectory.loaded && !state.playerDirectory.loading) {
         byId("player-query").value = "";
         void loadPlayerDirectory({ query: "", offset: 0 });
@@ -1808,6 +2099,8 @@
       } else if (state.currentPage === "players") {
         if (state.playersSubView === "online") {
           await loadOnlinePlayers();
+        } else if (state.playersSubView === "allowlist") {
+          await loadAllowlist();
         } else {
           cancelPlayerFilterTimer();
           await loadPlayerDirectory();
@@ -2149,7 +2442,7 @@
       const gmAddr = metrics.endpoints.gmAddr || "127.0.0.1:40090";
       const epText = byId("overview-endpoints-text");
       if (epText) {
-        epText.textContent = `TCP ${tcpAddr} · HTTP ${httpAddr} · GM ${gmAddr}`;
+        epText.textContent = `${httpAddr} / ${tcpAddr}`;
       }
       const sideGame = byId("sidebar-endpoints-game");
       if (sideGame) {
@@ -2163,6 +2456,18 @@
 
     if (metrics.battleBreakdown && typeof metrics.battleBreakdown === "object") {
       const bd = metrics.battleBreakdown;
+      const pveNode = byId("metric-battle-pve");
+      const rtaNode = byId("metric-battle-rta");
+      const mohNode = byId("metric-battle-moh");
+      if (pveNode) {
+        pveNode.textContent = formatNumber(bd.pve || 0);
+      }
+      if (rtaNode) {
+        rtaNode.textContent = formatNumber(bd.rta || 0);
+      }
+      if (mohNode) {
+        mohNode.textContent = formatNumber(bd.moh || 0);
+      }
       const bdNode = byId("metric-battles-breakdown");
       if (bdNode) {
         const parts = [
@@ -2192,16 +2497,16 @@
         globalName.textContent = disk.globalDbName || "agf_save.db";
       }
       if (shardsNode) {
-        shardsNode.textContent = `${formatNumber(disk.shardCount || 0)} 个分片`;
+        shardsNode.textContent = `${formatNumber(disk.shardCount || 0)} 份`;
       }
       if (shardsBytes) {
-        shardsBytes.textContent = `分片总大小 ${formatBytes(disk.shardTotalBytes || 0)}`;
+        shardsBytes.textContent = formatBytes(disk.shardTotalBytes || 0);
       }
       if (totalNode) {
         totalNode.textContent = formatBytes(disk.totalSaveBytes || 0);
       }
       if (backupsNode) {
-        backupsNode.textContent = `${formatNumber(disk.backupCount || 0)} 份备份 · ${formatBytes(disk.backupTotalBytes || 0)}`;
+        backupsNode.textContent = `${formatNumber(disk.backupCount || 0)} 份 · ${formatBytes(disk.backupTotalBytes || 0)}`;
       }
     }
 
@@ -2370,6 +2675,8 @@
       renderSparkline("spark-online", state.overviewHistory.online);
       renderSparkline("spark-heap", state.overviewHistory.heapBytes);
       renderSparkline("spark-goroutines", state.overviewHistory.goroutines);
+      updateTelemetryRing(data);
+      renderTelemetryRingSectors(state.currentPage);
       renderOverviewRecentEvents(data.recentEvents);
       if (runtimeMetrics) {
         renderRuntimeMetrics(runtimeMetrics);
@@ -2381,14 +2688,14 @@
       state.overviewLastSuccessAt = new Date();
       const updated = byId("overview-updated");
       updated.classList.remove("freshness-stale");
-      updated.textContent = `更新于 ${shortClock(state.overviewLastSuccessAt)}`;
+      updated.textContent = shortClock(state.overviewLastSuccessAt);
     } catch (error) {
       setStatus("overview-health-pill", "连接异常", "danger");
       const updated = byId("overview-updated");
       updated.classList.add("freshness-stale");
       updated.textContent = state.overviewLastSuccessAt
-        ? `读取失败 · 数据停留于 ${shortClock(state.overviewLastSuccessAt)}`
-        : "读取失败 · 尚无有效数据";
+        ? `失败 · ${shortClock(state.overviewLastSuccessAt)}`
+        : "读取失败";
       if (!options.quiet) {
         showToast(apiErrorMessage(error), "error");
       }
@@ -2877,6 +3184,9 @@
         tabCount.textContent = formatNumber(onlineCount);
       }
       renderPlayerResults(response.players, { query, total });
+      if (!query && !state.playerOnlineOnly) {
+        document.documentElement.dataset.singlePlayer = total === 1 ? "1" : "0";
+      }
       if (!state.saveTransfer.pickingPlayer && state.selectedPlayerUid === null && response.players.length > 0 && !query) {
         let autoUid = null;
         if (response.players.length === 1) {
@@ -2889,6 +3199,9 @@
             }
           } catch (_error) {
             autoUid = null;
+          }
+          if (!isValidUid(autoUid) && isPlayerMode()) {
+            autoUid = Number(response.players[0].uid);
           }
         }
         if (isValidUid(autoUid)) {
@@ -5706,7 +6019,10 @@
       return;
     }
 
-    const reason = byId("reward-reason").value.trim();
+    let reason = byId("reward-reason").value.trim();
+    if (!reason && isPlayerMode()) {
+      reason = "桌面端发奖";
+    }
     if (!reason) {
       setFeedback("reward-feedback", "请填写发奖原因。", "error");
       byId("reward-reason").focus();
@@ -5750,7 +6066,7 @@
     updateRewardSubmitState();
     setFeedback(
       "reward-feedback",
-      `正在提交奖励请求，requestId ${request.requestId}。`,
+      isPlayerMode() ? "正在发放奖励…" : `正在提交奖励请求，requestId ${request.requestId}。`,
       "info"
     );
     try {
@@ -5769,7 +6085,7 @@
       const accepted = response && response.accepted;
       const acceptanceText =
         accepted === true
-          ? "后台已接受奖励请求"
+          ? (isPlayerMode() ? "奖励已发放" : "后台已接受奖励请求")
           : hasDisplayValue(accepted)
             ? `后台回执状态：${displayValue(accepted)}`
             : "后台已返回奖励请求结果";
@@ -5778,7 +6094,7 @@
       setFeedback(
         "reward-feedback",
         [
-          `${acceptanceText}，requestId ${request.requestId}。`,
+          isPlayerMode() ? `${acceptanceText}。` : `${acceptanceText}，requestId ${request.requestId}。`,
           entityFeedback,
           deliveryFeedback
         ]
@@ -6115,7 +6431,10 @@
 
     const title = byId("mail-title").value.trim();
     const body = byId("mail-body").value.trim();
-    const reason = byId("mail-reason").value.trim();
+    let reason = byId("mail-reason").value.trim();
+    if (!reason && isPlayerMode()) {
+      reason = "桌面端发信";
+    }
     const expiresDays = Number(byId("mail-expires-days").value);
     if (!title) {
       throw new Error("请填写邮件标题。");
@@ -6237,7 +6556,9 @@
     byId("retry-mail-button").disabled = true;
     setFeedback(
       "mail-feedback",
-      `正在提交${request.body.all ? "全服" : "单人"}邮件，requestId ${request.requestId}。`,
+      isPlayerMode()
+        ? "正在发送邮件…"
+        : `正在提交${request.body.all ? "全服" : "单人"}邮件，requestId ${request.requestId}。`,
       "info"
     );
     try {
@@ -6250,7 +6571,9 @@
       const campaignPart = res && res.campaignId ? ` · 活动ID ${res.campaignId}` : "";
       setFeedback(
         "mail-feedback",
-        `${request.body.all ? "全服" : "单人"}邮件已投递（收件人数 ${formatNumber(res && res.recipients)}）${campaignPart}，requestId ${request.requestId}。`,
+        isPlayerMode()
+          ? `邮件已发送（${formatNumber(res && res.recipients)} 人）。`
+          : `${request.body.all ? "全服" : "单人"}邮件已投递（收件人数 ${formatNumber(res && res.recipients)}）${campaignPart}，requestId ${request.requestId}。`,
         "success"
       );
       showToast(
@@ -6444,6 +6767,160 @@
         renderFleetPlanConsole();
       });
     }
+    const rtaRestoreBtn = byId("rta-restore-auto-button");
+    if (rtaRestoreBtn) {
+      rtaRestoreBtn.addEventListener("click", () => {
+        void submitRTAOperation(
+          { action: "restore_auto", reason: "GM 恢复 RTA 默认自动模式" },
+          "rta:restore-auto",
+          "已恢复 RTA 默认自动模式（最新赛季、长期开放、无全局禁选）。"
+        );
+      });
+    }
+    const rtaCloseBtn = byId("rta-close-button");
+    if (rtaCloseBtn) {
+      rtaCloseBtn.addEventListener("click", () => {
+        void submitRTAOperation(
+          { action: "close_rta", reason: "GM 手动关闭 RTA 匹配" },
+          "rta:close",
+          "已关闭 RTA 匹配入口。"
+        );
+      });
+    }
+    const rtaClearBansBtn = byId("rta-clear-bans-button");
+    if (rtaClearBansBtn) {
+      rtaClearBansBtn.addEventListener("click", () => {
+        void submitRTAOperation(
+          { action: "clear_bans", reason: "GM 清空 RTA 全局禁用战姬" },
+          "rta:clear-bans",
+          "已清空 RTA 全局禁用战姬列表。"
+        );
+      });
+    }
+    const rtaPresetForever = byId("rta-preset-forever");
+    if (rtaPresetForever) {
+      rtaPresetForever.addEventListener("click", () => {
+        applyRTADurationPreset(0);
+      });
+    }
+    const rtaPreset7d = byId("rta-preset-7d");
+    if (rtaPreset7d) {
+      rtaPreset7d.addEventListener("click", () => {
+        applyRTADurationPreset(7);
+      });
+    }
+    const rtaPreset14d = byId("rta-preset-14d");
+    if (rtaPreset14d) {
+      rtaPreset14d.addEventListener("click", () => {
+        applyRTADurationPreset(14);
+      });
+    }
+    const rtaPreset30d = byId("rta-preset-30d");
+    if (rtaPreset30d) {
+      rtaPreset30d.addEventListener("click", () => {
+        applyRTADurationPreset(30);
+      });
+    }
+    const rtaSaveScheduleBtn = byId("rta-save-schedule-button");
+    if (rtaSaveScheduleBtn) {
+      rtaSaveScheduleBtn.addEventListener("click", () => {
+        let startAt = null;
+        let endAt = null;
+        try {
+          const rawStart = byId("rta-start-input") ? byId("rta-start-input").value : "";
+          const rawEnd = byId("rta-end-input") ? byId("rta-end-input").value : "";
+          startAt = beijingLocalToISOString(rawStart);
+          endAt = beijingLocalToISOString(rawEnd);
+        } catch (error) {
+          const msg = apiErrorMessage(error);
+          setFeedback("operations-feedback", msg, "error");
+          showToast(msg, "error");
+          return;
+        }
+        if (startAt && endAt && Date.parse(endAt) <= Date.parse(startAt)) {
+          setFeedback("operations-feedback", "RTA 结束时间必须晚于开始时间。", "error");
+          showToast("RTA 结束时间必须晚于开始时间。", "error");
+          return;
+        }
+        const seasonSelect = byId("rta-season-select");
+        const seasonId = Number(seasonSelect && seasonSelect.value) || 0;
+        const resetScore = Boolean(
+          byId("rta-reset-score-checkbox") && byId("rta-reset-score-checkbox").checked
+        );
+        void submitRTAOperation(
+          {
+            action: "save",
+            updateSchedule: true,
+            seasonId,
+            enabled: true,
+            startAt,
+            endAt,
+            resetScore,
+            reason:
+              seasonId > 0
+                ? `GM 配置 RTA 第 ${seasonId} 赛季及开放排期`
+                : "GM 配置 RTA 开放排期（自动赛季）"
+          },
+          "rta:save-schedule",
+          "已保存 RTA 赛季与开放排期。"
+        );
+      });
+    }
+    const rtaBanResetDraftBtn = byId("rta-ban-reset-draft-button");
+    if (rtaBanResetDraftBtn) {
+      rtaBanResetDraftBtn.addEventListener("click", () => {
+        const saved =
+          state.rtaCatalog &&
+          state.rtaCatalog.active &&
+          Array.isArray(state.rtaCatalog.active.banList)
+            ? state.rtaCatalog.active.banList.slice()
+            : [];
+        state.rtaDraftBanIds = saved;
+        renderRTABanEditor();
+      });
+    }
+    const rtaBanClearDraftBtn = byId("rta-ban-clear-draft-button");
+    if (rtaBanClearDraftBtn) {
+      rtaBanClearDraftBtn.addEventListener("click", () => {
+        state.rtaDraftBanIds = [];
+        renderRTABanEditor();
+      });
+    }
+    const rtaSaveBansBtn = byId("rta-save-bans-button");
+    if (rtaSaveBansBtn) {
+      rtaSaveBansBtn.addEventListener("click", () => {
+        const banList = state.rtaDraftBanIds.slice().sort((a, b) => a - b);
+        void submitRTAOperation(
+          {
+            action: "save",
+            updateBanList: true,
+            banList,
+            reason:
+              banList.length > 0
+                ? `GM 保存 RTA 全局禁用战姬（共 ${banList.length} 名）`
+                : "GM 清空 RTA 全局禁用战姬"
+          },
+          "rta:save-bans",
+          banList.length > 0
+            ? `已保存 RTA 全局禁用战姬（共 ${banList.length} 名），新匹配对局立即生效。`
+            : "已清空 RTA 全局禁用战姬。"
+        );
+      });
+    }
+    const rtaHeroSearch = byId("rta-hero-search");
+    if (rtaHeroSearch) {
+      rtaHeroSearch.addEventListener("input", (event) => {
+        state.rtaHeroSearch = event.currentTarget.value || "";
+        renderRTABanEditor();
+      });
+    }
+    const rtaHeroFilter = byId("rta-hero-filter");
+    if (rtaHeroFilter) {
+      rtaHeroFilter.addEventListener("change", (event) => {
+        state.rtaHeroFilter = event.currentTarget.value || "all";
+        renderRTABanEditor();
+      });
+    }
     byId("operation-schedule-open-forever").addEventListener("click", () => {
       byId("operation-schedule-enabled").checked = true;
       byId("operation-schedule-start").value = "";
@@ -6606,6 +7083,11 @@
         response && response.fleetPlan && typeof response.fleetPlan === "object"
           ? response.fleetPlan
           : null;
+      state.rtaCatalog =
+        response && response.rta && typeof response.rta === "object"
+          ? response.rta
+          : null;
+      syncRTAFormFromCatalog();
       state.poolNames.clear();
       state.operations.pools.forEach((pool) => {
         if (pool && hasDisplayValue(pool.id)) {
@@ -6656,7 +7138,13 @@
   }
 
   function setOperationsView(view) {
-    if (view !== "pools" && view !== "activities" && view !== "worldBosses" && view !== "fleetPlan") {
+    if (
+      view !== "pools" &&
+      view !== "activities" &&
+      view !== "worldBosses" &&
+      view !== "fleetPlan" &&
+      view !== "rta"
+    ) {
       return;
     }
     state.operationsView = view;
@@ -6735,8 +7223,13 @@
   function renderOperations() {
     const view = state.operationsView;
     const isFleetPlan = view === "fleetPlan";
+    const isRTA = view === "rta";
+    const isCustomConsole = isFleetPlan || isRTA;
     const fpCatalog = state.fleetPlanCatalog;
     const fpPlanCount = fpCatalog && Array.isArray(fpCatalog.plans) ? fpCatalog.plans.length : 0;
+    const rtaCatalog = state.rtaCatalog;
+    const rtaSeasonCount =
+      rtaCatalog && Array.isArray(rtaCatalog.seasons) ? rtaCatalog.seasons.length : 0;
 
     byId("pools-count").textContent = String(state.operations.pools.length);
     byId("activities-count").textContent = String(state.operations.activities.length);
@@ -6744,6 +7237,10 @@
     const fpCountNode = byId("fleetplan-count");
     if (fpCountNode) {
       fpCountNode.textContent = String(fpPlanCount);
+    }
+    const rtaCountNode = byId("rta-count");
+    if (rtaCountNode) {
+      rtaCountNode.textContent = String(rtaSeasonCount);
     }
 
     document.querySelectorAll("[data-operations-view]").forEach((button) => {
@@ -6754,23 +7251,27 @@
 
     const listPanel = byId("operations-list-panel");
     const fpConsole = byId("fleetplan-console");
+    const rtaConsole = byId("rta-console");
     const matchBar = document.querySelector(".operations-match-bar");
     const statusPills = byId("operations-status-pills");
     const filtersBox = document.querySelector(".operations-filters");
     if (listPanel) {
-      listPanel.hidden = isFleetPlan;
+      listPanel.hidden = isCustomConsole;
     }
     if (fpConsole) {
       fpConsole.hidden = !isFleetPlan;
     }
+    if (rtaConsole) {
+      rtaConsole.hidden = !isRTA;
+    }
     if (matchBar) {
-      matchBar.hidden = isFleetPlan;
+      matchBar.hidden = isCustomConsole;
     }
     if (statusPills) {
-      statusPills.hidden = isFleetPlan;
+      statusPills.hidden = isCustomConsole;
     }
     if (filtersBox) {
-      filtersBox.hidden = isFleetPlan;
+      filtersBox.hidden = isCustomConsole;
     }
 
     const syncBulkButtons = (kind, openBtnId, closeBtnId, label) => {
@@ -6817,6 +7318,10 @@
     renderWorldBossBanner(view);
     if (isFleetPlan) {
       renderFleetPlanConsole();
+      return;
+    }
+    if (isRTA) {
+      renderRTAConsole();
       return;
     }
 
@@ -7194,6 +7699,382 @@
         ? `（在线推送：${response.delivery.state || "unknown"}，${response.delivery.framesSent || 0} 帧）`
         : "";
       setFeedback("operations-feedback", `${successMsg}${deliverySummary}`, "success");
+      showToast(successMsg, "success");
+    } catch (error) {
+      const msg = apiErrorMessage(error);
+      setFeedback("operations-feedback", msg, "error");
+      showToast(msg, "error");
+    } finally {
+      state.operationsSavingKey = null;
+      renderOperations();
+    }
+  }
+
+  function syncRTAFormFromCatalog() {
+    const catalog = state.rtaCatalog;
+    if (!catalog || !catalog.active) {
+      state.rtaDraftBanIds = [];
+      return;
+    }
+    const active = catalog.active;
+    const seasons = Array.isArray(catalog.seasons) ? catalog.seasons : [];
+    const selectedSeason = seasons.find((s) => s && s.selected);
+    const seasonSelect = byId("rta-season-select");
+    if (seasonSelect) {
+      clearNode(seasonSelect);
+      const autoOpt = document.createElement("option");
+      autoOpt.value = "0";
+      autoOpt.textContent = `自动跟随最新赛季（当前 #${active.latestSeasonId || active.seasonId || "—"}）`;
+      seasonSelect.appendChild(autoOpt);
+      seasons.forEach((sc) => {
+        const opt = document.createElement("option");
+        opt.value = String(sc.id);
+        const frenzyTag = sc.battleFrenzy ? `狂暴 ${sc.battleFrenzy}` : "";
+        const extra = [frenzyTag, sc.rewardSummary].filter(Boolean).join(" · ");
+        opt.textContent = `${sc.name || "第 " + sc.id + " 赛季"}（ID ${sc.id}${extra ? " · " + extra : ""}）`;
+        seasonSelect.appendChild(opt);
+      });
+      seasonSelect.value = selectedSeason ? String(selectedSeason.id) : "0";
+    }
+    const startInput = byId("rta-start-input");
+    if (startInput) {
+      startInput.value = beijingDateTimeLocalValue(active.overrideStartAt || "");
+    }
+    const endInput = byId("rta-end-input");
+    if (endInput) {
+      endInput.value = beijingDateTimeLocalValue(active.overrideEndAt || "");
+    }
+    const resetCheckbox = byId("rta-reset-score-checkbox");
+    if (resetCheckbox) {
+      resetCheckbox.checked = Boolean(active.resetScore);
+    }
+    state.rtaDraftBanIds = Array.isArray(active.banList)
+      ? active.banList.map((id) => Number(id)).filter((id) => Number.isFinite(id) && id > 0)
+      : [];
+  }
+
+  function applyRTADurationPreset(days) {
+    const startInput = byId("rta-start-input");
+    const endInput = byId("rta-end-input");
+    if (!startInput || !endInput) {
+      return;
+    }
+    if (!days || days <= 0) {
+      startInput.value = "";
+      endInput.value = "";
+      setFeedback("operations-feedback", "已清空起止时间（长期开放）；点击“保存赛季与排期”后生效。", "info");
+      return;
+    }
+    const nowMs = Date.now() + (Number(state.operationsClockOffsetMs) || 0);
+    const endMs = nowMs + days * 24 * 3600 * 1000;
+    startInput.value = beijingDateTimeLocalValue(new Date(nowMs).toISOString());
+    endInput.value = beijingDateTimeLocalValue(new Date(endMs).toISOString());
+    setFeedback(
+      "operations-feedback",
+      `已填充现在起 +${days} 天的北京时间排期；点击“保存赛季与排期”后生效。`,
+      "info"
+    );
+  }
+
+  function rtaDraftDiffersFromSaved() {
+    const saved =
+      state.rtaCatalog &&
+      state.rtaCatalog.active &&
+      Array.isArray(state.rtaCatalog.active.banList)
+        ? state.rtaCatalog.active.banList.slice().sort((a, b) => a - b)
+        : [];
+    const draft = state.rtaDraftBanIds.slice().sort((a, b) => a - b);
+    if (saved.length !== draft.length) {
+      return true;
+    }
+    for (let i = 0; i < saved.length; i += 1) {
+      if (saved[i] !== draft[i]) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function renderRTABanEditor() {
+    const catalog = state.rtaCatalog;
+    const chipsBox = byId("rta-ban-chips");
+    const grid = byId("rta-hero-grid");
+    const draftCountNode = byId("rta-ban-draft-count");
+    const dirtyBadge = byId("rta-ban-dirty-badge");
+    const resetDraftBtn = byId("rta-ban-reset-draft-button");
+    const clearDraftBtn = byId("rta-ban-clear-draft-button");
+    const saveBansBtn = byId("rta-save-bans-button");
+    const matchCountNode = byId("rta-hero-match-count");
+    const busy = state.operationsSavingKey !== null;
+
+    if (!catalog || !catalog.active) {
+      if (chipsBox) clearNode(chipsBox);
+      if (grid) clearNode(grid);
+      if (draftCountNode) draftCountNode.textContent = "已选 0 / 30";
+      if (dirtyBadge) dirtyBadge.hidden = true;
+      if (matchCountNode) matchCountNode.textContent = "显示 0 名战姬";
+      return;
+    }
+
+    const maxBan = Number(catalog.active.maxBanCount) || 30;
+    const heroes = Array.isArray(catalog.heroes) ? catalog.heroes : [];
+    const heroById = new Map();
+    heroes.forEach((h) => {
+      if (h && Number.isFinite(Number(h.id))) {
+        heroById.set(Number(h.id), h);
+      }
+    });
+    const draftSet = new Set(state.rtaDraftBanIds);
+    const dirty = rtaDraftDiffersFromSaved();
+
+    if (draftCountNode) {
+      draftCountNode.textContent = `已选 ${draftSet.size} / ${maxBan}`;
+    }
+    if (dirtyBadge) {
+      dirtyBadge.hidden = !dirty;
+    }
+    if (resetDraftBtn) {
+      resetDraftBtn.disabled = busy || !dirty;
+    }
+    if (clearDraftBtn) {
+      clearDraftBtn.disabled = busy || draftSet.size === 0;
+    }
+    if (saveBansBtn) {
+      saveBansBtn.disabled = busy;
+    }
+
+    if (chipsBox) {
+      clearNode(chipsBox);
+      if (draftSet.size === 0) {
+        const empty = document.createElement("span");
+        empty.className = "muted-text rta-ban-chips-empty";
+        empty.textContent = "当前未勾选任何全局禁用战姬（全员可出场）。";
+        chipsBox.appendChild(empty);
+      } else {
+        const sortedIds = Array.from(draftSet).sort((a, b) => a - b);
+        sortedIds.forEach((id) => {
+          const hero = heroById.get(id) || { id, name: `战姬 #${id}`, rare: 5, spAg: false };
+          const chip = document.createElement("span");
+          chip.className = "rta-ban-chip";
+          chip.appendChild(
+            renderItemIcon({
+              id: hero.id,
+              iconUrl: hero.iconUrl,
+              quality: hero.spAg ? 6 : hero.rare || 5,
+              category: "girl",
+              size: "sm"
+            })
+          );
+          const label = document.createElement("span");
+          label.className = "rta-ban-chip-name";
+          label.textContent = `${hero.name} (${hero.id})`;
+          chip.appendChild(label);
+
+          const removeBtn = document.createElement("button");
+          removeBtn.type = "button";
+          removeBtn.className = "rta-ban-chip-remove";
+          removeBtn.setAttribute("aria-label", `移除禁用 ${hero.name}`);
+          removeBtn.disabled = busy;
+          removeBtn.textContent = "×";
+          removeBtn.addEventListener("click", () => {
+            state.rtaDraftBanIds = state.rtaDraftBanIds.filter((x) => x !== id);
+            renderRTABanEditor();
+          });
+          chip.appendChild(removeBtn);
+          chipsBox.appendChild(chip);
+        });
+      }
+    }
+
+    if (grid) {
+      clearNode(grid);
+      const q = (state.rtaHeroSearch || "").trim().toLowerCase();
+      const filter = state.rtaHeroFilter || "all";
+      const filtered = heroes.filter((h) => {
+        if (!h) {
+          return false;
+        }
+        const isBanned = draftSet.has(Number(h.id));
+        if (filter === "banned" && !isBanned) {
+          return false;
+        }
+        if (filter === "sp" && !h.spAg) {
+          return false;
+        }
+        if ((filter === "5" || filter === "4" || filter === "3") && String(h.rare) !== filter) {
+          return false;
+        }
+        if (q) {
+          const hay = `${h.id} ${h.name || ""}`.toLowerCase();
+          if (!hay.includes(q)) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      if (matchCountNode) {
+        matchCountNode.textContent = `显示 ${filtered.length} / ${heroes.length} 名战姬`;
+      }
+
+      filtered.forEach((hero) => {
+        const hid = Number(hero.id);
+        const isBanned = draftSet.has(hid);
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "rta-hero-card" + (isBanned ? " is-banned" : "");
+        card.setAttribute("role", "listitem");
+        card.setAttribute("aria-pressed", String(isBanned));
+        card.disabled = busy;
+
+        card.appendChild(
+          renderItemIcon({
+            id: hid,
+            iconUrl: hero.iconUrl,
+            quality: hero.spAg ? 6 : hero.rare || 3,
+            category: "girl",
+            size: "md"
+          })
+        );
+
+        const body = document.createElement("div");
+        body.className = "rta-hero-card-body";
+        const top = document.createElement("div");
+        top.className = "rta-hero-card-top";
+        const nameNode = document.createElement("strong");
+        nameNode.className = "rta-hero-card-name";
+        nameNode.textContent = hero.name || `战姬 #${hid}`;
+        top.appendChild(nameNode);
+
+        const rareBadge = document.createElement("span");
+        rareBadge.className =
+          "rta-rare-badge " + (hero.spAg ? "is-sp" : `is-r${hero.rare || 3}`);
+        rareBadge.textContent = hero.spAg ? "SP" : `${hero.rare || 3}★`;
+        top.appendChild(rareBadge);
+        body.appendChild(top);
+
+        const meta = document.createElement("div");
+        meta.className = "rta-hero-card-meta mono";
+        meta.textContent = isBanned ? `${hid} · 已禁选` : String(hid);
+        body.appendChild(meta);
+        card.appendChild(body);
+
+        card.addEventListener("click", () => {
+          if (draftSet.has(hid)) {
+            state.rtaDraftBanIds = state.rtaDraftBanIds.filter((x) => x !== hid);
+          } else {
+            if (draftSet.size >= maxBan) {
+              const msg = `全局禁用战姬最多允许 ${maxBan} 名，请先移除部分后再添加。`;
+              setFeedback("operations-feedback", msg, "error");
+              showToast(msg, "error");
+              return;
+            }
+            state.rtaDraftBanIds = [...state.rtaDraftBanIds, hid];
+          }
+          renderRTABanEditor();
+        });
+        grid.appendChild(card);
+      });
+    }
+  }
+
+  function renderRTAConsole() {
+    const catalog = state.rtaCatalog;
+    const statusBadge = byId("rta-status-badge");
+    const activeSeasonNode = byId("rta-active-season");
+    const activeRulesNode = byId("rta-active-rules");
+    const activeWindowNode = byId("rta-active-window");
+    const activeBansNode = byId("rta-active-bans");
+    const restoreBtn = byId("rta-restore-auto-button");
+    const closeBtn = byId("rta-close-button");
+    const clearBansBtn = byId("rta-clear-bans-button");
+    const saveScheduleBtn = byId("rta-save-schedule-button");
+    const busy = state.operationsSavingKey !== null;
+
+    if (!catalog || !catalog.active) {
+      if (statusBadge) setStatus(statusBadge, "等待读取", "neutral");
+      if (activeSeasonNode) activeSeasonNode.textContent = "—";
+      if (activeRulesNode) activeRulesNode.textContent = "—";
+      if (activeWindowNode) activeWindowNode.textContent = "—";
+      if (activeBansNode) activeBansNode.textContent = "0 / 30";
+      renderRTABanEditor();
+      return;
+    }
+
+    const active = catalog.active;
+    const statusMap = {
+      default_open: ["默认长期开放", "positive"],
+      gm_open: ["GM 指定开放", "positive"],
+      upcoming: ["未到开赛时间", "info"],
+      ended: ["赛季已结束", "warning"],
+      closed: ["GM 已关闭", "negative"]
+    };
+    const [badgeText, badgeTone] = statusMap[active.status] || ["未知状态", "neutral"];
+    setStatus(statusBadge, badgeText, badgeTone);
+
+    if (activeSeasonNode) {
+      activeSeasonNode.textContent = active.seasonId
+        ? `${active.seasonName || "第 " + active.seasonId + " 赛季"} (#${active.seasonId})`
+        : "未配置";
+    }
+    if (activeRulesNode) {
+      const parts = [];
+      if (active.battleFrenzy) {
+        parts.push(`狂暴 ${active.battleFrenzy}`);
+      }
+      parts.push(`预禁 ${active.preBanNum || 0}`);
+      if (active.resetScore) {
+        parts.push("换季重置积分");
+      }
+      activeRulesNode.textContent = parts.join(" · ");
+    }
+    if (activeWindowNode) {
+      if (active.source === "closed") {
+        activeWindowNode.textContent = "GM 已手动关闭匹配";
+      } else {
+        const sText = active.startAt ? formatOperationDateTime(active.startAt) : "立即生效";
+        const eText = active.endAt ? formatOperationDateTime(active.endAt) : "长期开放";
+        activeWindowNode.textContent = `${sText} ~ ${eText}`;
+      }
+    }
+    const savedBanCount = Array.isArray(active.banList) ? active.banList.length : 0;
+    if (activeBansNode) {
+      activeBansNode.textContent = `${savedBanCount} / ${active.maxBanCount || 30} 名`;
+    }
+
+    if (restoreBtn) {
+      restoreBtn.disabled = busy || active.source === "default";
+    }
+    if (closeBtn) {
+      closeBtn.disabled = busy || active.source === "closed";
+    }
+    if (clearBansBtn) {
+      clearBansBtn.disabled = busy || savedBanCount === 0;
+    }
+    if (saveScheduleBtn) {
+      saveScheduleBtn.disabled = busy;
+    }
+
+    renderRTABanEditor();
+  }
+
+  async function submitRTAOperation(payload, savingKey, successMsg) {
+    if (state.operationsSavingKey !== null) {
+      return;
+    }
+    state.operationsSavingKey = savingKey;
+    renderRTAConsole();
+    setFeedback("operations-feedback", "正在保存 RTA 运营配置…", "info");
+    try {
+      const response = await requestJSON("/api/operations/rta", {
+        method: "POST",
+        body: payload
+      });
+      if (response && response.rta) {
+        state.rtaCatalog = response.rta;
+        syncRTAFormFromCatalog();
+      }
+      setFeedback("operations-feedback", successMsg, "success");
       showToast(successMsg, "success");
     } catch (error) {
       const msg = apiErrorMessage(error);
@@ -9157,6 +10038,18 @@
       params.set("limit", "12");
       const res = await requestJSON(`/api/players?${params.toString()}`);
       state.equipGrant.playerResults = Array.isArray(res && res.players) ? res.players : [];
+      if (!query) {
+        const total = Number(res && res.total);
+        if (Number.isSafeInteger(total) && total >= 0) {
+          document.documentElement.dataset.singlePlayer = total === 1 ? "1" : "0";
+        }
+        if (selectedPlayerUid() === null && state.equipGrant.playerResults.length > 0 && (state.equipGrant.playerResults.length === 1 || isPlayerMode())) {
+          const firstUid = Number(state.equipGrant.playerResults[0].uid);
+          if (isValidUid(firstUid)) {
+            void loadPlayer(firstUid, { quiet: true });
+          }
+        }
+      }
       renderEquipPlayerChips();
     } catch (error) {
       showToast(apiErrorMessage(error), "error");
@@ -10433,7 +11326,10 @@
       setFeedback("equip-feedback", "请先选择一件装备模板。", "error");
       return;
     }
-    const reason = byId("equip-reason").value.trim();
+    let reason = byId("equip-reason").value.trim();
+    if (!reason && isPlayerMode()) {
+      reason = "桌面端发装";
+    }
     if (!reason) {
       setFeedback("equip-feedback", "请填写发装原因。", "error");
       byId("equip-reason").focus();
@@ -10508,7 +11404,9 @@
     updateEquipGrantSubmitState();
     setFeedback(
       "equip-feedback",
-      `正在向 UID ${request.uid} 发放定制装备，requestId ${request.requestId}…`,
+      isPlayerMode()
+        ? "正在发放装备…"
+        : `正在向 UID ${request.uid} 发放定制装备，requestId ${request.requestId}…`,
       "info"
     );
 
@@ -10527,7 +11425,9 @@
       const deliveryText = describeRewardDelivery(response && response.delivery);
       setFeedback(
         "equip-feedback",
-        `已成功发放 ${equips.length} 件定制装备（requestId ${request.requestId}）。${deliveryText}`,
+        isPlayerMode()
+          ? `已发放 ${equips.length} 件装备。${deliveryText}`
+          : `已成功发放 ${equips.length} 件定制装备（requestId ${request.requestId}）。${deliveryText}`,
         "success"
       );
       showToast(`已成功发放 ${equips.length} 件定制装备`, "success");
@@ -11315,12 +12215,14 @@
   }
 
   function setPlayersSubView(view, options = {}) {
-    const next = view === "online" ? "online" : "directory";
+    const next = view === "online" ? "online" : view === "allowlist" ? "allowlist" : "directory";
     state.playersSubView = next;
     const dirBtn = byId("players-view-directory");
     const onlineBtn = byId("players-view-online");
+    const allowBtn = byId("players-view-allowlist");
     const dirPanel = byId("players-directory-view");
     const onlinePanel = byId("online-players-panel");
+    const allowPanel = byId("allowlist-panel");
     if (dirBtn) {
       dirBtn.classList.toggle("is-active", next === "directory");
       dirBtn.setAttribute("aria-selected", String(next === "directory"));
@@ -11329,16 +12231,28 @@
       onlineBtn.classList.toggle("is-active", next === "online");
       onlineBtn.setAttribute("aria-selected", String(next === "online"));
     }
+    if (allowBtn) {
+      allowBtn.classList.toggle("is-active", next === "allowlist");
+      allowBtn.setAttribute("aria-selected", String(next === "allowlist"));
+    }
     if (dirPanel) {
       dirPanel.hidden = next !== "directory";
     }
     if (onlinePanel) {
       onlinePanel.hidden = next !== "online";
     }
+    if (allowPanel) {
+      allowPanel.hidden = next !== "allowlist";
+    }
     if (next === "online") {
       if (options.load !== false && state.authenticated && state.currentPage === "players") {
         void loadOnlinePlayers();
         startOnlinePlayersPolling();
+      }
+    } else if (next === "allowlist") {
+      stopOnlinePlayersPolling();
+      if (options.load !== false && state.authenticated && state.currentPage === "players") {
+        void loadAllowlist();
       }
     } else {
       stopOnlinePlayersPolling();
@@ -11381,6 +12295,10 @@
     const onlineBtn = byId("players-view-online");
     if (onlineBtn) {
       onlineBtn.addEventListener("click", () => setPlayersSubView("online"));
+    }
+    const allowBtn = byId("players-view-allowlist");
+    if (allowBtn) {
+      allowBtn.addEventListener("click", () => setPlayersSubView("allowlist"));
     }
     const refreshBtn = byId("online-players-refresh-btn");
     if (refreshBtn) {
@@ -11492,9 +12410,9 @@
       if (summary) {
         const bd = resp && resp.battleBreakdown ? resp.battleBreakdown : {};
         summary.textContent =
-          `当前在线 ${formatNumber(state.onlinePlayers.totalOnline)} 人 · 战斗中 ${formatNumber(state.onlinePlayers.inBattleCount)} 人` +
+          `在线 ${formatNumber(state.onlinePlayers.totalOnline)} · 战斗 ${formatNumber(state.onlinePlayers.inBattleCount)}` +
           `（PVE ${formatNumber(bd.pve || 0)} / RTA ${formatNumber(bd.rta || 0)} / 代理 ${formatNumber(bd.moh || 0)}）` +
-          ` · 更新于 ${shortClock()}`;
+          ` · ${shortClock()}`;
       }
       setFeedback("online-players-feedback", "");
       renderOnlinePlayersTable();
@@ -11606,7 +12524,7 @@
         showToast(ok ? `已复制 UID ${p.uid}` : `UID: ${p.uid}`, ok ? "success" : "info");
       });
 
-      const kickBtn = createNode("button", "button button-danger-quiet button-xs", "安全踢下线");
+      const kickBtn = createNode("button", "button button-danger-quiet button-xs", "踢下线");
       kickBtn.type = "button";
       kickBtn.disabled = !state.onlinePlayers.kickSupported;
       kickBtn.title = state.onlinePlayers.kickSupported
@@ -12799,6 +13717,468 @@
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     showToast(`已导出 ${entries.length} 条审计记录`, "success");
+  }
+
+  function bindAllowlistEvents() {
+    const refreshBtn = byId("allowlist-refresh-btn");
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", () => {
+        void loadAllowlist();
+      });
+    }
+    const settingsForm = byId("allowlist-settings-form");
+    if (settingsForm) {
+      settingsForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void saveAllowlistSettings();
+      });
+    }
+    const accountForm = byId("allowlist-account-form");
+    if (accountForm) {
+      accountForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void saveAllowlistAccount();
+      });
+    }
+    const resetBtn = byId("allowlist-account-reset-btn");
+    if (resetBtn) {
+      resetBtn.addEventListener("click", () => resetAllowlistAccountForm());
+    }
+    const searchInput = byId("allowlist-search");
+    if (searchInput) {
+      searchInput.addEventListener("input", () => {
+        state.allowlist.query = searchInput.value.trim();
+        renderAllowlistAccountsTable();
+      });
+    }
+    const clearBtn = byId("allowlist-search-clear");
+    if (clearBtn) {
+      clearBtn.addEventListener("click", () => {
+        state.allowlist.query = "";
+        const input = byId("allowlist-search");
+        if (input) input.value = "";
+        renderAllowlistAccountsTable();
+      });
+    }
+  }
+
+  function resetAllowlistAccountForm() {
+    const title = byId("allowlist-account-form-title");
+    if (title) title.textContent = "添加 / 编辑白名单账号";
+    const acct = byId("allowlist-acct-input");
+    const note = byId("allowlist-note-input");
+    const maxDev = byId("allowlist-acct-maxdev-input");
+    const dis = byId("allowlist-acct-disabled");
+    const pinned = byId("allowlist-acct-pinned-input");
+    if (acct) acct.value = "";
+    if (note) note.value = "";
+    if (maxDev) maxDev.value = "";
+    if (dis) dis.checked = false;
+    if (pinned) pinned.value = "";
+  }
+
+  function fillAllowlistAccountForm(entry) {
+    if (!entry) return;
+    const title = byId("allowlist-account-form-title");
+    if (title) title.textContent = `编辑白名单账号：${entry.account}`;
+    const acct = byId("allowlist-acct-input");
+    const note = byId("allowlist-note-input");
+    const maxDev = byId("allowlist-acct-maxdev-input");
+    const dis = byId("allowlist-acct-disabled");
+    const pinned = byId("allowlist-acct-pinned-input");
+    if (acct) {
+      acct.value = entry.account || "";
+      acct.focus();
+    }
+    if (note) note.value = entry.note || "";
+    if (maxDev) maxDev.value = entry.maxDevices !== undefined && entry.maxDevices !== null ? String(entry.maxDevices) : "";
+    if (dis) dis.checked = !!entry.disabled;
+    if (pinned) pinned.value = Array.isArray(entry.allowedDevices) ? entry.allowedDevices.join(", ") : "";
+  }
+
+  async function loadAllowlist(options = {}) {
+    if (state.allowlist.loading) {
+      return;
+    }
+    state.allowlist.loading = true;
+    const refreshBtn = byId("allowlist-refresh-btn");
+    if (refreshBtn && !options.quiet) {
+      setButtonBusy(refreshBtn, true);
+    }
+    try {
+      const data = await requestJSON("/api/allowlist");
+      state.allowlist.data = data;
+      renderAllowlist(data);
+      if (data && data.error) {
+        setFeedback("allowlist-feedback", data.error, "error");
+      } else {
+        setFeedback("allowlist-feedback", "");
+      }
+    } catch (error) {
+      setFeedback("allowlist-feedback", apiErrorMessage(error), "error");
+      if (!options.quiet) {
+        showToast(apiErrorMessage(error), "error");
+      }
+    } finally {
+      state.allowlist.loading = false;
+      if (refreshBtn && !options.quiet) {
+        setButtonBusy(refreshBtn, false);
+      }
+    }
+  }
+
+  function renderAllowlist(data) {
+    const snap = data || { configured: false, posture: "disabled", accounts: [] };
+    const accounts = Array.isArray(snap.accounts) ? snap.accounts : [];
+    const tabCount = byId("players-allowlist-tab-count");
+    if (tabCount) {
+      tabCount.textContent = String(accounts.length);
+    }
+
+    const postureMap = {
+      strict: ["严苛白名单", "positive"],
+      open_register: ["开放自动注册", "info"],
+      disabled: ["未启用", "neutral"],
+      config_error: ["配置异常", "danger"]
+    };
+    const [postureText, postureTone] = postureMap[snap.posture] || ["未知", "neutral"];
+    const postureBadge = byId("allowlist-posture-badge");
+    if (postureBadge) {
+      postureBadge.className = `status-pill status-${postureTone}`;
+      postureBadge.textContent = postureText;
+    }
+
+    const strictBadge = byId("allowlist-strict-badge");
+    if (strictBadge) {
+      strictBadge.hidden = !snap.onlineStrict;
+    }
+
+    const pathSummary = byId("allowlist-path-summary");
+    if (pathSummary) {
+      if (snap.configured && snap.filePath) {
+        pathSummary.textContent = `${snap.filePath} · 实时生效`;
+      } else {
+        pathSummary.textContent = "未配置 AGF_LOGIN_ALLOWLIST_FILE（单机模式）";
+      }
+    }
+
+    const unconfigured = byId("allowlist-unconfigured");
+    const bodyWrap = byId("allowlist-body-wrap");
+    if (unconfigured) unconfigured.hidden = !!snap.configured;
+    if (bodyWrap) bodyWrap.hidden = !snap.configured;
+    if (!snap.configured) {
+      return;
+    }
+
+    const enabledEl = byId("allowlist-opt-enabled");
+    const openRegEl = byId("allowlist-opt-open-reg");
+    const reqDevEl = byId("allowlist-opt-require-dev");
+    const maxDevEl = byId("allowlist-opt-max-devices");
+    if (enabledEl) {
+      enabledEl.checked = !!snap.enabled;
+      enabledEl.disabled = !!snap.onlineStrict;
+    }
+    if (openRegEl) {
+      openRegEl.checked = !!snap.allowOpenRegister;
+      openRegEl.disabled = !!snap.onlineStrict;
+    }
+    if (reqDevEl) {
+      reqDevEl.checked = !!snap.requireDeviceId;
+    }
+    if (maxDevEl) {
+      maxDevEl.value = String(Number.isFinite(Number(snap.defaultMaxDevices)) ? Number(snap.defaultMaxDevices) : 2);
+    }
+
+    renderAllowlistAccountsTable();
+  }
+
+  function renderAllowlistAccountsTable() {
+    const tbody = byId("allowlist-accounts-body");
+    const empty = byId("allowlist-accounts-empty");
+    if (!tbody || !empty) {
+      return;
+    }
+    clearNode(tbody);
+    const snap = state.allowlist.data;
+    const all = snap && Array.isArray(snap.accounts) ? snap.accounts : [];
+    const q = (state.allowlist.query || "").trim().toLowerCase();
+    const filtered = all.filter((item) => {
+      if (!q) return true;
+      if (String(item.account || "").toLowerCase().includes(q)) return true;
+      if (String(item.note || "").toLowerCase().includes(q)) return true;
+      const devs = Array.isArray(item.boundDevices) ? item.boundDevices : [];
+      return devs.some(
+        (d) =>
+          String(d.deviceId || "").toLowerCase().includes(q) ||
+          String(d.deviceModel || "").toLowerCase().includes(q) ||
+          String(d.lastIp || "").toLowerCase().includes(q)
+      );
+    });
+
+    if (!filtered.length) {
+      empty.hidden = false;
+      empty.textContent = q ? `未找到匹配「${state.allowlist.query}」的白名单账号。` : "暂无白名单账号。可在上方表单直接添加。";
+      return;
+    }
+    empty.hidden = true;
+
+    filtered.forEach((item) => {
+      const tr = document.createElement("tr");
+
+      const acctTd = createNode("td", "mono", item.account || "—");
+      const noteTd = createNode("td", "", item.note || "—");
+
+      const statusTd = document.createElement("td");
+      statusTd.appendChild(
+        createNode(
+          "span",
+          `status-pill status-${item.disabled ? "danger" : "positive"}`,
+          item.disabled ? "已禁用" : "允许登录"
+        )
+      );
+
+      const boundList = Array.isArray(item.boundDevices) ? item.boundDevices : [];
+      const effMax = Number(item.effectiveMaxDevices || 0);
+      const quotaText = effMax <= 0 ? `${boundList.length} / 不限` : `${boundList.length} / ${effMax}`;
+      const quotaTd = createNode("td", "mono", item.maxDevices !== undefined && item.maxDevices !== null ? `${quotaText} (定制)` : quotaText);
+
+      const devTd = document.createElement("td");
+      if (!boundList.length) {
+        devTd.appendChild(createNode("span", "muted-text", "尚未绑定设备"));
+      } else {
+        const listEl = createNode("div", "allowlist-device-list");
+        boundList.forEach((dev) => {
+          const chip = createNode("div", "allowlist-device-chip");
+          const meta = createNode("div", "allowlist-device-meta");
+          const headText = [dev.deviceModel || "未知机型", dev.lastIp || ""].filter(Boolean).join(" · ");
+          meta.appendChild(createNode("strong", "", headText));
+          meta.appendChild(
+            createNode(
+              "span",
+              "allowlist-device-id mono",
+              `${dev.deviceId || ""}${dev.lastSeenAt ? ` · 最近 ${formatDateTime(dev.lastSeenAt)}` : ""}`
+            )
+          );
+          const unbindBtn = createNode("button", "button button-quiet button-xs", "解绑");
+          unbindBtn.type = "button";
+          unbindBtn.addEventListener("click", () => {
+            void clearAllowlistDevices(item.account, dev.deviceId || "");
+          });
+          chip.append(meta, unbindBtn);
+          listEl.appendChild(chip);
+        });
+        devTd.appendChild(listEl);
+      }
+
+      const actionsTd = document.createElement("td");
+      const actWrap = createNode("div", "allowlist-row-actions");
+
+      const editBtn = createNode("button", "button button-quiet button-xs", "编辑");
+      editBtn.type = "button";
+      editBtn.addEventListener("click", () => fillAllowlistAccountForm(item));
+
+      const toggleBtn = createNode(
+        "button",
+        `button ${item.disabled ? "button-primary" : "button-quiet"} button-xs`,
+        item.disabled ? "解禁" : "禁用"
+      );
+      toggleBtn.type = "button";
+      toggleBtn.addEventListener("click", () => {
+        void toggleAllowlistAccountDisabled(item);
+      });
+
+      actWrap.append(editBtn, toggleBtn);
+
+      if (boundList.length > 0) {
+        const clearDevBtn = createNode("button", "button button-quiet button-xs", "清空设备");
+        clearDevBtn.type = "button";
+        clearDevBtn.addEventListener("click", () => {
+          void clearAllowlistDevices(item.account, "");
+        });
+        actWrap.appendChild(clearDevBtn);
+      }
+
+      const delBtn = createNode("button", "button button-danger button-xs", "移除");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", () => {
+        void deleteAllowlistAccount(item.account);
+      });
+      actWrap.appendChild(delBtn);
+
+      actionsTd.appendChild(actWrap);
+      tr.append(acctTd, noteTd, statusTd, quotaTd, devTd, actionsTd);
+      tbody.appendChild(tr);
+    });
+  }
+
+  async function saveAllowlistSettings() {
+    if (state.allowlist.saving) return;
+    const btn = byId("allowlist-save-settings-btn");
+    const enabledEl = byId("allowlist-opt-enabled");
+    const openRegEl = byId("allowlist-opt-open-reg");
+    const reqDevEl = byId("allowlist-opt-require-dev");
+    const maxDevEl = byId("allowlist-opt-max-devices");
+
+    const maxDev = Number.parseInt(maxDevEl ? maxDevEl.value : "1", 10);
+    if (!Number.isFinite(maxDev) || maxDev < 0 || maxDev > 100) {
+      setFeedback("allowlist-feedback", "默认最大设备数必须在 0~100 之间。", "error");
+      return;
+    }
+
+    state.allowlist.saving = true;
+    if (btn) setButtonBusy(btn, true);
+    try {
+      const data = await requestJSON("/api/allowlist/settings", {
+        method: "POST",
+        body: {
+          enabled: enabledEl ? enabledEl.checked : true,
+          allowOpenRegister: openRegEl ? openRegEl.checked : false,
+          requireDeviceId: reqDevEl ? reqDevEl.checked : true,
+          defaultMaxDevices: maxDev
+        }
+      });
+      state.allowlist.data = data;
+      renderAllowlist(data);
+      setFeedback("allowlist-feedback", "白名单全局策略已保存并即时生效。", "success");
+      showToast("白名单全局策略已保存", "success");
+    } catch (error) {
+      setFeedback("allowlist-feedback", apiErrorMessage(error), "error");
+      showToast(apiErrorMessage(error), "error");
+    } finally {
+      state.allowlist.saving = false;
+      if (btn) setButtonBusy(btn, false);
+    }
+  }
+
+  async function saveAllowlistAccount() {
+    if (state.allowlist.saving) return;
+    const acctInput = byId("allowlist-acct-input");
+    const noteInput = byId("allowlist-note-input");
+    const maxDevInput = byId("allowlist-acct-maxdev-input");
+    const disInput = byId("allowlist-acct-disabled");
+    const pinnedInput = byId("allowlist-acct-pinned-input");
+    const btn = byId("allowlist-account-save-btn");
+
+    const account = acctInput ? acctInput.value.trim() : "";
+    if (!account) {
+      setFeedback("allowlist-feedback", "请输入要添加或编辑的登录账号。", "error");
+      if (acctInput) acctInput.focus();
+      return;
+    }
+
+    let maxDevices = null;
+    const rawMax = maxDevInput ? maxDevInput.value.trim() : "";
+    if (rawMax !== "") {
+      const parsed = Number.parseInt(rawMax, 10);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
+        setFeedback("allowlist-feedback", "单账号最大设备数必须在 0~100 之间，或留空跟随默认。", "error");
+        return;
+      }
+      maxDevices = parsed;
+    }
+
+    const allowedDevices = pinnedInput && pinnedInput.value.trim()
+      ? pinnedInput.value.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean)
+      : [];
+
+    state.allowlist.saving = true;
+    if (btn) setButtonBusy(btn, true);
+    try {
+      const data = await requestJSON("/api/allowlist/account", {
+        method: "POST",
+        body: {
+          account,
+          note: noteInput ? noteInput.value.trim() : "",
+          disabled: disInput ? disInput.checked : false,
+          maxDevices,
+          allowedDevices
+        }
+      });
+      state.allowlist.data = data;
+      renderAllowlist(data);
+      resetAllowlistAccountForm();
+      setFeedback("allowlist-feedback", `白名单账号 ${account} 已保存并实时生效。`, "success");
+      showToast(`已保存白名单账号 ${account}`, "success");
+    } catch (error) {
+      setFeedback("allowlist-feedback", apiErrorMessage(error), "error");
+      showToast(apiErrorMessage(error), "error");
+    } finally {
+      state.allowlist.saving = false;
+      if (btn) setButtonBusy(btn, false);
+    }
+  }
+
+  async function toggleAllowlistAccountDisabled(item) {
+    if (!item || !item.account || state.allowlist.saving) return;
+    const nextDisabled = !item.disabled;
+    state.allowlist.saving = true;
+    try {
+      const data = await requestJSON("/api/allowlist/account", {
+        method: "POST",
+        body: {
+          account: item.account,
+          note: item.note || "",
+          disabled: nextDisabled,
+          maxDevices: item.maxDevices !== undefined ? item.maxDevices : null,
+          allowedDevices: Array.isArray(item.allowedDevices) ? item.allowedDevices : []
+        }
+      });
+      state.allowlist.data = data;
+      renderAllowlist(data);
+      showToast(`账号 ${item.account} 已${nextDisabled ? "禁用" : "解禁"}`, "success");
+    } catch (error) {
+      setFeedback("allowlist-feedback", apiErrorMessage(error), "error");
+      showToast(apiErrorMessage(error), "error");
+    } finally {
+      state.allowlist.saving = false;
+    }
+  }
+
+  async function deleteAllowlistAccount(account) {
+    if (!account || state.allowlist.saving) return;
+    if (!window.confirm(`确定从白名单移除账号「${account}」？移除后同时清空其已绑定设备记录。`)) {
+      return;
+    }
+    state.allowlist.saving = true;
+    try {
+      const data = await requestJSON("/api/allowlist/account/delete", {
+        method: "POST",
+        body: { account, clearBindings: true }
+      });
+      state.allowlist.data = data;
+      renderAllowlist(data);
+      showToast(`已从白名单移除 ${account}`, "success");
+    } catch (error) {
+      setFeedback("allowlist-feedback", apiErrorMessage(error), "error");
+      showToast(apiErrorMessage(error), "error");
+    } finally {
+      state.allowlist.saving = false;
+    }
+  }
+
+  async function clearAllowlistDevices(account, deviceId) {
+    if (!account || state.allowlist.saving) return;
+    const tip = deviceId
+      ? `确定解绑账号「${account}」的设备 ${deviceId}？`
+      : `确定清空账号「${account}」的全部已绑定设备？`;
+    if (!window.confirm(tip)) {
+      return;
+    }
+    state.allowlist.saving = true;
+    try {
+      const data = await requestJSON("/api/allowlist/devices/clear", {
+        method: "POST",
+        body: { account, deviceId }
+      });
+      state.allowlist.data = data;
+      renderAllowlist(data);
+      showToast(deviceId ? `已解绑设备 ${deviceId}` : `已清空 ${account} 的绑定设备`, "success");
+    } catch (error) {
+      setFeedback("allowlist-feedback", apiErrorMessage(error), "error");
+      showToast(apiErrorMessage(error), "error");
+    } finally {
+      state.allowlist.saving = false;
+    }
   }
 
   document.addEventListener("DOMContentLoaded", init, { once: true });

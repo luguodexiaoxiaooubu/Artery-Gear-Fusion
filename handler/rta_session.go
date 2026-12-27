@@ -141,15 +141,19 @@ func (h *RTAHandler) handleRTAMain(uid int32) DomainReply {
 	if h.liveCoord() != nil {
 		return h.liveHandleRTAMain(uid)
 	}
+	res := h.resolveRTAState(time.Now().Unix())
 	rta, _ := h.rtaSnapshot(uid)
+	banList := h.rtaEffectiveBanList(rta, res)
 	if rta == nil {
-		return DomainReply{Rsp: pb.BuildRTAMainS2C(int32(pb.Err_Success), 0, 0, 0, nil, 0, 0, 0, 0, 0, false, 0)}
+		return DomainReply{Rsp: pb.BuildRTAMainS2CWithWindow(int32(pb.Err_Success), 0, 0, 0, banList, 0, 0, 0, 0, 0, false, 0,
+			int32(res.EffectiveStart), int32(res.EffectiveEnd), h.cfg != nil)}
 	}
 	inRoom := rta.InRoom && rta.RoomID != 0 && rta.RoomStatus < rtaPhaseEnd
-	return DomainReply{Rsp: pb.BuildRTAMainS2C(int32(pb.Err_Success),
-		rta.RepeatedWinNum, rta.WinNum, rta.LoseNum, rta.BanList,
+	return DomainReply{Rsp: pb.BuildRTAMainS2CWithWindow(int32(pb.Err_Success),
+		rta.RepeatedWinNum, rta.WinNum, rta.LoseNum, banList,
 		rta.Rank, rta.Score, rta.PlacementNum, rta.PlacementAll, rta.DrawNum,
-		inRoom, rta.LastBattleTime)}
+		inRoom, rta.LastBattleTime,
+		int32(res.EffectiveStart), int32(res.EffectiveEnd), h.cfg != nil)}
 }
 
 // ---- 300002 RTAMatch ----
@@ -165,18 +169,31 @@ func (h *RTAHandler) handleRTAMatch(uid int32) DomainReply {
 	if !h.store.HasPlayer(uid) {
 		return DomainReply{Rsp: pb.BuildRTAMatchS2C(int32(pb.Err_ParamError), 0)}
 	}
-	pool := h.rtaShadowPool(uid)
+	now := time.Now()
+	res := h.resolveRTAState(now.Unix())
+	if !res.Open {
+		return DomainReply{Rsp: pb.BuildRTAMatchS2C(rtaMatchClosedErrCode(res), 0)}
+	}
+	rawPool := h.rtaShadowPool(uid)
+	pool := make([]model.RTAPick, 0, len(rawPool))
+	for _, p := range rawPool {
+		if !h.isTableSystemBanned(res.BanList, p.TableID) {
+			pool = append(pool, p)
+		}
+	}
 	if len(pool) < rtaPicksPerSide {
 		// 机库不足 5 名战姬无法完成 5 选（客户端选人面板会拿不满），如实回错而不是让流程卡死。
 		log.Printf("[RTA] 300002 uid=%d 机库战姬不足（%d）无法匹配", uid, len(pool))
 		return DomainReply{Rsp: pb.BuildRTAMatchS2C(int32(pb.Err_ParamError), 0)}
 	}
-	now := time.Now()
 	roomID := now.UnixMilli()
 	var snap model.RTAState
 	if _, err := h.store.WithCombat(uid, func(c *model.CombatState, p *model.Player) error {
 		rta := storage.EnsureRTALocked(p)
-		season := rta.SeasonID
+		season := res.SeasonID
+		if season == 0 {
+			season = rta.SeasonID
+		}
 		if season == 0 {
 			if active, ok := h.cfg.ActiveRTASeason(now.Unix()); ok {
 				season = active.ID
@@ -193,6 +210,7 @@ func (h *RTAHandler) handleRTAMatch(uid int32) DomainReply {
 			PlacementNum:   rta.PlacementNum,
 			PlacementAll:   rta.PlacementAll,
 			LastBattleTime: rta.LastBattleTime,
+			BanList:        append([]int32(nil), res.BanList...),
 			IntDatas:       rta.IntDatas,
 			Platform:       rta.Platform,
 			InRoom:         true,

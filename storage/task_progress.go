@@ -570,6 +570,42 @@ func (s *Store) ConsumeNewlyFinishedTaskIDs(uid int32) []int32 {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.consumeNewlyFinishedLocked(uid)
+}
+
+// ConsumeTaskChanges drains both queues atomically. Full lists and claim
+// responses already include partial rows, so they need no additional copies.
+func (s *Store) ConsumeTaskChanges(uid int32, fullList bool) ([]int32, []*model.PlayerTaskProgress) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	newly := s.consumeNewlyFinishedLocked(uid)
+	ids := s.partialTaskIDs[uid]
+	delete(s.partialTaskIDs, uid)
+	if fullList || len(newly) > 0 || len(ids) == 0 {
+		return newly, nil
+	}
+	rows := make([]*model.PlayerTaskProgress, 0, len(ids))
+	for id := range ids {
+		if t := s.playerTasks[uid][id]; t != nil && t.State == model.TaskStateDoing {
+			cp := *t
+			rows = append(rows, &cp)
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].TaskID < rows[j].TaskID })
+	return nil, rows
+}
+
+func (s *Store) markPartialTaskLocked(uid, taskID int32) {
+	if s.partialTaskIDs == nil {
+		s.partialTaskIDs = make(map[int32]map[int32]struct{})
+	}
+	if s.partialTaskIDs[uid] == nil {
+		s.partialTaskIDs[uid] = make(map[int32]struct{})
+	}
+	s.partialTaskIDs[uid][taskID] = struct{}{}
+}
+
+func (s *Store) consumeNewlyFinishedLocked(uid int32) []int32 {
 	set := s.newlyFinishedTasks[uid]
 	if len(set) == 0 {
 		return nil
@@ -674,6 +710,9 @@ func (s *Store) recomputeFunType30Locked(uid int32, cfgMgr *config.ConfigManager
 			t.State = model.TaskStateDoing
 		}
 		t.Time = pb.NextSyncUpdateTimeMS()
+		if t.State == model.TaskStateDoing {
+			s.markPartialTaskLocked(uid, taskID)
+		}
 		if t.State == model.TaskStateCanGet && before != model.TaskStateCanGet {
 			cp := *t
 			newly = append(newly, &cp)
@@ -758,6 +797,9 @@ func (s *Store) recomputeTaskProgressLocked(uid int32) []*model.PlayerTaskProgre
 			t.State = model.TaskStateDoing
 		}
 		t.Time = pb.NextSyncUpdateTimeMS()
+		if t.State == model.TaskStateDoing {
+			s.markPartialTaskLocked(uid, taskID)
+		}
 		if t.State == model.TaskStateCanGet && before != model.TaskStateCanGet {
 			cp := *t
 			newly = append(newly, &cp)

@@ -22,15 +22,18 @@ const (
 )
 
 type t60Action struct {
-	Stageparam  int32
-	ActorSide   UnitSide
-	ActorPos    int32
-	TargetSide  UnitSide
-	TargetPos   int32
-	DamageValue int32
-	DmgType     int32 // 必须显式传入（1=普通, 2=闪避, 3=暴击）；禁止零值静默回落。
-	FinalHp     int32
-	FinalShield int32
+	reviveSeq      uint64
+	actorOwner     *CombatFighter // counter dedup must not cross a slot replacement
+	ordinaryAssist bool           // Help 100701 only. Named assists and follow-ups have their own presentation.
+	Stageparam     int32
+	ActorSide      UnitSide
+	ActorPos       int32
+	TargetSide     UnitSide
+	TargetPos      int32
+	DamageValue    int32
+	DmgType        int32 // 必须显式传入（1=普通, 2=闪避, 3=暴击）；禁止零值静默回落。
+	FinalHp        int32
+	FinalShield    int32
 	// 真实行动段必须带被触发技能的 Skillsum/Skillbranch/Skillov，否则客户端
 	// CombatDataManager.lua:256-257 取不到表，无法演出。
 	SkillSumID    int32
@@ -62,6 +65,8 @@ func newT60Action(stageparam int32, actor, target *CombatFighter, sk *CombatSkil
 		sumID, branchID, ovID = sk.SumID, sk.BranchID, sk.OverviewID
 	}
 	return t60Action{
+		reviveSeq:     actor.reviveSeq,
+		actorOwner:    actor,
 		Stageparam:    stageparam,
 		ActorSide:     actor.Side,
 		ActorPos:      actor.Position,
@@ -125,6 +130,14 @@ func (e *CombatEngine) enqueueT60ActionLocked(stageparam int32, actor, target *C
 		return
 	}
 	e.t60Actions = append(e.t60Actions, newT60Action(stageparam, actor, target, sk, out, batchKey))
+	if e.observations != nil {
+		v := BattleEvent{Kind: "reaction", Actor: actor.Position, ActorSide: actor.Side, Target: target.Position, TargetSide: target.Side, Index: stageparam, Counter: stageparam == 3, Value: out.Dmg}
+		if sk != nil {
+			v.Skill = sk.OverviewID
+			v.Slot = sk.SkillPos
+		}
+		e.observeLocked(v)
+	}
 	if notifySpecialHit {
 		e.t114OnSpecialHitLocked(target, stageparam)
 	}
@@ -176,6 +189,10 @@ func (e *CombatEngine) t60RollBasisPointsLocked(target *CombatFighter, permyriad
 // 优先取 1 号槽；若 1 号槽被被动（如 15003086）占槽或缺少 SumID/BranchID，则按槽位升序
 // 顺延首个合法主动技能，避免把 level1={} 被动当作 6018 动作 ID 入队。
 func t60UsableBasicSkill(f *CombatFighter) *CombatSkill {
+	return t60ReactionSkill(f, false)
+}
+
+func t60ReactionSkill(f *CombatFighter, basicOnly bool) *CombatSkill {
 	if f == nil || len(f.Skills) == 0 {
 		return nil
 	}
@@ -202,8 +219,10 @@ func t60UsableBasicSkill(f *CombatFighter) *CombatSkill {
 		}
 		return nil
 	}
-	if s1 := resolveUsable(f.Skills[1]); s1 != nil {
-		return s1
+	if s1 := f.Skills[1]; s1 != nil && (!basicOnly || s1.SkillPos == 0 || s1.SkillPos == 1) {
+		if u := resolveUsable(s1); u != nil {
+			return u
+		}
 	}
 	slots := t114SortedSlots(f)
 	for _, slot := range slots {
@@ -212,6 +231,9 @@ func t60UsableBasicSkill(f *CombatFighter) *CombatSkill {
 				return u
 			}
 		}
+	}
+	if basicOnly {
+		return nil
 	}
 	for _, slot := range slots {
 		if u := resolveUsable(f.Skills[slot]); u != nil {
@@ -254,6 +276,9 @@ func (e *CombatEngine) t60QueueCounterForHitLocked(victim, attacker *CombatFight
 	if t225HasControl(victim) {
 		return
 	}
+	if e.BattleType == 18 && !e.shadowSim && victim.Position > 0 && victim.Position < 16 {
+		e.ensureRTABeliefLocked().units[e.rtaBeliefSlotIdxLocked(victim.Side)][victim.Position].opportunities++
+	}
 	counterRate := victim.Counter + victim.T114CounterBonus + superCatCounterPermyriad(victim) + fighterCounterRateBuffPermyriad(victim) + oathCounterPermyriad(victim)
 	if counterRate <= 0 {
 		return
@@ -262,6 +287,7 @@ func (e *CombatEngine) t60QueueCounterForHitLocked(victim, attacker *CombatFight
 	if !e.t60RollBasisPointsLocked(victim, counterRate, "t60:counter", 0) {
 		return
 	}
+	e.observeRTACounterLocked(victim)
 	// HERO-P0-02: SP 蕾拉 (15021502/05/08/10) 反击时用「裂隙箭雨」替代普攻反击，
 	// 严格在反击率掷骰通过且未受控/未封被动后触发一次，杜绝必反与双反击。
 	if _, slot := t35LifestealProfileSlot(victim); slot != 0 && !e.passivesDisabled && !e.fighterHasPassiveLockLocked(victim) {
@@ -271,6 +297,14 @@ func (e *CombatEngine) t60QueueCounterForHitLocked(victim, attacker *CombatFight
 			e.wbFieldRuleOnCounterHitLocked(victim, attacker)
 			return
 		}
+	}
+	// 猎犬蕾拉 S2（15000202）：反击时使用「自锐性航弹」(15000205) 替代普攻反击，
+	// 与 SP 蕾拉 HERO-P0-02 同构，仅在真实反击率掷骰通过且未受控/未封被动后触发。
+	if !e.passivesDisabled && !e.fighterHasPassiveLockLocked(victim) && e.b03LeilaCounterLocked(victim, attacker) {
+		e.t114OnSpecialHitLocked(attacker, 3)
+		e.t216MeiCounterHealLocked(victim)
+		e.wbFieldRuleOnCounterHitLocked(victim, attacker)
+		return
 	}
 	if sk := b26NamedCounterSkill(victim); sk != nil {
 		// 同一暴击由原受暴击入口保证一次；普通命中成功骰后用真持有具名版。
@@ -420,7 +454,8 @@ func (e *CombatEngine) t60QueueAdditionLocked(actor, target *CombatFighter) {
 		if ally == nil || ally == actor || ally.IsDead || IsFighterStunned(ally) || fighterHasSkillLock(ally) {
 			continue
 		}
-		if t60UsableBasicSkill(ally) == nil {
+		basicSk := t60ReactionSkill(ally, true)
+		if basicSk == nil {
 			continue
 		}
 		// HOOK_B02（组02 t14）：布鲁援助率加成；常规援助率封顶 20%（99900107 = 200‰ = 2000bp）。
@@ -455,6 +490,17 @@ func (e *CombatEngine) t60QueueAdditionLocked(actor, target *CombatFighter) {
 			ally.L04AssistRateUp = false
 			return
 		}
+		// 猎犬蕾拉 S2（15000202）：援护攻击时使用「自锐性航弹」(15000205) 替代普攻援护。
+		if !e.passivesDisabled && !e.fighterHasPassiveLockLocked(ally) {
+			e.executingAssist = true
+			leilaAssist := e.b03LeilaAssistLocked(ally, target)
+			e.executingAssist = prevAssist
+			if leilaAssist {
+				e.t114OnSpecialHitLocked(target, 4)
+				ally.L04AssistRateUp = false
+				return
+			}
+		}
 		// t16 H8：原文「援护攻击时，使用「决斗狂热」进行攻击」——援助者持有基础、
 		// 专武或周回具名载体时按自己的 held 行结算并保留真实暴击类型。
 		var duelOut singleHitOutcome
@@ -469,17 +515,18 @@ func (e *CombatEngine) t60QueueAdditionLocked(actor, target *CombatFighter) {
 			}
 		}
 		if !duelQueued {
-			basicSk := t60UsableBasicSkill(ally)
 			if hasDuelOut {
 				if duelOut.Dmg < 1 {
 					duelOut.Dmg = 1
 				}
 				e.enqueueT60ActionLocked(4, ally, target, basicSk, duelOut, "", false)
 			} else {
-				e.queueSingleHitActionLocked(singleHitActionSpec{
+				if _, queued := e.queueSingleHitActionLocked(singleHitActionSpec{
 					Stageparam: 4, Actor: ally, Target: target, Skill: basicSk,
 					Rate: 1.0, Kind: oathAttackAssist,
-				})
+				}); queued {
+					e.t60Actions[len(e.t60Actions)-1].ordinaryAssist = true
+				}
 			}
 		}
 		// t114 G20：友方受到单体追加/援助时持有者推条（15010911/12）。

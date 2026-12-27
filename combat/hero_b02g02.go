@@ -159,11 +159,11 @@ func b02ShuraCastGain(ovID, level int32) (int32, bool) {
 }
 
 func b02ShuraAddCP(f *CombatFighter, delta int32) {
-	if f == nil || delta <= 0 {
+	if f == nil || delta <= 0 || f.BaseCP <= 0 {
 		return
 	}
 	f.CP += delta
-	if f.BaseCP > 0 && f.CP > f.BaseCP {
+	if f.CP > f.BaseCP {
 		f.CP = f.BaseCP
 	}
 }

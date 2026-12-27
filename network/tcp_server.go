@@ -114,6 +114,10 @@ type TCPServer struct {
 	combatEngineMu sync.RWMutex
 	combatEngines  map[int32]*combat.CombatEngine
 
+	// offlineMOH 管理 3011 离线代理作战的后台托管协程（可与 HTTPGateway 共享同一实例）。
+	offlineMOHMu sync.RWMutex
+	offlineMOH   *OfflineMOHManager
+
 	// onlineMetaMu protects connMeta (per-connection metadata for GM online
 	// player inspection and safe admin kick). Leaf lock: never acquire Store,
 	// CombatEngine, RTA, or conn.Close() while holding onlineMetaMu.
@@ -212,12 +216,37 @@ func NewTCPServer(addr string, store *storage.Store) *TCPServer {
 		gmLiveSessions:    make(map[int32]map[*gmLiveSession]struct{}),
 		sectionObs:        make(map[string]SectionSourceObservation),
 		combatEngines:     make(map[int32]*combat.CombatEngine),
+		offlineMOH:        NewOfflineMOHManager(store),
 		connMeta:          make(map[net.Conn]*tcpConnMeta),
 		metrics:           DefaultRuntimeMetrics(),
 	}
 	s.combat.RTA.EnableLiveTwoPlayer(s.pushToRTAUID)
 	registerGuildPushServer(store, s)
 	return s
+}
+
+// OfflineMOHManager 返回当前 TCPServer 绑定的离线代理作战托管器。
+func (s *TCPServer) OfflineMOHManager() *OfflineMOHManager {
+	if s == nil {
+		return nil
+	}
+	s.offlineMOHMu.RLock()
+	defer s.offlineMOHMu.RUnlock()
+	return s.offlineMOH
+}
+
+// SetOfflineMOHManager 替换 TCPServer 的离线代理托管器（用于在 apprun 或单测中与 HTTPGateway 共享同一实例）。
+func (s *TCPServer) SetOfflineMOHManager(mgr *OfflineMOHManager) {
+	if s == nil {
+		return
+	}
+	s.offlineMOHMu.Lock()
+	old := s.offlineMOH
+	s.offlineMOH = mgr
+	s.offlineMOHMu.Unlock()
+	if old != nil && old != mgr {
+		old.StopAll()
+	}
 }
 
 // registerCombatEngine 登记/注销某 uid 的活动战斗引擎。
@@ -370,6 +399,9 @@ func (s *TCPServer) Stop() error {
 		}
 	})
 	s.wg.Wait()
+	if mgr := s.OfflineMOHManager(); mgr != nil {
+		mgr.StopAll()
+	}
 	s.stopChatBroadcasts()
 	return nil
 }
@@ -636,6 +668,13 @@ func (s *TCPServer) cleanupConnSession(conn net.Conn, state *tcpConnState, sessi
 	}
 	s.detachConnSession(conn, state)
 	s.releasePromotionIdentity(state)
+	// 战斗 TCP（serverType != 3 聊天、!= 4/5 RTA）断开时，若玩家已开启 3011 离线继续且
+	// 当前存在未封存代理作战会话，则把后续轮次交接给服务端后台托管继续推进。
+	if uid > 0 && serverType != 3 && serverType != 4 && serverType != 5 {
+		if mgr := s.OfflineMOHManager(); mgr != nil {
+			mgr.MaybeStartOnDisconnect(uid, finalReason)
+		}
+	}
 }
 
 // prepareSocketLogin detaches the previous identity before the login packet is
@@ -1117,10 +1156,11 @@ func (s *TCPServer) handleConn(conn net.Conn, state *tcpConnState) {
 
 			// Serialize same-UID TCP business dispatch with HTTP gateway via shared Store.LockUID.
 			// Lock order: gmLive.opMu -> Store.LockUID -> Store.saveMu -> Store.mu -> RTA/Combat.
-			if state.uid > 0 && s.store != nil &&
+			lockBusinessUID := state.uid > 0 && s.store != nil &&
 				pkt.MsgID != int32(pb.Cmd_HeartBeat) &&
 				pkt.MsgID != 5001 &&
-				pkt.MsgID != int32(pb.CmdEnum_CmdEnum_RTALogin) {
+				pkt.MsgID != int32(pb.CmdEnum_CmdEnum_RTALogin)
+			if lockBusinessUID {
 				defer s.store.LockUID(state.uid)()
 			}
 
@@ -1207,17 +1247,16 @@ func (s *TCPServer) handleConn(conn net.Conn, state *tcpConnState) {
 					writeTCPPacket(conn, state, int32(pb.CmdEnum_CmdEnum_FunctionPush), fpBytes)
 					log.Printf("[TCP] Pushed 10023 FunctionPush uid=%d msgId=%d added=%v", uidBefore, pkt.MsgID, added)
 				}
-				if s.store != nil && s.taskHandler != nil {
-					if newly := s.store.ConsumeNewlyFinishedTaskIDs(uidBefore); len(newly) > 0 {
-						tlBytes, extra := s.taskHandler.BuildTaskListPushWithNewly(uidBefore)
-						newly = mergeUniqueTaskIDs(newly, extra)
+				// Heartbeats and handshakes cannot drain progress from a concurrent operation.
+				if lockBusinessUID && s.taskHandler != nil {
+					if tlBytes, newly := pendingTaskPush(s.taskHandler, uidBefore); len(tlBytes) > 0 || len(newly) > 0 {
 						if len(tlBytes) > 0 {
 							writeTCPPacket(conn, state, int32(pb.CmdEnum_CmdEnum_TaskListPush), tlBytes)
 						}
 						if push8006 := pb.MarshalFinishTaskPush(newly); len(push8006) > 0 {
 							writeTCPPacket(conn, state, int32(pb.CmdEnum_CmdEnum_FinishTaskPush), push8006)
 						}
-						log.Printf("[TCP] Pushed 8003/8006 TaskPush uid=%d msgId=%d newly=%v", uidBefore, pkt.MsgID, newly)
+						log.Printf("[TCP] TaskPush uid=%d msgId=%d newly=%v", uidBefore, pkt.MsgID, newly)
 					}
 				}
 			}
@@ -1445,6 +1484,13 @@ func (s *TCPServer) dispatchWithErr(conn net.Conn, pkt *TCPPacket, state *tcpCon
 			state.uid, pkt.MsgID, remoteAddrString(conn))
 		s.sendTCPError(conn, state, int32(pb.Err_TokenError))
 		return "rta_scope_rejected"
+	}
+
+	// Authenticated gameplay only. The connection loop already holds LockUID.
+	if scope := trainingScopeForCommand(pkt.MsgID); scope != 0 && state.serverType != 5 && s.isLoginInfoServedForState(state, state.uid) {
+		if before := s.experienceHandler.WatchTraining(state.uid, scope); before != nil {
+			defer s.pushTrainingProgress(conn, state, state.uid, before)
+		}
 	}
 
 	switch pb.CmdEnum(pkt.MsgID) {

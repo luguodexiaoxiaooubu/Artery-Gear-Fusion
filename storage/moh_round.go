@@ -35,6 +35,7 @@ const (
 	optKeyAutoSellEquip   = 3004
 	optKeyAutoSellAG      = 3005
 	optKeyAutoBuyStrength = 3006
+	optKeyMultipleOffline = 3011
 	optKeyRewardMul       = 3012
 	optKeyAutoSellEquipQ  = 3013
 	// optKeyOnHooking 是 3008 = CONST.SETTING_TYPE.IS_MULTIPLE_ONHOOKING
@@ -108,6 +109,7 @@ func (s *Store) mohSettingsLocked(uid int32) *model.MOHSettings {
 		AutoSellAG:      mohIntOption(p, optKeyAutoSellAG),
 		AutoBuyStrength: mohIntOption(p, optKeyAutoBuyStrength),
 		RewardMul:       mohIntOption(p, optKeyRewardMul),
+		ContinueOffline: mohIntOption(p, optKeyMultipleOffline) == 1,
 	}
 	// 客户端没传 3001（老版本 / 设置面板未打开）时按服务端硬上限跑，
 	// 真正的停止仍由「满级 / 失败 / 3008=0」把控。
@@ -183,10 +185,12 @@ func (s *Store) SettleOnHookRound(uid, sectionID int32, isWin bool, support []in
 		moh.SealedAt = now
 		res := &OnHookRoundResult{Stopped: "duration", Rounds: int32(len(moh.Rounds))}
 		if err := s.freezeMOHFinalReportLocked(uid, pve, moh, res.Stopped); err != nil {
+			moh.OfflineActive = false
 			s.mohClearOnHookingOptionLocked(uid)
 			s.savePlayerLocked(uid)
 			return res, err
 		}
+		moh.OfflineActive = false
 		s.mohClearOnHookingOptionLocked(uid)
 		s.savePlayerLocked(uid)
 		log.Printf("[MOH] round skip uid=%d: session too long (%ds)", uid, now-moh.StartedAt)
@@ -206,10 +210,12 @@ func (s *Store) SettleOnHookRound(uid, sectionID int32, isWin bool, support []in
 		moh.SealedAt = now
 		res := &OnHookRoundResult{Stopped: "count", Rounds: int32(len(moh.Rounds))}
 		if err := s.freezeMOHFinalReportLocked(uid, pve, moh, res.Stopped); err != nil {
+			moh.OfflineActive = false
 			s.mohClearOnHookingOptionLocked(uid)
 			s.savePlayerLocked(uid)
 			return res, err
 		}
+		moh.OfflineActive = false
 		s.mohClearOnHookingOptionLocked(uid)
 		s.savePlayerLocked(uid)
 		log.Printf("[MOH] round skip uid=%d: plan reached (%d/%d)", uid, len(moh.Rounds), limit)
@@ -375,6 +381,21 @@ func (s *Store) SettleOnHookRound(uid, sectionID int32, isWin bool, support []in
 	}
 
 	moh.Rounds = append(moh.Rounds, round)
+	// 记录实测单轮耗时（仅在在线推进期间更新，避免被离线节流间隔自反馈污染）。
+	if !moh.OfflineActive {
+		prevAt := moh.LastRoundAt
+		if prevAt <= 0 {
+			prevAt = moh.StartedAt
+		}
+		if elapsed := now - prevAt; elapsed >= 5 && elapsed <= 300 {
+			if moh.AvgRoundSec <= 0 {
+				moh.AvgRoundSec = int32(elapsed)
+			} else {
+				moh.AvgRoundSec = int32((int64(moh.AvgRoundSec)*2 + elapsed) / 3)
+			}
+		}
+	}
+	moh.LastRoundAt = now
 	res.Recorded = true
 	res.Rounds = int32(len(moh.Rounds))
 
@@ -409,10 +430,12 @@ func (s *Store) SettleOnHookRound(uid, sectionID int32, isWin bool, support []in
 		moh.SealedAt = now
 		res.Stopped = stop
 		if err := s.freezeMOHFinalReportLocked(uid, pve, moh, stop); err != nil {
+			moh.OfflineActive = false
 			s.mohClearOnHookingOptionLocked(uid)
 			s.savePlayerLocked(uid)
 			return res, err
 		}
+		moh.OfflineActive = false
 		// t226：收线时把存档里的 3008 也清回 "0"。
 		//
 		// 客户端那一份靠 6030 → EndOnHook() 清；服务端这一份若留着 "1"，
@@ -596,12 +619,16 @@ func (s *Store) mohAutoSellEquipsLocked(uid int32, cfg *config.ConfigManager, st
 		if !ok || equipCfg == nil {
 			continue
 		}
-		if equipCfg.Star > st.AutoSellEquip || equipCfg.Quality > st.AutoSellEquipQ {
+		effQuality := e.Quality
+		if effQuality <= 0 {
+			effQuality = equipCfg.Quality
+		}
+		if equipCfg.Star > st.AutoSellEquip || effQuality > st.AutoSellEquipQ {
 			continue
 		}
 		factor := int32(100)
-		if int(equipCfg.Quality) >= 1 && int(equipCfg.Quality) <= len(factors) {
-			factor = factors[equipCfg.Quality-1]
+		if int(effQuality) >= 1 && int(effQuality) <= len(factors) {
+			factor = factors[effQuality-1]
 		}
 		gold += int64(equipCfg.Price) * int64(factor) / 100
 		for _, c := range mohEquipMaterialCost(cfg, growth, e, equipCfg) {

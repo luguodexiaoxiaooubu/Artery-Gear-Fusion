@@ -537,6 +537,7 @@ type MapUnitCarryover struct {
 // MapCarryoverState persists squad carryover on BattleSession so disconnect/reconnect/5001 relogin
 // mid-map preserves damaged HP, dead units, skill cooldowns, weary/rejection, and support energy.
 type MapCarryoverState struct {
+	EncounterJSON    string                      `json:"encounter,omitempty"`
 	SectionID        int32                       `json:"section_id"`
 	PlaySessionID    string                      `json:"play_session_id"`
 	BattleType       int32                       `json:"battle_type"`
@@ -775,8 +776,16 @@ type PlayerWeeklyBoss struct {
 	ClearLevels []int32 `json:"clear_levels"`
 	// ClearedAt 记录各关最近一次通关时间（Unix 秒），仅排查用。
 	ClearedAt map[int32]int64 `json:"cleared_at,omitempty"`
-	// MopupClaimed 记录本周已领取过自动扫荡奖励的关卡 id（防重复领取）。
+	// MopupClaimed 记录本周已领取过自动扫荡奖励的扫荡目标关 ID（防重复领取）。
 	MopupClaimed []int32 `json:"mopup_claimed"`
+	// MaxHistoryLevel 是跨周永久保留的「历史最高已通关关卡 ID」（WeeklybossData_Xls id；0 表示从未通关）。
+	// 用于 2005/2006 的 weeklyBoss.maxHistoryLevel 展示与跨周重置时的自动扫荡目标推导。
+	// 老存档缺键为 0，由 storage.ensureWeeklyBossLocked 幂等从既有 ClearLevels 回填。
+	MaxHistoryLevel int32 `json:"max_history_level,omitempty"`
+	// PendingMopupLevel 是本周跨周自动扫荡后待通过 16001 领取奖励的扫荡目标关 ID
+	//（= WeeklybossData_Xls[MaxHistoryLevel].mopupLevel，如 1005..10005 / 11005 / 13005；0 表示无待领扫荡）。
+	// 16001 成功发奖后清零并记入 MopupClaimed，防重领且跨重启幂等。
+	PendingMopupLevel int32 `json:"pending_mopup_level,omitempty"`
 	// RefreshTime 是本周刷新时间点（Unix 秒，下周一 05:00）。
 	//
 	// 【t9：不要把它复用成「已播报周」标记】
@@ -864,8 +873,16 @@ type MOHSession struct {
 	ManualStoppedAt int64 `json:"manual_stopped_at,omitempty"`
 	// LegacyPendingStop 只用于读取旧归档。t212 曾把战斗中的人工停单保存成
 	// pending_stop=true；新规则把它视为已经人工停单，不再续跑或补记。
-	LegacyPendingStop bool               `json:"pending_stop,omitempty"`
-	Rounds            []*MOHSessionRound `json:"rounds,omitempty"`
+	LegacyPendingStop bool `json:"pending_stop,omitempty"`
+	// OfflineActive 标记该代理作战会话已交由服务端离线托管（断线后后台继续推演），
+	// 或正在等待玩家重登接管。重连回到前台 TCP 或封存时复位为 false。
+	OfflineActive bool `json:"offline_active,omitempty"`
+	// AvgRoundSec 记录本会话实测的平均单轮耗时（秒），用于离线托管节奏节流，
+	// 避免断线后零耗时瞬间扫荡完所有轮次。
+	AvgRoundSec int32 `json:"avg_round_sec,omitempty"`
+	// LastRoundAt 记录上一轮结算（或会话起始）时间戳（unix 秒）。
+	LastRoundAt int64              `json:"last_round_at,omitempty"`
+	Rounds      []*MOHSessionRound `json:"rounds,omitempty"`
 }
 
 // MOHFinalReport 是代理作战自动封单后的待领终战回包。
@@ -874,19 +891,20 @@ type MOHSession struct {
 // 避免服务端在断线重连后按已经变化的好感、编队或等级重新聚合，导致客户端看到
 // 与自动封单时不同的终战战报。
 type MOHFinalReport struct {
-	InstanceID    string `json:"instance_id"`
-	PlaySessionID string `json:"play_session_id"`
-	SectionID     int32  `json:"section_id"`
-	SquadID       int32  `json:"squad_id"`
-	BattleType    int32  `json:"battle_type"`
-	Type1         int32  `json:"type1,omitempty"`
-	Type2         int32  `json:"type2,omitempty"`
-	Type3         int32  `json:"type3,omitempty"`
-	SealedAt      int64  `json:"sealed_at"`
-	Stopped       string `json:"stopped"`
-	OfflineNum    int32  `json:"offline_num"`
-	UsePowerItem  bool   `json:"use_power_item,omitempty"`
-	RspBytes      []byte `json:"rsp_bytes"`
+	InstanceID       string `json:"instance_id"`
+	PlaySessionID    string `json:"play_session_id"`
+	SectionID        int32  `json:"section_id"`
+	SquadID          int32  `json:"squad_id"`
+	BattleType       int32  `json:"battle_type"`
+	Type1            int32  `json:"type1,omitempty"`
+	Type2            int32  `json:"type2,omitempty"`
+	Type3            int32  `json:"type3,omitempty"`
+	SealedAt         int64  `json:"sealed_at"`
+	Stopped          string `json:"stopped"`
+	OfflineNum       int32  `json:"offline_num"`
+	UsePowerItem     bool   `json:"use_power_item,omitempty"`
+	CompletedOffline bool   `json:"completed_offline,omitempty"`
+	RspBytes         []byte `json:"rsp_bytes"`
 }
 
 // MOHStopReceipt 是人工停单对应的精确游玩实例回执。会话被 6029 消费后仍
@@ -925,6 +943,9 @@ type MOHSettings struct {
 	AutoBuyStrength int32 `json:"auto_buy_strength,omitempty"`
 	// RewardMul 是 3012 多倍奖励开关；客户端仅回显，服务端不放大（见 D9）。
 	RewardMul int32 `json:"reward_mul,omitempty"`
+	// ContinueOffline 是 3011「离线时战斗是否继续」（CONST.SETTING_TYPE.IS_MULTIPLE_OFFLINE）
+	// 或 2002 ChoiceSection.multiple_offline，开启后 TCP 断线由服务端后台继续推演。
+	ContinueOffline bool `json:"continue_offline,omitempty"`
 }
 
 // MOHSessionRound 是「一场战斗」的回放条目，等价于一条 pb.OfflineBattleHistory。
@@ -968,8 +989,10 @@ type MOHAgExpDelta struct {
 // 转换方向恒为 storage -> model。
 //
 // 它记录的是「业务结算结果」，不是最终 wire 字节：2003 回包的 Chapters 由
-// handler 按存档现算、DemageInfo 来自遥测代际机制，二者都不进收据。
+// handler 按存档现算。战报只保留本次会话的数值快照，重试时重新编码。
 type SettleReceipt struct {
+	// Older receipts have no report. Never substitute a newer session's telemetry.
+	DamageRecords []BattleDamageRecord `json:"damage_records,omitempty"`
 	// SessionID 是本次结算对应 BattleSession.SessionID —— 幂等判定的**唯一键**。
 	// 同一 SessionID 再次 2003 即为网络重试；换了会话才是新战斗。
 	SessionID string `json:"session_id"`

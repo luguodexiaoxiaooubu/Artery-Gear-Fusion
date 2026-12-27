@@ -1,0 +1,1733 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>指挥官自助邮件站</title>
+<style>
+  :root {
+    --font-sans: "HarmonyOS Sans SC", "Microsoft YaHei UI", "PingFang SC", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+    --font-mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --radius: 18px;
+    --r-well: 13px;
+    --r-pill: 999px;
+  }
+
+  [data-theme="dark"] {
+    --bg: #0c0b17;
+    --atmo-bg:
+      radial-gradient(54rem 40rem at 12% 10%, rgba(158, 200, 250, 0.28), transparent 56%),
+      radial-gradient(46rem 38rem at 82% 16%, rgba(116, 227, 238, 0.24), transparent 52%),
+      radial-gradient(58rem 44rem at 76% 78%, rgba(134, 118, 204, 0.34), transparent 58%),
+      radial-gradient(40rem 32rem at 28% 88%, rgba(114, 102, 178, 0.22), transparent 55%),
+      linear-gradient(148deg, #0b0a16 0%, #141227 48%, #100e20 100%);
+    --card: linear-gradient(142deg, rgba(255, 255, 255, 0.10) 0%, rgba(168, 160, 232, 0.06) 36%, rgba(18, 16, 36, 0.44) 100%);
+    --card-2: linear-gradient(145deg, rgba(255, 255, 255, 0.085) 0%, rgba(174, 168, 232, 0.03) 100%);
+    --card-2-hover: linear-gradient(145deg, rgba(255, 255, 255, 0.145) 0%, rgba(158, 200, 250, 0.08) 100%);
+    --input-bg: rgba(11, 10, 24, 0.38);
+    --lg-rim: linear-gradient(135deg, rgba(255, 255, 255, 0.62) 0%, rgba(220, 230, 255, 0.24) 24%, rgba(166, 156, 216, 0.12) 52%, rgba(158, 200, 250, 0.26) 78%, rgba(116, 227, 238, 0.48) 100%);
+    --filter-panel: blur(13px) url(#lg-refract-soft) saturate(185%) brightness(1.08);
+    --shadow:
+      0 18px 44px -10px rgba(6, 5, 18, 0.56),
+      0 4px 12px rgba(6, 5, 18, 0.26),
+      inset 0 1.5px 0.5px rgba(255, 255, 255, 0.38),
+      inset 0 12px 26px -12px rgba(214, 228, 255, 0.16),
+      inset 0 -1.5px 2px rgba(166, 156, 216, 0.26),
+      inset 0 -10px 22px -14px rgba(116, 227, 238, 0.14);
+    --border: rgba(235, 236, 255, 0.15);
+    --border-strong: rgba(116, 227, 238, 0.46);
+    --text: #f8f7fe;
+    --muted: #b7b5d4;
+    --dim: #8785a8;
+    --accent: #74e3ee;
+    --accent-hover: #a5ecf5;
+    --accent-soft: rgba(116, 227, 238, 0.15);
+    --cyan: #9ec8fa;
+    --cyan-soft: rgba(158, 200, 250, 0.15);
+    --lavender: #a69cd8;
+    --ok: #6be7d5;
+    --ok-soft: rgba(107, 231, 213, 0.14);
+    --danger: #ea7494;
+    --danger-soft: rgba(234, 116, 148, 0.16);
+    --btn-primary: linear-gradient(180deg, rgba(252, 251, 255, 0.94) 0%, rgba(226, 228, 248, 0.86) 100%);
+    --btn-primary-hover: linear-gradient(180deg, #ffffff 0%, rgba(236, 242, 255, 0.96) 100%);
+    --btn-primary-ink: #131124;
+    --q1: rgba(169, 167, 199, 0.42);
+    --q2: rgba(107, 231, 213, 0.58);
+    --q3: rgba(158, 200, 250, 0.68);
+    --q4: rgba(166, 156, 216, 0.76);
+    --q5: rgba(116, 227, 238, 0.86);
+    --q6: rgba(223, 208, 168, 0.90);
+    --orb1: rgba(162, 204, 252, 0.42);
+    --orb2: rgba(116, 227, 238, 0.34);
+    --orb3: rgba(138, 122, 208, 0.40);
+    --grid-line: rgba(226, 230, 255, 0.036);
+    --glint: rgba(210, 238, 255, 0.15);
+    --mobile-bg: rgba(20, 18, 40, 0.82);
+    --toast-bg: rgba(20, 18, 40, 0.88);
+    --banner-ok-ink: #c6f6ee;
+    --banner-err-ink: #f8c6d4;
+    color-scheme: dark;
+  }
+
+  [data-theme="light"] {
+    --bg: #e7e7f4;
+    --atmo-bg:
+      radial-gradient(56rem 42rem at 10% 8%, rgba(255, 255, 255, 0.95), transparent 54%),
+      radial-gradient(48rem 38rem at 84% 16%, rgba(126, 214, 236, 0.44), transparent 52%),
+      radial-gradient(56rem 44rem at 74% 80%, rgba(154, 142, 214, 0.38), transparent 56%),
+      radial-gradient(44rem 34rem at 22% 84%, rgba(146, 188, 246, 0.36), transparent 54%),
+      linear-gradient(148deg, #efeff9 0%, #e1e3f4 50%, #e8e7f6 100%);
+    --card: linear-gradient(142deg, rgba(255, 255, 255, 0.66) 0%, rgba(242, 242, 254, 0.38) 52%, rgba(226, 234, 252, 0.34) 100%);
+    --card-2: linear-gradient(145deg, rgba(255, 255, 255, 0.52) 0%, rgba(232, 232, 248, 0.28) 100%);
+    --card-2-hover: linear-gradient(145deg, rgba(255, 255, 255, 0.74) 0%, rgba(224, 236, 254, 0.48) 100%);
+    --input-bg: rgba(255, 255, 255, 0.56);
+    --lg-rim: linear-gradient(135deg, rgba(255, 255, 255, 0.98) 0%, rgba(255, 255, 255, 0.62) 28%, rgba(136, 126, 196, 0.18) 58%, rgba(96, 168, 224, 0.34) 100%);
+    --filter-panel: blur(13px) url(#lg-refract-soft) saturate(195%) brightness(1.05);
+    --shadow:
+      0 16px 38px -10px rgba(48, 42, 92, 0.16),
+      0 4px 12px rgba(48, 42, 92, 0.08),
+      inset 0 1.5px 1px rgba(255, 255, 255, 0.96),
+      inset 0 12px 24px -10px rgba(255, 255, 255, 0.58),
+      inset 0 -1.5px 2px rgba(124, 114, 186, 0.22),
+      inset 0 -10px 20px -14px rgba(96, 178, 228, 0.18);
+    --border: rgba(44, 38, 86, 0.12);
+    --border-strong: rgba(15, 143, 168, 0.40);
+    --text: #18152b;
+    --muted: #635f82;
+    --dim: #8783a6;
+    --accent: #0f8fa8;
+    --accent-hover: #0a748a;
+    --accent-soft: rgba(15, 143, 168, 0.12);
+    --cyan: #4574c8;
+    --cyan-soft: rgba(69, 116, 200, 0.12);
+    --lavender: #7265ae;
+    --ok: #10897a;
+    --ok-soft: rgba(16, 137, 122, 0.12);
+    --danger: #c63b64;
+    --danger-soft: rgba(198, 59, 100, 0.11);
+    --btn-primary: linear-gradient(180deg, rgba(30, 26, 54, 0.92) 0%, rgba(18, 15, 36, 0.96) 100%);
+    --btn-primary-hover: linear-gradient(180deg, #252042 0%, #120f26 100%);
+    --btn-primary-ink: #f6f5fc;
+    --q1: rgba(114, 110, 146, 0.35);
+    --q2: rgba(16, 137, 122, 0.54);
+    --q3: rgba(69, 116, 200, 0.62);
+    --q4: rgba(114, 101, 174, 0.68);
+    --q5: rgba(15, 143, 168, 0.78);
+    --q6: rgba(153, 120, 62, 0.82);
+    --orb1: rgba(162, 204, 252, 0.46);
+    --orb2: rgba(116, 227, 238, 0.38);
+    --orb3: rgba(148, 134, 214, 0.40);
+    --grid-line: rgba(58, 52, 104, 0.045);
+    --glint: rgba(255, 255, 255, 0.62);
+    --mobile-bg: rgba(250, 250, 255, 0.86);
+    --toast-bg: rgba(250, 250, 255, 0.92);
+    --banner-ok-ink: #11665a;
+    --banner-err-ink: #a22e50;
+    color-scheme: light;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    line-height: 1.5;
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input, textarea { font: inherit; color: inherit; }
+
+  .svg-defs { position: fixed; width: 0; height: 0; pointer-events: none; overflow: hidden; }
+  .atmo {
+    position: fixed; inset: 0; z-index: 0; pointer-events: none;
+    background-image: var(--atmo-bg); overflow: hidden;
+  }
+  .atmo-orb {
+    position: absolute; border-radius: 50%; filter: blur(56px);
+    animation: orbDrift 22s ease-in-out infinite alternate;
+  }
+  .atmo-orb.o1 { width: 520px; height: 520px; left: 6%; top: 4%; background: radial-gradient(circle, var(--orb1), rgba(146, 134, 214, 0.14) 55%, transparent 72%); }
+  .atmo-orb.o2 { width: 480px; height: 480px; right: 10%; top: 8%; background: radial-gradient(circle, var(--orb2), rgba(158, 200, 250, 0.14) 55%, transparent 72%); animation-delay: -7s; }
+  .atmo-orb.o3 { width: 600px; height: 460px; left: 36%; bottom: -6%; background: radial-gradient(circle, var(--orb3), rgba(188, 178, 238, 0.14) 58%, transparent 74%); animation-delay: -13s; }
+  .atmo-prism {
+    position: absolute; inset: -15%;
+    background:
+      linear-gradient(-28deg, transparent 36%, rgba(255, 255, 255, 0.10) 44%, rgba(116, 227, 238, 0.10) 48%, rgba(166, 156, 216, 0.08) 52%, transparent 60%),
+      linear-gradient(var(--grid-line) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+    background-size: 100% 100%, 64px 64px, 64px 64px;
+  }
+  @keyframes orbDrift {
+    from { transform: translate3d(0, 0, 0) scale(1); }
+    to { transform: translate3d(24px, -16px, 0) scale(1.05); }
+  }
+  @media (prefers-reduced-motion: reduce) { .atmo-orb { animation: none; } }
+
+  .shell {
+    position: relative;
+    z-index: 2;
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 16px 16px 76px;
+  }
+
+  .topbar, .panel {
+    position: relative;
+    background: var(--card);
+    border-radius: var(--radius);
+    backdrop-filter: var(--filter-panel);
+    -webkit-backdrop-filter: var(--filter-panel);
+    box-shadow: var(--shadow);
+  }
+  .topbar::before, .panel::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: var(--lg-rim);
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+  }
+
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 12px;
+    padding: 14px 20px;
+    margin-bottom: 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; margin-right: auto; min-width: 0; }
+  .brand-mark {
+    width: 38px;
+    height: 38px;
+    border-radius: 12px;
+    background: linear-gradient(145deg, rgba(255, 255, 255, 0.22), rgba(158, 200, 250, 0.12));
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-weight: 800;
+    font-size: 14px;
+    display: grid;
+    place-items: center;
+    letter-spacing: 0.06em;
+    flex-shrink: 0;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45);
+    position: relative;
+    overflow: hidden;
+  }
+  .brand-mark::after {
+    content: "";
+    position: absolute;
+    left: 6px; right: 6px; bottom: 0; height: 2px; border-radius: 2px;
+    background: linear-gradient(90deg, var(--lavender), var(--accent));
+  }
+  .brand h1 { margin: 0; font-size: 17.5px; font-weight: 700; letter-spacing: 0.01em; }
+  .brand-sub { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+  .rule-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 11px;
+    border-radius: var(--r-pill);
+    font-size: 12px;
+    color: var(--muted);
+    background: var(--card-2);
+    border: 1px solid var(--border);
+  }
+  .pill strong { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 392px;
+    gap: 16px;
+    align-items: start;
+  }
+  .layout > section, .layout > aside { min-width: 0; }
+  @media (max-width: 980px) { .layout { grid-template-columns: minmax(0, 1fr); } }
+
+  .panel { padding: 18px; }
+  .panel + .panel { margin-top: 16px; }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .panel-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .tag-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 8px var(--accent);
+  }
+  .tag-dot.cyan { background: var(--cyan); box-shadow: 0 0 8px var(--cyan); }
+  .panel-hint { font-size: 12px; color: var(--muted); }
+
+  /* Quick presets */
+  .preset-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+    gap: 10px;
+  }
+  .preset-card {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    text-align: left;
+    padding: 10px 12px;
+    border-radius: var(--r-well);
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: border-color 160ms var(--ease), transform 160ms var(--ease), background 160ms;
+  }
+  .preset-card:hover {
+    border-color: var(--border-strong);
+    background: var(--card-2-hover);
+    transform: translateY(-1px);
+  }
+  .preset-card:active { transform: translateY(0); }
+  .preset-body { min-width: 0; flex: 1; }
+  .preset-name {
+    font-weight: 600;
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .preset-desc {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-top: 2px;
+  }
+  .preset-plus {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-radius: var(--r-pill);
+    padding: 3px 8px;
+    flex-shrink: 0;
+  }
+
+  /* Item icons */
+  .item-icon {
+    width: 40px;
+    height: 40px;
+    border-radius: 10px;
+    background: var(--input-bg);
+    border: 1.5px solid var(--q1);
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    flex-shrink: 0;
+    position: relative;
+  }
+  .item-icon.sm { width: 34px; height: 34px; border-radius: 9px; }
+  .item-icon img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .item-icon-fallback {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--muted);
+    text-align: center;
+    padding: 2px;
+    line-height: 1.1;
+  }
+  .q1 { border-color: var(--q1); }
+  .q2 { border-color: var(--q2); }
+  .q3 { border-color: var(--q3); }
+  .q4 { border-color: var(--q4); }
+  .q5 { border-color: var(--q5); }
+  .q6 { border-color: var(--q6); }
+
+  /* Catalog search & filters */
+  .search-row { display: flex; gap: 8px; margin-bottom: 10px; }
+  .input-wrap { position: relative; flex: 1; }
+  .input {
+    width: 100%;
+    padding: 9px 13px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--input-bg);
+    color: var(--text);
+    outline: none;
+    transition: border-color 160ms var(--ease), box-shadow 160ms var(--ease);
+  }
+  .input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .input::placeholder { color: var(--dim); }
+  .clear-btn {
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    background: transparent;
+    border: none;
+    color: var(--muted);
+    cursor: pointer;
+    padding: 4px 6px;
+    border-radius: 999px;
+    display: none;
+  }
+  .clear-btn.show { display: inline-block; }
+  .clear-btn:hover { color: var(--text); background: var(--card-2-hover); }
+
+  .cat-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .cat-btn {
+    padding: 5px 12px;
+    border-radius: var(--r-pill);
+    border: 1px solid var(--border);
+    background: var(--card-2);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 160ms var(--ease);
+  }
+  .cat-btn:hover { color: var(--text); background: var(--card-2-hover); }
+  .cat-btn.active {
+    color: var(--btn-primary-ink);
+    background: var(--btn-primary);
+    border-color: transparent;
+    font-weight: 700;
+  }
+
+  .catalog-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 10px;
+  }
+
+  .item-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
+    gap: 10px;
+  }
+  .item-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    border-radius: var(--r-well);
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    transition: border-color 160ms, background 160ms, transform 160ms var(--ease);
+  }
+  .item-card:hover { background: var(--card-2-hover); }
+  .item-card.selected {
+    border-color: var(--border-strong);
+    background: linear-gradient(150deg, var(--accent-soft), var(--card-2-hover));
+  }
+  .item-card-top { display: flex; align-items: flex-start; gap: 10px; }
+  .item-info { min-width: 0; flex: 1; }
+  .item-name { font-weight: 600; font-size: 13px; line-height: 1.3; word-break: break-word; }
+  .item-sub { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 3px; font-size: 11px; color: var(--muted); }
+  .item-desc {
+    font-size: 11.5px;
+    color: var(--muted);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .item-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: auto;
+  }
+  .in-cart-badge {
+    font-size: 11px;
+    color: var(--ok);
+    background: var(--ok-soft);
+    padding: 2px 8px;
+    border-radius: var(--r-pill);
+    font-weight: 600;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 7px 13px;
+    border-radius: var(--r-pill);
+    border: 1px solid var(--border);
+    background: var(--card-2);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 160ms var(--ease);
+  }
+  .btn:hover:not(:disabled) { background: var(--card-2-hover); border-color: var(--border-strong); transform: translateY(-1px); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--btn-primary);
+    color: var(--btn-primary-ink);
+    border-color: rgba(255, 255, 255, 0.48);
+    font-weight: 700;
+    padding: 11px 16px;
+    font-size: 13.5px;
+    width: 100%;
+    box-shadow: 0 8px 22px -6px rgba(10, 8, 28, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+  }
+  .btn-primary:hover:not(:disabled) { background: var(--btn-primary-hover); }
+  .btn-add {
+    background: var(--accent-soft);
+    border-color: var(--border-strong);
+    color: var(--accent);
+    padding: 5px 11px;
+    font-size: 12px;
+  }
+  .btn-add:hover:not(:disabled) { background: var(--cyan-soft); color: var(--text); }
+  .btn-ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--muted);
+    padding: 4px 9px;
+    font-size: 12px;
+    border-radius: var(--r-pill);
+  }
+  .btn-ghost:hover:not(:disabled) { color: var(--text); background: var(--card-2-hover); }
+  .btn-danger-ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--danger);
+    padding: 4px 8px;
+    font-size: 12px;
+    border-radius: var(--r-pill);
+  }
+  .btn-danger-ghost:hover:not(:disabled) { background: var(--danger-soft); }
+
+  .pager { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 14px; }
+  .pager-info { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  /* Right sidebar composer */
+  .sidebar { position: sticky; top: 14px; }
+  @media (max-width: 980px) { .sidebar { position: static; } }
+  .field { margin-bottom: 10px; }
+  .field label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 5px;
+    font-weight: 600;
+  }
+  .field-tip { font-size: 11.5px; color: var(--muted); margin: 4px 0 0; }
+
+  .cart-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 330px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .cart-empty {
+    text-align: center;
+    padding: 20px 12px;
+    border: 1px dashed var(--border);
+    border-radius: var(--r-well);
+    color: var(--dim);
+    font-size: 12.5px;
+  }
+  .cart-row {
+    padding: 10px 11px;
+    border-radius: var(--r-well);
+    background: var(--card-2);
+    border: 1px solid var(--border);
+  }
+  .cart-row-top { display: flex; align-items: center; gap: 9px; }
+  .cart-row-name { flex: 1; min-width: 0; }
+  .cart-row-title { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cart-row-id { font-size: 11px; color: var(--dim); font-family: var(--font-mono); }
+  .cart-row-controls { display: flex; align-items: center; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .qty-input {
+    width: 105px;
+    padding: 5px 9px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--input-bg);
+    color: var(--text);
+    font-weight: 700;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .qty-input:focus { outline: none; border-color: var(--accent); }
+  .step-btn {
+    padding: 4px 8px;
+    font-size: 11px;
+    border-radius: var(--r-pill);
+    border: 1px solid var(--border);
+    background: var(--card-2);
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .step-btn:hover { color: var(--text); background: var(--card-2-hover); }
+
+  details.opt-box {
+    margin: 12px 0;
+    border: 1px solid var(--border);
+    border-radius: var(--r-well);
+    background: var(--card-2);
+    padding: 9px 11px;
+  }
+  details.opt-box summary { cursor: pointer; font-size: 12.5px; color: var(--muted); font-weight: 600; user-select: none; }
+  details.opt-box[open] summary { margin-bottom: 10px; color: var(--text); }
+  textarea.input { resize: vertical; min-height: 68px; }
+
+  .banner {
+    margin-top: 12px;
+    padding: 11px 13px;
+    border-radius: var(--r-well);
+    font-size: 12.5px;
+    display: none;
+    line-height: 1.55;
+  }
+  .banner.show { display: block; }
+  .banner.ok { background: var(--ok-soft); border: 1px solid rgba(114, 226, 207, 0.36); color: var(--banner-ok-ink); }
+  .banner.err { background: var(--danger-soft); border: 1px solid rgba(232, 125, 154, 0.40); color: var(--banner-err-ink); }
+  .banner-title { font-weight: 700; margin-bottom: 3px; }
+  .banner-meta { font-size: 11.5px; opacity: 0.92; }
+
+  .history-list { display: flex; flex-direction: column; gap: 8px; }
+  .hist-row {
+    padding: 9px 11px;
+    border-radius: var(--r-well);
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .hist-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 3px; }
+  .hist-items { color: var(--muted); font-size: 11.5px; word-break: break-all; }
+
+  .mobile-bar { display: none; }
+  @media (max-width: 980px) {
+    .shell {
+      padding: 12px 12px calc(86px + env(safe-area-inset-bottom));
+    }
+    .mobile-bar {
+      position: fixed;
+      left: 12px; right: 12px; bottom: max(12px, env(safe-area-inset-bottom));
+      z-index: 50;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      border-radius: var(--r-pill);
+      background: var(--mobile-bg);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(22px) saturate(165%);
+      -webkit-backdrop-filter: blur(22px) saturate(165%);
+    }
+  }
+  @media (max-width: 640px) {
+    .atmo-orb { filter: blur(42px); }
+    .atmo-orb.o1 { width: 300px; height: 300px; }
+    .atmo-orb.o2 { width: 280px; height: 280px; }
+    .atmo-orb.o3 { width: 340px; height: 280px; }
+    .topbar { padding: 12px 14px; gap: 8px; margin-bottom: 12px; }
+    .brand { flex: 1 1 auto; margin-right: 0; gap: 10px; }
+    .brand h1 { font-size: 16px; }
+    #themeToggleBtn { order: 2; flex-shrink: 0; }
+    .rule-pills {
+      order: 3;
+      width: 100%;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
+      padding-bottom: 2px;
+    }
+    .rule-pills::-webkit-scrollbar { display: none; }
+    .pill { flex: 0 0 auto; white-space: nowrap; font-size: 11.5px; padding: 3px 9px; }
+    .panel { padding: 14px 13px; border-radius: 16px; }
+    .panel + .panel { margin-top: 12px; }
+    .preset-grid {
+      display: flex;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scroll-snap-type: x proximity;
+      scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
+      gap: 8px;
+      padding-bottom: 2px;
+    }
+    .preset-grid::-webkit-scrollbar { display: none; }
+    .preset-card { flex: 0 0 218px; scroll-snap-align: start; padding: 9px 10px; }
+    .cat-bar {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
+      padding-bottom: 2px;
+    }
+    .cat-bar::-webkit-scrollbar { display: none; }
+    .cat-btn { flex: 0 0 auto; white-space: nowrap; min-height: 34px; padding: 5px 12px; }
+    .item-grid { grid-template-columns: 1fr; gap: 8px; }
+    .item-card { padding: 10px 12px; gap: 6px; }
+    .input, textarea.input, .qty-input { font-size: 16px; min-height: 42px; }
+    .btn { min-height: 38px; touch-action: manipulation; }
+    .btn-add { min-height: 34px; padding: 5px 12px; }
+    .step-btn { min-height: 34px; padding: 4px 10px; font-size: 12px; }
+    .qty-input { width: 96px; min-height: 36px; }
+    .cart-list { max-height: none; }
+  }
+  .toast {
+    position: fixed;
+    top: 16px;
+    left: 50%;
+    transform: translateX(-50%) translateY(-16px);
+    padding: 8px 16px;
+    border-radius: var(--r-pill);
+    background: var(--toast-bg);
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    font-size: 12.5px;
+    box-shadow: var(--shadow);
+    backdrop-filter: blur(20px) saturate(165%);
+    -webkit-backdrop-filter: blur(20px) saturate(165%);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s ease, transform 0.18s ease;
+    z-index: 100;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .empty-state { grid-column: 1 / -1; text-align: center; padding: 32px 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<svg class="svg-defs" aria-hidden="true">
+  <defs>
+    <filter id="lg-refract-soft" x="0%" y="0%" width="100%" height="100%" color-interpolation-filters="sRGB">
+      <feImage preserveAspectRatio="none"
+        href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAABgCAIAAABaGO0eAAABMklEQVR42u3dvWoCARRE4bO6GhF/gvjAefQUokUgTZpL8DvFwm5hMcdhyrssy9e1LnWuUx3rWIc61L72tau1trWpTS3V8/nix+tvH//25b/81CuZR1DbWmv3jPER6SPeU53rUtdau4dB1m5CmBXwKYRZARchzAo4CWFWwFEIswIOQpgV8CGEWQF7IcwKWIUwK2AjBALeWsAihEn8/wkgAAQYYWgAASDABkADCAABBMAIawAIIAAEGGFoAAEgwAZAAwgAAQTACGsACCAABBhhaAABIMAGQAMIAAEEwAhrAAggAAQYYWgAASDABkADCAABBMAIawAIIAAEGGFoAAEgwAZogAgIIAAEGGG4I0YA3JJ0TRXuCbuoDTfl30jASQizAi5CmBXwKYRZATchzAq4C2GSb8VXA44zdUnZAAAAAElFTkSuQmCC"
+        result="dispMap"/>
+      <feDisplacementMap in="SourceGraphic" in2="dispMap" scale="26" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
+      <feColorMatrix in="dispR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="chR"/>
+      <feDisplacementMap in="SourceGraphic" in2="dispMap" scale="21" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
+      <feColorMatrix in="dispG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="chG"/>
+      <feDisplacementMap in="SourceGraphic" in2="dispMap" scale="16" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
+      <feColorMatrix in="dispB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="chB"/>
+      <feBlend in="chR" in2="chG" mode="screen" result="chRG"/>
+      <feBlend in="chRG" in2="chB" mode="screen"/>
+    </filter>
+  </defs>
+</svg>
+<div class="atmo" aria-hidden="true">
+  <div class="atmo-orb o1"></div>
+  <div class="atmo-orb o2"></div>
+  <div class="atmo-orb o3"></div>
+  <div class="atmo-prism"></div>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">AG</div>
+      <h1 id="siteTitle">指挥官自助邮件站</h1>
+    </div>
+    <button id="themeToggleBtn" class="btn" type="button" style="padding:4px 11px; font-size:12px;">深色</button>
+  </header>
+
+  <main class="layout">
+    <section>
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title"><span class="tag-dot"></span>快捷补给</h2>
+        </div>
+        <div class="preset-grid" id="presetGrid">
+          <div class="empty-state">加载中...</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title"><span class="tag-dot cyan"></span>全部物资</h2>
+        </div>
+
+        <div class="search-row">
+          <div class="input-wrap">
+            <input id="searchInput" class="input" type="search" maxlength="64" placeholder="搜索道具名或 ID…" autocomplete="off">
+            <button id="clearSearchBtn" class="clear-btn" type="button" title="清空搜索">✕</button>
+          </div>
+        </div>
+
+        <div class="cat-bar" id="catBar"></div>
+        <div class="catalog-meta">
+          <span id="catalogCount">加载中...</span>
+          <span id="catalogPageHint"></span>
+        </div>
+
+        <div class="item-grid" id="itemGrid"></div>
+
+        <div class="pager">
+          <button id="prevPageBtn" class="btn" type="button" disabled>上一页</button>
+          <span class="pager-info" id="pagerInfo">- / -</span>
+          <button id="nextPageBtn" class="btn" type="button" disabled>下一页</button>
+        </div>
+      </div>
+    </section>
+
+    <aside class="sidebar" id="composerPanel">
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title"><span class="tag-dot"></span>收件与清单</h2>
+          <button id="forgetIdentityBtn" class="btn-ghost" type="button" title="清除本机记住的账号">清除</button>
+        </div>
+
+        <div class="field">
+          <label for="accountInput"><span>UID / 账号 / 昵称</span></label>
+          <div style="display:flex; gap:8px;">
+            <input id="accountInput" class="input" style="flex:1; min-width:0;" type="text" maxlength="64" placeholder="UID、账号或昵称" autocomplete="username">
+            <button id="lookupBtn" class="btn" type="button" style="white-space:nowrap; padding:0 13px;">核验</button>
+          </div>
+          <p id="lookupStatus" class="field-tip" style="margin-top:6px;">未创角请先登录游戏</p>
+        </div>
+
+        <div class="panel-head" style="margin-top:14px; margin-bottom:8px;">
+          <h3 class="panel-title" style="font-size:13.5px;">清单（<span id="cartCount">0</span> / <span id="cartMax">20</span>）</h3>
+          <button id="clearCartBtn" class="btn-danger-ghost" type="button">清空</button>
+        </div>
+
+        <div class="cart-list" id="cartList">
+          <div class="cart-empty">从目录选择物资</div>
+        </div>
+
+        <details class="opt-box">
+          <summary>自定义标题 / 正文</summary>
+          <div class="field">
+            <label for="titleInput"><span>标题</span><span id="titleCounter">0 / 40</span></label>
+            <input id="titleInput" class="input" type="text" maxlength="40" placeholder="默认标题">
+          </div>
+          <div class="field" style="margin-bottom:0;">
+            <label for="contentInput"><span>正文</span><span id="contentCounter">0 / 200</span></label>
+            <textarea id="contentInput" class="input" maxlength="200" placeholder="默认正文"></textarea>
+          </div>
+        </details>
+
+        <button id="sendBtn" class="btn btn-primary" type="button" disabled>发送邮件</button>
+
+        <div id="resultBanner" class="banner" role="alert">
+          <div class="banner-title" id="bannerTitle"></div>
+          <div class="banner-meta" id="bannerMeta"></div>
+        </div>
+      </div>
+
+      <div class="panel" id="historyPanel" style="display:none;">
+        <div class="panel-head">
+          <h3 class="panel-title" style="font-size:13.5px;"><span class="tag-dot cyan"></span>最近发送</h3>
+          <button id="clearHistoryBtn" class="btn-ghost" type="button">清空</button>
+        </div>
+        <div class="history-list" id="historyList"></div>
+      </div>
+    </aside>
+  </main>
+</div>
+
+<div class="mobile-bar" id="mobileBar">
+  <div>
+    <strong id="mobileCartLabel">已选 0 种</strong>
+  </div>
+  <button id="jumpComposerBtn" class="btn btn-primary" style="width:auto; padding:8px 18px; font-size:13px;" type="button">去发送 →</button>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const STORAGE_IDENTITY_KEY = "agf_self_mail_identity_v1";
+  const STORAGE_HISTORY_KEY = "agf_self_mail_history_v1";
+
+  const state = {
+    cfg: {
+      siteTitle: "指挥官自助邮件站",
+      defaultTitle: "自助补给邮件",
+      defaultContent: "",
+      maxItems: 20,
+      maxAmount: 999999,
+      maxPerMinute: 20,
+      maxMailboxUnclaimed: 80,
+      expiresDays: 30,
+      categories: [],
+      presets: []
+    },
+    query: "",
+    category: "",
+    offset: 0,
+    limit: 24,
+    total: 0,
+    items: [],
+    cart: [], // [{ id, name, count, iconUrl, quality }]
+    draftRequestId: "",
+    sending: false,
+    lookingUp: false,
+    cooldownUntil: 0,
+    cooldownTimer: null,
+    searchTimer: null,
+    catalogSeq: 0
+  };
+
+  const el = {
+    siteTitle: document.getElementById("siteTitle"),
+    pillMaxItems: document.getElementById("pillMaxItems"),
+    pillMaxAmount: document.getElementById("pillMaxAmount"),
+    pillPerMin: document.getElementById("pillPerMin"),
+    pillMailbox: document.getElementById("pillMailbox"),
+    presetGrid: document.getElementById("presetGrid"),
+    searchInput: document.getElementById("searchInput"),
+    clearSearchBtn: document.getElementById("clearSearchBtn"),
+    catBar: document.getElementById("catBar"),
+    catalogCount: document.getElementById("catalogCount"),
+    catalogPageHint: document.getElementById("catalogPageHint"),
+    itemGrid: document.getElementById("itemGrid"),
+    prevPageBtn: document.getElementById("prevPageBtn"),
+    nextPageBtn: document.getElementById("nextPageBtn"),
+    pagerInfo: document.getElementById("pagerInfo"),
+    accountInput: document.getElementById("accountInput"),
+    lookupBtn: document.getElementById("lookupBtn"),
+    lookupStatus: document.getElementById("lookupStatus"),
+    forgetIdentityBtn: document.getElementById("forgetIdentityBtn"),
+    cartCount: document.getElementById("cartCount"),
+    cartMax: document.getElementById("cartMax"),
+    clearCartBtn: document.getElementById("clearCartBtn"),
+    cartList: document.getElementById("cartList"),
+    titleInput: document.getElementById("titleInput"),
+    contentInput: document.getElementById("contentInput"),
+    titleCounter: document.getElementById("titleCounter"),
+    contentCounter: document.getElementById("contentCounter"),
+    sendBtn: document.getElementById("sendBtn"),
+    resultBanner: document.getElementById("resultBanner"),
+    bannerTitle: document.getElementById("bannerTitle"),
+    bannerMeta: document.getElementById("bannerMeta"),
+    historyPanel: document.getElementById("historyPanel"),
+    historyList: document.getElementById("historyList"),
+    clearHistoryBtn: document.getElementById("clearHistoryBtn"),
+    mobileCartLabel: document.getElementById("mobileCartLabel"),
+    jumpComposerBtn: document.getElementById("jumpComposerBtn"),
+    composerPanel: document.getElementById("composerPanel"),
+    toast: document.getElementById("toast")
+  };
+
+  let toastTimer = null;
+  function showToast(msg) {
+    el.toast.textContent = msg;
+    el.toast.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      el.toast.classList.remove("show");
+    }, 2200);
+  }
+
+  function formatNum(n) {
+    return Number(n || 0).toLocaleString("zh-CN");
+  }
+
+  function qualityClass(q) {
+    var v = Number(q) || 1;
+    if (v < 1) v = 1;
+    if (v > 6) v = 6;
+    return "q" + v;
+  }
+
+  function newRequestId() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return "sm-" + window.crypto.randomUUID().replace(/-/g, "").slice(0, 20);
+    }
+    return "sm-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+  }
+
+  function invalidateDraftRequestId() {
+    state.draftRequestId = "";
+  }
+
+  function buildIconBox(item, small) {
+    var box = document.createElement("div");
+    box.className = "item-icon " + qualityClass(item.quality) + (small ? " sm" : "");
+    var shortLabel = (item.name || String(item.id || "?")).slice(0, 2);
+
+    function renderFallback() {
+      box.textContent = "";
+      var fb = document.createElement("span");
+      fb.className = "item-icon-fallback";
+      fb.textContent = shortLabel;
+      box.appendChild(fb);
+    }
+
+    if (item.iconUrl) {
+      var img = document.createElement("img");
+      img.src = item.iconUrl;
+      img.alt = item.name || "";
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.addEventListener("error", renderFallback);
+      box.appendChild(img);
+    } else {
+      renderFallback();
+    }
+    return box;
+  }
+
+  function findCartItem(id) {
+    for (var i = 0; i < state.cart.length; i++) {
+      if (state.cart[i].id === id) return state.cart[i];
+    }
+    return null;
+  }
+
+  function addItemToCart(item, delta, silent) {
+    var addCount = Math.max(1, Math.floor(Number(delta) || 1));
+    var existing = findCartItem(item.id);
+    if (existing) {
+      var next = Math.min(state.cfg.maxAmount, existing.count + addCount);
+      existing.count = next;
+      if (item.name) existing.name = item.name;
+      if (item.iconUrl) existing.iconUrl = item.iconUrl;
+      if (item.quality) existing.quality = item.quality;
+    } else {
+      if (state.cart.length >= state.cfg.maxItems) {
+        showToast("单封邮件最多只能添加 " + state.cfg.maxItems + " 种不同道具");
+        return false;
+      }
+      state.cart.push({
+        id: item.id,
+        name: item.name || ("道具 #" + item.id),
+        count: Math.min(state.cfg.maxAmount, addCount),
+        iconUrl: item.iconUrl || "",
+        quality: item.quality || 1
+      });
+    }
+    invalidateDraftRequestId();
+    renderCart();
+    renderCatalogItems();
+    if (!silent) {
+      showToast("已加入：" + (item.name || ("#" + item.id)) + " ×" + formatNum(addCount));
+    }
+    return true;
+  }
+
+  function applyPreset(preset) {
+    if (!preset || !Array.isArray(preset.items) || preset.items.length === 0) return;
+    var neededNew = 0;
+    for (var i = 0; i < preset.items.length; i++) {
+      if (!findCartItem(preset.items[i].id)) neededNew++;
+    }
+    if (state.cart.length + neededNew > state.cfg.maxItems) {
+      showToast("清单空位不足，最多支持 " + state.cfg.maxItems + " 种道具");
+      return;
+    }
+    for (var j = 0; j < preset.items.length; j++) {
+      addItemToCart(preset.items[j], preset.items[j].count, true);
+    }
+    showToast("已添加补给包：" + preset.name);
+  }
+
+  function renderPresets() {
+    el.presetGrid.textContent = "";
+    var presets = state.cfg.presets || [];
+    if (presets.length === 0) {
+      var empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = "暂无快捷补给配置，请在下方直接搜索物资。";
+      el.presetGrid.appendChild(empty);
+      return;
+    }
+    presets.forEach(function (preset) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "preset-card";
+      btn.addEventListener("click", function () { applyPreset(preset); });
+
+      var leadItem = (preset.items && preset.items[0]) || { id: 0, name: preset.name, quality: 4 };
+      btn.appendChild(buildIconBox(leadItem, true));
+
+      var body = document.createElement("div");
+      body.className = "preset-body";
+      var nm = document.createElement("div");
+      nm.className = "preset-name";
+      nm.textContent = preset.name;
+      var ds = document.createElement("div");
+      ds.className = "preset-desc";
+      ds.textContent = preset.description || "";
+      body.appendChild(nm);
+      body.appendChild(ds);
+      btn.appendChild(body);
+
+      var plus = document.createElement("span");
+      plus.className = "preset-plus";
+      plus.textContent = "+ 加入";
+      btn.appendChild(plus);
+
+      el.presetGrid.appendChild(btn);
+    });
+  }
+
+  function renderCategories() {
+    el.catBar.textContent = "";
+    var allBtn = document.createElement("button");
+    allBtn.type = "button";
+    allBtn.className = "cat-btn" + (state.category === "" ? " active" : "");
+    allBtn.textContent = "全部";
+    allBtn.addEventListener("click", function () {
+      state.category = "";
+      state.offset = 0;
+      renderCategories();
+      fetchCatalog();
+    });
+    el.catBar.appendChild(allBtn);
+
+    (state.cfg.categories || []).forEach(function (cat) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cat-btn" + (state.category === cat.id ? " active" : "");
+      btn.textContent = cat.name + " (" + cat.count + ")";
+      btn.addEventListener("click", function () {
+        state.category = cat.id;
+        state.offset = 0;
+        renderCategories();
+        fetchCatalog();
+      });
+      el.catBar.appendChild(btn);
+    });
+  }
+
+  function renderCatalogItems() {
+    el.itemGrid.textContent = "";
+    if (!state.items || state.items.length === 0) {
+      var empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = state.query ? "没有找到匹配的物资，换个关键词或道具 ID 试试。" : "暂无可邮寄物资。";
+      el.itemGrid.appendChild(empty);
+      return;
+    }
+
+    state.items.forEach(function (item) {
+      var inCart = findCartItem(item.id);
+      var card = document.createElement("div");
+      card.className = "item-card" + (inCart ? " selected" : "");
+
+      var top = document.createElement("div");
+      top.className = "item-card-top";
+      top.appendChild(buildIconBox(item, false));
+
+      var info = document.createElement("div");
+      info.className = "item-info";
+      var nameEl = document.createElement("div");
+      nameEl.className = "item-name";
+      nameEl.textContent = item.name || ("道具 #" + item.id);
+      var subEl = document.createElement("div");
+      subEl.className = "item-sub";
+      var idSpan = document.createElement("span");
+      idSpan.textContent = "ID " + item.id;
+      var catSpan = document.createElement("span");
+      catSpan.textContent = item.categoryName || item.category || "";
+      subEl.appendChild(idSpan);
+      subEl.appendChild(catSpan);
+      info.appendChild(nameEl);
+      info.appendChild(subEl);
+      top.appendChild(info);
+      card.appendChild(top);
+
+      if (item.description) {
+        var descEl = document.createElement("div");
+        descEl.className = "item-desc";
+        descEl.textContent = item.description;
+        descEl.title = item.description;
+        card.appendChild(descEl);
+      }
+
+      var foot = document.createElement("div");
+      foot.className = "item-foot";
+      if (inCart) {
+        var badge = document.createElement("span");
+        badge.className = "in-cart-badge";
+        badge.textContent = "清单 ×" + formatNum(inCart.count);
+        foot.appendChild(badge);
+      } else {
+        var spacer = document.createElement("span");
+        foot.appendChild(spacer);
+      }
+      var addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "btn btn-add";
+      addBtn.textContent = inCart ? "+1" : "+ 加入";
+      addBtn.addEventListener("click", function () {
+        var defaultAdd = item.id === 1001 ? 100000 : (item.id === 1002 ? 1000 : 1);
+        addItemToCart(item, inCart ? 1 : defaultAdd, false);
+      });
+      foot.appendChild(addBtn);
+      card.appendChild(foot);
+
+      el.itemGrid.appendChild(card);
+    });
+  }
+
+  function updatePager() {
+    var totalPages = Math.max(1, Math.ceil(state.total / state.limit));
+    var currentPage = Math.floor(state.offset / state.limit) + 1;
+    el.catalogCount.textContent = "共 " + formatNum(state.total) + " 项";
+    el.catalogPageHint.textContent = "";
+    el.pagerInfo.textContent = currentPage + " / " + totalPages;
+    el.prevPageBtn.disabled = state.offset <= 0;
+    el.nextPageBtn.disabled = state.offset + state.limit >= state.total;
+  }
+
+  function renderCart() {
+    el.cartCount.textContent = String(state.cart.length);
+    el.cartMax.textContent = String(state.cfg.maxItems);
+    el.mobileCartLabel.textContent = "已选 " + state.cart.length + " 种";
+    el.cartList.textContent = "";
+
+    if (state.cart.length === 0) {
+      var empty = document.createElement("div");
+      empty.className = "cart-empty";
+      empty.textContent = "从目录选择物资";
+      el.cartList.appendChild(empty);
+      updateSendButtonState();
+      return;
+    }
+
+    state.cart.forEach(function (entry, idx) {
+      var row = document.createElement("div");
+      row.className = "cart-row";
+
+      var top = document.createElement("div");
+      top.className = "cart-row-top";
+      top.appendChild(buildIconBox(entry, true));
+
+      var meta = document.createElement("div");
+      meta.className = "cart-row-name";
+      var t = document.createElement("div");
+      t.className = "cart-row-title";
+      t.textContent = entry.name;
+      var sub = document.createElement("div");
+      sub.className = "cart-row-id";
+      sub.textContent = "ID " + entry.id;
+      meta.appendChild(t);
+      meta.appendChild(sub);
+      top.appendChild(meta);
+
+      var delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-danger-ghost";
+      delBtn.textContent = "移除";
+      delBtn.addEventListener("click", function () {
+        state.cart.splice(idx, 1);
+        invalidateDraftRequestId();
+        renderCart();
+        renderCatalogItems();
+      });
+      top.appendChild(delBtn);
+      row.appendChild(top);
+
+      var ctrls = document.createElement("div");
+      ctrls.className = "cart-row-controls";
+
+      var qtyInput = document.createElement("input");
+      qtyInput.type = "number";
+      qtyInput.inputMode = "numeric";
+      qtyInput.className = "qty-input";
+      qtyInput.min = "1";
+      qtyInput.max = String(state.cfg.maxAmount);
+      qtyInput.value = String(entry.count);
+      qtyInput.addEventListener("change", function () {
+        var v = Math.floor(Number(qtyInput.value) || 1);
+        if (v < 1) v = 1;
+        if (v > state.cfg.maxAmount) v = state.cfg.maxAmount;
+        entry.count = v;
+        qtyInput.value = String(v);
+        invalidateDraftRequestId();
+        renderCatalogItems();
+      });
+      ctrls.appendChild(qtyInput);
+
+      [10, 100, 1000, 10000].forEach(function (step) {
+        var sbtn = document.createElement("button");
+        sbtn.type = "button";
+        sbtn.className = "step-btn";
+        sbtn.textContent = "+" + (step >= 10000 ? "1万" : String(step));
+        sbtn.addEventListener("click", function () {
+          entry.count = Math.min(state.cfg.maxAmount, entry.count + step);
+          qtyInput.value = String(entry.count);
+          invalidateDraftRequestId();
+          renderCatalogItems();
+        });
+        ctrls.appendChild(sbtn);
+      });
+
+      row.appendChild(ctrls);
+      el.cartList.appendChild(row);
+    });
+
+    updateSendButtonState();
+  }
+
+  function setLookupStatus(kind, text) {
+    el.lookupStatus.textContent = text;
+    if (kind === "ok") {
+      el.lookupStatus.style.color = "var(--ok)";
+    } else if (kind === "err") {
+      el.lookupStatus.style.color = "var(--danger)";
+    } else {
+      el.lookupStatus.style.color = "";
+    }
+  }
+
+  function startSendCooldown(ms) {
+    var until = Date.now() + Math.max(0, ms);
+    if (until <= state.cooldownUntil) return;
+    state.cooldownUntil = until;
+    if (state.cooldownTimer) {
+      clearInterval(state.cooldownTimer);
+      state.cooldownTimer = null;
+    }
+    updateSendButtonState();
+    state.cooldownTimer = setInterval(function () {
+      if (Date.now() >= state.cooldownUntil) {
+        state.cooldownUntil = 0;
+        clearInterval(state.cooldownTimer);
+        state.cooldownTimer = null;
+      }
+      updateSendButtonState();
+    }, 250);
+  }
+
+  function updateSendButtonState() {
+    var hasIdentity = el.accountInput.value.trim().length > 0;
+    var hasItems = state.cart.length > 0;
+    var remainMs = state.cooldownUntil - Date.now();
+    var inCooldown = remainMs > 0;
+    el.sendBtn.disabled = state.sending || inCooldown || !hasIdentity || !hasItems;
+    if (state.sending) {
+      el.sendBtn.textContent = "发送中...";
+    } else if (inCooldown) {
+      el.sendBtn.textContent = "请稍候 (" + Math.ceil(remainMs / 1000) + "s)";
+    } else if (!hasItems) {
+      el.sendBtn.textContent = "请先选择物资";
+    } else if (!hasIdentity) {
+      el.sendBtn.textContent = "请填收件人";
+    } else {
+      el.sendBtn.textContent = "发送邮件（" + state.cart.length + " 种）";
+    }
+  }
+
+  async function lookupRecipient() {
+    if (state.lookingUp) return;
+    var accountOrUid = el.accountInput.value.trim();
+    if (!accountOrUid) {
+      setLookupStatus("err", "请先输入 UID、账号或昵称");
+      return;
+    }
+    state.lookingUp = true;
+    el.lookupBtn.disabled = true;
+    el.lookupBtn.textContent = "核验中...";
+    try {
+      var resp = await fetch("/mail/api/lookup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ accountOrUid: accountOrUid })
+      });
+      var data = {};
+      try { data = await resp.json(); } catch (e) {}
+      if (!resp.ok || !data.ok) {
+        var retryAfter = Number(resp.headers.get("Retry-After") || 0);
+        var msg = data.error || ("核验失败（HTTP " + resp.status + "）");
+        if (resp.status === 429 && retryAfter > 0) {
+          startSendCooldown(retryAfter * 1000);
+        }
+        setLookupStatus("err", msg);
+        return;
+      }
+      saveIdentity();
+      setLookupStatus(
+        "ok",
+        "已核验：" + data.recipientName + " (UID " + data.recipientUid + ") · 未领 " +
+          data.unclaimedCount + "/" + data.maxMailboxUnclaimed
+      );
+    } catch (err) {
+      setLookupStatus("err", "核验失败：" + (err.message || err));
+    } finally {
+      state.lookingUp = false;
+      el.lookupBtn.disabled = false;
+      el.lookupBtn.textContent = "核验";
+    }
+  }
+
+  function showBanner(kind, title, meta) {
+    el.resultBanner.className = "banner show " + kind;
+    el.bannerTitle.textContent = title;
+    el.bannerMeta.textContent = meta || "";
+  }
+
+  function clearBanner() {
+    el.resultBanner.className = "banner";
+    el.bannerTitle.textContent = "";
+    el.bannerMeta.textContent = "";
+  }
+
+  function saveIdentity() {
+    try {
+      localStorage.setItem(STORAGE_IDENTITY_KEY, JSON.stringify({
+        accountOrUid: el.accountInput.value.trim()
+      }));
+    } catch (e) {}
+  }
+
+  function loadIdentity() {
+    try {
+      var raw = localStorage.getItem(STORAGE_IDENTITY_KEY);
+      if (!raw) return;
+      var parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.accountOrUid === "string") el.accountInput.value = parsed.accountOrUid;
+    } catch (e) {}
+  }
+
+  function loadHistory() {
+    try {
+      var raw = localStorage.getItem(STORAGE_HISTORY_KEY);
+      if (!raw) return [];
+      var list = JSON.parse(raw);
+      return Array.isArray(list) ? list : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function saveHistoryEntry(entry) {
+    var list = loadHistory();
+    list.unshift(entry);
+    if (list.length > 8) list = list.slice(0, 8);
+    try {
+      localStorage.setItem(STORAGE_HISTORY_KEY, JSON.stringify(list));
+    } catch (e) {}
+    renderHistory();
+  }
+
+  function renderHistory() {
+    var list = loadHistory();
+    if (!list.length) {
+      el.historyPanel.style.display = "none";
+      return;
+    }
+    el.historyPanel.style.display = "block";
+    el.historyList.textContent = "";
+    list.forEach(function (rec) {
+      var row = document.createElement("div");
+      row.className = "hist-row";
+
+      var top = document.createElement("div");
+      top.className = "hist-top";
+      var left = document.createElement("strong");
+      left.textContent = "#" + rec.mailId + " → " + rec.recipientName + " (" + rec.recipientUid + ")";
+      var refill = document.createElement("button");
+      refill.type = "button";
+      refill.className = "btn-ghost";
+      refill.textContent = "复用";
+      refill.addEventListener("click", function () {
+        if (!Array.isArray(rec.items) || !rec.items.length) return;
+        state.cart = rec.items.slice(0, state.cfg.maxItems).map(function (it) {
+          return {
+            id: it.id,
+            name: it.name || ("道具 #" + it.id),
+            count: Math.min(state.cfg.maxAmount, Math.max(1, Number(it.count) || 1)),
+            iconUrl: it.iconUrl || "",
+            quality: it.quality || 1
+          };
+        });
+        invalidateDraftRequestId();
+        renderCart();
+        renderCatalogItems();
+        showToast("已重新填入上次的物资清单");
+      });
+      top.appendChild(left);
+      top.appendChild(refill);
+      row.appendChild(top);
+
+      var summary = document.createElement("div");
+      summary.className = "hist-items";
+      summary.textContent = (rec.time || "") + " · " + (rec.items || []).map(function (it) {
+        return (it.name || ("#" + it.id)) + "×" + formatNum(it.count);
+      }).join("、");
+      row.appendChild(summary);
+      el.historyList.appendChild(row);
+    });
+  }
+
+  async function fetchConfig() {
+    try {
+      var resp = await fetch("/mail/api/config", { credentials: "same-origin" });
+      var data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || ("加载配置失败 (" + resp.status + ")"));
+      }
+      state.cfg = Object.assign(state.cfg, data);
+      document.title = state.cfg.siteTitle;
+      el.siteTitle.textContent = state.cfg.siteTitle;
+      if (el.pillMaxItems) el.pillMaxItems.textContent = String(state.cfg.maxItems);
+      if (el.pillMaxAmount) el.pillMaxAmount.textContent = formatNum(state.cfg.maxAmount);
+      if (el.pillPerMin) el.pillPerMin.textContent = String(state.cfg.maxPerMinute);
+      if (el.pillMailbox) el.pillMailbox.textContent = String(state.cfg.maxMailboxUnclaimed);
+      el.cartMax.textContent = String(state.cfg.maxItems);
+      if (state.cfg.defaultTitle) el.titleInput.placeholder = "留空默认：" + state.cfg.defaultTitle;
+      if (state.cfg.defaultContent) el.contentInput.placeholder = "留空默认：" + state.cfg.defaultContent;
+      renderPresets();
+      renderCategories();
+      updateSendButtonState();
+    } catch (err) {
+      el.presetGrid.textContent = "加载配置失败：" + (err.message || err);
+    }
+  }
+
+  async function fetchCatalog() {
+    var seq = ++state.catalogSeq;
+    el.catalogCount.textContent = "正在查询物资目录...";
+    try {
+      var params = new URLSearchParams();
+      if (state.query) params.set("q", state.query);
+      if (state.category) params.set("category", state.category);
+      params.set("offset", String(state.offset));
+      params.set("limit", String(state.limit));
+
+      var resp = await fetch("/mail/api/items?" + params.toString(), { credentials: "same-origin" });
+      var data = await resp.json();
+      if (seq !== state.catalogSeq) return;
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || ("查询失败 (" + resp.status + ")"));
+      }
+      state.items = Array.isArray(data.items) ? data.items : [];
+      state.total = Number(data.total) || 0;
+      if (Array.isArray(data.categories) && data.categories.length > 0 && state.cfg.categories.length === 0) {
+        state.cfg.categories = data.categories;
+        renderCategories();
+      }
+      renderCatalogItems();
+      updatePager();
+    } catch (err) {
+      if (seq !== state.catalogSeq) return;
+      el.catalogCount.textContent = "目录加载失败：" + (err.message || err);
+    }
+  }
+
+  async function submitSend() {
+    if (state.sending) return;
+    var accountOrUid = el.accountInput.value.trim();
+    if (!accountOrUid) {
+      showBanner("err", "请填写登录账号或 UID", "请先输入您的游戏登录账号或数字 UID。");
+      return;
+    }
+    if (state.cart.length === 0) {
+      showBanner("err", "请先选择至少 1 种补给物资", "");
+      return;
+    }
+    if (!state.draftRequestId) {
+      state.draftRequestId = newRequestId();
+    }
+
+    saveIdentity();
+    clearBanner();
+    state.sending = true;
+    updateSendButtonState();
+
+    var payload = {
+      accountOrUid: accountOrUid,
+      title: el.titleInput.value.trim(),
+      content: el.contentInput.value.trim(),
+      requestId: state.draftRequestId,
+      items: state.cart.map(function (it) {
+        return { id: it.id, count: it.count };
+      })
+    };
+
+    try {
+      var resp = await fetch("/mail/api/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify(payload)
+      });
+      var data = {};
+      try { data = await resp.json(); } catch (e) {}
+
+      if (!resp.ok || !data.ok) {
+        var errMsg = data.error || ("发送失败（HTTP " + resp.status + "）");
+        var retryAfter = Number(resp.headers.get("Retry-After") || 0);
+        if (resp.status === 429 && retryAfter > 0) {
+          startSendCooldown(retryAfter * 1000);
+          showBanner("err", "请求触发频率保护", errMsg + "（约 " + retryAfter + " 秒后可再试）");
+        } else {
+          startSendCooldown(800);
+          showBanner("err", "未能发送邮件", errMsg);
+        }
+        return;
+      }
+      setLookupStatus(
+        "ok",
+        "已核验：" + data.recipientName + "（UID " + data.recipientUid + "）· 邮箱未领 " +
+          data.unclaimedCount + " / " + state.cfg.maxMailboxUnclaimed + " 封"
+      );
+
+      var liveText = data.deliveredOnline
+        ? "已推送到游戏邮箱"
+        : "已写入邮箱，登录即领";
+      var replayTag = data.replayed ? "（幂等重放）" : "";
+      showBanner(
+        "ok",
+        "已发送 · #" + data.mailId + replayTag,
+        data.recipientName + " (UID " + data.recipientUid + ") · " + liveText +
+          " · 剩 " + data.remainingPerMinute + " 封/分 · 未领 " + data.unclaimedCount + "/" + state.cfg.maxMailboxUnclaimed
+      );
+
+      var nowStr = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+      saveHistoryEntry({
+        time: nowStr,
+        mailId: data.mailId,
+        recipientUid: data.recipientUid,
+        recipientName: data.recipientName,
+        items: state.cart.map(function (it) {
+          return { id: it.id, name: it.name, count: it.count, iconUrl: it.iconUrl, quality: it.quality };
+        })
+      });
+      invalidateDraftRequestId();
+      showToast("邮件 #" + data.mailId + " 已发出！");
+    } catch (err) {
+      showBanner("err", "网络请求失败", "无法连接到服务器，请确认网络畅通后重试：" + (err.message || err));
+    } finally {
+      state.sending = false;
+      updateSendButtonState();
+    }
+  }
+
+  function bindEvents() {
+    el.searchInput.addEventListener("input", function () {
+      var val = el.searchInput.value.trim();
+      el.clearSearchBtn.classList.toggle("show", val.length > 0);
+      clearTimeout(state.searchTimer);
+      state.searchTimer = setTimeout(function () {
+        state.query = val;
+        state.offset = 0;
+        fetchCatalog();
+      }, 220);
+    });
+    el.clearSearchBtn.addEventListener("click", function () {
+      el.searchInput.value = "";
+      el.clearSearchBtn.classList.remove("show");
+      state.query = "";
+      state.offset = 0;
+      fetchCatalog();
+      el.searchInput.focus();
+    });
+    el.prevPageBtn.addEventListener("click", function () {
+      if (state.offset <= 0) return;
+      state.offset = Math.max(0, state.offset - state.limit);
+      fetchCatalog();
+    });
+    el.nextPageBtn.addEventListener("click", function () {
+      if (state.offset + state.limit >= state.total) return;
+      state.offset += state.limit;
+      fetchCatalog();
+    });
+    el.accountInput.addEventListener("input", function () {
+      invalidateDraftRequestId();
+      setLookupStatus("", "未创角请先登录游戏");
+      updateSendButtonState();
+    });
+    el.accountInput.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        lookupRecipient();
+      }
+    });
+    el.lookupBtn.addEventListener("click", lookupRecipient);
+    el.forgetIdentityBtn.addEventListener("click", function () {
+      el.accountInput.value = "";
+      try { localStorage.removeItem(STORAGE_IDENTITY_KEY); } catch (e) {}
+      invalidateDraftRequestId();
+      setLookupStatus("", "未创角请先登录游戏");
+      updateSendButtonState();
+      showToast("已清除记住的账号");
+    });
+    var themeBtn = document.getElementById("themeToggleBtn");
+    function applySelfMailTheme(t) {
+      var next = t === "light" ? "light" : "dark";
+      document.documentElement.dataset.theme = next;
+      if (themeBtn) themeBtn.textContent = next === "dark" ? "浅色" : "深色";
+      try { localStorage.setItem("agf_self_mail_theme", next); } catch (e) {}
+    }
+    try { applySelfMailTheme(localStorage.getItem("agf_self_mail_theme") || "light"); } catch (e) { applySelfMailTheme("light"); }
+    if (themeBtn) {
+      themeBtn.addEventListener("click", function () {
+        applySelfMailTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+      });
+    }
+    el.clearCartBtn.addEventListener("click", function () {
+      if (!state.cart.length) return;
+      state.cart = [];
+      invalidateDraftRequestId();
+      renderCart();
+      renderCatalogItems();
+      showToast("已清空待发清单");
+    });
+    el.titleInput.addEventListener("input", function () {
+      el.titleCounter.textContent = Array.from(el.titleInput.value).length + " / 40";
+      invalidateDraftRequestId();
+    });
+    el.contentInput.addEventListener("input", function () {
+      el.contentCounter.textContent = Array.from(el.contentInput.value).length + " / 200";
+      invalidateDraftRequestId();
+    });
+    el.sendBtn.addEventListener("click", submitSend);
+    el.clearHistoryBtn.addEventListener("click", function () {
+      try { localStorage.removeItem(STORAGE_HISTORY_KEY); } catch (e) {}
+      renderHistory();
+      showToast("已清空本机发送记录");
+    });
+    el.jumpComposerBtn.addEventListener("click", function () {
+      el.composerPanel.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }
+
+  loadIdentity();
+  renderCart();
+  renderHistory();
+  bindEvents();
+  fetchConfig();
+  fetchCatalog();
+})();
+</script>
+</body>
+</html>

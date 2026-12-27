@@ -168,3 +168,30 @@ func TestGeneratedTablesLoadSyntheticJSONAndGzip(t *testing.T) {
 		t.Fatalf("expected synthetic item domain IDs to match")
 	}
 }
+
+func TestEnrichGoodsRandomMetaFromLua(t *testing.T) {
+	cfgDir := t.TempDir()
+	luaPath := filepath.Join(cfgDir, "GoodsData_Xls.lua")
+	luaContent := `local GoodsData_Xls = {}
+["990101"]={id=990101,goldNumberMin=2,randomPoolLimit={},randomBonusLvl=0},
+["990102"]={id=990102,goldNumberMin=0,randomPoolLimit={995001,995002},randomBonusLvl=3},
+return GoodsData_Xls
+`
+	if err := os.WriteFile(luaPath, []byte(luaContent), 0o644); err != nil {
+		t.Fatalf("write synthetic GoodsData_Xls.lua: %v", err)
+	}
+	goods := map[int32]*GoodsConfig{
+		990101: {ID: 990101},
+		990102: {ID: 990102},
+	}
+	filled, src := enrichGoodsStagFromLua(cfgDir, goods)
+	if filled != 2 || src != luaPath {
+		t.Fatalf("expected filled=2 from %s, got filled=%d src=%q", luaPath, filled, src)
+	}
+	if goods[990101].GoldNumberMin != 2 {
+		t.Fatalf("expected GoldNumberMin=2, got %d", goods[990101].GoldNumberMin)
+	}
+	if goods[990102].RandomBonusLvl != 3 || len(goods[990102].RandomPoolLimit) != 2 || goods[990102].RandomPoolLimit[0] != 995001 {
+		t.Fatalf("unexpected random meta for 990102: %+v", goods[990102])
+	}
+}

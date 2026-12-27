@@ -274,10 +274,14 @@ func (h *EquipExtHandler) HandleEquipSale(uid int32, req *pb.EquipSaleReq) (*pb.
 		if !ok || equipCfg == nil {
 			return &pb.EquipSaleRsp{ErrorCode: int32(pb.Err_EquipTableNull)}, nil
 		}
-		// 金币 = price * factor[quality] / 100（整数；实测 1027 行全部整除）。
+		// 金币 = price * factor[quality] / 100（整数；对齐客户端 UIBackpackCtrl.lua:611 读实例 equip.quality）。
+		effQuality := eq.Quality
+		if effQuality <= 0 {
+			effQuality = equipCfg.Quality
+		}
 		factor := int32(100)
-		if int(equipCfg.Quality) >= 1 && int(equipCfg.Quality) <= len(factors) {
-			factor = factors[equipCfg.Quality-1]
+		if int(effQuality) >= 1 && int(effQuality) <= len(factors) {
+			factor = factors[effQuality-1]
 		}
 		gold += int64(equipCfg.Price) * int64(factor) / 100
 		for _, c := range h.saleMaterialCost(cfg, eq, equipCfg) {

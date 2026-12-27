@@ -43,25 +43,9 @@ type skillFWRegistryEntry struct {
 func (e *skillFWRegistryEntry) ensureGate(r *SkillFWRegistry) {
 	e.gateOnce.Do(func() {
 		effDecs, allIssues := r.GateEffects(e.imm.def)
-		allEnabled := len(effDecs) > 0 && !skillFWHasBlockingIssue(allIssues)
-		for _, d := range effDecs {
-			if !d.Enabled {
-				allEnabled = false
-				break
-			}
-		}
-		owner := SkillFWOwnNew
-		if !allEnabled {
-			owner = SkillFWOwnLegacy
-		}
 		e.effDecs = effDecs
 		e.gateIss = allIssues
-		e.gateDec = SkillFWEnableDecision{
-			Key:     SkillFWEffectKey{Skill: e.imm.def.Key},
-			Enabled: allEnabled,
-			Owner:   owner,
-			Issues:  allIssues,
-		}
+		e.gateDec = skillFWBuildSkillGateDecision(SkillFWEffectKey{Skill: e.imm.def.Key}, effDecs, allIssues)
 	})
 }
 
@@ -264,23 +248,7 @@ func (r *SkillFWRegistry) LookupEffect(key SkillFWEffectKey, ver SkillFWRuleVers
 // GateSkill 实现 SkillFWDefinitionSource.GateSkill。
 func (r *SkillFWRegistry) GateSkill(def SkillFWDefinition) (SkillFWEnableDecision, []SkillFWIssue) {
 	effDecs, allIssues := r.GateEffects(def)
-	allEnabled := len(effDecs) > 0 && !skillFWHasBlockingIssue(allIssues)
-	for _, d := range effDecs {
-		if !d.Enabled {
-			allEnabled = false
-			break
-		}
-	}
-	owner := SkillFWOwnNew
-	if !allEnabled {
-		owner = SkillFWOwnLegacy
-	}
-	return SkillFWEnableDecision{
-		Key:     SkillFWEffectKey{Skill: def.Key},
-		Enabled: allEnabled,
-		Owner:   owner,
-		Issues:  allIssues,
-	}, allIssues
+	return skillFWBuildSkillGateDecision(SkillFWEffectKey{Skill: def.Key}, effDecs, allIssues), allIssues
 }
 
 // GateEffects 返回逐 EffectSpec 的启用门裁决，并合并注册表中保留的编译期静态问题（如缺行/未拆/空池策略）。
@@ -330,8 +298,7 @@ func (r *SkillFWRegistry) GateEffects(def SkillFWDefinition) ([]SkillFWEnableDec
 		if cd, ok := compileByKey[effDecs[i].Key]; ok {
 			effDecs[i].Issues = skillFWMergeUniqueIssues(effDecs[i].Issues, cd.Issues)
 			if skillFWHasBlockingIssue(effDecs[i].Issues) {
-				effDecs[i].Enabled = false
-				effDecs[i].Owner = SkillFWOwnLegacy
+				effDecs[i] = skillFWDecision(effDecs[i].Key, false, effDecs[i].Issues)
 			}
 			mergedAll = skillFWMergeUniqueIssues(mergedAll, cd.Issues)
 		}

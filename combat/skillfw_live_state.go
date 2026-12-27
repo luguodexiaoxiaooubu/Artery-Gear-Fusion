@@ -129,7 +129,9 @@ func (s *SkillFWLiveState) CommitCast(c SkillFWCastCommit) (SkillFWCommitOutcome
 			}.emit()
 			e.queuePreStageHPCostWireLocked(f, hpBefore-f.HP)
 		case SkillFWCommitSupportEnergy:
+			before := e.supportPt
 			e.supportPt -= l.Amount
+			e.observeSupportLocked("cost", before)
 		case SkillFWCommitCD:
 			slot, _ := skillFWParseCDSlot(l.Source)
 			f.Skills[slot].CurrentCD = l.Amount
@@ -310,13 +312,10 @@ func (s *SkillFWLiveState) applyLineLocked(f *CombatFighter, d SkillFWStateDelta
 	e := s.Runtime.Engine
 	if l.Op == SkillFWDeltaRemove && l.Buff != nil {
 		for i, b := range f.Buffs {
-			if b == nil || b.StateID != l.Buff.StateID {
+			if b == nil || !l.Buff.matchesApplication(b.StateID, b.Application.Seq) {
 				continue
 			}
-			if l.Buff.ApplyIdentity > 0 && b.Application.Seq != l.Buff.ApplyIdentity {
-				continue
-			}
-			f.Buffs = append(f.Buffs[:i], f.Buffs[i+1:]...)
+			f.detachBuffAt(i)
 			delete(s.StatusMeta, b)
 			e.syncShieldAfterBuffLossLocked(f)
 			return true
@@ -396,24 +395,12 @@ func (s *SkillFWLiveState) applyLineLocked(f *CombatFighter, d SkillFWStateDelta
 				if b == nil || b.StateID != status.StateID || b.Application.Seq <= beforeSeq {
 					continue
 				}
-				s.StatusMeta[b] = meta
+				s.bindStatusMetaLocked(b, meta)
 			}
 			return true
 		}
-		cur := BuffApplicationKey{
-			SessionID:  e.SessionID,
-			Round:      e.Round,
-			Action:     e.currentActionIdentityLocked(),
-			TargetSide: f.Side,
-			TargetPos:  f.Position,
-			BuffID:     status.StateID,
-		}
-		have := 0
-		for _, b := range f.Buffs {
-			if b != nil && b.StateID == status.StateID && b.Uses == 0 && sameCastApplication(b.Application, cur) {
-				have++
-			}
-		}
+		cur := e.buffCastKeyLocked(f.Side, f.Position, status.StateID)
+		have, _ := f.sameCastInstances(status.StateID, cur)
 		if have == 0 {
 			if !e.applyBuffInternal(f.Side, f.Position, spec, buffSkipExplicitOnly) {
 				return false
@@ -429,26 +416,15 @@ func (s *SkillFWLiveState) applyLineLocked(f *CombatFighter, d SkillFWStateDelta
 				return false
 			}
 		}
-		var latest *CombatBuff
-		for _, b := range f.Buffs {
-			if b != nil && b.StateID == status.StateID && b.Uses == 0 && sameCastApplication(b.Application, cur) {
-				if latest == nil || b.Application.Seq > latest.Application.Seq {
-					latest = b
-				}
-			}
-		}
+		_, latest := f.sameCastInstances(status.StateID, cur)
 		if latest != nil {
-			s.StatusMeta[latest] = meta
+			s.bindStatusMetaLocked(latest, meta)
 		}
 		return true
 	}
 	switch l.Field {
 	case SkillFWFieldDispel:
-		removed := e.ExecuteDispelLocked(f, l.DispelType, int(l.Value))
-		for _, b := range removed {
-			delete(s.StatusMeta, b)
-		}
-		return len(removed) > 0
+		return len(e.ExecuteDispelLocked(f, l.DispelType, int(l.Value))) > 0
 	case SkillFWFieldShorten:
 		changed := e.t52ShortenBuffsLocked(f, int(l.Value))
 		if changed > 0 {
@@ -466,7 +442,7 @@ func (s *SkillFWLiveState) applyLineLocked(f *CombatFighter, d SkillFWStateDelta
 		if !l.BypassShield {
 			_, rest = e.absorbShieldLocked(f, rest, "skillfw_damage")
 		}
-		f.HP = max(0, f.HP-rest)
+		f.HP = settleDamage(f.HP, rest).After
 		if f.HP == 0 {
 			id := d.IdemKey.CastOrSettlementID
 			origin := SkillFWOriginRef{Kind: SkillFWOriginCast, CastID: &id}
@@ -483,14 +459,12 @@ func (s *SkillFWLiveState) applyLineLocked(f *CombatFighter, d SkillFWStateDelta
 		if heal <= 0 {
 			return false
 		}
-		f.HP = int32(min(int64(f.EffectiveMaxHP()), int64(f.HP)+int64(heal)))
+		healing := settleHealing[int64](f.HP, heal, f.EffectiveMaxHP())
+		f.HP = healing.After
+		e.ensureDamageTelLocked().RecordHeal(nil, f, int64(healing.effective()))
 	case SkillFWFieldShield:
 		before := f.Shield
-		if l.Op == SkillFWDeltaSet {
-			f.Shield = int32(l.Value) + f.ShieldBuffBacked
-		} else {
-			f.Shield += int32(l.Value)
-		}
+		f.Shield = shieldAfterDelta(before, f.ShieldBuffBacked, l.Op, int32(l.Value))
 		if f.Shield != before {
 			e.logShieldEventLocked("grant", f, before, f.Shield, 0, "skillfw_shield")
 		}
@@ -566,16 +540,7 @@ func (s *SkillFWLiveState) SkillFWTickLifecycle(phase SkillFWLifecyclePhase, sco
 		case SkillFWPhaseRoundEndSettle:
 			out.Settled += len(e.tickFighterSettlementLocked(f))
 		case SkillFWPhaseRoundEndTick, SkillFWPhaseOwnerTurnStart, SkillFWPhaseOwnerTurnEnd:
-			before := len(f.Buffs)
-			sourceBefore := f.supportRogueShieldCount()
-			out.Ticked += sourceBefore
-			for _, b := range f.Buffs {
-				if b != nil && b.Duration > 0 && !b.SkipFirstTick && b.Uses == 0 {
-					out.Ticked++
-				}
-			}
-			e.tickFighterBuffsLocked(f)
-			out.Expired += before - len(f.Buffs) + sourceBefore - f.supportRogueShieldCount()
+			e.advanceFighterBuffsLocked(f, 0, 0, &out)
 			if phase == SkillFWPhaseRoundEndTick {
 				for _, sk := range f.Skills {
 					if sk.CurrentCD > 0 {
@@ -585,16 +550,13 @@ func (s *SkillFWLiveState) SkillFWTickLifecycle(phase SkillFWLifecyclePhase, sco
 				delete(e.actedThisRound, actorKey(f))
 			}
 		case SkillFWPhaseWaveClear:
-			kept := f.Buffs[:0]
-			for _, b := range f.Buffs {
-				if b != nil && b.Duration > 0 {
-					out.Expired++
-					delete(s.StatusMeta, b)
-				} else {
-					kept = append(kept, b)
+			s.discardBuffsIntoLocked(f, f.Buffs[:0], func(b *CombatBuff) bool {
+				if b == nil || b.Duration <= 0 {
+					return false
 				}
-			}
-			f.Buffs = kept
+				out.Expired++
+				return true
+			})
 			if sourceCount := f.supportRogueShieldCount(); sourceCount > 0 {
 				out.Expired += sourceCount
 				f.supportRogueShields = nil

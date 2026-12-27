@@ -656,20 +656,24 @@ func (e *CombatEngine) t225Start151112(actor, holder *CombatFighter, sk *CombatS
 }
 
 // t225Start19702：任意目标回合开始时，按自身攻击力刷新防御加成（每 600 点 +5%，上限 35%）。
+// 写入无图标 SkillAllDerived（而非可见增益 50001110），避免污染可见增益计数与驱散。
 func (e *CombatEngine) t225Start19702(actor, holder *CombatFighter, sk *CombatSkill) {
-	atk := int32(0)
-	if holder != nil {
-		atk = holder.EffectiveAtk()
+	if holder == nil {
+		return
 	}
+	atk := holder.EffectiveAtk()
 	pct := (atk / 600) * 5
 	if pct > 35 {
 		pct = 35
 	}
 	t225ReplaceLabelBuff(e, holder, "t225:15019702:def")
 	if pct <= 0 {
+		t225SetSelfDerived(holder, "t225:15019702:def")
 		return
 	}
-	t225GrantStateN(e, holder, t225StDefUp, 0, int32(config.BuffAttrDefVary), float64(pct), "t225:15019702:def")
+	t225SetSelfDerived(holder, "t225:15019702:def",
+		AttrModifier{Enum: int32(config.BuffAttrDefVary), Value: pct * 10},
+	)
 }
 
 // t225Start22102：自身回合开始时，若存在其他存活友军，清除 1 个减益。
@@ -1344,13 +1348,11 @@ func t225DirectDamageLocked(e *CombatEngine, holder, target *CombatFighter, pctM
 	}
 	hpBefore := target.HP
 	shieldAbsorb, hpDmg := e.absorbShieldLocked(target, dmg, "t225_direct")
-	if hpDmg > target.HP {
-		hpDmg = target.HP
-	}
+	loss := settleDamage(target.HP, hpDmg)
+	hpDmg = loss.effective()
 	if hpDmg > 0 {
-		target.HP -= hpDmg
-		if target.HP <= 0 {
-			target.HP = 0
+		target.HP = loss.After
+		if target.HP == 0 {
 			wasAlive := !target.IsDead
 			target.IsDead = true
 			counted := e.registerKillLocked(target, wasAlive)
@@ -1517,6 +1519,27 @@ func (e *CombatEngine) t225Hit035(victim, attacker *CombatFighter, hsk *CombatSk
 		AttrModifier{Enum: int32(config.BuffAttrAtkVary), Value: 150},
 		AttrModifier{Enum: int32(config.BuffAttrRes), Value: 60},
 	)
+}
+
+// t225SetSelfDerived 覆写（或清空）持有者自身指定 tag 的无图标派生修正（SkillAllDerived）。
+func t225SetSelfDerived(f *CombatFighter, tag string, mods ...AttrModifier) {
+	if f == nil || tag == "" {
+		return
+	}
+	kept := f.SkillAllDerived[:0]
+	for _, entry := range f.SkillAllDerived {
+		if entry.Key.Tag == tag {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	f.SkillAllDerived = kept
+	if len(mods) > 0 {
+		f.SkillAllDerived = append(f.SkillAllDerived, SkillAllDerivedAttr{
+			Key:  SkillAllDerivedKey{Owner: f.skillFWActor, Tag: tag},
+			Mods: append([]AttrModifier(nil), mods...),
+		})
+	}
 }
 
 func (e *CombatEngine) t225AddSelfDerived(victim *CombatFighter, tag string, mods ...AttrModifier) {
@@ -1780,10 +1803,6 @@ func (e *CombatEngine) t225Cast14002(holder, caster *CombatFighter, hsk, castSk 
 		}
 		t225Marks(holder)[key] = layers
 		t225ReplaceLabelBuff(e, holder, "t225:15014002:stack")
-		spec := BuffSpecFromConfig(t225StAtkUp, 0)
-		if spec == nil {
-			spec = &BuffSpec{StateID: t225StAtkUp, Duration: 0}
-		}
 		mods := []AttrModifier{}
 		if ok1 {
 			mods = append(mods, AttrModifier{Enum: int32(config.BuffAttrAtkVary), Value: atkMilli / 100 * layers})
@@ -1791,11 +1810,8 @@ func (e *CombatEngine) t225Cast14002(holder, caster *CombatFighter, hsk, castSk 
 		if ok2 {
 			mods = append(mods, AttrModifier{Enum: int32(config.BuffAttrCritMul), Value: critMilli / 100 * layers})
 		}
-		spec.Mods = mods
-		spec.Label = "t225:15014002:stack"
-		spec.SourceSide = holder.Side
-		spec.SourcePos = holder.Position
-		e.applyBuffLocked(holder.Side, holder.Position, spec)
+		// 写入无图标 SkillAllDerived（而非可见增益 50001310），避免污染可见增益计数与驱散。
+		t225SetSelfDerived(holder, "t225:15014002:atk", mods...)
 		return
 	}
 	if caster.Side != holder.Side {

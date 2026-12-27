@@ -1,6 +1,7 @@
 package combat
 
 import (
+	"math"
 	"strings"
 
 	"server/config"
@@ -168,6 +169,12 @@ func specialStageCastTargetsWithPosLocked(e *CombatEngine, sk *CombatSkill, acto
 	if sk != nil && isT42ReviveSkill(sk.OverviewID) {
 		if revived := e.t42SpawnedFightersLocked(); len(revived) > 0 {
 			return revived
+		}
+		if sk.OverviewID == t42ReviveSingleSkill {
+			pool := TargetPoolForBoxType(sk.BoxType, actor.Side, e.Players, e.Enemies)
+			if targets := SelectSkillTargets(pool, sk.TargetAmount, sk.TargetOnly, targetPos); len(targets) > 0 {
+				return targets
+			}
 		}
 	}
 	// B03-G04 续接：15006611（专武+1 攻城形态 S2）的 Desc2 只有一条〈免疫〉，原文
@@ -477,7 +484,7 @@ func (e *CombatEngine) queueExtraTurnDedupLocked(f *CombatFighter) bool {
 	}
 	key := actorKey(f)
 	for _, q := range e.extraTurnQueue {
-		if q == key {
+		if q.owner == f && q.key == key && q.reviveSeq == f.reviveSeq {
 			return false
 		}
 	}
@@ -525,36 +532,40 @@ func splitTargetPosPresent(targets []*CombatFighter, targetPos int32) bool {
 
 // t179HealSegValues 把「一次合同治疗量」按既有段权重摊成协议段值。
 //
-// 逐字搬自 heal 分支原内联循环（t179 只做提取，不改数值语义）：前 n-1 段取
-// floor(量×段权)，最后一段补足余量，零值段抬到 1；返回 (上报总量, 段值)。
-// 抽出来的理由：15012902 的 H3 合同改写（t16H3ApplyMainLocked）与 HealAmountForSkill
-// 命中分支必须用**同一套**摊开口径，否则 TargetHit.SegCount(=len(rates)) 与
-// len(SegValues) 会不一致；另外 6018 的 FinalValue 只取 DamageValue，口径必须唯一。
+// 正权重按比例截断，末个正权重段收尾。全无有效权重时沿用末段兜底。
 func t179HealSegValues(amount int32, rates []float64) (int32, []int32) {
-	if len(rates) == 0 {
-		// 与原内联循环逐字一致：无段权时不产段值，上报量仍为本次治疗量。
-		if amount < 0 {
-			amount = 0
-		}
-		return amount, make([]int32, 0)
+	return splitWeightedTotal(amount, rates)
+}
+
+// splitWeightedTotal divides a fixed total without applying a new per-segment floor.
+func splitWeightedTotal(amount int32, rates []float64) (int32, []int32) {
+	amount = max(amount, 0)
+	seg := make([]int32, len(rates))
+	if amount == 0 || len(rates) == 0 {
+		return amount, seg
 	}
-	var reported int32
-	segValues := make([]int32, 0, len(rates))
-	for i, rate := range rates {
-		var v int32
-		if i == len(rates)-1 {
-			v = amount - reported
-		} else {
-			v = int32(float64(amount) * rate)
+	last := -1
+	var sum float64
+	for i, r := range rates {
+		if r > 0 {
+			last = i
+			sum += r
 		}
-		if v < 1 && amount > 0 {
-			v = 1
+	}
+	if last < 0 {
+		seg[len(seg)-1] = amount
+		return amount, seg
+	}
+	left := amount
+	for i, r := range rates[:last] {
+		if r > 0 {
+			// A decimal weight sum can put an exact integer one ULP below
+			// its boundary (21 * 0.1 / (0.1+0.2)). Keep true fractions truncated.
+			share := float64(amount) * r / sum
+			seg[i] = min(left, boundedCombatInt32(math.Nextafter(share, math.Inf(1))))
+			left -= seg[i]
 		}
-		segValues = append(segValues, v)
-		reported += v
 	}
-	if reported < amount {
-		reported = amount
-	}
-	return reported, segValues
+	seg[last] = left
+	return amount, seg
 }

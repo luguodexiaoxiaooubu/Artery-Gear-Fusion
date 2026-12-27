@@ -36,6 +36,7 @@ import (
 	"strings"
 	"sync"
 
+	"server/config"
 	"server/skilltext"
 )
 
@@ -74,6 +75,46 @@ func b02L06MainTarget(targets []*CombatFighter) *CombatFighter {
 	return nil
 }
 
+func b02L06TargetHasMark(f *CombatFighter) bool {
+	if f == nil {
+		return false
+	}
+	if f.HasBuff(b02L06StateMark) {
+		return true
+	}
+	mgr := config.GetConfigManager()
+	if mgr == nil {
+		return false
+	}
+	for _, b := range f.Buffs {
+		if b == nil || b.Duration <= 0 {
+			continue
+		}
+		if st, ok := mgr.GetBuffState(b.StateID); ok && st != nil && IsMarkInfluence(st.Influence) {
+			return true
+		}
+	}
+	return false
+}
+
+// b02L06MeikoS3AwakeDispelLocked：15004404（女仆猫梅可觉醒 S3）
+// 原文：「若目标处于〈标记〉状态，则变为…持续 2 回合；并解除目标 2 个增益状态。」
+// 仅对未偏斜、未闪避且存活、处于〈标记〉状态的敌方命中目标生效；无标记时不驱散。
+func (e *CombatEngine) b02L06MeikoS3AwakeDispelLocked(actor *CombatFighter, sk *CombatSkill, liveTargets []*CombatFighter) {
+	if e == nil || actor == nil || sk == nil || sk.OverviewID != 15004404 {
+		return
+	}
+	for _, t := range liveTargets {
+		if t == nil || t.IsDead || t.Side == actor.Side {
+			continue
+		}
+		if !b02L06TargetHasMark(t) {
+			continue
+		}
+		e.applyActiveDispelDeltaLocked(actor, t, sk, 1, 2, "b02l06:15004404:dispel")
+	}
+}
+
 // b02L06SpecAdjust 在通用 Desc2 落子之前按原文条件改写概率/持续回合。
 //
 // ok=true 时 prob/dur 为原文口径（已按条件加成），ok=false 表示本技能/本条 spec 不归本层管，
@@ -90,7 +131,7 @@ func b02L06SpecAdjust(actor *CombatFighter, sk *CombatSkill, sp ActiveBuffSpec, 
 	}
 	if b02L06MarkClauseSkills[sk.OverviewID] {
 		main := b02L06MainTarget(targets)
-		if main == nil || !main.HasBuff(b02L06StateMark) {
+		if main == nil || !b02L06TargetHasMark(main) {
 			return 0, 0, false
 		}
 		switch {

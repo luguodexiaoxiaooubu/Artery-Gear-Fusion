@@ -117,9 +117,8 @@ func (e *CombatEngine) t64ApplyAuxDamageWithTypeLocked(actor, target *CombatFigh
 	}
 	hpBefore := target.HP
 	lifeBefore := target.Life
-	target.HP -= dmg
-	if target.HP <= 0 {
-		target.HP = 0
+	target.HP = settleDamage(target.HP, dmg).After
+	if target.HP == 0 {
 		wasAlive := !target.IsDead
 		target.IsDead = true
 		counted := e.registerKillLocked(target, wasAlive)

@@ -20,7 +20,9 @@ func ExportExtraTurnQueueForTest(e *CombatEngine) []string {
 		return nil
 	}
 	out := make([]string, len(e.extraTurnQueue))
-	copy(out, e.extraTurnQueue)
+	for i, q := range e.extraTurnQueue {
+		out[i] = q.key
+	}
 	return out
 }
 
@@ -32,7 +34,7 @@ func ExportExtraTurnPendingForTest(e *CombatEngine, side UnitSide, pos int32) bo
 	}
 	want := actorKeyFor(side, pos)
 	for _, q := range e.extraTurnQueue {
-		if q == want {
+		if q.key == want && q.live(e) {
 			return true
 		}
 	}

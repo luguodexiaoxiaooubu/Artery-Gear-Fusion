@@ -56,6 +56,26 @@ func (dt *DamageTelemetry) EnsureFighter(f *CombatFighter) *FighterDamageRecord 
 	return rec
 }
 
+// Account before revival, without counting overkill or changing combat amounts.
+func creditedHit(absorbed, hpBefore, remaining int32) int64 {
+	return int64(max(0, absorbed)) + int64(max(0, min(hpBefore, remaining)))
+}
+func (e *CombatEngine) recordPeriodicDamageLocked(b *CombatBuff, target *CombatFighter, loss int32) {
+	if loss <= 0 {
+		return
+	}
+	var src *CombatFighter
+	if b.sourceID > 0 && b.SourceSide != "" {
+		pos := b.SourcePos
+		if b.detachedSourcePos != 0 {
+			pos = b.detachedSourcePos
+		}
+		src = &CombatFighter{ID: b.sourceID, ShowID: b.sourceShowID, Side: b.SourceSide, Position: pos}
+	}
+	// Unknown casters contribute only to the recipient's damage taken.
+	e.ensureDamageTelLocked().RecordDamage(src, target, int64(loss))
+}
+
 // RecordDamage 记录一次造成的真实伤害：攻击者累加造成伤害，受击者累加承受伤害。
 func (dt *DamageTelemetry) RecordDamage(actor *CombatFighter, target *CombatFighter, damage int64) {
 	if dt == nil || damage <= 0 {

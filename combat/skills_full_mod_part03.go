@@ -297,7 +297,7 @@ func part03BetaSelfRule(firstHitDR bool) SkillFullModifierRule {
 				return 1.0
 			}
 			maxHP := actor.EffectiveMaxHP()
-			if maxHP <= 0 || actor.HP*1000 >= maxHP*700 {
+			if maxHP <= 0 || int64(actor.HP)*10 >= int64(maxHP)*7 {
 				return 1.0
 			}
 			hpPct := float64(actor.HP) / float64(maxHP) * 100.0
@@ -336,12 +336,17 @@ func part03BetaSelfRule(firstHitDR bool) SkillFullModifierRule {
 					skillFullDealBonusDamageLocked(e, actor, target, bonus, res)
 				}
 			}
-			healAmt := int32(float64(dealtDmg) * 0.40)
+			// 15015801 owns both the direct damage heal and the enhanced lost-HP
+			// grant. The generic text rule must not pay the same 40% again.
+			healAmt := int64(dealtDmg) * 40 / 100
 			if enh {
-				healAmt += int32(float64(lost) * 0.20)
+				healAmt += int64(lost) * 20 / 100
 			}
 			if healAmt > 0 && !actor.IsDead {
-				skillFullHealFighterLocked(e, actor, actor, healAmt, res)
+				if res != nil {
+					res.textDamageHealDone = true
+				}
+				skillFullHealFighterLocked(e, actor, actor, boundedHP(healAmt), res)
 			}
 		},
 		PostCastAfterReset: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
@@ -1907,13 +1912,14 @@ func part03GlicinRule() SkillFullModifierRule {
 	}
 }
 
+// part03SpeedDR 按攻击者千分点速度（1000 = 1.0 显示速度）返回 15018516 对应减伤比例（>160/200/240 → 12%/18%/24%）。
 func part03SpeedDR(spd int32) float64 {
 	switch {
-	case spd > 240:
+	case spd > 240000:
 		return 0.24
-	case spd > 200:
+	case spd > 200000:
 		return 0.18
-	case spd > 160:
+	case spd > 160000:
 		return 0.12
 	default:
 		return 0

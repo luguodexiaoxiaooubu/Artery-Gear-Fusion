@@ -32,6 +32,7 @@ func (e *CombatEngine) onActorTurnEndWithExtraLocked(actor *CombatFighter, enter
 	if e == nil || actor == nil || actor.IsDead {
 		return
 	}
+	actor.T311OpeningReviveCastOvID = 0
 	e.enterTextDescScopeLocked()
 	defer e.exitTextDescScopeLocked()
 	HeroBatch01LydiaClearFighter(actor)

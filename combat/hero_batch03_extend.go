@@ -107,6 +107,10 @@ func (e *CombatEngine) b03KaguraS2ExtendGainsLocked(actor *CombatFighter, sk *Co
 			if b.Duration <= 0 {
 				continue
 			}
+			// 仅延长玩家可见增益，排除内部隐藏触发载体（如 50081330/50081340）。
+			if !isDisplayableBuffState(b.StateID) {
+				continue
+			}
 			st, ok := mgr.GetBuffState(b.StateID)
 			if !ok || st == nil {
 				continue

@@ -147,12 +147,26 @@ func rollAntiNormalCount(lo, hi int, r *rand.Rand) int {
 	return hi // 兜底（数学上不可达）：返回上界，绝不 panic
 }
 
-// RollSubAttrIntensify 假设 A1：本次强化跨过 3/6/10/15 的哪些档，就产生几次词条变化。
+// EquipQualityForSubAttrCount 按原版口径（Help_content_100501 / UIEquipTipCtrl.lua:399 /
+// SpecialgoodsData[4] / Systemconfig[99900160]=2）由副词条数量映射整件装备品质：
 //
-// 未满上限时新增一条词条（档位 = 正态采样，t31 用户新规则）；已满上限时把现有
-// 某条词条跳一档（已顶档则按同档区间重掷）。未跨档返回 nil，不动 extraAttrs。
+//	0条=1(白) / 1条=2(绿) / 2条=3(蓝) / 3条=4(紫) / 4条=5(金)，钳制在 [1, 5]。
+func EquipQualityForSubAttrCount(subAttrCount int) int32 {
+	q := int32(1 + subAttrCount)
+	if q < 1 {
+		return 1
+	}
+	if q > 5 {
+		return 5
+	}
+	return q
+}
+
+// RollSubAttrIntensify 原版纯解锁口径（Help_content_100501 + Systemconfig[99900118]={3,6,10,15}）：
+// 副词条在装备获取时已全部生成并锁定，强化跨过 3/6/10/15 档时仅把对应下标已存在的锁定词条
+// 置为解锁（Lock=false），绝不向空槽追加新词条，也不改档位/数值/品质。
 func RollSubAttrIntensify(e *EquipInst, oldEnhanced, newEnhanced int32) []SubAttrEvent {
-	if e == nil || newEnhanced <= oldEnhanced {
+	if e == nil || newEnhanced <= oldEnhanced || len(e.ExtraAttrs) == 0 {
 		return nil
 	}
 	// 解锁档位以配表为唯一来源（SystemconfigData_Xls[99900118].data2）。
@@ -171,19 +185,8 @@ func RollSubAttrIntensify(e *EquipInst, oldEnhanced, newEnhanced int32) []SubAtt
 		return nil
 	}
 
-	maxN := MaxSubAttrCount(e)
-	used := make(map[int32]bool, len(e.ExtraAttrs)+len(crossed))
-	for _, a := range e.ExtraAttrs {
-		used[a.PropEnum] = true
-	}
-	cur := len(e.ExtraAttrs)
-
 	evts := make([]SubAttrEvent, 0, len(crossed))
-	// jumped 记录【本轮】已经跳点过的词条：一次强化跨 2 档时，若两次事件
-	// 命中同一条词条，后者会覆盖前者，等于白跳一次（审计 N3）。
-	jumped := make(map[int32]bool, len(crossed))
 	for _, idx := range crossed {
-		// 规则 1：该档下标已有锁定词条 → 纯解锁（档位数值取现状，Apply 只清 Lock）。
 		if idx < len(e.ExtraAttrs) && e.ExtraAttrs[idx].Lock {
 			a := e.ExtraAttrs[idx]
 			evts = append(evts, SubAttrEvent{
@@ -193,50 +196,12 @@ func RollSubAttrIntensify(e *EquipInst, oldEnhanced, newEnhanced int32) []SubAtt
 				Value:     a.Value,
 				Unlock:    true,
 			})
-			continue
 		}
-		// 规则 2：未满上限 → 追加新词条（初始档位恒为 NewAttrInitialIntensify=2）。
-		if cur < maxN {
-			if ev, ok := rollNewSubAttr(used); ok {
-				used[ev.PropEnum] = true
-				cur++
-				evts = append(evts, ev)
-				continue
-			}
-			// 候选池取不到（理论上不会）。退化为跳点已有词条，绝不产出非法档位。
-		}
-		// 规则 3：已满且该档下标存在已解锁词条 → 跳点升级；下标越界则无事件。
-		if idx < len(e.ExtraAttrs) {
-			if ev, ok := rollUpgradeSubAttr(e, jumped); ok {
-				jumped[ev.PropEnum] = true
-				evts = append(evts, ev)
-			}
-		}
+	}
+	if len(evts) == 0 {
+		return nil
 	}
 	return evts
-}
-
-// rollNewSubAttr 抽取一条新词条（初始档位恒为 NewAttrInitialIntensify=2）。
-func rollNewSubAttr(used map[int32]bool) (SubAttrEvent, bool) {
-	for attempt := 0; attempt < 8; attempt++ {
-		tier := NewAttrInitialIntensify // 新词条初始档位恒为 2
-		propID, enum, ok := PickSubAttrPropID(tier, used)
-		if !ok {
-			continue // 该档候选耗尽
-		}
-		value, ok := RollSubAttrValue(propID, tier)
-		if !ok || value <= 0 {
-			continue
-		}
-		return SubAttrEvent{
-			PropEnum:  enum,
-			PropID:    propID,
-			Intensify: tier,
-			Value:     value,
-			IsNew:     true,
-		}, true
-	}
-	return SubAttrEvent{}, false
 }
 
 // subAttrRangeUsable t3 修复：候选行在目标档位必须有【正值】区间才可被抽取。
@@ -244,8 +209,7 @@ func rollNewSubAttr(used map[int32]bool) (SubAttrEvent, bool) {
 // 配表存在 regionValue=[0,1,1,1,1] 一类退化行，其 2 档区间为 [0,0]：抽中即产出
 // value=0 的无效词条（客户端 GetAttrValueString 按 value*0.001*100 渲染为 "0.0%"，
 // 实证：PoC 掉落 70000559 atkVary=0）。max<=0 即剔除；min==0 的宽区间掷出 0 的
-// 残余概率由各 roll 点重掷兜底（见 rollNewSubAttr / RollInitialSubAttrsWithRand /
-// rollUpgradeSubAttr 的 value<=0 跳过）。
+// 残余概率由各 roll 点重掷兜底（见 rollSubAttrsForStar 的 value<=0 跳过）。
 func subAttrRangeUsable(propID, intensify int32) bool {
 	_, max, ok := config.GetConfigManager().GetSubAttrRange(propID, intensify)
 	if !ok {
@@ -319,57 +283,6 @@ func PickSubAttrPropID(targetIntensify int32, used map[int32]bool) (propID, prop
 		return pid, enum, true
 	}
 	return 0, 0, false
-}
-
-// rollUpgradeSubAttr 已满 4 条时的跳点：在现有词条里挑一条升一档（顶档则同档重掷）。
-//
-// skip 是本轮已跳点过的 PropEnum：候选耗尽时宁可不产出这次事件，
-// 也不允许重复覆盖同一条词条（审计 N3）。
-func rollUpgradeSubAttr(e *EquipInst, skip map[int32]bool) (SubAttrEvent, bool) {
-	if len(e.ExtraAttrs) == 0 {
-		return SubAttrEvent{}, false
-	}
-	cfg := config.GetConfigManager()
-
-	type cand struct {
-		idx  int
-		next int32
-	}
-	cands := make([]cand, 0, len(e.ExtraAttrs))
-	for i, a := range e.ExtraAttrs {
-		if skip[a.PropEnum] {
-			continue
-		}
-		next, up := cfg.NextSubAttrIntensify(a.PropID, a.Intensify)
-		if !up {
-			// 已在该 propID 的最高档：允许按同档区间重掷（A3），档位不变
-			next = a.Intensify
-		}
-		if _, max, ok := cfg.GetSubAttrRange(a.PropID, next); !ok || max <= 0 {
-			continue // 该档位无区间或零值区间（t3）：跳过，不产出非法/零值词条
-		}
-		cands = append(cands, cand{idx: i, next: next})
-	}
-	if len(cands) == 0 {
-		return SubAttrEvent{}, false
-	}
-	// t3：跳点重掷掷出 value<=0 时换候选重试，绝不把零值写回装备。
-	for attempt := 0; attempt < len(cands); attempt++ {
-		c := cands[subAttrIntn(len(cands))]
-		a := e.ExtraAttrs[c.idx]
-		value, ok := RollSubAttrValue(a.PropID, c.next)
-		if !ok || value <= 0 {
-			continue
-		}
-		return SubAttrEvent{
-			PropEnum:  a.PropEnum,
-			PropID:    a.PropID,
-			Intensify: c.next,
-			Value:     value,
-			IsNew:     false,
-		}, true
-	}
-	return SubAttrEvent{}, false
 }
 
 // RollSubAttrValue 假设 A3：在 [RegionValue[i], RegionValue[i+1]-1] 内均匀取整。
@@ -553,17 +466,50 @@ func RollSubAttrValueWithRand(propID, intensify int32, r *rand.Rand) (value int3
 	return min + int32(subAttrIntnWithRand(r, int(max-min+1))), true
 }
 
-// RollInitialSubAttrsWithRand 可注入随机源的初始副词条生成（不变式与 RollInitialSubAttrs 一致）。
-func RollInitialSubAttrsWithRand(tableID int32, r *rand.Rand) []SubAttr {
-	n := RollInitialSubAttrCountWithRand(tableID, r)
-	if n <= 0 {
+// rollSubAttrsForStar 在指定星级标准副词条池中生成 n 条互不重复、不与主属性同枚举的初始锁定副词条。
+// minGold > 0 时先保底生成 minGold 条 5 档金词条，其余条数按 isFixed（恒 2 档）或正态采样（[2,5]）生成。
+func rollSubAttrsForStar(star, mainPropEnum int32, n, minGold int, isFixed bool, r *rand.Rand) []SubAttr {
+	if n <= 0 || star <= 0 {
 		return nil
 	}
-	lo, hi := InitialSubAttrCountRange(tableID)
-	isFixed := (lo == hi)
+	if n > MaxSubAttrHardCap {
+		n = MaxSubAttrHardCap
+	}
+	if minGold < 0 {
+		minGold = 0
+	}
+	if minGold > n {
+		minGold = n
+	}
 
-	used := make(map[int32]bool, n)
+	used := make(map[int32]bool, n+1)
+	if mainPropEnum > 0 {
+		used[mainPropEnum] = true
+	}
 	attrs := make([]SubAttr, 0, n)
+
+	// 先保底生成 minGold 条 5 档金词条。
+	for attempt := 0; len(attrs) < minGold && attempt < 8*minGold+32; attempt++ {
+		propID, enum, ok := PickSubAttrPropIDForStarWithRand(star, SubAttrTierMax, used, r)
+		if !ok {
+			break // 1★ 等星级无正值词条池时直接退出，不串星
+		}
+		value, ok := RollSubAttrValueWithRand(propID, SubAttrTierMax, r)
+		if !ok || value <= 0 {
+			continue
+		}
+		used[enum] = true
+		attrs = append(attrs, SubAttr{
+			PropEnum:  enum,
+			PropID:    propID,
+			Intensify: SubAttrTierMax,
+			Value:     value,
+			No:        int32(len(attrs) + 1),
+			Lock:      true,
+		})
+	}
+
+	// 再生成剩余条数。
 	for attempt := 0; len(attrs) < n && attempt < 8*n+32; attempt++ {
 		var tier int32
 		if isFixed {
@@ -571,9 +517,9 @@ func RollInitialSubAttrsWithRand(tableID int32, r *rand.Rand) []SubAttr {
 		} else {
 			tier = rollSubAttrTier(r) // t31：逐词条独立正态采样（D-2/D-3/D-4/D-6）
 		}
-		propID, enum, ok := PickSubAttrPropIDWithRand(tier, used, r)
+		propID, enum, ok := PickSubAttrPropIDForStarWithRand(star, tier, used, r)
 		if !ok {
-			continue // 该档候选耗尽（含 D-5 特殊行在该档无区间）：换下一轮重采档位+prop
+			continue // 该档候选耗尽或该星级无正值行：换下一轮重试，绝不串星
 		}
 		value, ok := RollSubAttrValueWithRand(propID, tier, r)
 		if !ok || value <= 0 {
@@ -589,7 +535,44 @@ func RollInitialSubAttrsWithRand(tableID int32, r *rand.Rand) []SubAttr {
 			Lock:      true,
 		})
 	}
+	if len(attrs) == 0 {
+		return nil
+	}
 	return attrs
+}
+
+// RollInitialSubAttrsForEquipWithRand 按装备模板星级隔离副词条池、并排除主属性同枚举生成初始副词条。
+func RollInitialSubAttrsForEquipWithRand(tableID, mainPropEnum int32, r *rand.Rand) []SubAttr {
+	def, ok := config.GetConfigManager().GetEquip(tableID)
+	if !ok || def == nil || def.Star <= 0 {
+		return nil
+	}
+	n := RollInitialSubAttrCountWithRand(tableID, r)
+	if n <= 0 {
+		return nil
+	}
+	lo, hi := InitialSubAttrCountRange(tableID)
+	return rollSubAttrsForStar(def.Star, mainPropEnum, n, 0, lo == hi, r)
+}
+
+// RollInitialSubAttrsWithSpec 按显式规格（精确条数、保底金词条数、是否强制随机档位）在装备星级池生成初始副词条。
+// 供动员令商店（goldNumberMin=2）与随机商店 63004001 货架兑现复用。
+func RollInitialSubAttrsWithSpec(tableID, mainPropEnum int32, exactCount, minGold int, forceRandom bool, r *rand.Rand) []SubAttr {
+	def, ok := config.GetConfigManager().GetEquip(tableID)
+	if !ok || def == nil || def.Star <= 0 {
+		return nil
+	}
+	if exactCount <= 0 {
+		return nil
+	}
+	lo, hi := InitialSubAttrCountRange(tableID)
+	isFixed := !forceRandom && minGold <= 0 && lo == hi
+	return rollSubAttrsForStar(def.Star, mainPropEnum, exactCount, minGold, isFixed, r)
+}
+
+// RollInitialSubAttrsWithRand 可注入随机源的初始副词条生成（严格按装备星级隔离词条池）。
+func RollInitialSubAttrsWithRand(tableID int32, r *rand.Rand) []SubAttr {
+	return RollInitialSubAttrsForEquipWithRand(tableID, 0, r)
 }
 
 // RollInitialSubAttrs 生成一件新装备的初始副词条（全局源；显式源用 WithRand 版）。

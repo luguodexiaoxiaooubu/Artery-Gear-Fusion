@@ -156,14 +156,26 @@ func (m *ConfigManager) RTALatestSeasonID() int32 {
 	return m.rtaLatestSeasonID
 }
 
-// ActiveRTASeason 取当前生效赛季：优先选时间窗覆盖 now 的赛季，
-// 否则回落到表内最大 id（停机后时间窗早已过期，仍需给客户端一个可解析的赛季）。
-func (m *ConfigManager) ActiveRTASeason(now int64) (*RTASeasonConfig, bool) {
+// RTASeasonIDs 返回配表内全部合法 RTA 赛季 id（升序拷贝）。
+func (m *ConfigManager) RTASeasonIDs() []int32 {
 	if m == nil {
-		return nil, false
+		return nil
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if len(m.rtaSeasons) == 0 {
+		return nil
+	}
+	ids := make([]int32, 0, len(m.rtaSeasons))
+	for id := range m.rtaSeasons {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+// activeRTASeasonFromTableLocked 按配表自身时间窗（否则回落最大 id）取赛季；调用方须持 m.mu 读锁。
+func (m *ConfigManager) activeRTASeasonFromTableLocked(now int64) (*RTASeasonConfig, bool) {
 	if len(m.rtaSeasons) == 0 {
 		return nil, false
 	}
@@ -180,4 +192,20 @@ func (m *ConfigManager) ActiveRTASeason(now int64) (*RTASeasonConfig, bool) {
 	}
 	s, ok := m.rtaSeasons[m.rtaLatestSeasonID]
 	return s, ok
+}
+
+// ActiveRTASeason 取当前生效赛季：若 GM 已指定有效赛季则优先使用，
+// 否则优先选时间窗覆盖 now 的赛季，最终回落到表内最大 id。
+func (m *ConfigManager) ActiveRTASeason(now int64) (*RTASeasonConfig, bool) {
+	if m == nil {
+		return nil, false
+	}
+	if ov := m.RTAOperationOverrideSnapshot(); ov != nil && ov.SeasonID > 0 {
+		if s, ok := m.RTASeason(ov.SeasonID); ok && s != nil {
+			return s, true
+		}
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.activeRTASeasonFromTableLocked(now)
 }

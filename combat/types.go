@@ -259,8 +259,9 @@ const (
 )
 
 type CombatFighter struct {
-	ID     int32 // TableID
-	ShowID int32 // ShowAG ID
+	reviveSeq uint64 // current life for deferred actions, independent of boss phase changes
+	ID        int32  // TableID
+	ShowID    int32  // ShowAG ID
 
 	// A squad snapshot keeps its player skill definitions even on the RTA opponent side.
 	skillsFromPlayerSquad bool
@@ -435,8 +436,8 @@ type CombatFighter struct {
 	Shield  int32 // 护盾值：段伤害先扣盾、破盾余量进 HP（客户端 CombatActorBase.onHit 同口径）
 	// ShieldBuffBacked = Shield 中由护盾 buff 记账的部分（t13/B4）。
 	// 客户端只有一个 self.shield 标量（CombatActorBase.lua:163/183/425），服务端
-	// 也只有一个 Shield；超猫球 51300003 这类「直接 target.Shield += 」、不挂
-	// 状态的盾不计入本字段。护盾 buff 到期/被清除时只回收这一部分，
+	// 也只有一个 Shield；SkillFW 直接盾增量等不挂状态的盾不计入本字段（51300003
+	// 现已走 ShieldBuffSpec 计入背书层）。护盾 buff 到期/被清除时只回收这一部分，
 	// 避免把非 buff 盾一起抹掉（buff_tick.go syncShieldAfterBuffLossLocked）。
 	ShieldBuffBacked int32
 	Proceeding       float32 // 0.0 ~ 1.0
@@ -459,6 +460,9 @@ type CombatFighter struct {
 	t103DeflectRollRound int32
 	IsDead               bool
 	IsBoss               bool // BOSS 单位（EnemywaveData.bossMark 指定的站位；旧兜底路径回退 isElite==2）
+	// SuppressPuppeteerRoundEndBuff 为 true 时（如暗区 8 蔷薇姬二阶段 S2 15902004 重召出的部下），
+	// 部下回合结束时不再为傀儡师提供增益状态（仍保留存活光环与主动技）。
+	SuppressPuppeteerRoundEndBuff bool
 	// skillFWActor is identity metadata only; all combat values stay on this fighter.
 	skillFWActor      SkillFWActorRef
 	skillFWBindingGen uint32
@@ -509,7 +513,9 @@ type CombatFighter struct {
 	// 若持有者没有以牙还牙技能（15005502），标记照常消费、不凭空授予反击。
 	T35ForceCounterOnce bool
 	// B03LeilaS2Pending：B03-G01 蕾拉 S2「己方任意目标行动 3 回合后下一次追加」计数（-1=未 armed）。
+	// B03LeilaS2Armed 防止 Go 零值 Pending==0 在从未施放 S2 时误触发首次追加。
 	B03LeilaS2Pending int32
+	B03LeilaS2Armed   bool
 	// B03MeiBubble：B03-G01 梅瑞 S2 泡影效应位（buff 态 50033210 之外，致死门消费）。
 	B03MeiBubble bool
 	// T114CoreBroken：t114 G19「核心破坏」标记（Itemshow 51999006）。
@@ -523,21 +529,24 @@ type CombatFighter struct {
 	T114SnapHadBuff map[*CombatFighter]bool
 	// T114Stamps：t114 各机制「每 N 回合可触发 1 次」类限制器的上次触发回合（e.Round）。
 	// 键见 t114StampKey 常量；战斗内随单位释放，不进任何协议包。
-	T114Stamps         map[int32]int32
-	T226DeathAtkStacks int32
-	T226DownStatStacks int32
-	T226SingleHits     int32
-	T226ReturnPending  bool
-	T226ReturnRound    int32
-	T299CPAtkPctMilli  int32
-	T249Once15902005   bool
-	T289Once15007582   bool
-	T225Marks          map[int32]int32
-	T311OwnEnds        int32
-	T311AllyAtk        int32
-	T311ForceDeflect   bool
-	T311DefEnergy      int32
-	T226DownStatPct    float64
+	T114Stamps                 map[int32]int32
+	T226DeathAtkStacks         int32
+	T226DownStatStacks         int32
+	T226SingleHits             int32
+	T226ReturnPending          bool
+	T226ReturnRound            int32
+	T299CPAtkPctMilli          int32
+	T249Once15902005           bool
+	T289Once15007582           bool
+	T225Marks                  map[int32]int32
+	T311OwnEnds                int32
+	T311AllyAtk                int32
+	T311ForceDeflect           bool
+	T311DefEnergy              int32
+	T311PendingReviveStartOvID int32 // 15901703 战初已挂起：6014 全员满血进场，首回合 6016 随从扣血致死后由 6018 施放并复活
+	T311PendingReviveStartWave int32
+	T311OpeningReviveCastOvID  int32 // 本回合正处于战初 15901703 开场施放窗口（施放后清零）
+	T226DownStatPct            float64
 	// L04AllyTurnEnds / L04AssistRateUp：15006911..914「每 5/3 次除自身外友方目标回合结束时，
 	// 自身进入援助攻击概率提升至 100% 的状态」的计数与布尔位（B03-G04 t25）。
 	// 原文「概率提升效果无法叠加」⇒ 用布尔位而不是层数；「自身使用援助攻击后清除」⇒ 用后清零。
@@ -577,6 +586,7 @@ const (
 
 // CombatEngine orchestrates a turn-based battle session
 type CombatEngine struct {
+	observations *battleBuffer // per engine, protected by mu
 	// t35 额外行动事件队列（反击/援助/追加）：迭代消费 + 事件身份去重，无层数上限。
 	t35Queue    []t35ExtraReq
 	t35Seen     map[string]bool
@@ -619,10 +629,15 @@ type CombatEngine struct {
 	t216BSDone map[t216StartStampKey]bool
 	// chaseKillCounts records consecutive kill-triggered follow-ups per actor.
 	chaseKillCounts map[SkillFWActorRef]int32
+	// rtaBelief 记录单场 RTA 战斗中对敌方隐藏装备/猫球/誓约的已观测信念状态（纯旁路、零 RNG 干预）。
+	rtaBelief *rtaBotBeliefState
+	// shadowSim 标记当前引擎为 RTA AI 沙盒影子推演副本：静默所有日志/观测/遥测，绝不污染真实战局。
+	shadowSim bool
 
 	// skillFWLive lives for this battle. Its State accesses these exact fighters.
 	// Every *Locked runtime/state call requires the caller to hold mu exclusively.
-	skillFWLive *SkillFWLiveRuntime
+	skillFWLive         *SkillFWLiveRuntime
+	continuingEncounter bool
 	// part02Runtime contains battle-local compatibility state reached from
 	// skill callbacks. Like skillFWLive, every access occurs while mu is held.
 	part02Runtime *part02RuntimeState
@@ -657,6 +672,7 @@ type CombatEngine struct {
 	Enemies                   map[int32]*CombatFighter // Pos -> Fighter
 	CurrentActor              *CombatFighter
 	LastSkillRes              *SkillExecutionResult
+	roundVitals               roundVitalSnapshot
 	pendingExtraStages        []*pb.CombatStageDataBag
 	pendingExtraCooldowns     []*pb.SkillInfoDataBag
 	extraStageAppliances      map[BuffApplicationKey]struct{}
@@ -710,9 +726,9 @@ type CombatEngine struct {
 	// actedThisRound 记录本整巡（full cycle）已至少行动过一次的单位 key（side#pos），
 	// 用于推进 CycleRound 与义肢排异（Weary），不再锁定高速超车或满条推条再动。
 	actedThisRound            map[string]bool
-	currentActorGaugeConsumed bool     // true once CurrentActor's regular turn reset actor.Proceeding = 0
-	extraTurnQueue            []string // queued owner keys; consumed before normal round rollover
-	currentTurnIsExtra        bool     // true when CurrentActor was selected via popExtraTurnLocked; preserves actedThisRound and Proceeding
+	currentActorGaugeConsumed bool              // true once CurrentActor's regular turn reset actor.Proceeding = 0
+	extraTurnQueue            []queuedExtraTurn // consumed before normal round rollover
+	currentTurnIsExtra        bool              // true when CurrentActor was selected via popExtraTurnLocked; preserves actedThisRound and Proceeding
 	roundStartTurnID          uint64
 	roundStartAppliedTurnID   uint64
 	// t20 BUFF 内核：本轮累积的 buff 特效（6016 preparebelist 消费后清空）
@@ -823,6 +839,8 @@ type CombatEngine struct {
 	supportAssistEnterRound int32
 	// supportStrikeRound 上一次浮空支援攻击发生在第几回合（防同回合重复结算）。
 	supportStrikeRound int32
+	// supportFloatingLeaveRound 记录因能量不足而自动退场的回合，次回合才恢复自然回能。
+	supportFloatingLeaveRound int32
 	// supportNextStrikeRound 下一次浮空支援攻击的**最早**回合（绝对值）。
 	//
 	// 为什么不用 (Round-入场)%4==0：引擎里一个 Round = 一个单位的行动

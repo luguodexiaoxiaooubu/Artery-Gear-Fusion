@@ -35,6 +35,21 @@ func (e *CombatEngine) deviceSupportActiveLocked() bool {
 	return false
 }
 
+// hasActiveSupportLocked 报告当前是否存在在场生效中的支援（浮空 supportType=2 或设备 supportType=3 立场）。
+// 在场支援存在期间战术点停止自然回能；离场、召回或立场到期后恢复。
+func (e *CombatEngine) hasActiveSupportLocked() bool {
+	if e == nil {
+		return false
+	}
+	if u := e.supportUnitByTypeLocked(2); u != nil && u.Active {
+		return true
+	}
+	if e.supportGuard.stateID != 0 && (e.supportGuard.invincibleRounds > 0 || e.supportGuard.immunityRounds > 0) {
+		return true
+	}
+	return e.deviceSupportActiveLocked()
+}
+
 // assistSupFlagsLocked 按本包 Roundside 给出 (assistsup1, assistsup2)。
 // 没有生效中的 type3 时两侧都必须发 0（否则客户端解引用空支援位）。
 func (e *CombatEngine) assistSupFlagsLocked(roundSide UnitSide) (int32, int32) {

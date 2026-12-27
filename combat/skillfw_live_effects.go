@@ -51,18 +51,7 @@ func isNoDamageEnemySkill(sk *CombatSkill) bool {
 
 // primaryHitRollKeyLocked identifies a draw in the committed native hit operation.
 func (rt *SkillFWLiveRuntime) primaryHitRollKeyLocked(target *CombatFighter, axis string) SkillFWRollKey {
-	frame := rt.currentResult
-	operation := frame.Operations[len(frame.Operations)-1]
-	ref := rt.ActorLocked(target)
-	return SkillFWRollKey{
-		BattleID:           int64(rt.Engine.BattleID),
-		CastOrSettlementID: frame.CastID,
-		Scope:              SkillFWIdemScopeCast,
-		Effect:             operation.Effect,
-		InvocationID:       operation.InvocationID,
-		Target:             &ref,
-		Axis:               axis,
-	}
+	return rt.currentRollKeyLocked(target, axis, "", 0)
 }
 
 func (rt *SkillFWLiveRuntime) rollPrimaryCriticalLocked(target *CombatFighter, chance int32) bool {
@@ -119,7 +108,8 @@ type skillFWCastHitCastState struct {
 	castCritOccurred         bool
 	castCrit                 *t50CastCrit
 	directKills              int
-	damageDealtTotal         int32
+	damageDealtTotal         int64
+	absorbedByShield         bool
 	postActionProceeding     float32
 }
 
@@ -189,6 +179,7 @@ func (e *CombatEngine) skillFWCastHitLocked(ctx *skillFWLiveCastContext) []Skill
 			}
 			e.t67PostSkillEffectsLocked(ctx.actor, ctx.sk, postTargets)
 			e.heroB04StealLocked(ctx.actor, ctx.sk, postTargets, ctx.res)
+			e.rosePrincessTransferBuffsLocked(ctx.actor, ctx.sk, postTargets)
 			if ctx.sk.OverviewID == h05AkasiaS3 || ctx.sk.OverviewID == h05AkasiaS3Awaken {
 				e.H05AkasiaS3HitDownLocked(ctx.actor, postTargets, ctx.sk.OverviewID, ctx.sk.SkillLevel)
 			}
@@ -208,9 +199,15 @@ func (e *CombatEngine) skillFWCastHitLocked(ctx *skillFWLiveCastContext) []Skill
 		}
 	}
 	ctx.directKills, ctx.damageDealtTotal = cast.directKills, cast.damageDealtTotal
+	ctx.absorbedByShield = cast.absorbedByShield
 	ctx.castCritOccurred, ctx.castCrit = cast.castCritOccurred, cast.castCrit
 	ctx.deflectedTargets, ctx.dodgedTargets, ctx.damageTargets = cast.deflectedTargets, cast.dodgedTargets, cast.damageTargets
 	ctx.postActionProceeding = cast.postActionProceeding
+	// Kraken S3 pushes before applying Bind. A pre-existing Bind still
+	// blocks the push through the normal gauge gate.
+	if !e.damageOnlyCast && !ctx.isExtraAction && ctx.sk != nil && ctx.sk.OverviewID == 15017603 {
+		t113ApplyCastGaugeCooldownFiltered(e, ctx.actor, ctx.sk, ctx.targets, ctx.deflectedTargets, ctx.dodgedTargets, ctx.res, &ctx.postActionProceeding)
+	}
 	return nil
 }
 
@@ -430,7 +427,7 @@ func (e *CombatEngine) skillFWCastHitComputeDamageLocked(ctx *skillFWLiveCastCon
 
 	critMul := 1.0
 	if !healSkill && !ts.dodgeHit {
-		critMul, mitigation, dmgType = e.computeHitCritAndThumpLocked(ctx, cast, actor, target, sk, elemRel, deflected, dmgType, mitigation, guardMul)
+		critMul, mitigation, dmgType = e.computeHitCritAndThumpLocked(ctx, cast, actor, target, sk, elemRel, deflected, ignoreDamageReduction, dmgType, mitigation, guardMul)
 	}
 
 	dmg, reported, rawDmg, dmgWeapon, dmgSuperCat, segValues, critMuls, targetMul := e.computeHitOffenseAndSegmentsLocked(ctx, cast, target, dmgType, critMul, mitigation)
@@ -464,10 +461,10 @@ func (e *CombatEngine) computeHitEffectiveDefLocked(actor, target *CombatFighter
 	eDefBase = target.EffectiveDef()
 	if !healSkill {
 		if addDefP := e.skillFullPreAttackAllyDefPermilleLocked(target, actor, sk, amount != 1); addDefP > 0 {
-			eDefBase = int32(math.Round(float64(eDefBase) * (1.0 + float64(addDefP)/1000.0)))
+			eDefBase = boundedCombatInt32(math.Round(float64(eDefBase) * (1.0 + float64(addDefP)/1000.0)))
 		}
 		if graceDefMul := e.heroAuditGraceAoEDefMulLocked(target, actor, amount != 1); graceDefMul > 1.0 {
-			eDefBase = int32(math.Round(float64(eDefBase) * graceDefMul))
+			eDefBase = boundedCombatInt32(math.Round(float64(eDefBase) * graceDefMul))
 		}
 	}
 	eDef = eDefBase
@@ -577,6 +574,7 @@ func (e *CombatEngine) computeHitElementAndDeflectLocked(ctx *skillFWLiveCastCon
 			mitigation *= 1 - float64(HeroBatch01LydiaCoolingReduction(target))/100
 		}
 		mitigation *= oathDefenseDamageMultiplier(actor, target, false)
+		e.observeRTAHitTakenLocked(target)
 	}
 	if !ts.dodgeHit {
 		if target.consumePendingDeflect() {
@@ -618,7 +616,7 @@ func (e *CombatEngine) computeHitElementAndDeflectLocked(ctx *skillFWLiveCastCon
 	return
 }
 
-func (e *CombatEngine) computeHitCritAndThumpLocked(ctx *skillFWLiveCastContext, cast *skillFWCastHitCastState, actor, target *CombatFighter, sk *CombatSkill, elemRel int, deflected bool, dmgType int32, mitigation, guardMul float64) (float64, float64, int32) {
+func (e *CombatEngine) computeHitCritAndThumpLocked(ctx *skillFWLiveCastContext, cast *skillFWCastHitCastState, actor, target *CombatFighter, sk *CombatSkill, elemRel int, deflected, ignoreDamageReduction bool, dmgType int32, mitigation, guardMul float64) (float64, float64, int32) {
 	critMul := 1.0
 	eCrit := effectiveHitCritBasisPoints(actor, target, elemRel)
 	if !deflected && !actor.CritForbidden && !ctx.castCannotCrit && !heroBatch06CastForbidsCrit(sk) && !e.skillFullCannotCritLocked(actor, sk) && (ctx.castMustCrit || (!e.passivesDisabled && HeroBatch01LydiaMustCrit(actor)) || (eCrit > 0 && e.skillFWLive.rollPrimaryCriticalLocked(target, eCrit))) {
@@ -628,11 +626,7 @@ func (e *CombatEngine) computeHitCritAndThumpLocked(ctx *skillFWLiveCastContext,
 			critMul *= 1.0 + bonus
 		}
 		if bonus := t114CastCritDmgBonusLocked(actor, sk); bonus > 0 {
-			if sk != nil && b03L02CastCritDmgIDs[sk.OverviewID] {
-				critMul += bonus
-			} else {
-				critMul *= 1.0 + bonus
-			}
+			critMul += bonus
 		}
 		if delta := e.skillFullCritDamageDeltaLocked(actor, target, sk); delta != 0 {
 			critMul += float64(delta) / 1000.0
@@ -653,7 +647,9 @@ func (e *CombatEngine) computeHitCritAndThumpLocked(ctx *skillFWLiveCastContext,
 			dmgType = DmgTypeThump
 		}
 	}
-	if dmgType == DmgTypeCrit {
+	// The pre-hit shield may already have been stripped. Reuse the captured
+	// damage-reduction bypass for received-critical passives, not crit stats.
+	if dmgType == DmgTypeCrit && !ignoreDamageReduction {
 		critDRMul := e.t50CritReceivedDamageMultiplierLocked(target)
 		mitigation *= t67CritDamageAdjustment(target, guardMul, critDRMul)
 	}
@@ -779,8 +775,15 @@ func (e *CombatEngine) computeHitOffenseAndSegmentsLocked(ctx *skillFWLiveCastCo
 		} else {
 			v = FinalizeMitigatedDamage(segF, RoundTrunc, true)
 		}
+		// A single hit and the sum of its segments must both fit int32.
+		v = min(v, math.MaxInt32-reported)
 		segValues = append(segValues, v)
 		reported += v
+	}
+	if totalF > math.MaxInt32 {
+		// Saturate the hit as a whole. Do not let the first segment consume
+		// the entire budget when several weights contribute.
+		reported, segValues = splitWeightedTotal(math.MaxInt32, rates)
 	}
 	dmg = reported
 	rawDmg = dmg
@@ -791,29 +794,33 @@ func (e *CombatEngine) computeHitOffenseAndSegmentsLocked(ctx *skillFWLiveCastCo
 		scaleHitDamage(&dmg, &reported, &segValues, nd)
 	}
 	if cast.supportNextSkillDmgBonus > 0 && !supportSkill && !healSkill {
-		scaleHitDamage(&dmg, &reported, &segValues, int32(math.Round(float64(dmg)*(1.0+cast.supportNextSkillDmgBonus))))
+		scaleHitDamage(&dmg, &reported, &segValues, boundedCombatInt32(math.Round(float64(dmg)*(1.0+cast.supportNextSkillDmgBonus))))
 	}
 	dmgWeapon = dmg
 	if !supportSkill {
 		if !phase3bImmuneToMaxHPDmgLocked(e, target) && !phase3bS03IgnoresMaxHpBonusDamage(e, target) {
 			if bonus := b03L04HitExtraDamage(actor, target, sk); bonus > 0 {
-				scaleHitDamage(&dmg, &reported, &segValues, dmg+bonus)
+				scaleHitDamage(&dmg, &reported, &segValues, addHitBonus(dmg, bonus))
 			}
 			if bonus := l03GrierHitMaxHPDamage(actor, target); bonus > 0 {
-				scaleHitDamage(&dmg, &reported, &segValues, dmg+bonus)
+				scaleHitDamage(&dmg, &reported, &segValues, addHitBonus(dmg, bonus))
 			}
 		}
 		if bonus := e.wbFieldRuleSelfMaxHPDamageLocked(actor, sk, amount); bonus > 0 {
-			scaleHitDamage(&dmg, &reported, &segValues, dmg+bonus)
+			scaleHitDamage(&dmg, &reported, &segValues, addHitBonus(dmg, bonus))
 		}
-		dmg = e.superCatApplyOffenseBonus(actor, target, sk, dmg, amount != 1)
-		dmg += e.skillFullAllyFlatBonusDamageLocked(actor, target, sk)
+		if nd := e.superCatApplyOffenseBonus(actor, target, sk, dmg, amount != 1); nd != dmg {
+			scaleHitDamage(&dmg, &reported, &segValues, nd)
+		}
+		if bonus := e.skillFullAllyFlatBonusDamageLocked(actor, target, sk); bonus > 0 {
+			scaleHitDamage(&dmg, &reported, &segValues, addHitBonus(dmg, bonus))
+		}
 		if rogueFlatBonus > 0 {
-			scaleHitDamage(&dmg, &reported, &segValues, dmg+rogueFlatBonus)
+			scaleHitDamage(&dmg, &reported, &segValues, addHitBonus(dmg, rogueFlatBonus))
 		}
 	}
 	if dmg < 1 {
-		dmg = 1
+		scaleHitDamage(&dmg, &reported, &segValues, 1)
 	}
 	dmgSuperCat = dmg
 	return
@@ -825,12 +832,10 @@ func (e *CombatEngine) applyCastHitHealLocked(cast *skillFWCastHitCastState, tar
 	healDoneApplied := false
 	if ratioAmount, ok := HealAmountForSkill(actor, target, sk); ok {
 		dmg = ratioAmount
-		reported, segValues = t179HealSegValues(ratioAmount, rates)
 		healDoneApplied = true
 	}
 	if h3Amount, ok := t16H3ApplyMainLocked(actor, target, sk, res); ok {
 		dmg = h3Amount
-		reported, segValues = t179HealSegValues(h3Amount, rates)
 		healDoneApplied = false
 	}
 	if !healDoneApplied {
@@ -841,14 +846,16 @@ func (e *CombatEngine) applyCastHitHealLocked(cast *skillFWCastHitCastState, tar
 	}
 	dmg = e.applyHealReceivedModifiersLocked(target, dmg)
 	reported, segValues = t179HealSegValues(dmg, rates)
-	hpBeforeHeal := target.HP
-	target.HP = int32(min(int64(target.EffectiveMaxHP()), int64(target.HP)+int64(dmg)))
-	e.ensureDamageTelLocked().RecordHeal(actor, target, int64(dmg))
+	healing := settleHealing[int64](target.HP, dmg, target.EffectiveMaxHP())
+	target.HP = healing.After
+	// Stage 2 D2-1: Resume telemetry records effective HP restored across all heal paths;
+	// 6018 reported floating text retains the requested amount for client display parity.
+	e.ensureDamageTelLocked().RecordHeal(actor, target, int64(healing.effective()))
 	damageTrace{
 		Engine: e, Source: "heal", Actor: actor, Target: target, Skill: sk,
 		DmgType: dmgType, BaseAtk: int64(cast.basePower), SkillMul: cast.skillMul,
 		Rates: rates, CritMuls: critMuls, Def: eDef, Mitigation: mitigation,
-		Marked: markedHit, Heal: true, HpBefore: hpBeforeHeal, HpAfter: target.HP,
+		requestedHeal: dmg, Marked: markedHit, Heal: true, HpBefore: healing.Before, HpAfter: target.HP,
 	}.emit()
 	return dmg, reported, segValues, dmgType
 }
@@ -858,8 +865,8 @@ func (e *CombatEngine) applyCastHitDefensiveMitigationLocked(cast *skillFWCastHi
 	amount, supportSkill := cast.amount, cast.supportSkill
 
 	reduction := e.superCatMaxIncomingDR(target, sk, dmgType == DmgTypeCrit, amount != 1, ignoreDamageReduction, 0.0)
-	if reduction > 0 && !ignoreDamageReduction {
-		dmg = max(int32(float64(dmg)*(1.0-reduction)), 1)
+	if dmg > 0 && reduction > 0 && !ignoreDamageReduction {
+		scaleHitDamage(&dmg, &reported, &segValues, max(int32(float64(dmg)*(1.0-reduction)), 1))
 	}
 	if !ignoreDamageReduction {
 		if rdr := e.rogueIncomingDRLocked(target, actor); rdr > 0 {
@@ -886,7 +893,7 @@ func (e *CombatEngine) applyCastHitDefensiveMitigationLocked(cast *skillFWCastHi
 		e.skillAllPart04OnGuardianDodgeLocked(target, dodgeInf, res)
 	}
 	if dmg > 0 && !ignoreDamageReduction && e.targetHasDamageReductionBuff(target) {
-		dmg = ApplyFlatDamageReduction800(dmg, true)
+		scaleHitDamage(&dmg, &reported, &segValues, ApplyFlatDamageReduction800(dmg, true))
 		e.consumeDamageReductionChargeLocked(target)
 	}
 	if dmg > 0 {
@@ -896,9 +903,11 @@ func (e *CombatEngine) applyCastHitDefensiveMitigationLocked(cast *skillFWCastHi
 	}
 	if dmg > 0 && !ignoreDamageReduction {
 		if mul := e.b03W05DamageTakenMulLocked(target); mul > 0 && mul < 1 {
-			dmg = max(int32(float64(dmg)*mul), 1)
+			scaleHitDamage(&dmg, &reported, &segValues, max(int32(float64(dmg)*mul), 1))
 		}
-		dmg = e.applyElementDamageReduceLocked(actor, target, dmg)
+		if nd := e.applyElementDamageReduceLocked(actor, target, dmg); nd != dmg {
+			scaleHitDamage(&dmg, &reported, &segValues, nd)
+		}
 	}
 	ts.dmgPostDmgReduce = dmg
 	if dmg > 0 && (t227KeepShare(sk) && !h2YuiS1IgnoreShare(e, sk, actor)) {
@@ -919,7 +928,7 @@ func (e *CombatEngine) applyCastHitDefensiveMitigationLocked(cast *skillFWCastHi
 	}
 	if dmg > 0 {
 		if delta := e.t299AttackerDmgUpDeltaLocked(target, actor); delta != 0 {
-			scaleHitDamage(&dmg, &reported, &segValues, max(int32(int64(dmg)*int64(100+delta)/100), 0))
+			scaleHitDamage(&dmg, &reported, &segValues, boundedHP(int64(dmg)*(100+int64(delta))/100))
 		}
 	}
 	if dmg > 0 {
@@ -973,6 +982,7 @@ func (e *CombatEngine) skillFWCastHitAbsorbShieldLocked(_ *skillFWLiveCastContex
 	// 护盾吸收：破盾余量进 HP（客户端 CombatActorBase.onHit 同口径），统一经 absorbShieldLocked
 	// 裁剪护盾 buff 记账值并输出 [SHIELD] 轨迹。
 	ts.shieldAbsorb, dmg = e.absorbShieldLocked(target, dmg, "main_hit")
+	cast.absorbedByShield = cast.absorbedByShield || ts.shieldAbsorb > 0
 	if dmg > 0 && dmg >= target.HP && !cast.supportSkill && e.skillFullAllyLethalPreventLocked(target, cast.actor, cast.sk, dmg) {
 		if target.HP > 1 {
 			dmg = target.HP - 1
@@ -980,16 +990,12 @@ func (e *CombatEngine) skillFWCastHitAbsorbShieldLocked(_ *skillFWLiveCastContex
 			dmg = 0
 		}
 	}
-	ts.hpBefore = target.HP
-	target.HP -= dmg
-	// t31：实际伤害量 = 目标 HP 的真实损失（护盾吸收部分不算「造成的伤害」）。
-	if !cast.supportSkill && ts.hpBefore > target.HP {
-		cast.damageDealtTotal += ts.hpBefore - target.HP
-	}
-	// t35：共感反噬的基数 D = 本次受击的实际 HP 损失（护盾吸收不算），
-	// 与 t31 的 damageDealtTotal 同口径；在死亡/不屈/急救结算之后消费（见下）。
-	if !cast.supportSkill && ts.hpBefore > target.HP {
-		ts.empathyBase = ts.hpBefore - target.HP
+	loss := settleDamage(target.HP, dmg)
+	ts.hpBefore, target.HP = loss.Before, loss.Unclamped
+	// t31 and t35 consume the pre-fatal amount, including overkill but excluding shields.
+	if !cast.supportSkill && loss.Before > loss.Unclamped {
+		cast.damageDealtTotal += int64(loss.Amount)
+		ts.empathyBase = loss.Amount
 	}
 	ts.dmg = dmg
 }
@@ -1058,6 +1064,7 @@ func (e *CombatEngine) skillFWCastHitReactionsLocked(ctx *skillFWLiveCastContext
 		if ts.deflected {
 			e.t311OnDeflectedLocked(target, actor)
 			e.t82OnDeflectedVictimLocked(target, actor)
+			e.b03L04OnProvenDodgeLocked(target, 0, res)
 			e.skillAllPart04OnGuardianDodgeLocked(target, 0, res)
 			e.b3L03OnDeflectedCritStackLocked(actor)
 			e.wbFieldRuleOnDeflectedLocked(target)
@@ -1078,7 +1085,7 @@ func (e *CombatEngine) skillFWCastHitReactionsLocked(ctx *skillFWLiveCastContext
 		}
 		preObsHp, preObsShield = target.HP, target.Shield
 		extraLenBefore := len(e.pendingExtraStages)
-		e.skillFWHitObserversLocked(skillFWHitObserverFacts{Actor: actor, Target: target, Skill: sk, Res: res, CastCrit: cast.castCrit,
+		e.skillFWHitObserversLocked(ctx, skillFWHitObserverFacts{Actor: actor, Target: target, Skill: sk, Res: res, CastCrit: cast.castCrit,
 			HPBefore: ts.hpBefore, DmgType: ts.dmgType, Damage: ts.dmg, Landed: ts.landedDamage, Dodged: ts.dodgeHit, Deflected: ts.deflected, Pierced: ts.eDef < ts.eDefBase,
 			DesignTargetAmount: cast.amount, ConditionalCounterAllowed: ctx.conditionalCounterAllowed,
 			SupportSkill: cast.supportSkill, HealSkill: cast.healSkill})
@@ -1099,9 +1106,18 @@ func (e *CombatEngine) skillFWCastHitReactionsLocked(ctx *skillFWLiveCastContext
 	}
 	// t13 反伤/反射结算
 	if !cast.supportSkill && ts.dmg > 0 && actor != nil && target != nil {
-		if reflectPermille, ok := e.targetReflectionRatioPermille(target); ok && reflectPermille > 0 {
-			ts.reflectAmt = e.t226LandReflectLocked(res, target, actor,
-				int32(float64(ts.dmg)*float64(reflectPermille)/1000.0))
+		if reflectPermille, maxHPCapPermille, ok := e.targetReflectionSpecLocked(target); ok && reflectPermille > 0 {
+			reflectDmg := int32(float64(ts.dmg) * float64(reflectPermille) / 1000.0)
+			if maxHPCapPermille > 0 {
+				capDmg := int32(int64(target.EffectiveMaxHP()) * int64(maxHPCapPermille) / 1000)
+				if capDmg < 0 {
+					capDmg = 0
+				}
+				if reflectDmg > capDmg {
+					reflectDmg = capDmg
+				}
+			}
+			ts.reflectAmt = e.t226LandReflectLocked(res, target, actor, reflectDmg)
 		}
 	}
 	hpAfter, shieldAfter := target.HP, preObsShield
@@ -1116,7 +1132,7 @@ func (e *CombatEngine) skillFWCastHitReactionsLocked(ctx *skillFWLiveCastContext
 	}
 	// t24 F3 语义对齐：supportSkill 不写 RecordDamage。
 	if !cast.supportSkill {
-		e.ensureDamageTelLocked().RecordDamage(actor, target, int64(ts.reported))
+		e.ensureDamageTelLocked().RecordDamage(actor, target, creditedHit(ts.shieldAbsorb, ts.hpBefore, ts.dmg))
 		e.ensureDamageTelLocked().UpdateDead(target, target.IsDead)
 		damageTrace{
 			Engine: e, Source: "skill", Actor: actor, Target: target, Skill: sk,
@@ -1227,6 +1243,13 @@ func (e *CombatEngine) queueStageShieldSyncFallbackLocked(target *CombatFighter)
 	})
 }
 
+// hasOffensiveHit reports whether the post-hit non-damage clauses are eligible:
+// non-heal, non-support casts that either dealt positive HP damage or had the hit
+// absorbed by a shield.
+func hasOffensiveHit(total int64, absorbed, heal, support bool) bool {
+	return !heal && !support && (total > 0 || absorbed)
+}
+
 // skillFWCastResourceLocked 是「伤害派生收益」阶段。
 func (e *CombatEngine) skillFWCastResourceLocked(ctx *skillFWLiveCastContext) []SkillFWIssue {
 	if ctx.specialDone {
@@ -1241,15 +1264,12 @@ func (e *CombatEngine) skillFWCastResourceLocked(ctx *skillFWLiveCastContext) []
 	// 段后 buff 快照之前，与 t31 by_damage 回血同一位置；mark 门保证只对命中合同的施放生效。
 	e.t16H3AllAlliesLocked(actor, sk, res)
 
-	if damageDealtTotal > 0 && sk != nil && !healSkill && !supportSkill {
-		// t16(G1)/t48-H1 的「为我方…恢复生命值，根据自身最大生命值决定恢复量」子句已并入
-		// t31 的规则解析（text_pct_t31.go 哨兵 t31RatioByTextMaxHP），本处仍只调一次，
-		// 不另设通道、不翻转 Heals、不写敌方池。
-		// b06：15001901「按造成伤害量 10% 回最低血友方」必须排在通用 t31 之前——
-		// applyTextDamageHealLocked 入口无条件置 res.textDamageHealDone（无规则也置），
-		// 排在它后面会让本条永远被互斥跳过（实际观测：奈莎 S1 回血全程不生效）。
-		e.heroBatch06NashaS1Locked(actor, sk, damageDealtTotal, res)
-		e.applyTextDamageHealLocked(actor, sk, damageDealtTotal, directKills, res)
+	// 命中护盾保留与伤害量无关的效果。奈莎的按伤害回血仍先于通用规则。
+	if sk != nil && hasOffensiveHit(damageDealtTotal, ctx.absorbedByShield, healSkill, supportSkill) {
+		if damageDealtTotal > 0 {
+			e.heroBatch06NashaS1Locked(actor, sk, damageDealtTotal, res)
+		}
+		e.applyTextHitHealLocked(actor, sk, damageDealtTotal, directKills, res, ctx.absorbedByShield)
 		// B03-G06（lane06）伤害后的原证子句（同一位置：伤害循环之后、段后 buff 快照之前）：
 		//   15008503/504「为我方全体目标恢复 N% 受治疗目标最大生命值的血量」；
 		//   15009402/404「目标生命值一半以上 ⇒〈防御力下降〉；一半以下 ⇒ 击退行动条」；
@@ -1390,6 +1410,9 @@ func (e *CombatEngine) skillFWCastApplyLocked(ctx *skillFWLiveCastContext) []Ski
 				l03StunLanded = l03HasStunOnlyPayload(sk.OverviewID, sk.SkillLevel)
 			}
 			stHA.sayaka15401504AccOn = prevSayakaAcc
+			// 地底恶龙（15014301/11..14 及 S3 被动引爆）：须在 S1 施加自身〈烧伤〉之后、
+			// Slot 8 触发 15014302「灼心复燃」追击之前引爆，避免回溯引爆追击刚挂上的烧伤。
+			e.part02KarumiaPreReactionDetonateLocked(actor, sk, effTargets, res)
 		}
 	} else if allTargetsEvaded {
 		// All enemy targets dodged/deflected: skip enemy target buffs/dispels (and target fallback),

@@ -634,8 +634,10 @@ func (g *HTTPGateway) serveGetMopUpReward(call *httpCall) {
 }
 
 // serveQuitButtle 处理 CmdID 2009。
-// HOLD-SYS-01：先执行 resolveUID 会话鉴权，再原子清理活跃战斗会话（ActiveSession /
-// MapCarryover）、残留 MOH 挂机会话与 SectionClearedEvents，确保战中重连放弃无脏状态残留。
+// HOLD-SYS-01：先执行 resolveUID 会话鉴权，中止任何后台离线代理 worker；
+// 若存在离线托管代理作战的已完成轮次，先封存并在 initialPushes（主包之前）推送 6029 战报，
+// 使客户端 UIMainCtrl.OnQuitButtle 在收到 2009 后立即弹出 UIMultipleOnHookEnd 展示已打轮次；
+// 再原子清理活跃战斗会话（ActiveSession / MapCarryover）、残留 MOH 挂机会话与 SectionClearedEvents。
 func (g *HTTPGateway) serveQuitButtle(call *httpCall) {
 	uid, ok := g.resolveUID(call.req)
 	if !ok {
@@ -643,6 +645,21 @@ func (g *HTTPGateway) serveQuitButtle(call *httpCall) {
 		return
 	}
 	if g.store != nil {
+		if offlineRsp, hasReport := g.store.SealAndConsumeOfflineMOHForQuit(uid); hasReport && offlineRsp != nil && len(offlineRsp.GetHistory()) > 0 {
+			if raw6029, mErr := proto.Marshal(offlineRsp); mErr != nil {
+				log.Printf("[MOH][OFFLINE] 2009 initial 6029 marshal failed uid=%d: %v", uid, mErr)
+			} else {
+				if call.initialPushes == nil {
+					call.initialPushes = &pb.PushMsg2Client{PushBodys: []*pb.PushBody{}}
+				}
+				call.initialPushes.PushBodys = append(call.initialPushes.PushBodys, &pb.PushBody{
+					Header:    proto.Int32(int32(pb.CmdEnum_CmdEnum_OfflineSettleAccounts)),
+					BodyBytes: raw6029,
+				})
+				g.appendOfflineSettleDeltaSync(call, uid, offlineRsp)
+				log.Printf("[MOH][OFFLINE] 2009 QuitButtle sealed & attached initial 6029 uid=%d rounds=%d", uid, len(offlineRsp.GetHistory()))
+			}
+		}
 		g.store.ClearActiveBattleSession(uid)
 	}
 	quitResp := &pb.QuitButtle_S2C{
@@ -992,10 +1009,21 @@ func (g *HTTPGateway) serveOfflineSettleAccounts(call *httpCall) {
 		g.sendError(call.w, 9998)
 		return
 	}
+	g.appendOfflineSettleDeltaSync(call, uid, offlineRsp)
+
+	g.finish(call)
+}
+
+func (g *HTTPGateway) appendOfflineSettleDeltaSync(call *httpCall, uid int32, offlineRsp *pb.OfflineSettleAccounts_S2C) {
 	if call.trailingPushes == nil {
 		call.trailingPushes = &pb.PushMsg2Client{PushBodys: []*pb.PushBody{}}
 	}
 	if offlineRsp != nil && offlineRsp.GetErrorCode() == int32(pb.Err_Success) && len(offlineRsp.GetHistory()) > 0 {
+		// Offline rounds can predate this request. A nonempty, consumed report is
+		// the resync boundary for both 6029 and 2009. Login already sends the tree.
+		if g.experienceHandler != nil {
+			appendTrainingTree(call, call.trailingPushes, g.experienceHandler.BuildExperiencePush(uid))
+		}
 		agExpSync, supportSync, maxRoundHeart := collectOfflineSettleSyncTargets(g.store, uid, offlineRsp)
 		pc := &pb.PlayerChangeInfo{}
 		if lv, cur, maxExp, ok3 := g.store.PlayerLevelExpSnapshot(uid); ok3 && lv > 0 {
@@ -1098,8 +1126,6 @@ func (g *HTTPGateway) serveOfflineSettleAccounts(call *httpCall) {
 			}
 		}
 	}
-
-	g.finish(call)
 }
 
 // serveSetSupportAuto 处理 CmdID 6031。

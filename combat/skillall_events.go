@@ -66,124 +66,142 @@ func (rt *SkillFWLiveRuntime) SkillAllEmitLocked(event SkillAllEvent, native *Sk
 	if res == nil {
 		return skillFWLiveIssue(SkillFWCodeUnknownDomain, "SkillAll event outside committed operation")
 	}
-	if rt.Definitions == nil || len(rt.programs) == 0 {
-		return nil
-	}
-	bit := skillAllEventBit(event.Name)
-	rt.ensureEventMasksLocked()
-	if rt.eventMaskAll&bit == 0 {
-		return nil
-	}
 	var issues []SkillFWIssue
-	var fighterBuf [12]*CombatFighter
-	var slotBuf [8]int32
-	for _, owner := range rt.fightersIntoLocked(fighterBuf[:0]) {
-		// t54：死者整体跳过是既有语义（死 owner 不得再 grant/buff/damage）。唯一例外是
-		// 冻结的 tagged 寿命清理：它作用在**活着的事件行为人**身上，生产者已死也必须可达，
-		// 否则 15200495「在下次攻击后解除」在生产者阵亡后永久残留。例外条件见
-		// skillAllDeadOwnerTaggedExpiry，逐效果判定，不放宽其它动作/事件。
-		deadOwner := owner.IsDead
-		for _, slot := range skillFWLiveFighterSlotsInto(owner, slotBuf[:0]) {
-			program, ok := rt.programs[skillFWLiveProgramKey{owner.skillFWActor, slot}]
-			if !ok || owner.Skills[slot] != program.Source || program.EventMask&bit == 0 {
-				continue
-			}
-			key := program.SkillKey
-			if key.ID <= 0 {
-				key = SkillFWLiveSkillKey(owner.usesEnemySkillDefinitions(), program.Skill.OverviewID, program.Skill.SkillLevel)
-			}
-			def, ok := rt.lookupSkillReadOnlyLocked(key)
-			if !ok {
-				continue
-			}
-			for _, spec := range def.Effects {
-				e := spec.Payload.All
-				if e == nil || e.Phase != "event" || e.Event != event.Name {
-					continue
+	rt.visitEventSubscribersLocked(event.Name, false, func(owner *CombatFighter, deadOwner bool, spec SkillFWEffectSpec) bool {
+		e := spec.Payload.All
+		if !event.matchesOwner(owner, e.OwnerRole) {
+			return false
+		}
+		// HERO-P1-13: 玄鸟梅莺 100 CP 强化 S3 声明「本次攻击不会获得能量」，拦截同施放自身 S2 回能。
+		// 同时：梅莺 S2「有增益状态的友军攻击时」对梅莺自身攻击须以攻击前是否已有增益为准
+		// （避免非满能 S3 在攻击后自挂〈防御力上升〉后倒推触发 S2 多回 CP）。
+		if e.Action == SkillFWOpResource && owner == event.Actor && rt.Engine != nil {
+			if stHA := rt.Engine.heroAuditState.Load(); stHA != nil {
+				if stHA.meiyingNoCPGainActive {
+					return false
 				}
-				matches := e.OwnerRole == "any" || e.OwnerRole == "actor" && owner == event.Actor || e.OwnerRole == "target" && owner == event.Target
-				if e.OwnerRole == "actor-enemy" && event.Actor != nil {
-					matches = (owner.Side == SideEnemy) != (event.Actor.Side == SideEnemy)
-				}
-				if e.OwnerRole == "target-enemy" && event.Target != nil {
-					matches = (owner.Side == SideEnemy) != (event.Target.Side == SideEnemy)
-				}
-				if e.OwnerRole == "actor-ally" && event.Actor != nil {
-					matches = (owner.Side == SideEnemy) == (event.Actor.Side == SideEnemy)
-				}
-				if e.OwnerRole == "target-ally" && event.Target != nil {
-					matches = (owner.Side == SideEnemy) == (event.Target.Side == SideEnemy)
-				}
-				if e.OwnerRole == "actor-other-ally" && event.Actor != nil {
-					matches = owner != event.Actor && (owner.Side == SideEnemy) == (event.Actor.Side == SideEnemy)
-				}
-				if e.OwnerRole == "target-other-ally" && event.Target != nil {
-					matches = owner != event.Target && (owner.Side == SideEnemy) == (event.Target.Side == SideEnemy)
-				}
-				if e.OwnerRole == "actor" && (event.Name == "battle-start" || event.Name == "wave-start") {
-					matches = true
-				}
-				if !matches {
-					continue
-				}
-				// HERO-P1-13: 玄鸟梅莺 100 CP 强化 S3 声明「本次攻击不会获得能量」，拦截同施放自身 S2 回能。
-				if e.Action == SkillFWOpResource && owner == event.Actor && rt.Engine != nil {
-					if stHA := rt.Engine.heroAuditState.Load(); stHA != nil && stHA.meiyingNoCPGainActive {
-						continue
+				switch spec.Key.Skill.ID {
+				case 15017202, 15017204, 15017211, 15017212, 15017213, 15017214:
+					if event.Name == "after-cast" && !stHA.meiyingCastActorHadBuff {
+						return false
 					}
 				}
-				if event.Name == "battle-start" || event.Name == "wave-start" {
-					scopeWave := int32(0)
-					if event.Name == "wave-start" {
-						scopeWave = rt.Engine.Wave
-					}
-					skey := skillAllStartKey{Owner: owner.skillFWActor, Key: spec.Key, Wave: scopeWave}
-					if rt.allStartEmitted[skey] {
-						continue
-					}
-					if rt.allStartEmitted == nil {
-						rt.allStartEmitted = make(map[skillAllStartKey]bool)
-					}
-					rt.allStartEmitted[skey] = true
-					// 去重：t216 战初通用能量通道若已处理同 (owner, skillID, b/w+wave)，SkillAll 不再重复叠加开局/每波能量
-					// （避免 15000907/15000909 在 NewCombatEngineFromSquad 与 AdvanceWave 中与 t216 双算）。
-					if e.Action == SkillFWOpResource && e.Audience == "self" {
-						if rt.Engine.t216BSDone[rt.Engine.t216BattleStartKey(owner, spec.Key.Skill.ID, 'b')] ||
-							rt.Engine.t216BSDone[rt.Engine.t216BattleStartKey(owner, spec.Key.Skill.ID, 'w')] {
-							continue
-						}
-					}
-					// HERO-P2-07a: 晓美焰开局〈绝对秩序〉(50412210) 若已由 t311/phase2b 挂载则去重不双挂。
-					if e.Action == SkillFWOpApplyStatus && e.StateID == 50412210 && owner.HasBuff(50412210) {
-						continue
-					}
-				}
-				targets := rt.skillAllTargets(*e, owner, nil, event)
-				if deadOwner && !rt.skillAllDeadOwnerTaggedExpiry(*e, owner, event, targets) && !rt.skillAllDeadOwnerDeathTrigger(*e, owner, event) {
-					continue
-				}
-				idem := skillAllEventKey{res.CastID, res.SettlementID, event.Name, event.Causal, owner.skillFWActor, spec.Key}
-				if rt.allEvents[idem] {
-					continue
-				}
-				if rt.allEvents == nil {
-					rt.allEvents = make(map[skillAllEventKey]bool)
-				}
-				rt.allEvents[idem] = true
-				if !rt.skillAllLimitAllows(owner.skillFWActor, spec.Key, *e) {
-					continue
-				}
-				op := SkillFWLiveOperation{Kind: e.Action, Effect: spec.Key, Targets: targets, Data: SkillAllStep{Spec: spec, Owner: owner.skillFWActor, Event: event}}
-				rt.invocationSeq++
-				invocation := rt.invocationSeq
-				res.Operations = append(res.Operations, SkillFWOp{Seq: uint16(len(res.Operations) + 1), Kind: op.Kind, Effect: spec.Key, InvocationID: invocation, Targets: targets})
-				issues = append(issues, rt.skillAllExecute(op, res, native)...)
-				rt.eventSeq++
-				res.Events = append(res.Events, SkillFWEventRecord{Seq: rt.eventSeq, CastID: res.CastID, Actor: owner.skillFWActor, TriggerOwner: owner.skillFWActor, Source: spec.Key, CausalKey: fmt.Sprintf("%s:%s", event.Name, event.Causal), ExecutorID: "live:SkillAll"})
 			}
 		}
-	}
+		idem := skillAllEventKey{res.CastID, res.SettlementID, event.Name, event.Causal, owner.skillFWActor, spec.Key}
+		if rt.deliveredLocked(res, idem) {
+			rt.traceSuppressed(res, owner.skillFWActor, spec.Key, event, "duplicate")
+			return false
+		}
+		// Refusal is not delivery. Do not spend either the start marker or
+		// the per-request causal key before capacity is available.
+		if len(rt.pendingRequests)+rt.reactionDepth >= skillFWMaxDispatchDepth || len(res.Operations) >= skillFWMaxOperationSeq {
+			issues = append(issues, skillFWLiveIssue(SkillFWCodeInvocationAborted, "reaction depth or sequence exhausted")...)
+			return true
+		}
+		if event.Name == "battle-start" || event.Name == "wave-start" {
+			scopeWave := int32(0)
+			if event.Name == "wave-start" {
+				scopeWave = rt.Engine.Wave
+			}
+			skey := skillAllStartKey{Owner: owner.skillFWActor, Key: spec.Key, Wave: scopeWave}
+			if rt.allStartEmitted[skey] {
+				return false
+			}
+			if rt.allStartEmitted == nil {
+				rt.allStartEmitted = make(map[skillAllStartKey]bool)
+			}
+			rt.allStartEmitted[skey] = true
+			// 去重：t216 战初通用能量通道若已处理同 (owner, skillID, b/w+wave)，SkillAll 不再重复叠加开局/每波能量
+			// （避免 15000907/15000909 在 NewCombatEngineFromSquad 与 AdvanceWave 中与 t216 双算）。
+			if e.Action == SkillFWOpResource && e.Audience == "self" {
+				if rt.Engine.t216BSDone[rt.Engine.t216BattleStartKey(owner, spec.Key.Skill.ID, 'b')] ||
+					rt.Engine.t216BSDone[rt.Engine.t216BattleStartKey(owner, spec.Key.Skill.ID, 'w')] {
+					return false
+				}
+			}
+			// HERO-P2-07a: 晓美焰开局〈绝对秩序〉(50412210) 若已由 t311/phase2b 挂载则去重不双挂。
+			if e.Action == SkillFWOpApplyStatus && e.StateID == 50412210 && owner.HasBuff(50412210) {
+				return false
+			}
+		}
+		targets := rt.skillAllTargets(*e, owner, nil, event)
+		if deadOwner && !rt.skillAllDeadOwnerTaggedExpiry(*e, owner, event, targets) && !rt.skillAllDeadOwnerDeathTrigger(*e, owner, event) {
+			return false
+		}
+
+		if !rt.claimDeliveryLocked(res, idem) {
+			rt.traceSuppressed(res, owner.skillFWActor, spec.Key, event, "duplicate")
+			return false
+		}
+		if !rt.skillAllLimitAllows(owner.skillFWActor, spec.Key, *e) {
+			rt.traceSuppressed(res, owner.skillFWActor, spec.Key, event, "limited")
+			return false
+		}
+		step := SkillAllStep{Spec: spec, Owner: owner.skillFWActor, Event: event}
+		op := SkillFWLiveOperation{Kind: e.Action, Effect: spec.Key, Targets: targets, Data: step}
+		issues = append(issues, rt.executeEventLocked(res, native, step, op)...)
+		return false
+	})
 	return issues
+}
+
+func (rt *SkillFWLiveRuntime) executeEventLocked(res *SkillFWLiveResult, native *SkillExecutionResult, step SkillAllStep, op SkillFWLiveOperation) []SkillFWIssue {
+	if e := rt.Engine; e != nil && e.observations != nil {
+		e.observeLocked(BattleEvent{Kind: "passive", Reason: step.Event.Name, Actor: int32(step.Owner.Pos), Skill: step.Spec.Key.Skill.ID})
+	}
+	parent := rt.skillFWOperationCursor
+	var traceOp skillFWTraceScope
+	rt.reactionDepth++
+	defer func() {
+		if traceOp.book != nil {
+			traceOp.close("interrupted", nil)
+		}
+		rt.reactionDepth--
+		rt.skillFWOperationCursor = parent
+	}()
+	entry := rt.beginOpLocked(res, op)
+	if rt.trace != nil {
+		traceOp = rt.traceOperation(res, op, entry)
+	}
+	issues := rt.skillAllExecute(op, res, native)
+	if rt.trace != nil {
+		traceOp.finishOperation(rt, res, entry.InvocationID, issues)
+		traceOp = skillFWTraceScope{}
+	}
+	rt.finishOpLocked(res, step.Owner, entry, step.Event.Name+":"+step.Event.Causal, "live:SkillAll", false)
+	return issues
+}
+
+// Owner comparisons intentionally use combat camp rather than exact side IDs.
+func (event SkillAllEvent) matchesOwner(owner *CombatFighter, role string) bool {
+	var subject *CombatFighter
+	switch role {
+	case "any":
+		return true
+	case "actor":
+		return owner == event.Actor || event.Name == "battle-start" || event.Name == "wave-start"
+	case "target":
+		return owner == event.Target
+	case "actor-enemy", "actor-ally", "actor-other-ally":
+		subject = event.Actor
+	case "target-enemy", "target-ally", "target-other-ally":
+		subject = event.Target
+	default:
+		return false
+	}
+	if subject == nil {
+		return false
+	}
+	ally := (owner.Side == SideEnemy) == (subject.Side == SideEnemy)
+	switch role {
+	case "actor-enemy", "target-enemy":
+		return !ally
+	case "actor-other-ally", "target-other-ally":
+		return ally && owner != subject
+	default:
+		return ally
+	}
 }
 
 // skillAllDeadOwnerTaggedExpiry 是死者 owner 的唯一放行条件：只允许**既有已核验冻结**的
@@ -231,7 +249,11 @@ func (rt *SkillFWLiveRuntime) skillAllDeadOwnerDeathTrigger(e SkillAllEffect, ow
 	return owner != nil && owner.IsDead && event.Name == "death" && e.Event == "death" && e.OwnerRole == "target" && owner == event.Target
 }
 
-func (rt *SkillFWLiveRuntime) hasPendingStartEventLocked(name string, scopeWave int32) bool {
+// Visit in camp, position, slot and frozen effect order. Resolve each slot at
+// delivery time because earlier callbacks can change bindings. Owner death is
+// sampled once per owner. Death reactions and tagged expiry are filtered later.
+// Returning true stops traversal, allowing probes to avoid executing effects.
+func (rt *SkillFWLiveRuntime) visitEventSubscribersLocked(name string, livingOnly bool, visit func(*CombatFighter, bool, SkillFWEffectSpec) bool) bool {
 	if rt == nil || rt.Definitions == nil || len(rt.programs) == 0 {
 		return false
 	}
@@ -243,9 +265,10 @@ func (rt *SkillFWLiveRuntime) hasPendingStartEventLocked(name string, scopeWave 
 	var fighterBuf [12]*CombatFighter
 	var slotBuf [8]int32
 	for _, owner := range rt.fightersIntoLocked(fighterBuf[:0]) {
-		if owner == nil || owner.IsDead {
+		if owner == nil || (livingOnly && owner.IsDead) {
 			continue
 		}
+		deadOwner := owner.IsDead
 		for _, slot := range skillFWLiveFighterSlotsInto(owner, slotBuf[:0]) {
 			program, ok := rt.programs[skillFWLiveProgramKey{owner.skillFWActor, slot}]
 			if !ok || owner.Skills[slot] != program.Source || program.EventMask&bit == 0 {
@@ -264,8 +287,7 @@ func (rt *SkillFWLiveRuntime) hasPendingStartEventLocked(name string, scopeWave 
 				if e == nil || e.Phase != "event" || e.Event != name {
 					continue
 				}
-				skey := skillAllStartKey{Owner: owner.skillFWActor, Key: spec.Key, Wave: scopeWave}
-				if !rt.allStartEmitted[skey] {
+				if visit(owner, deadOwner, spec) {
 					return true
 				}
 			}
@@ -274,42 +296,14 @@ func (rt *SkillFWLiveRuntime) hasPendingStartEventLocked(name string, scopeWave 
 	return false
 }
 
+func (rt *SkillFWLiveRuntime) hasPendingStartEventLocked(name string, scopeWave int32) bool {
+	return rt.visitEventSubscribersLocked(name, true, func(owner *CombatFighter, _ bool, spec SkillFWEffectSpec) bool {
+		return !rt.allStartEmitted[skillAllStartKey{Owner: owner.skillFWActor, Key: spec.Key, Wave: scopeWave}]
+	})
+}
+
 func (rt *SkillFWLiveRuntime) hasInstalledEventLocked(name string) bool {
-	if rt == nil || rt.Definitions == nil || len(rt.programs) == 0 {
-		return false
-	}
-	bit := skillAllEventBit(name)
-	rt.ensureEventMasksLocked()
-	if rt.eventMaskAll&bit == 0 {
-		return false
-	}
-	var fighterBuf [12]*CombatFighter
-	var slotBuf [8]int32
-	for _, owner := range rt.fightersIntoLocked(fighterBuf[:0]) {
-		if owner == nil {
-			continue
-		}
-		for _, slot := range skillFWLiveFighterSlotsInto(owner, slotBuf[:0]) {
-			program, ok := rt.programs[skillFWLiveProgramKey{owner.skillFWActor, slot}]
-			if !ok || owner.Skills[slot] != program.Source || program.EventMask&bit == 0 {
-				continue
-			}
-			key := program.SkillKey
-			if key.ID <= 0 {
-				key = SkillFWLiveSkillKey(owner.usesEnemySkillDefinitions(), program.Skill.OverviewID, program.Skill.SkillLevel)
-			}
-			def, ok := rt.lookupSkillReadOnlyLocked(key)
-			if !ok {
-				continue
-			}
-			for _, spec := range def.Effects {
-				if e := spec.Payload.All; e != nil && e.Phase == "event" && e.Event == name {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return rt.visitEventSubscribersLocked(name, false, func(*CombatFighter, bool, SkillFWEffectSpec) bool { return true })
 }
 
 func (rt *SkillFWLiveRuntime) skillAllEmitSettlementEventLocked(reqKey string, actor *CombatFighter, event SkillAllEvent) {

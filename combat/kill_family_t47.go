@@ -668,6 +668,7 @@ func (e *CombatEngine) t47KillHotLocked(actor *CombatFighter, sk *CombatSkill) {
 		spec.Label = "t47:kill:" + itoa32(carrier.OverviewID)
 		spec.SourceSide = actor.Side
 		spec.SourcePos = actor.Position
+		spec.SkipFirstTick = e.CurrentActor == actor
 		e.applyBuffLocked(actor.Side, actor.Position, spec)
 	}
 }

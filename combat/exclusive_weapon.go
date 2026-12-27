@@ -300,7 +300,7 @@ func (e *CombatEngine) exclusiveWeaponExtraDamageLocked(actor *CombatFighter, is
 	isHound30 := (actor.WeaponID == weaponIDHound && exclusiveWeaponTier(actor.WeaponTier) == 3) ||
 		heroAuditHasSkill(actor, weaponHoundS3Max) != nil
 	if isHound30 {
-		dmg = int32(float64(dmg) * 1.2)
+		dmg = boundedCombatInt32(float64(dmg) * 1.2)
 		if dmg < 1 {
 			dmg = 1
 		}
@@ -314,7 +314,7 @@ func (e *CombatEngine) exclusiveWeaponExtraDamageLocked(actor *CombatFighter, is
 			st.gospelChaseCastActive = true
 		}
 		if st.gospelChaseCastActive {
-			dmg = int32(float64(dmg) * 1.4)
+			dmg = boundedCombatInt32(float64(dmg) * 1.4)
 			if dmg < 1 {
 				dmg = 1
 			}
@@ -392,10 +392,7 @@ func (e *CombatEngine) applyExclusiveWeaponKillAoELocked(actor *CombatFighter, s
 	for _, target := range foes {
 		// 70% 防御贯穿：减免按 30% 有效防御计算（与段循环同公式）。
 		eDef := target.EffectiveDef() * houndChaseDefKeepPermille / 1000
-		mitigation := 1.0 - float64(eDef)/(float64(eDef)+500.0)
-		if mitigation < 0 {
-			mitigation = 0
-		}
+		mitigation := DefenseMitigation(float64(eDef))
 		if _, marked := e.buffStateInfluenceLocked(target, IsMarkInfluence); marked {
 			mitigation *= 1.15
 		}
@@ -450,9 +447,8 @@ func (e *CombatEngine) applyExclusiveWeaponKillAoELocked(actor *CombatFighter, s
 		// t13/B4：护盾吸收统一经 absorbShieldLocked 扣减并裁剪护盾 buff 账本、输出 [SHIELD] 轨迹。
 		shieldAbsorbW, dmg = e.absorbShieldLocked(target, dmg, "exclusive_weapon")
 		hpBeforeW := target.HP
-		target.HP -= dmg
-		if target.HP <= 0 {
-			target.HP = 0
+		target.HP = settleDamage(target.HP, dmg).After
+		if target.HP == 0 {
 			wasAlive := !target.IsDead
 			target.IsDead = true
 			// t224/t12：专武 AoE 死亡点，t12 起收敛到唯一实现（kill_count_t12.go）。

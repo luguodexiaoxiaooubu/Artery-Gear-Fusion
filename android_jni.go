@@ -9,12 +9,14 @@ extern void *agf_jni_attach_current_thread(int *did_attach);
 extern void agf_jni_detach_current_thread(int did_attach);
 extern void agf_jni_emit_log_bytes(void *env_ptr, const char *data, int len);
 extern void agf_jni_notify_stopped(int exit_code, const char *err_msg, int err_len);
+extern void agf_jni_emit_update_progress_bytes(const char *data, int len);
 */
 import "C"
 
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -24,6 +26,7 @@ import (
 	"unsafe"
 
 	"server/logging"
+	"server/updatepkg"
 )
 
 type jniServerState struct {
@@ -324,4 +327,99 @@ func agfJniTrimMemory() {
 //export agfJniGetVersion
 func agfJniGetVersion() *C.char {
 	return C.CString(logging.VersionSummary())
+}
+
+var jniUpdateMu sync.Mutex
+var jniUpdateCancel context.CancelFunc
+
+func beginJNIUpdateCtx() (context.Context, func()) {
+	jniUpdateMu.Lock()
+	if jniUpdateCancel != nil {
+		jniUpdateCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	jniUpdateCancel = cancel
+	jniUpdateMu.Unlock()
+	return ctx, func() {
+		cancel()
+		jniUpdateMu.Lock()
+		jniUpdateCancel = nil
+		jniUpdateMu.Unlock()
+	}
+}
+
+func marshalJNICString(v any) *C.char {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return C.CString(`{"ok":false,"error":"marshal json failed"}`)
+	}
+	return C.CString(string(raw))
+}
+
+//export agfJniCancelUpdate
+func agfJniCancelUpdate() {
+	jniUpdateMu.Lock()
+	cancel := jniUpdateCancel
+	jniUpdateMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+//export agfJniCheckUpdate
+func agfJniCheckUpdate(reqJson *C.char, reqLen C.int) *C.char {
+	var req updatepkg.AndroidCheckRequest
+	if reqJson != nil && reqLen > 0 {
+		raw := C.GoBytes(unsafe.Pointer(reqJson), reqLen)
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return marshalJNICString(&updatepkg.AndroidCheckResult{OK: false, Error: "解析检查更新请求失败: " + err.Error()})
+		}
+	}
+	ctx, done := beginJNIUpdateCtx()
+	defer done()
+	res, _ := updatepkg.CheckAndroidUpdate(ctx, nil, req)
+	return marshalJNICString(res)
+}
+
+//export agfJniStageUpdate
+func agfJniStageUpdate(reqJson *C.char, reqLen C.int) *C.char {
+	var req updatepkg.AndroidCheckRequest
+	if reqJson != nil && reqLen > 0 {
+		raw := C.GoBytes(unsafe.Pointer(reqJson), reqLen)
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return marshalJNICString(&updatepkg.AndroidStageResult{OK: false, Error: "解析下载更新请求失败: " + err.Error()})
+		}
+	}
+	ctx, done := beginJNIUpdateCtx()
+	defer done()
+
+	var lastEmit time.Time
+	res, _ := updatepkg.StageAndroidUpdate(ctx, nil, req, func(p updatepkg.Progress) {
+		now := time.Now()
+		if p.Phase == "downloading" && !lastEmit.IsZero() && now.Sub(lastEmit) < 120*time.Millisecond && p.DoneFiles < p.TotalFiles {
+			return
+		}
+		lastEmit = now
+		raw, err := json.Marshal(p)
+		if err != nil || len(raw) == 0 {
+			return
+		}
+		cstr := C.CString(string(raw))
+		C.agf_jni_emit_update_progress_bytes(cstr, C.int(len(raw)))
+		C.free(unsafe.Pointer(cstr))
+	})
+	return marshalJNICString(res)
+}
+
+//export agfJniCommitUpdate
+func agfJniCommitUpdate(reqJson *C.char, reqLen C.int) *C.char {
+	var req updatepkg.AndroidCommitRequest
+	if reqJson != nil && reqLen > 0 {
+		raw := C.GoBytes(unsafe.Pointer(reqJson), reqLen)
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return marshalJNICString(&updatepkg.AndroidCommitResult{OK: false, Error: "解析应用更新请求失败: " + err.Error()})
+		}
+	}
+	res, _ := updatepkg.CommitStagedAndroidUpdate(req)
+	return marshalJNICString(res)
 }

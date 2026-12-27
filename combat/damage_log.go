@@ -100,10 +100,11 @@ type damageTrace struct {
 	Dodged         bool
 	ShieldAbsorb   int32
 
-	HpBefore  int32
-	HpAfter   int32
-	Reflected int32
-	Heal      bool
+	HpBefore      int32
+	HpAfter       int32
+	Reflected     int32
+	Heal          bool
+	requestedHeal int32
 }
 
 func fighterTag(f *CombatFighter) string {
@@ -158,6 +159,10 @@ func deltaStr(v, base int32) string {
 
 // emit 输出一行 [DMG]（关闭时不产生任何输出）。
 func (t damageTrace) emit() {
+	if t.Engine != nil && t.Engine.shadowSim {
+		return
+	}
+	t.observe()
 	if !damageLogEnabled() {
 		return
 	}

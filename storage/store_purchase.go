@@ -115,6 +115,16 @@ func (s *Store) SetPurchaseCycleForTest(uid, storeID, goodsID, key int32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.setPurchaseCycleLocked(uid, storeID, goodsID, key)
+	// 若单测把 63004001 商品周期键回拨到历史日，同步把该商品槽位标为未购，保持与跨 05:00 重置一致。
+	if storeID == 63004001 && key != 0 && key != StoreResetDayKeyNow() {
+		if st := s.mallExtStates[uid]; st != nil && st.RandomStoreShelf != nil {
+			for _, sl := range st.RandomStoreShelf.Slots {
+				if sl != nil && sl.GoodsID == goodsID {
+					sl.Bought = false
+				}
+			}
+		}
+	}
 	s.savePlayerLocked(uid)
 }
 
@@ -136,7 +146,48 @@ func (s *Store) AddPurchaseCount(uid, storeID, goodsID, delta int32) int32 {
 	return v
 }
 
-// StoreRefreshCount 返回某玩家在某商店的刷新次数。
+// StoreRefreshResult 描述 3003 手动刷新商店原子事务的结果码。
+type StoreRefreshResult int32
+
+const (
+	StoreRefreshOK StoreRefreshResult = iota
+	StoreRefreshNoPlayer
+	StoreRefreshLimit
+	StoreRefreshNoCurrency
+	StoreRefreshBadConfig
+)
+
+func (s *Store) storeRefreshCycleLocked(uid, storeID int32) int32 {
+	st := s.mallExtStates[uid]
+	if st == nil || st.StoreRefreshCycles == nil {
+		return 0
+	}
+	return st.StoreRefreshCycles[storeID]
+}
+
+func (s *Store) setStoreRefreshCycleLocked(uid, storeID, dayKey int32) {
+	if dayKey == 0 {
+		return
+	}
+	st := s.mallExtStateLocked(uid)
+	st.StoreRefreshCycles[storeID] = dayKey
+}
+
+func (s *Store) evalStoreRefreshCountLocked(uid, storeID int32, dailyReset bool) (count, dayKey int32, rolled bool) {
+	if byStore := s.storeRefreshes[uid]; byStore != nil {
+		count = byStore[storeID]
+	}
+	if !dailyReset {
+		return count, 0, false
+	}
+	dayKey = StoreResetDayKeyNow()
+	if recorded := s.storeRefreshCycleLocked(uid, storeID); recorded != 0 && recorded != dayKey {
+		return 0, dayKey, true
+	}
+	return count, dayKey, false
+}
+
+// StoreRefreshCount 返回某玩家在某商店的原始累计刷新次数（兼容既有测试调用）。
 func (s *Store) StoreRefreshCount(uid, storeID int32) int32 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -146,7 +197,36 @@ func (s *Store) StoreRefreshCount(uid, storeID int32) int32 {
 	return 0
 }
 
-// AddStoreRefreshCount 刷新次数 +1 并落盘，返回新值。
+// StoreRefreshCountForStore 返回某玩家在某商店当前周期内的有效已用刷新次数。
+// 当 dailyReset=true（如 63004001 随机商店）且跨过 05:00 CST 重置锚点时，自动归零。
+func (s *Store) StoreRefreshCountForStore(uid, storeID int32, dailyReset bool) int32 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cnt, _, _ := s.evalStoreRefreshCountLocked(uid, storeID, dailyReset)
+	return cnt
+}
+
+// StoreRefreshCycle 返回某玩家在某商店的刷新周期日键（0 表示未记录）。
+func (s *Store) StoreRefreshCycle(uid, storeID int32) int32 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.storeRefreshCycleLocked(uid, storeID)
+}
+
+// SetStoreRefreshCycleForTest 仅供测试写入历史 05:00 商店刷新周期日键，以模拟跨日重置。
+func (s *Store) SetStoreRefreshCycleForTest(uid, storeID, dayKey int32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setStoreRefreshCycleLocked(uid, storeID, dayKey)
+	if storeID == 63004001 {
+		if st := s.mallExtStates[uid]; st != nil && st.RandomStoreShelf != nil {
+			st.RandomStoreShelf.DayKey = dayKey
+		}
+	}
+	s.savePlayerLocked(uid)
+}
+
+// AddStoreRefreshCount 刷新次数 +1 并落盘，返回新值（同时记录当日 05:00 周期键）。
 func (s *Store) AddStoreRefreshCount(uid, storeID int32) int32 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -159,9 +239,88 @@ func (s *Store) AddStoreRefreshCount(uid, storeID int32) int32 {
 		s.storeRefreshes[uid] = byStore
 	}
 	byStore[storeID]++
+	s.setStoreRefreshCycleLocked(uid, storeID, StoreResetDayKeyNow())
 	v := byStore[storeID]
 	s.savePlayerLocked(uid)
 	return v
+}
+
+// RefreshStoreAtomic 在单一 s.mu 写锁临界区内原子执行一次 3003 手动商店刷新：
+//  1. 校验玩家存在并按 dailyReset 执行 05:00 CST 跨日 dbTimes 归零判定；
+//  2. 校验 refreshLimit 上限（已达上限拒绝且零副作用）；
+//  3. 按当前有效已用次数通过 priceFn 计算本次单价；若 price > 0 则校验并扣除货币；
+//  4. 递增该商店的已用刷新次数并更新 05:00 周期日键；
+//  5. 若 resetPurchases=true（仅限 63004001 等可付费刷新随机商店），清空该商店的
+//     playerPurchases[uid][storeID] 与 PurchaseCycles[storeID]，使刷新后商品 buyNum 归零重新可购；
+//  6. 调度持久化；若扣费 > 0，锁外登记累计消耗活动。
+func (s *Store) RefreshStoreAtomic(
+	uid, storeID, refreshLimit int32,
+	dailyReset, resetPurchases bool,
+	currencyID int32,
+	priceFn func(used int32) int32,
+) (newCount, charged int32, res StoreRefreshResult) {
+	if priceFn == nil {
+		return 0, 0, StoreRefreshBadConfig
+	}
+	var spent int32
+	s.mu.Lock()
+	if s.players[uid] == nil {
+		s.mu.Unlock()
+		return 0, 0, StoreRefreshNoPlayer
+	}
+	used, dayKey, _ := s.evalStoreRefreshCountLocked(uid, storeID, dailyReset)
+	if refreshLimit > 0 && used >= refreshLimit {
+		s.mu.Unlock()
+		return used, 0, StoreRefreshLimit
+	}
+	price := priceFn(used)
+	if price < 0 {
+		s.mu.Unlock()
+		return used, 0, StoreRefreshBadConfig
+	}
+	nowUnix := time.Now().Unix()
+	if price > 0 {
+		if currencyID <= 0 {
+			s.mu.Unlock()
+			return used, 0, StoreRefreshBadConfig
+		}
+		if !s.hasCurrencyAtLocked(uid, currencyID, int64(price), nowUnix) {
+			s.mu.Unlock()
+			return used, 0, StoreRefreshNoCurrency
+		}
+		s.deductCurrencyAtLocked(uid, currencyID, int64(price), nowUnix)
+		s.recordCurrencySpendTaskLocked(uid, currencyID, price)
+		s.recomputeTaskProgressLocked(uid)
+		spent = price
+	}
+	if s.storeRefreshes == nil {
+		s.storeRefreshes = make(map[int32]map[int32]int32)
+	}
+	byStore := s.storeRefreshes[uid]
+	if byStore == nil {
+		byStore = make(map[int32]int32)
+		s.storeRefreshes[uid] = byStore
+	}
+	byStore[storeID] = used + 1
+	if dailyReset && dayKey != 0 {
+		s.setStoreRefreshCycleLocked(uid, storeID, dayKey)
+	}
+	if resetPurchases {
+		if pByStore := s.playerPurchases[uid]; pByStore != nil {
+			delete(pByStore, storeID)
+		}
+		if st := s.mallExtStates[uid]; st != nil && st.PurchaseCycles != nil {
+			delete(st.PurchaseCycles, storeID)
+		}
+	}
+	newCount = byStore[storeID]
+	s.savePlayerLocked(uid)
+	s.mu.Unlock()
+
+	if spent > 0 {
+		s.RecordCumConsume(int64(uid), currencyID, int64(spent), ActExtNow())
+	}
+	return newCount, spent, StoreRefreshOK
 }
 
 // StorePurchaseResult 描述商店购买原子事务的结果码。

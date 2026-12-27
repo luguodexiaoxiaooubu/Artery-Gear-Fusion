@@ -415,19 +415,17 @@ func (e *CombatEngine) wave2T1OnWorldBossTeamSwapLocked() {
 			if skillFullFighterHoldsSkillLocked(f, 15016467, 15016468, 15016477, 15016478, 15016487, 15016488) == nil {
 				continue
 			}
-			kept := f.Buffs[:0]
 			removed := 0
-			for _, b := range f.Buffs {
+			e.discardBuffsLocked(f, func(b *CombatBuff) bool {
 				if b == nil {
-					continue
+					return true
 				}
 				if bs, ok := mgr.GetBuffState(b.StateID); ok && bs != nil && (bs.Type == 1 || bs.Type == 2) {
 					removed++
-					continue
+					return true
 				}
-				kept = append(kept, b)
-			}
-			f.Buffs = kept
+				return false
+			})
 			if removed > 0 {
 				e.syncShieldAfterBuffLossLocked(f)
 				changed = true

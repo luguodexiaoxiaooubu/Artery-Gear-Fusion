@@ -672,13 +672,40 @@ func (e *CombatEngine) phase3bS03Apply15901416Locked(actor *CombatFighter) {
 	part04ApplyBuffDirect(e, actor, foes[idx], 50051310, 2, "p3b:15901416:empathy")
 }
 
-// phase3bS03Apply15901703PostCastLocked applies 15901703's battle-start self SpdDown 1t
-// without registering the T42 revive ID in PART04 modifiers.
-func (e *CombatEngine) phase3bS03Apply15901703PostCastLocked(actor *CombatFighter) {
-	if e == nil || actor == nil || actor.IsDead || e.Round != 0 {
+// phase3bS03Apply15901702PostCastLocked applies 15901702's self SpdUp 1t
+// ("复活己方 1 个单位，并赋予自身速度上升状态，持续 1 回合") without registering
+// the T42 revive ID in PART04 modifiers.
+func (e *CombatEngine) phase3bS03Apply15901702PostCastLocked(actor *CombatFighter) {
+	if e == nil || actor == nil || actor.IsDead {
 		return
 	}
+	part04ApplyBuffDirect(e, actor, actor, 50000013, 1, "p3b:15901702:spdup")
+}
+
+// phase3bS03Apply15901703PostCastLocked applies 15901703's battle-start self SpdDown 1t
+// without registering the T42 revive ID in PART04 modifiers.
+// When cast during the boss's own opening turn (CurrentActor == actor), mark SkipFirstTick=true
+// so the same turn's 6019 RunActorRoundEndLocked does not immediately consume the 1-turn SpdDown
+// before the boss begins refilling its action gauge.
+func (e *CombatEngine) phase3bS03Apply15901703PostCastLocked(actor *CombatFighter) {
+	if e == nil || actor == nil || actor.IsDead {
+		return
+	}
+	opening := actor.T311OpeningReviveCastOvID == 15901703
+	if !opening && e.Round != 0 {
+		return
+	}
+	if opening {
+		actor.T311OpeningReviveCastOvID = 0
+	}
 	if e.t216BattleStartStampOnce(actor, 15901703+50000, 'w') {
-		part04ApplyBuffDirect(e, actor, actor, 50000049, 1, "p3b:15901703:spddown")
+		if part04ApplyBuffDirect(e, actor, actor, 50000049, 1, "p3b:15901703:spddown") && e.CurrentActor == actor {
+			for i := len(actor.Buffs) - 1; i >= 0; i-- {
+				if b := actor.Buffs[i]; b != nil && b.StateID == 50000049 && b.Label == "p3b:15901703:spddown" {
+					b.SkipFirstTick = true
+					break
+				}
+			}
+		}
 	}
 }

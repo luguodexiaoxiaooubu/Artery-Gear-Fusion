@@ -23,7 +23,7 @@ const ConfigCacheDirEnvKey = "AGF_CONFIG_CACHE_DIR"
 
 const (
 	// v3: HOLD-CFG-05/06/08/09 added fields on EnemyConfig, SkillOverviewConfig, SkillSumConfig, GoodsConfig, SectionConfig.
-	configBinCacheSchemaVersion uint32 = 3
+	configBinCacheSchemaVersion uint32 = 4
 	configBinCacheMaxPayload    uint64 = 256 << 20 // 256 MiB hard safety cap
 	configBinCachePrefix               = "agf_config_cache_"
 )

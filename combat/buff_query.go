@@ -115,11 +115,18 @@ func (e *CombatEngine) targetHasReflectionBuff(target *CombatFighter) bool {
 // 优先按 config.ReflectionRatioForState 解析各存活反射状态的真实 I18n/配表百分比并取最大值；
 // 若仅存在无明确百分比描述的反射状态（如 buffItemShow=0），保留 300‰（ReflectionRatioPerMille）兼容兜底。
 func (e *CombatEngine) targetReflectionRatioPermille(target *CombatFighter) (int32, bool) {
+	pm, _, ok := e.targetReflectionSpecLocked(target)
+	return pm, ok
+}
+
+// targetReflectionSpecLocked 返回目标反射状态的最大反伤比例（千分比）及其对应的最大生命上限（千分比，0=无上限）。
+func (e *CombatEngine) targetReflectionSpecLocked(target *CombatFighter) (int32, int32, bool) {
 	if target == nil {
-		return 0, false
+		return 0, 0, false
 	}
 	mgr := config.GetConfigManager()
 	best := int32(0)
+	bestCap := int32(0)
 	hasReflect := false
 	hasParsed := false
 	for _, b := range target.Buffs {
@@ -127,30 +134,40 @@ func (e *CombatEngine) targetReflectionRatioPermille(target *CombatFighter) (int
 			continue
 		}
 		hasReflect = true
+		capPM := int32(0)
+		if mgr != nil {
+			if c, ok := mgr.ReflectionMaxHPCapForState(b.StateID); ok && c > 0 {
+				capPM = c
+			}
+		} else if b.StateID == 50165210 {
+			capPM = 500
+		}
 		if b.StateID == 150111801 {
 			// Phase1B P1-10：15111803 被动反伤状态 buffItemShow=0，原文明确 20%。
 			if !hasParsed || 200 > best {
 				best = 200
+				bestCap = capPM
 				hasParsed = true
 			}
 			continue
 		}
 		if mgr != nil {
 			if pm, ok := mgr.ReflectionRatioForState(b.StateID); ok && pm > 0 {
-				if !hasParsed || pm > best {
+				if !hasParsed || pm > best || (pm == best && capPM > 0 && (bestCap == 0 || capPM < bestCap)) {
 					best = pm
+					bestCap = capPM
 					hasParsed = true
 				}
 			}
 		}
 	}
 	if !hasReflect {
-		return 0, false
+		return 0, 0, false
 	}
 	if !hasParsed {
-		return config.ReflectionRatioPerMille, true
+		return config.ReflectionRatioPerMille, bestCap, true
 	}
-	return best, true
+	return best, bestCap, true
 }
 
 // t22/B9：DOT/HOT 状态族 Influence 常量（BuffstateData.bsInfluence 空间）。
@@ -221,6 +238,22 @@ func isAttackSnapshotDOTState(stateID int32) bool {
 
 // ---- 属性修正层 ----
 
+// Round once in permille units. Test the saturation threshold before multiplying
+// so stacked modifiers cannot overflow even when both operands exceed int32.
+func roundedCombatAttr(base, scale int64) int32 {
+	if base < 0 {
+		base, scale = -base, -scale
+	}
+	if base <= 0 || scale <= 0 {
+		return 1
+	}
+	const limit = int64(math.MaxInt32) * 1000
+	if base > limit/scale {
+		return math.MaxInt32
+	}
+	return max(1, int32((base*scale+500)/1000))
+}
+
 // EffectiveAttr 把 buff 修正叠加到基础属性上。
 // 固定公式：v = (base + Σflat) * (1 + Σvary/1000)，四舍五入，最低 1。
 func EffectiveAttr(base int32, buffs []*CombatBuff, flatEnum, varyEnum int32) int32 {
@@ -239,26 +272,29 @@ func EffectiveAttr(base int32, buffs []*CombatBuff, flatEnum, varyEnum int32) in
 			}
 		}
 	}
-	v := float64(int64(base)+flat) * (1.0 + float64(vary)/1000.0)
-	if v < 1 {
-		return 1
-	}
-	return int32(math.Round(v))
+	return roundedCombatAttr(int64(base)+flat, 1000+vary)
 }
 
 func effectiveAttrFighter(base int32, f *CombatFighter, flatEnum, varyEnum int32) int32 {
 	flat := int64(0)
 	vary := int64(0)
 	if f != nil {
+		// t85 冰凝 1109 已由 EffectiveSpd 按 FrozenStacks 统一结算每层 -10%，此处跳过 1109 状态自带的
+		// BuffAttrSpdVary(-100) 修正，避免与 FrozenStacks 叠加造成双重减速。
+		skipFrozenSpdMod := varyEnum == config.BuffAttrSpdVary && t85EffectiveFrozenStacks(f) > 0
 		for _, b := range f.Buffs {
 			if b == nil {
 				continue
 			}
+			skipThisBuffSpdVary := skipFrozenSpdMod && t85IsFrozenState(b.StateID)
 			for _, m := range b.Mods {
 				switch m.Enum {
 				case flatEnum:
 					flat += int64(m.Value)
 				case varyEnum:
+					if skipThisBuffSpdVary {
+						continue
+					}
 					vary += int64(m.Value)
 				}
 			}
@@ -290,11 +326,7 @@ func effectiveAttrFighter(base int32, f *CombatFighter, flatEnum, varyEnum int32
 			vary += int64(superCatSpdVaryPermille(f))
 		}
 	}
-	v := float64(int64(base)+flat) * (1.0 + float64(vary)/1000.0)
-	if v < 1 {
-		return 1
-	}
-	return int32(math.Round(v))
+	return roundedCombatAttr(int64(base)+flat, 1000+vary)
 }
 
 func effectiveFlatAttrFighter(base int32, f *CombatFighter, enum int32, floor int32) int32 {
@@ -359,13 +391,13 @@ func (f *CombatFighter) EffectiveAtk() int32 {
 		if pct <= 0 {
 			pct = 0.05
 		}
-		atk = int32(math.Round(float64(atk) * (1.0 + pct*float64(f.T226DownStatStacks))))
+		atk = boundedCombatInt32(math.Round(float64(atk) * (1.0 + pct*float64(f.T226DownStatStacks))))
 		if atk < 1 {
 			atk = 1
 		}
 	}
 	if f.CritConvAtkPctMilli != 0 {
-		atk = int32(math.Round(float64(atk) * (1.0 + float64(f.CritConvAtkPctMilli)/100000.0)))
+		atk = boundedCombatInt32(math.Round(float64(atk) * (1.0 + float64(f.CritConvAtkPctMilli)/100000.0)))
 		if atk < 1 {
 			atk = 1
 		}
@@ -373,7 +405,7 @@ func (f *CombatFighter) EffectiveAtk() int32 {
 	// t299：15001502「根据自身的能量，每 1 点能量提升自身 1% 的攻击力」——
 	// 加成值由回合开始刷新写入，这里只做一次乘法，不与其他加成叠加。
 	if f.T299CPAtkPctMilli != 0 {
-		atk = int32(math.Round(float64(atk) * (1.0 + float64(f.T299CPAtkPctMilli)/100000.0)))
+		atk = boundedCombatInt32(math.Round(float64(atk) * (1.0 + float64(f.T299CPAtkPctMilli)/100000.0)))
 		if atk < 1 {
 			atk = 1
 		}
@@ -382,21 +414,21 @@ func (f *CombatFighter) EffectiveAtk() int32 {
 	// 自身使用攻击技能后重新叠加」（skills_batch02_lane03.go）。叠层由受击时点写入、
 	// 自家攻击技能后清零，与 T114AtkUpPctMilli 同一乘区口径（各乘一次，互不覆盖）。
 	if f.L03AtkUpPctMilli != 0 {
-		atk = int32(math.Round(float64(atk) * (1.0 + float64(f.L03AtkUpPctMilli)/100000.0)))
+		atk = boundedCombatInt32(math.Round(float64(atk) * (1.0 + float64(f.L03AtkUpPctMilli)/100000.0)))
 		if atk < 1 {
 			atk = 1
 		}
 	}
 	// t114 G5b：15014302「自身攻击力提高 N%」常驻加成（与转换乘区串联，各乘一次）。
 	if f.T114AtkUpPctMilli != 0 {
-		atk = int32(math.Round(float64(atk) * (1.0 + float64(f.T114AtkUpPctMilli)/100000.0)))
+		atk = boundedCombatInt32(math.Round(float64(atk) * (1.0 + float64(f.T114AtkUpPctMilli)/100000.0)))
 		if atk < 1 {
 			atk = 1
 		}
 	}
 	// B03-G02(lane02) L02-05：15005702「鹤之加护」按已损失生命提攻击（逐级原文，随实时血量）。
 	if m := b03L02ChihayaAtkMult(f); m != 1.0 {
-		atk = int32(math.Round(float64(atk) * m))
+		atk = boundedCombatInt32(math.Round(float64(atk) * m))
 		if atk < 1 {
 			atk = 1
 		}
@@ -405,13 +437,13 @@ func (f *CombatFighter) EffectiveAtk() int32 {
 	// 每层按原文百分比线性累加（逐级从原文读 2/2.5/2.5/3/3/4/5，不写死）；
 	// 层数由战斗开始初始叠加与「任意角色行动后 +1」共同推进，自身攻击技能后清零。
 	if s := t11302AtkScale(f); s != 1.0 {
-		atk = int32(math.Round(float64(atk) * s))
+		atk = boundedCombatInt32(math.Round(float64(atk) * s))
 		if atk < 1 {
 			atk = 1
 		}
 	}
 	if s := heroBatch01PavnishBurnAtkScale(f); s != 1.0 {
-		atk = int32(math.Round(float64(atk) * s))
+		atk = boundedCombatInt32(math.Round(float64(atk) * s))
 		if atk < 1 {
 			atk = 1
 		}
@@ -427,7 +459,7 @@ func superCat51300007BonusRatio(f *CombatFighter) float64 {
 	if effMax <= 0 || f.HP >= effMax {
 		return 0
 	}
-	lostPercent := (effMax - f.HP) * 100 / effMax
+	lostPercent := (int64(effMax) - int64(f.HP)) * 100 / int64(effMax)
 	if lostPercent <= 0 {
 		return 0
 	}
@@ -450,27 +482,27 @@ func (f *CombatFighter) EffectiveDef() int32 {
 	baseDef := effectiveAttrFighter(f.Def, f, config.BuffAttrDef, config.BuffAttrDefVary)
 	// 51300007: 自身每损失 1% 生命值，提升防御力及状态抵抗，最多提高 25% ~ 50%
 	if bonus := superCat51300007BonusRatio(f); bonus > 0 {
-		baseDef = int32(float64(baseDef) * (1.0 + bonus))
+		baseDef = boundedCombatInt32(float64(baseDef) * (1.0 + bonus))
 	}
 	// t84/F-70-6：15003202「安迪的防御力增加 N%」（被动常驻；lv1-6：10/11/12/14/16/20）。
 	// 无 buff 载体（lv1Passive 50032210 无 mods），按持有者该技能等级文本解析，不写死。
 	if pct, ok := t84AndyDefBonusPct(f); ok {
-		baseDef = int32(float64(baseDef) * (1.0 + float64(pct)/100.0))
+		baseDef = boundedCombatInt32(float64(baseDef) * (1.0 + float64(pct)/100.0))
 	}
 	// 15014004 L1–7: the mounted awakened passive grants permanent 30% defense.
 	if skillAllPart04VeronicaDefBonus(f) {
-		baseDef = int32(float64(baseDef) * 1.3)
+		baseDef = boundedCombatInt32(float64(baseDef) * 1.3)
 	}
 	// t275：15011304「攻击力和防御力 +N%/层」的防御侧（攻击侧在 EffectiveAtk）。
 	if s := t11302DefScale(f); s != 1.0 {
-		baseDef = int32(math.Round(float64(baseDef) * s))
+		baseDef = boundedCombatInt32(math.Round(float64(baseDef) * s))
 		if baseDef < 1 {
 			baseDef = 1
 		}
 	}
 	// t311：15021902/905/906 能量→防御（战初与每次回合结束快照，原文 0.5% 解析）。
 	if s := t311DefEnergyScale(f); s != 1.0 {
-		baseDef = int32(math.Round(float64(baseDef) * s))
+		baseDef = boundedCombatInt32(math.Round(float64(baseDef) * s))
 		if baseDef < 1 {
 			baseDef = 1
 		}
@@ -483,7 +515,7 @@ func (f *CombatFighter) EffectiveDef() int32 {
 		if pct <= 0 {
 			pct = 0.05
 		}
-		baseDef = int32(math.Round(float64(baseDef) * (1.0 + pct*float64(f.T226DownStatStacks))))
+		baseDef = boundedCombatInt32(math.Round(float64(baseDef) * (1.0 + pct*float64(f.T226DownStatStacks))))
 		if baseDef < 1 {
 			baseDef = 1
 		}
@@ -497,13 +529,9 @@ func (f *CombatFighter) EffectiveSpd() int32 {
 		return 1
 	}
 	spd := effectiveAttrFighter(f.Speed, f, config.BuffAttrSpd, config.BuffAttrSpdVary)
-	// t85 冰凝 1109：每层速度 -10%，上限 5 层。与 buff Mods 独立相乘。
-	if f.FrozenStacks > 0 {
-		stacks := f.FrozenStacks
-		if stacks > T85FrozenMaxStacks {
-			stacks = T85FrozenMaxStacks
-		}
-		spd = int32(float64(spd) * (1.0 - T85FrozenSpeedPerStack*float64(stacks)))
+	// t85 冰凝 1109：每层速度 -10%，上限 5 层；仅在仍持有 1109 状态时生效，且跳过 1109 自带 BuffAttrSpdVary 防双算。
+	if stacks := t85EffectiveFrozenStacks(f); stacks > 0 {
+		spd = int32(math.Round(float64(spd) * (1.0 - T85FrozenSpeedPerStack*float64(stacks))))
 		if spd < 1 {
 			spd = 1
 		}
@@ -589,7 +617,7 @@ func (f *CombatFighter) EffectiveMaxHP() int32 {
 	// 该被动的四个 lvNPassive state 全是裸标记（influence/type/itemshow/addEffect 全 0），
 	// 引擎原本没有任何 maxHP 实现 ⇒ 按持有者当前等级从原文取数，不写死、不按家族套用。
 	if pct, ok := t103MaxHPPct(f); ok {
-		hp = int32(float64(hp) * (1.0 + pct/100.0))
+		hp = boundedCombatInt32(float64(hp) * (1.0 + pct/100.0))
 		if hp < 1 {
 			hp = 1
 		}
@@ -685,7 +713,7 @@ func (f *CombatFighter) EffectiveCritMul() int32 {
 	// B03-G04（t23）：倒下叠层的暴击伤害侧（15007012/713/714「…提高自身 6% 暴击伤害，
 	// 最多叠加 N 次」）。层数与百分比都由各自原文解析，与攻/防两侧共用同一层计数。
 	if f.T226DownCritDmgPct > 0 && f.T226DownStatStacks > 0 {
-		base = int32(math.Round(float64(base) * (1.0 + f.T226DownCritDmgPct*float64(f.T226DownStatStacks))))
+		base = boundedCombatInt32(math.Round(float64(base) * (1.0 + f.T226DownCritDmgPct*float64(f.T226DownStatStacks))))
 	}
 	if base > MaxEffectiveCritMulPermille {
 		base = MaxEffectiveCritMulPermille
@@ -1266,7 +1294,7 @@ const (
 	BuffItemShowEmpathy int32 = 50999613
 	// BuffInfluenceEmpathy 是共感领域的 bsInfluence（与 50999012 空间共享同值）。
 	BuffInfluenceEmpathy int32 = 5108
-	// EmpathyReflectPermille 反噬比例：友方实际受伤 D 的 40%（用户指定，千分比）。
+	// EmpathyReflectPermille 反噬比例：友方破盾后扣血基数 D（含致死溢出）的 40%（用户指定，千分比）。
 	EmpathyReflectPermille int32 = 400
 )
 
@@ -1302,13 +1330,13 @@ func fighterHasEmpathyBuff(f *CombatFighter) bool {
 	return false
 }
 
-// empathyAmount 计算反噬数值：友方实际受伤 D × 40%，向下取整；D>0 时最低 1。
+// empathyAmount 计算反噬数值：友方破盾后扣血基数 D（含致死溢出）× 40%，向下取整；D>0 时最低 1。
 // 取整规则固定为 floor（整数运算 dealt*400/1000），测试钉死。
 func empathyAmount(dealt int32) int32 {
 	if dealt <= 0 {
 		return 0
 	}
-	amt := dealt * EmpathyReflectPermille / 1000
+	amt := int32(int64(dealt) * int64(EmpathyReflectPermille) / 1000)
 	if amt < 1 {
 		amt = 1
 	}
@@ -1319,7 +1347,7 @@ func empathyAmount(dealt int32) int32 {
 // 受击结算内（治疗技不调用）。
 //
 // 顺序（测试钉死，条文见 EMPATHY_IMPLEMENTATION.md §4）：
-//  1. D = 受击友方的**实际 HP 损失**（护盾吸收部分不算）；D<=0 直接返回；
+//  1. D = 受击友方的破盾后扣血基数（护盾吸收已剔除、含致死前溢出）；D<=0 直接返回；
 //  2. 自身持有共感不触发（自身受伤不触发）；
 //  3. 同阵营其他存活持有者各结算一次（多持有者都吃，互不递归、不叠加到同一持有者）；
 //  4. 数值 = D×40%（floor，最低 1）；**不吃防御**（文案「无视防御」），不暴击、不参与属性克制；
@@ -1386,10 +1414,7 @@ func (e *CombatEngine) applyEmpathyReflectLocked(res *SkillExecutionResult, dama
 		total := amt
 		hpBefore := holder.HP
 		_, amt = e.absorbShieldLocked(holder, amt, "empathy")
-		holder.HP -= amt
-		if holder.HP < 0 {
-			holder.HP = 0
-		}
+		holder.HP = settleDamage(holder.HP, amt).After
 		holderDead := false
 		if holder.HP == 0 && !holder.IsDead {
 			holder.IsDead = true
@@ -1413,7 +1438,7 @@ func (e *CombatEngine) applyEmpathyReflectLocked(res *SkillExecutionResult, dama
 			Side:        holder.Side,
 			IsDead:      holder.IsDead,
 		})
-		e.ensureDamageTelLocked().RecordDamage(damaged, holder, int64(total))
+		e.ensureDamageTelLocked().RecordDamage(damaged, holder, creditedHit(total-amt, hpBefore, amt))
 		damageTrace{
 			Engine: e, Source: "empathy", Actor: damaged, Target: holder, DmgType: 6,
 			Raw: total, HpBefore: hpBefore, HpAfter: holder.HP,

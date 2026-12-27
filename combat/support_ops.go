@@ -104,7 +104,7 @@ var supportAuraStates = map[int32][]int32{
 	15700201: {22000021, 22000022}, // 沉默鸦·瑞文：暴击抗性 + 防御力
 }
 
-// pendingSupportAction 已扣费、但还没找到「同包 MAIN」下发的入场型支援动作。
+// pendingSupportAction 等待即时包或普通行动包消费的支援动作。
 type pendingSupportAction struct {
 	unit   *SupportUnit
 	action int32
@@ -116,6 +116,12 @@ type pendingSupportAction struct {
 	// 权威状态与费用已经在 RunSupportLocked 提交；这里只冻结 PREPARE 的可见值时点，
 	// 防止本回合 MAIN / 浮空攻击产生的新状态和后续扣费提前混进入场演出。
 	prepare *pendingSupportPrepareSnapshot
+	// priorExit 只保存另一支援位尚未发出的退场，随本次入场消费，不跨波。
+	priorExit *pendingSupportAction
+}
+
+func (p *pendingSupportAction) automaticExit() bool {
+	return p != nil && (p.action == SupportActionAutoLeave || p.action == SupportActionExpire)
 }
 
 type pendingSupportPrepareSnapshot struct {
@@ -194,6 +200,10 @@ func (e *CombatEngine) ResetSupportStateLocked() {
 		}
 	}
 	e.pendingSupport = nil
+	e.supportAssistEnterRound = 0
+	e.supportStrikeRound = 0
+	e.supportFloatingLeaveRound = 0
+	e.pendingSupportEffect = nil
 	e.pendingStrike = nil
 	e.pendingStrikeAllDead = false
 	e.supportFloatingEnterRound = 0
@@ -216,7 +226,11 @@ func (e *CombatEngine) applySupportStateChangeLocked(u *SupportUnit, action int3
 		e.clearSupportAuraLocked()
 		e.supportFloatingEnterRound = 0
 		e.supportNextStrikeRound = 0
+		e.supportFloatingLeaveRound = 0
 		e.supportAssistEnterRound = 0
+		if d := e.supportUnitByTypeLocked(3); d != nil {
+			d.Active = false
+		}
 		if e.supportGuard.stateID != 0 {
 			log.Printf("[COMBAT] 设备支援立场提前结束 overview=%d", e.supportGuard.stateID)
 			ov := e.supportGuard.stateID
@@ -225,6 +239,7 @@ func (e *CombatEngine) applySupportStateChangeLocked(u *SupportUnit, action int3
 			e.queueSupportExitStageLocked(ov)
 		}
 	case SupportActionFloating:
+		e.supportFloatingLeaveRound = 0
 		e.supportFloatingEnterRound = e.Round
 		// 「每 4 回合」按入场回合起算；到时后由第一个玩家回合出手（见 floatingStrikeStageLocked）。
 		e.supportNextStrikeRound = e.Round + supportStrikeInterval
@@ -238,6 +253,16 @@ func (e *CombatEngine) applySupportStateChangeLocked(u *SupportUnit, action int3
 			e.pendingSupportEffect = e.buildSupportEffectStageLocked(u)
 		} else {
 			e.pendingSupportEffect = nil // fail-closed：没有授予任何立场就不发生效幕
+		}
+	}
+	if e.observations != nil {
+		switch action {
+		case SupportActionRecall:
+			e.observeSupportLocked("recall", e.supportPt)
+		case SupportActionFloating:
+			e.observeSupportLocked("floating", e.supportPt)
+		case SupportActionAssist:
+			e.observeSupportLocked("device", e.supportPt)
 		}
 	}
 }
@@ -298,7 +323,7 @@ func (e *CombatEngine) clearSupportAuraLocked() {
 				continue
 			}
 			e.removeFighterBuffsLocked(p, "support_aura_clear", func(b *CombatBuff) bool {
-				return states[b.StateID]
+				return states[b.StateID] && b.Label == "support-aura"
 			})
 		}
 	}
@@ -493,14 +518,15 @@ func (e *CombatEngine) clearPendingSupportLocked() {
 //
 // 调用方必须已持有 e.mu；没有挂起时返回 nil。
 func (e *CombatEngine) takePendingSupportStageLocked() *pb.CombatStageDataBag {
-	st, _ := e.takePendingSupportStageWithKeysLocked()
+	st, _, _ := e.takePendingSupportStageForPushLocked(nil)
 	return st
 }
 
-func (e *CombatEngine) takePendingSupportStageWithKeysLocked() (*pb.CombatStageDataBag, map[BuffApplicationKey]struct{}) {
+// 两种 6018 共享同一次取出。另一支援位的旧退场只带最终能量，不重复投影新入场的光环。
+func (e *CombatEngine) takePendingSupportStageForPushLocked(suppress map[BuffApplicationKey]struct{}) (*pb.CombatStageDataBag, *pb.CombatStageDataBag, map[BuffApplicationKey]struct{}) {
 	p := e.pendingSupport
 	if p == nil || p.unit == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	e.pendingSupport = nil
 	u := p.unit
@@ -512,6 +538,29 @@ func (e *CombatEngine) takePendingSupportStageWithKeysLocked() (*pb.CombatStageD
 		prebs = p.prepare.prebs
 		preKeys = p.prepare.appliances
 	}
+	stage := e.supportActionStageLocked(p, supportpt)
+	var priorExit *pb.CombatStageDataBag
+	if p.priorExit != nil {
+		priorExit = e.supportActionStageLocked(p.priorExit, e.supportPt)
+	}
+	// prebs：把刚挂上的光环 buff 状态随这一幕下发，客户端按配表显示图标/飘字，
+	// 不必等下一次 6016（入场当回合就该看见「攻击力上升50%」）。
+	// 同包 roundendbs 不应把这些 IsNew 状态再播一遍。
+	if p.prepare == nil {
+		if len(suppress) > 0 {
+			prebs = e.buffStateBagsForLocked(true, suppress)
+		} else {
+			prebs, preKeys = e.buffStateBagsWithAppliancesLocked(true, e.stageStateAppliances)
+		}
+	}
+	attachBuffStates(stage, fStagePreBS, prebs)
+	log.Printf("[COMBAT] 支援进场/退场下发 stageparam=%d action=%d pos=%d 支援=%d ov=%d 能量=%d/%d",
+		stage.GetStageparam(), p.action, u.Pos, u.SupportID, u.OverviewID, supportpt, e.supportMax)
+	return stage, priorExit, preKeys
+}
+
+func (e *CombatEngine) supportActionStageLocked(p *pendingSupportAction, supportpt int32) *pb.CombatStageDataBag {
+	u := p.unit
 	// t16(D 组)：离场动作（召回 22 / 自动离场 24 / 立场到期 33）必须下发**出场行**，
 	// 否则客户端拿到的是入场行（15700101/15700201…），出场演出 15700103/15700203 永不播。
 	// 解析不到出场行时保持原行为（不拿入场行冒充已修）。
@@ -539,7 +588,7 @@ func (e *CombatEngine) takePendingSupportStageWithKeysLocked() (*pb.CombatStageD
 	if p.action == SupportActionFloating || p.action == SupportActionAssist {
 		stageParam = SupportStageParamPrepare
 	}
-	stage := &pb.CombatStageDataBag{
+	return &pb.CombatStageDataBag{
 		Stageparam:    proto.Int32(stageParam),
 		Actside:       proto.String(string(e.playerSide)),
 		Actpos:        proto.Int32(u.Pos),
@@ -559,16 +608,6 @@ func (e *CombatEngine) takePendingSupportStageWithKeysLocked() (*pb.CombatStageD
 		Supportpt:    proto.Int32(supportpt),
 		Actorcp:      proto.Int32(0),
 	}
-	// prebs：把刚挂上的光环 buff 状态随这一幕下发，客户端按配表显示图标/飘字，
-	// 不必等下一次 6016（入场当回合就该看见「攻击力上升50%」）。
-	// 同包 roundendbs 不应把这些 IsNew 状态再播一遍。
-	if p.prepare == nil {
-		prebs, preKeys = e.buffStateBagsWithAppliancesLocked(true, e.stageStateAppliances)
-	}
-	attachBuffStates(stage, fStagePreBS, prebs)
-	log.Printf("[COMBAT] 支援进场/退场下发 stageparam=%d action=%d pos=%d 支援=%d ov=%d 能量=%d/%d",
-		stageParam, p.action, u.Pos, u.SupportID, u.OverviewID, supportpt, e.supportMax)
-	return stage, preKeys
 }
 
 // buildSupportFirepowerBagLocked 结算一次火力支援（全体敌方 AoE）并返回 MAIN 包。
@@ -666,9 +705,8 @@ func (e *CombatEngine) supportStrikeStageLocked(u *SupportUnit, action, stagePar
 		// t13/B4：吸收量同步回护盾 buff 记账值（到期重算不得复活已耗盾量）。
 		shieldAbsorb, dmg := e.absorbShieldLocked(tgt, dmg, "support_strike")
 		if dmg > 0 {
-			tgt.HP -= dmg
-			if tgt.HP <= 0 {
-				tgt.HP = 0
+			tgt.HP = settleDamage(tgt.HP, dmg).After
+			if tgt.HP == 0 {
 				wasAlive := !tgt.IsDead
 				tgt.IsDead = true
 				// t12：支援攻击死亡点收敛到唯一实现（kill_count_t12.go）。
@@ -761,6 +799,7 @@ func supportStrikeRoundBagLocked(e *CombatEngine, stage *pb.CombatStageDataBag, 
 }
 
 // CheckFloatingSupportUpkeep 回合末检查浮空支援能否支付**下一次**支援攻击。
+// 不再逐回合扣除 holdingCost；若当前战术点 < holdingCost 则挂起自动离场。
 //
 // 技能描述逐字：「战术点不足以支持下次支援攻击时，空中支援将自动离开战场。」
 // 所以判定放在 6019 回能之后、下一回合开始之前；不足则挂起 supportparam=24，
@@ -775,9 +814,9 @@ func (e *CombatEngine) CheckFloatingSupportUpkeep() bool {
 
 // PrepareFloatingSupportStrike 浮空支援（type2）在场时「每 4 回合一次支援攻击」的结算入口。
 //
-// 口径锁定（2026-11-24）：
-//   - 每回合消耗 holdingCost(3) 于回合末 CheckFloatingSupportUpkeepLocked 统一扣除；
-//   - elapsed = e.Round - 入场回合 >= 4 时触发一次支援攻击（不额外重复扣 holdingCost）；
+// 口径校准（2026-12-24，依据 I18nData_Xls_1.lua:4748/4780 Skilloverview_lv1Desc_15700101/15700201 与用户确认）：
+//   - 浮空支援在场期间停止自然回能，普通行动不扣除 holdingCost；
+//   - elapsed = e.Round - 入场回合 >= 4 时触发一次支援攻击，并在实际攻击时扣除一次 holdingCost(3)；
 //   - 战术点不足 holdingCost 时挂起 supportparam=24（CombatSupportBase.lua:99-137 判退场），自动离场不占回合；
 //   - 攻击本身是 supportparam=23 的 stage（CombatMainController.lua:1771 播 99900034 支援攻击特效+语音）。
 //
@@ -810,6 +849,18 @@ func (rt *SkillFWLiveRuntime) PrepareFloatingSupportStrikeLocked() {
 	e.pendingStrikeAllDead = allDead
 }
 
+// 出手前不足、最后一击耗尽以及回合末兜底都属于本回合支援仍生效的情形。
+// 离场先于回能结算时也必须保留这一回合的停回能标记。
+func (e *CombatEngine) exitFloatingForEnergyLocked(u *SupportUnit) {
+
+	u.Active = false
+	e.supportFloatingEnterRound = 0
+	e.supportNextStrikeRound = 0
+	e.supportFloatingLeaveRound = e.Round
+	e.clearSupportAuraLocked()
+	e.observeSupportLocked("energy_exit", e.supportPt)
+}
+
 // floatingStrikeStageLocked 结算浮空支援的一次周期攻击。调用方必须已持有 e.mu（写）。
 //
 // 返回 nil = 本回合无支援攻击：未入场/未到节拍/本回合已打过/玩家这一回合没出手。
@@ -834,10 +885,7 @@ func (e *CombatEngine) floatingStrikeStageLocked() (*pb.CombatStageDataBag, bool
 	}
 	if e.supportPt < u.HoldingCost {
 		// 战术点不足：自动离场，不占行动回合（随玩家 MAIN 同包的 SPSKILL stage 下发）。
-		u.Active = false
-		e.supportFloatingEnterRound = 0
-		e.supportNextStrikeRound = 0
-		e.clearSupportAuraLocked()
+		e.exitFloatingForEnergyLocked(u)
 		// 这一支是**出手前**就付不起 ⇒ 本回合没有攻击幕，出场行走纯「出场」（15700x03）。
 		e.pendingSupport = &pendingSupportAction{unit: u, action: SupportActionAutoLeave, activeExit: false}
 		log.Printf("[COMBAT] 浮空支援能量不足自动离场 pos=%d 支援=%d 能量=%d 需=%d",
@@ -872,13 +920,33 @@ func (e *CombatEngine) floatingStrikeStageLocked() (*pb.CombatStageDataBag, bool
 		n = len(targets)
 	}
 	targets = targets[:n]
-	// 「每 4 回合支援攻击」不再额外重复扣除 holdingCost（当回合的 holdingCost 已于回合末 CheckFloatingSupportUpkeepLocked 统一扣除一次）。
-	log.Printf("[COMBAT] 浮空支援周期攻击 pos=%d 支援=%d ov=%d 第%d回合 能量=%d/%d",
-		u.Pos, u.SupportID, u.AttackOverviewID, e.Round, e.supportPt, e.supportMax)
+	// 「每 4 回合消耗部分战术点，进行一次支援攻击」：仅在实际触发攻击时扣除一次 holdingCost。
+	beforePt := e.supportPt
+	if u.HoldingCost > 0 {
+		e.supportPt -= u.HoldingCost
+		if e.supportPt < 0 {
+			e.supportPt = 0
+		}
+	}
+	e.observeSupportLocked("strike", beforePt)
+	log.Printf("[COMBAT] 浮空支援周期攻击 pos=%d 支援=%d ov=%d 第%d回合 -%d 剩余能量=%d/%d",
+		u.Pos, u.SupportID, u.AttackOverviewID, e.Round, u.HoldingCost, e.supportPt, e.supportMax)
 	stage, allDead := e.supportStrikeStageLocked(u, SupportActionFloatingStrike, SupportStageParam, targets,
 		u.AttackOverviewID, u.AttackSumID, u.AttackBranchID)
 	e.supportStrikeRound = e.Round
-	e.supportNextStrikeRound = e.Round + supportStrikeInterval
+	if u.HoldingCost > 0 && e.supportPt < u.HoldingCost {
+		// 本次攻击扣费后已不足以支持下次支援攻击：立即摘除光环与在场标记，并在本回合
+		// 同包 APPEND(23) 之后同步附带纯离场 SPSKILL(24, 15700x03)，避免后续连续敌方回合
+		// 或我方眩晕/空行动回合造成客户端模型滞留或漏收退场演出。
+		e.exitFloatingForEnergyLocked(u)
+		if e.pendingSupport == nil {
+			e.pendingSupport = &pendingSupportAction{unit: u, action: SupportActionAutoLeave, activeExit: false}
+		}
+		log.Printf("[COMBAT] 浮空支援攻击后战术点不足立即自动离场 pos=%d 支援=%d 剩余能量=%d 需=%d",
+			u.Pos, u.SupportID, e.supportPt, u.HoldingCost)
+	} else {
+		e.supportNextStrikeRound = e.Round + supportStrikeInterval
+	}
 	return stage, allDead
 }
 
@@ -1251,11 +1319,14 @@ func (e *CombatEngine) BuildImmediateSupportRoundBag() *pb.CombatRoundDataBag {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	stage, preKeys := e.takePendingSupportStageWithKeysLocked()
+	stage, priorExit, preKeys := e.takePendingSupportStageForPushLocked(nil)
 	if stage == nil {
 		return nil
 	}
 	fightlist := []*pb.CombatStageDataBag{stage}
+	if priorExit != nil {
+		fightlist = append(fightlist, priorExit)
+	}
 	if eff := e.takePendingSupportEffectStageLocked(); eff != nil {
 		fightlist = append(fightlist, eff)
 	}

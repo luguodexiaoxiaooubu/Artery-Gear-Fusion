@@ -32,6 +32,7 @@ package handler
 import (
 	"log"
 	mathrand "math/rand"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -142,6 +143,14 @@ func (h *WorldBossHandler) wbOpenLevel() int32 {
 	return h.cfg.WorldBossOpenLevel()
 }
 
+var wbRNGSeq uint64
+
+func nextWorldBossRNGSeed(uid int32) int64 {
+	seq := atomic.AddUint64(&wbRNGSeq, 1)
+	mix := uint64(time.Now().UnixNano()) ^ (uint64(uint32(uid)) * 0x9e3779b97f4a7c15) ^ (seq * 0x517cc1b727220a95)
+	return int64(mix)
+}
+
 // ensureWBDefaults 对齐赛季字段、换周清零、05:00 CST 日切幂等重置、跨赛季结算与惰性建状态（写档）。
 func (h *WorldBossHandler) ensureWBDefaults(uid int32, season *config.WorldBossSeasonConfig, boss *config.WorldBossBossConfig, now int64) (*model.WorldBossState, error) {
 	wb, _, _, err := h.ensureWBDefaultsAndSettle(uid, season, boss, now)
@@ -249,7 +258,7 @@ func (h *WorldBossHandler) ensureWBDefaultsAndSettle(uid int32, season *config.W
 	var settleRewards []*pb.Reward
 	if h.cfg != nil && prevSeasonScore > 0 && prevSeasonRank > 0 {
 		if row, ok := h.cfg.WorldBossSeasonRewardForRank(settledSeason, prevSeasonRank); ok && row != nil && row.SeasonReward > 0 {
-			rnd := mathrand.New(mathrand.NewSource(now))
+			rnd := mathrand.New(mathrand.NewSource(nextWorldBossRNGSeed(uid)))
 			for _, g := range game.ExpandWorldBossRewardPool(h.cfg, row.SeasonReward, 1, game.WorldBossRewardTypeJoin, rnd) {
 				settleRewards = append(settleRewards, &pb.Reward{
 					DefId: agInt32(g.DefID),
@@ -1216,7 +1225,7 @@ func (h *WorldBossHandler) handleSettleAccountsAt(uid int32, body []byte, now in
 		isNew    bool
 		rewards  []*pb.Reward
 	)
-	rnd := mathrand.New(mathrand.NewSource(now))
+	rnd := mathrand.New(mathrand.NewSource(nextWorldBossRNGSeed(uid)))
 	validHit := hurt > 0 || won
 	if validHit {
 		rewards = game.BuildWorldBossSettleRewards(h.cfg, season.ID, score, boss, rnd)
@@ -1347,6 +1356,25 @@ func (h *WorldBossHandler) HandleSweep(uid int32, body []byte) ([]byte, *Handler
 		return pb.BuildWorldBossSweepS2C(int32(pb.ErrorEnum_ErrorEnum_WorldBossNotActive), nil, nil, 0), nil
 	}
 	season, boss := res.Season, res.Boss
+	var plLevel int32
+	if !h.store.WithPlayerRLocked(uid, func(pl *model.Player) {
+		plLevel = pl.Level
+	}) {
+		return pb.BuildWorldBossSweepS2C(int32(pb.Err_ParamError), nil, nil, 0), nil
+	} else if openLv := h.wbOpenLevel(); plLevel < openLv {
+		log.Printf("[WB] 220009 uid=%d 等级不足 level=%d < openLevel=%d", uid, plLevel, openLv)
+		return pb.BuildWorldBossSweepS2C(int32(pb.ErrorEnum_ErrorEnum_LIMIT_INSUFFICIENT_LEVEL), nil, nil, 0), nil
+	}
+	// 跨赛季时不得调用 ensureWBDefaults（其会静默消费 SeasonSettledID 并丢弃 220010 赛季结算推送与奖励 10011 同步）；
+	// 参照 220008 口径返回 WorldBossSeasonSettle，保留旧赛季状态待 220001 HandleMainWithPushes 正常结算并推送 220010。
+	if snap, okSnap := h.store.CombatSnapshot(uid); okSnap && snap != nil && snap.WorldBoss != nil {
+		prevWB := snap.WorldBoss
+		if prevWB.SeasonID != 0 && season != nil && prevWB.SeasonID != season.ID {
+			log.Printf("[WB] 220009 uid=%d 跨赛季拒绝直接扫荡（保留旧赛季待 220001 推送 220010） prevSeason=%d curSeason=%d",
+				uid, prevWB.SeasonID, season.ID)
+			return pb.BuildWorldBossSweepS2C(int32(pb.ErrorEnum_ErrorEnum_WorldBossSeasonSettle), nil, nil, 0), nil
+		}
+	}
 	wb, err := h.ensureWBDefaults(uid, season, boss, now)
 	if err != nil {
 		return pb.BuildWorldBossSweepS2C(int32(pb.Err_ParamError), nil, nil, 0), nil
@@ -1365,7 +1393,7 @@ func (h *WorldBossHandler) HandleSweep(uid int32, body []byte) ([]byte, *Handler
 		return pb.BuildWorldBossSweepS2C(int32(pb.Err_ParamError), nil, h.buildMainInfo(uid, wb), 0), nil
 	}
 
-	rnd := mathrand.New(mathrand.NewSource(now))
+	rnd := mathrand.New(mathrand.NewSource(nextWorldBossRNGSeed(uid)))
 	groups := make([][]*pb.Reward, 0, count)
 	allRewards := make([]*pb.Reward, 0, count*8)
 	for i := int32(0); i < count; i++ {

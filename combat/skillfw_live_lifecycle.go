@@ -33,32 +33,7 @@ func (rt *SkillFWLiveRuntime) BeginBattleLocked() bool {
 	if rt.RNG != nil && rt.RNG.SkillFWBattleID() == int64(e.BattleID) {
 		return false
 	}
-	e.resetSkillFullModRuntimesLocked()
-	rt.RNG = SkillFWNewBattleRNG(int64(e.BattleID), skillFWStringHash(e.SessionID))
-	rt.castSeq, rt.settlementSeq, rt.invocationSeq = 0, 0, 0
-	rt.eventSeq = 0
-	rt.allEvents = nil
-	rt.allStartEmitted = nil
-	rt.allLimits = nil
-	rt.allRoundClock = uint64(uint32(e.Round))
-	rt.ownerTurns = nil
-	rt.casts = make(map[string]SkillFWLiveResult)
-	rt.supportActions = nil
-	rt.supportSeq = 0
-	rt.settlements = make(map[string]SkillFWLiveResult)
-	rt.State.commits = make(map[uint64]skillFWCommitRecord)
-	rt.State.castActors = make(map[uint64]SkillFWActorRef)
-	rt.State.deltas = make(map[SkillFWDeltaIdemKey]skillFWIdemRecord)
-	rt.State.StatusMeta = make(map[*CombatBuff]SkillFWLiveStatusMeta)
-	rt.State.snapshotSeq, rt.State.commandSeq = 0, 0
-	rt.State.events = nil
-	rt.activeCompatSeq, rt.lastActiveInv, rt.activeOpSubSeq = 0, 0, 0
-	for _, f := range rt.FightersLocked() {
-		f.skillFWActor = SkillFWActorRef{}
-		f.skillFWBindingGen = 0
-	}
-	rt.AdmitFormationLocked()
-	return true
+	return rt.resetBattleLocked()
 }
 
 // BeginNewBattleForLoadLocked 是真实LoadBattle/创建边界的强制新局：即使配置BattleID
@@ -66,16 +41,25 @@ func (rt *SkillFWLiveRuntime) BeginBattleLocked() bool {
 // 入场身份。NextRound/BeginWave的同场调用仍走BeginBattleLocked（等ID即本场，无副作用），
 // 普通同场支援reset/回合/换波不误清本场结果。调用方必须已持e.mu。
 func (rt *SkillFWLiveRuntime) BeginNewBattleForLoadLocked() bool {
+	return rt.resetBattleLocked()
+}
+
+func (rt *SkillFWLiveRuntime) resetBattleLocked() bool {
 	e := rt.Engine
 	e.resetSkillFullModRuntimesLocked()
+	e.rtaBelief = nil
 	rt.RNG = SkillFWNewBattleRNG(int64(e.BattleID), skillFWStringHash(e.SessionID))
 	rt.castSeq, rt.settlementSeq, rt.invocationSeq = 0, 0, 0
 	rt.eventSeq = 0
-	rt.allEvents = nil
+	rt.lastTurnEndEmitTurnID = 0
+	rt.lastTurnEndEmitActor = SkillFWActorRef{}
+	rt.eventFrames = nil
 	rt.allStartEmitted = nil
 	rt.allLimits = nil
 	rt.allRoundClock = uint64(uint32(e.Round))
 	rt.ownerTurns = nil
+	rt.periodicOwner = nil
+	rt.periodicStartSeq = 0
 	rt.casts = make(map[string]SkillFWLiveResult)
 	rt.supportActions = nil
 	rt.supportSeq = 0
@@ -113,6 +97,9 @@ func (rt *SkillFWLiveRuntime) AdmitFormationLocked() {
 	for _, f := range rt.FightersLocked() {
 		rt.ActorLocked(f)
 	}
+	// AdvanceWave replaces enemies after BeginWaveLocked. Only now is the
+	// outgoing formation absent, including any statuses it still owned.
+	rt.pruneStatusMetaLocked()
 }
 
 // RunActorTurnStartLocked is the committed turn-start event frame. Its stable
@@ -133,6 +120,9 @@ func (rt *SkillFWLiveRuntime) RunActorTurnStartLocked(actor *CombatFighter) Skil
 func (rt *SkillFWLiveRuntime) NextRoundLocked() {
 	rt.BeginBattleLocked()
 	e := rt.Engine
+	if t := rt.trace; t != nil && t.turn != 0 {
+		rt.traceLinked(SkillFWTraceEntry{Kind: "lifecycle", Event: "round-advance"}, t.turn).close("completed", nil)
+	}
 	e.Round++
 	rt.allRoundClock++
 	// t103 / 15007902：每经过 2 回合按原文概率生成"待发偏斜"，等下一次真正受击消费。
@@ -144,13 +134,14 @@ func (rt *SkillFWLiveRuntime) NextRoundLocked() {
 // 换波内完成（InitWave / ReattachPassivesAfterClear / OnBattleStartPassivesLocked），
 // 之后必须调用 AdmitFormationLocked 让新一波敌人拿到本场新世代。
 func (rt *SkillFWLiveRuntime) BeginWaveLocked() bool {
-	rt.BeginBattleLocked()
 	e := rt.Engine
 	battleID := e.BattleID
 	if e.Wave >= config.GetConfigManager().EnemyWaveCountByBattle(battleID) {
 		return false
 	}
+	rt.BeginBattleLocked()
 	prevRound := e.Round
+	e.observeSupportLocked("wave_before", e.supportPt)
 	e.Wave++
 	e.Round = 1
 	e.CycleRound = 1
@@ -161,17 +152,21 @@ func (rt *SkillFWLiveRuntime) BeginWaveLocked() bool {
 	e.actedThisRound = make(map[string]bool)
 	e.currentActorGaugeConsumed = false
 	e.extraTurnQueue = nil
+	e.traceResetTurns()
 	e.currentTurnIsExtra = false
 	e.StoryTriggered = false
 	e.PendingStory = false
 	e.UpdatedAt = time.Now()
 	e.resetSkillFullModWaveRuntimesLocked()
 	// 跨小波保留在场支援的节拍与入场基准，对齐复位后的 e.Round=1，避免浮空周期或设备 assistsup 错位。
+	// 同时清理上一波未消费的挂起舞台（新一波 6014 会直接下发最新能量与 used 状态，防陈旧离场幕跨波泄漏）。
+	e.pendingSupport = nil
+	e.pendingSupportEffect = nil
+	e.pendingStrike = nil
+	e.pendingStrikeAllDead = false
+	e.supportFloatingLeaveRound = 0
 	if e.supportFloatingEnterRound > 0 {
-		rem := e.supportNextStrikeRound - prevRound
-		if rem < 1 {
-			rem = 1
-		}
+		rem := strikeDelay(prevRound, e.supportNextStrikeRound)
 		e.supportFloatingEnterRound = 1
 		e.supportNextStrikeRound = 1 + rem
 	}
@@ -179,10 +174,10 @@ func (rt *SkillFWLiveRuntime) BeginWaveLocked() bool {
 	if e.supportAssistEnterRound > 0 {
 		e.supportAssistEnterRound = 1
 	}
-	// Step 3.3 + [CALIBRATED-USER-AUTH-20261208] HOLD-ENG-04：
-	// PvE 换波保留存活角色身上的 Buff/Debuff 剩余回合（随 6014 showbufflist 带入下一波），
-	// 仅将 IsNew 置 false 避免换波重播施加特效；同时将我方行动条 Proceeding 归零，
-	// 使新一波与新入场敌军从同一起跑线重新跑条（hasStartedFirstTurn 绝不清零）。
+	// Same battle, new wave: advance finite clocks once before enemy entry.
+	// This is not another owner turn, periodic settlement or support upkeep.
+	e.advanceWaveStatusesLocked()
+	e.observeSupportLocked("wave_after", e.supportPt)
 	for _, pos := range combatPositions() {
 		if p := e.Players[pos]; p != nil {
 			p.Proceeding = 0
@@ -210,11 +205,21 @@ func (rt *SkillFWLiveRuntime) ClearStatusesLocked(keepStateID int32) {
 }
 
 func (rt *SkillFWLiveRuntime) pruneStatusMetaLocked() {
-	live := make(map[*CombatBuff]struct{})
-	for _, f := range rt.FightersLocked() {
-		for _, b := range f.Buffs {
-			if b != nil {
-				live[b] = struct{}{}
+	if rt == nil || rt.State == nil || len(rt.State.StatusMeta) == 0 {
+		return
+	}
+	// Dead units may still own statuses for death reactions or revival.
+	// Membership is by pointer, independent of side, position and IsDead.
+	live := make(map[*CombatBuff]struct{}, len(rt.State.StatusMeta))
+	for _, side := range []map[int32]*CombatFighter{rt.Engine.Players, rt.Engine.Enemies} {
+		for _, f := range side {
+			if f == nil {
+				continue
+			}
+			for _, b := range f.Buffs {
+				if b != nil {
+					live[b] = struct{}{}
+				}
 			}
 		}
 	}
@@ -234,7 +239,7 @@ func (rt *SkillFWLiveRuntime) tickActorBuffsExcludingSeqLocked(actor *CombatFigh
 	if actor == nil {
 		return nil
 	}
-	logs := rt.Engine.tickFighterBuffsExcludingSeqLocked(actor, excludeSeqStart, excludeSeqEnd)
+	logs := rt.Engine.advanceStatusDurationsLocked(actor, excludeSeqStart, excludeSeqEnd, nil, rt)
 	rt.pruneStatusMetaLocked()
 	return logs
 }
@@ -273,11 +278,17 @@ func (rt *SkillFWLiveRuntime) TickRoundCooldownsLocked() {
 	}
 }
 
-// AdvanceSupportEnergyLocked 推进一个回合的支援自然回能（+supportGain，维持消耗由 CheckFloatingSupportUpkeepLocked 结算）。
+// AdvanceSupportEnergyLocked 推进一个回合的支援自然回能（+supportGain）。
+// 浮空支援、设备立场生效期间及能量不足自动退场当回合均停回能。
+// 手动召回后按正常行动结算，自动退场或立场到期的下一回合恢复。
 func (rt *SkillFWLiveRuntime) AdvanceSupportEnergyLocked() (int32, bool) {
 	e := rt.Engine
 	if !e.supportEnabled {
 		return 0, false
+	}
+	if e.hasActiveSupportLocked() || (e.supportFloatingLeaveRound > 0 && e.supportFloatingLeaveRound == e.Round) {
+		e.observeSupportLocked("blocked", e.supportPt)
+		return e.supportPt, false
 	}
 	before := e.supportPt
 	if e.supportGain > 0 {
@@ -289,6 +300,7 @@ func (rt *SkillFWLiveRuntime) AdvanceSupportEnergyLocked() (int32, bool) {
 	if e.supportPt < 0 {
 		e.supportPt = 0
 	}
+	e.observeSupportLocked("gain", before)
 	return e.supportPt, e.supportPt != before
 }
 
@@ -306,6 +318,9 @@ func (rt *SkillFWLiveRuntime) TickSupportGuardLocked() bool {
 		ov := e.supportGuard.stateID
 		e.supportGuard = supportGuardState{}
 		e.supportAssistEnterRound = 0 // 离场后 assistsup 必须回 0（pos9 已不在场）
+		if u := e.supportUnitByTypeLocked(3); u != nil {
+			u.Active = false
+		}
 		// t16(C 组)：到期必须补「离场」stage，否则客户端 RoundEnd 不触发（15500x03 永不播）。
 		e.queueSupportExitStageLocked(ov)
 		return true
@@ -313,9 +328,9 @@ func (rt *SkillFWLiveRuntime) TickSupportGuardLocked() bool {
 	return false
 }
 
-// CheckFloatingSupportUpkeepLocked 在回合末结算浮空支援「每回合消耗 holdingCost」。
-// 若当前战术点不足以支付 holdingCost，则挂起 supportparam=24 自动离场；
-// 否则扣除当回合维持消耗 holdingCost（第 4 回合支援攻击不再重复扣费）。
+// CheckFloatingSupportUpkeepLocked 在回合末检查浮空支援剩余战术点是否足以支持下一次支援攻击（holdingCost）。
+// 浮空支援在场期间不逐回合扣除 holdingCost（改为实际触发周期支援攻击时扣除）；
+// 若当前战术点已不足 holdingCost，则置离场、摘除光环并挂起 supportparam=24 自动离场。
 func (rt *SkillFWLiveRuntime) CheckFloatingSupportUpkeepLocked() bool {
 	e := rt.Engine
 	if !e.supportEnabled || e.pendingSupport != nil {
@@ -326,15 +341,9 @@ func (rt *SkillFWLiveRuntime) CheckFloatingSupportUpkeepLocked() bool {
 		return false
 	}
 	if e.supportPt >= u.HoldingCost {
-		e.supportPt -= u.HoldingCost
-		log.Printf("[COMBAT] 浮空支援每回合维持消耗 pos=%d 支援=%d -%d 剩余能量=%d/%d",
-			u.Pos, u.SupportID, u.HoldingCost, e.supportPt, e.supportMax)
 		return false
 	}
-	u.Active = false
-	e.supportFloatingEnterRound = 0
-	e.supportNextStrikeRound = 0
-	e.clearSupportAuraLocked()
+	e.exitFloatingForEnergyLocked(u)
 	// 本回合已经打过节拍攻击 ⇒ 出场行用「攻击并出场」（15700x04），否则纯「出场」（15700x03）。
 	e.pendingSupport = &pendingSupportAction{unit: u, action: SupportActionAutoLeave,
 		activeExit: e.supportStrikeRound == e.Round}

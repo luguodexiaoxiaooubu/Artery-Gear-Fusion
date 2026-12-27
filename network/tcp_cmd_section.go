@@ -96,6 +96,12 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 	// 这里保留作为兜底；promotionPushSent 保证全局每连接只发一次。
 	pushPromotionInfoPush(conn, state)
 
+	// 离线代理作战接管门闩：任何非 RTA 的 6001 进图/重连入口都先同步中止该 UID 的后台
+	// 离线代理 worker，确保后续状态读取与前台接管严格互斥、零并发结算。
+	if mgr := s.OfflineMOHManager(); mgr != nil && state.uid > 0 {
+		mgr.CancelAndWait(state.uid)
+	}
+
 	sectionID := int32(16000000)
 	battleID := "prologue-battle-16000000"
 	bType := int32(0) // Prologue default
@@ -116,6 +122,30 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 	var restoredCarryover *model.MapCarryoverState
 	var finalMOHReport *model.MOHFinalReport
 	finalMOHReconnect := false
+	// 离线代理重连优先判定：
+	//   1. 登录重连（sectionId==0）且离线期间已自动封单 -> 回 5024 OfflineResult，
+	//      客户端 DataManager.lua:2391-2392 走 ErrorToMain(true) 自动拉 6029 弹完整战报；
+	//   2. 离线托管仍在进行中（sectionId==0 登录重连或同关重连）-> 原子交还前台（OfflineActive=false，
+	//      ActiveSession 复位 InBattle），后续走标准同局 MOH 恢复并携带最新 offline.num 与 history。
+	if s.store != nil && state.uid > 0 {
+		if requestedSection == 0 && s.store.HasPendingCompletedOfflineMOHReport(state.uid) {
+			resp := &pb.EnterSection_S2C{
+				ErrorCode: proto.Int32(int32(pb.ErrorEnum_ErrorEnum_OfflineResult)), // 5024
+				Flag:      proto.Int32(enterReq.GetFlag()),
+			}
+			if b, e := proto.Marshal(resp); e == nil {
+				writeTCPPacket(conn, state, pkt.MsgID, b)
+			}
+			state.enterRejected = true
+			log.Printf("[MOH][OFFLINE] EnterSection(section=0) uid=%d -> 5024 OfflineResult (completed offline)", state.uid)
+			return
+		}
+		if resumedSess, ok := s.store.PrepareOfflineMOHForegroundResume(state.uid, requestedSection); ok && resumedSess != nil {
+			if requestedSection == 0 {
+				requestedSection = resumedSess.SectionID
+			}
+		}
+	}
 	if requestedSection != 0 && s.store != nil {
 		// 原设备客户端重连也发送原关卡（SocketReqCenter.lua:234-239），所以
 		// 非零 SectionId 不能单独证明“新开一局”。只有 UID、章节、InBattle
@@ -991,15 +1021,14 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 	enterEnergy := buildSectionSupportEnergyForSquad(s.store, state.uid, state.battleType, preferredSquadID, sectionID)
 	if state.mapCarryover != nil && isSamePlayReconnect {
 		enterSquad = combat.ApplyCarryoverToBattleSquad(squad, state.mapCarryover)
-		if state.mapCarryover.SupportEnabled && len(enterEnergy) > 0 && enterEnergy[0] != nil {
-			pt := state.mapCarryover.SupportPt
-			if pt < 0 {
-				pt = 0
-			}
-			enterEnergy[0].Energy = proto.Int32(pt)
-		}
+		state.mapCarryover.ApplyMapEnergy(enterEnergy)
 	}
 
+	// Relay preloads can contain two teams. Use the active team for both plan lookups.
+	autoSquad := state.squadPb
+	if autoSquad == nil {
+		autoSquad = squad
+	}
 	resp := &pb.EnterSection_S2C{
 		ErrorCode:    proto.Int32(int32(pb.Err_Success)), // 9
 		Flag:         proto.Int32(enterReq.GetFlag()),
@@ -1055,14 +1084,9 @@ func (s *TCPServer) handleEnterSection(conn net.Conn, pkt *TCPPacket, state *tcp
 			// 客户端用 Info.type 查 CombatsectionconfigData_Xls
 			// （MapDataManager.lua:277 的 msg.type）决定 rejectionAvailable，
 			// 发 0 会让主线被当成序章：排异 UI 全隐藏、开关也永远读到 0。
-			Type: proto.Int32(state.battleType),
-			Auto: proto.Bool(state.autoBattle),
-			Config: buildAutoConfigFor(func() *pb.BattleSquad {
-				if state.squadPb != nil {
-					return state.squadPb
-				}
-				return squad
-			}(), state.uid, autoSkillPreferForBattle(s.store, state.uid, state.battleType, squad.GetId())),
+			Type:        proto.Int32(state.battleType),
+			Auto:        proto.Bool(state.autoBattle),
+			Config:      buildStoreAutoConfig(s.store, autoSquad, state.uid, autoSkillPreferForBattle(s.store, state.uid, state.battleType, autoSquad.GetId())),
 			ReviveTimes: proto.Int32(0),
 			Energy:      enterEnergy,
 			BattleId:    proto.String(battleID),

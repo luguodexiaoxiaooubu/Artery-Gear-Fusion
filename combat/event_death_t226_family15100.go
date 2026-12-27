@@ -222,10 +222,7 @@ func (e *CombatEngine) t226LandReflectLocked(res *SkillExecutionResult, reflecto
 	hpBeforeActor := attacker.HP
 	// t24/B13 ②：反射对攻击者也走护盾吸收（dmgtype=6 非治疗），与客户端 OnHit 同口径。
 	_, remain = e.absorbShieldLocked(attacker, remain, "reflect")
-	attacker.HP -= remain
-	if attacker.HP < 0 {
-		attacker.HP = 0
-	}
+	attacker.HP = settleDamage(attacker.HP, remain).After
 	actorDead := false
 	if attacker.HP == 0 && !attacker.IsDead {
 		attacker.IsDead = true
@@ -255,7 +252,7 @@ func (e *CombatEngine) t226LandReflectLocked(res *SkillExecutionResult, reflecto
 			Pos:      reflector.Position,
 			EffectID: PseudoBuffEffectReflection,
 		})
-		e.ensureDamageTelLocked().RecordDamage(reflector, attacker, int64(reflectTotal))
+		e.ensureDamageTelLocked().RecordDamage(reflector, attacker, creditedHit(reflectTotal-remain, hpBeforeActor, remain))
 	}
 	damageTrace{
 		Engine: e, Source: "reflect", Actor: reflector, Target: attacker, DmgType: 6,

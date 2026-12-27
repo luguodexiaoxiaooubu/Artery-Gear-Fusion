@@ -104,7 +104,7 @@ func t227ExtraRate(ov, lv int32) (float64, bool) {
 func (e *CombatEngine) t227HoldersLocked(ov int32, side UnitSide) []*CombatFighter {
 	out := make([]*CombatFighter, 0, 2)
 	e.eachFighterLocked(func(f *CombatFighter) {
-		if f == nil || f.IsDead || f.Side != side {
+		if f == nil || f.IsDead || f.Side != side || e.fighterHasPassiveLockLocked(f) {
 			return
 		}
 		if sk := t12SkillByOverview(f, ov); sk != nil {
@@ -136,7 +136,7 @@ func (e *CombatEngine) t227FoeHasBuffLocked(holder *CombatFighter) bool {
 	}
 	for _, f := range e.t47LivingFoesLocked(holder) {
 		for _, b := range f.Buffs {
-			if b == nil || isUnchangingBuffState(b.StateID) {
+			if b == nil || isUnchangingBuffState(b.StateID) || !isDisplayableBuffState(b.StateID) {
 				continue
 			}
 			st, ok := mgr.GetBuffState(b.StateID)
@@ -192,7 +192,15 @@ func t227SynSkill(ov, lv int32, rate float64, allFoe bool, ignoreShare bool) *Co
 	if syn == nil {
 		return nil
 	}
-	syn.Rates = []float64{1.0}
+	// 15005302（金辉普照）在 SkillbranchData_Xls[13005320..25] 拥有明确 11 段配表 [0.08×5, 0.1×6]（和=1.0），
+	// 保留其配表段表使服务端 SegValues 与客户端 SkillsSeg 一致；其余无段表合成技仍兜底单段 1.0。
+	if ov == 15005302 && len(syn.Rates) > 0 && syn.SegSumRaw > 0.99 && syn.SegSumRaw < 1.01 {
+		cloned := make([]float64, len(syn.Rates))
+		copy(cloned, syn.Rates)
+		syn.Rates = cloned
+	} else {
+		syn.Rates = []float64{1.0}
+	}
 	// b01：rate 是 LaterSentencePctFor 的百分数（如 15005302 L1=53，即 53%）。
 	// 全仓口径（types.go:119；hero_batch05_heroes.go:308）：TextRatePct 存原文百分数，
 	// TotalRate/Rate 存分数（TextRatePct/100），SkillDamageMultiplier 直接返回 TotalRate。
@@ -255,13 +263,8 @@ func (e *CombatEngine) t227GrantDebuffsLocked(caster *CombatFighter, targets []*
 			log.Printf("[Combat] t227 缺口 skill ov item=%d state=%d", sp.ItemShowID, sp.StateID)
 			continue
 		}
-		if sp.Probability < 100 {
-			if sp.Probability <= 0 {
-				continue
-			}
-			if !e.rollActiveBuffProbabilityLocked(nil, sp.Probability, label+":"+itoa32(sp.StateID)+":prob", 0) {
-				continue
-			}
+		if sp.Probability <= 0 {
+			continue
 		}
 		spec := BuffSpecFromConfig(sp.StateID, sp.Duration)
 		if spec == nil {
@@ -273,6 +276,9 @@ func (e *CombatEngine) t227GrantDebuffsLocked(caster *CombatFighter, targets []*
 		spec.SourcePos = caster.Position
 		for _, rc := range targets {
 			if rc == nil || rc.IsDead {
+				continue
+			}
+			if sp.Probability < 100 && !e.rollActiveBuffProbabilityLocked(rc, sp.Probability, label+":"+itoa32(sp.StateID)+":prob", uint16(rc.Position)) {
 				continue
 			}
 			switch e.stateResistBlockLocked(caster, rc, resistGateSpecFromActive(sp, true), label+":"+itoa32(sp.StateID)+":resist", uint16(rc.Position)) {
@@ -351,7 +357,7 @@ func (e *CombatEngine) t227StealLocked(holder, victim *CombatFighter, count int3
 		if int32(len(picks)) >= count {
 			return false
 		}
-		if b.Duration <= 0 || isUnchangingBuffState(b.StateID) || isShieldBuffState(b.StateID) {
+		if b.Duration <= 0 || isUnchangingBuffState(b.StateID) || isShieldBuffState(b.StateID) || !isDisplayableBuffState(b.StateID) {
 			return false
 		}
 		st, ok := mgr.GetBuffState(b.StateID)
@@ -399,7 +405,7 @@ func (e *CombatEngine) t227PushAlliesLocked(holder, outer *CombatFighter, pct fl
 
 // t227OnCastLocked F-passive42 施放完成观察（!isExtraAction 域调用，调用方持 e.mu）。
 func (e *CombatEngine) t227OnCastLocked(actor *CombatFighter, sk *CombatSkill, res *SkillExecutionResult, postAction *float32) {
-	if e == nil || actor == nil || sk == nil || res == nil || actor.IsDead {
+	if e == nil || e.passivesDisabled || actor == nil || sk == nil || res == nil || actor.IsDead {
 		return
 	}
 	// 家族一：爆裂赋能炮 —— 己方（除自身外）群体攻击。
@@ -412,7 +418,7 @@ func (e *CombatEngine) t227OnCastLocked(actor *CombatFighter, sk *CombatSkill, r
 		}
 	}
 	// 家族二：金辉普照 —— 自身基础攻击且目标烧伤。
-	if sk.SkillPos == 1 && sk.BoxType == 1 {
+	if sk.SkillPos == 1 && sk.BoxType == 1 && !e.fighterHasPassiveLockLocked(actor) {
 		if ph := t12SkillByOverview(actor, 15005302); ph != nil {
 			e.t227FirePrismLocked(actor, ph.SkillLevel, res, postAction)
 		}

@@ -129,7 +129,7 @@ type SkillAllCondition struct {
 	Skill   SkillFWSkillKey    // exact held skill for cd-ready/cd-on-cooldown
 	Subject string             // self, target, event-actor, event-target
 	Kind    string             // always, hp-below, hp-at-most, cp-at-least, has-state, lacks-state, has-immortal (Buffstate Influence 5004), landed, critical, deflected, normal-action, basic-attack
-	Value   int32              // HP threshold in permille; CP in points; state in Buffstate namespace
+	Value   int32              // HP threshold in permille; CP in points; speed-below in displayed speed points (compared against EffectiveSpd()/1000); state in Buffstate namespace
 }
 type SkillAllValue struct {
 	ResultSource           string // applied-count: exact earlier typed effect Source.Path

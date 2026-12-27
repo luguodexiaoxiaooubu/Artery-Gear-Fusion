@@ -109,3 +109,44 @@ func (s *Store) IsCounterfeitCleared(uid, dungeonID int32) bool {
 	cf := pve.Counterfeits[dungeonID]
 	return cf != nil && (cf.ClearedToday || cf.DailyPassCount > 0)
 }
+
+// MaxCounterfeitClearedLevel 返回玩家目标歼灭最高通关层数（max(dungeonID % 100)，未通关返回 0）。
+// 与客户端 PveDataManager.CursadChapterLevel（PveDataManager.lua:533-550）及
+// StorelimitData_Xls（6353801..6353808, type=7）口径一致。
+func (s *Store) MaxCounterfeitClearedLevel(uid int32) int32 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	pve := s.playerPveStates[uid]
+	if pve == nil || pve.Counterfeits == nil {
+		return 0
+	}
+	var maxLv int32
+	for id, cf := range pve.Counterfeits {
+		if cf == nil || (!cf.ClearedToday && cf.DailyPassCount <= 0) {
+			continue
+		}
+		if lv := id % 100; lv > maxLv {
+			maxLv = lv
+		}
+	}
+	return maxLv
+}
+
+// RecordCounterfeitClearForTest 为单测写入一条目标歼灭通关记录并落盘。
+func (s *Store) RecordCounterfeitClearForTest(uid, sectionID int32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.players[uid] == nil {
+		return false
+	}
+	pve := s.playerPveStates[uid]
+	if pve == nil {
+		pve = s.initDefaultPveState(uid)
+		s.playerPveStates[uid] = pve
+	}
+	if !s.recordCounterfeitClearLocked(pve, sectionID, 1) {
+		return false
+	}
+	s.savePlayerLocked(uid)
+	return true
+}

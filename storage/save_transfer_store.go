@@ -637,6 +637,7 @@ func (s *Store) clearTransientPlayerRuntimeLocked(uid int32) {
 	if s.newlyFinishedTasks != nil {
 		delete(s.newlyFinishedTasks, uid)
 	}
+	delete(s.partialTaskIDs, uid)
 	for sid, sess := range s.battleSessions {
 		if sess != nil && sess.UID == uid {
 			delete(s.battleSessions, sid)

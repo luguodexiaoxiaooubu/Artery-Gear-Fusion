@@ -525,7 +525,7 @@ func (m *ConfigManager) SetFleetPlanAndSupplyOverride(
 		return nil
 	}
 
-	if err := persistOperationOverrides(m.operationPath, m.operationModes, m.operationSchedules, nextPlan, nextSupply); err != nil {
+	if err := persistOperationOverrides(m.operationPath, m.operationModes, m.operationSchedules, nextPlan, nextSupply, m.operationRTAOverride); err != nil {
 		return err
 	}
 	m.operationFleetPlanOverride = nextPlan

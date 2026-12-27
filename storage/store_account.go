@@ -7,18 +7,26 @@ import (
 	"server/model"
 )
 
-// CanonicalAccountID 统一账号身份（t4）：客户端 HTTP 信封 Account 与 TCP
-// platformUid 均为 ChannelID_SDKUid 全量形式（如 4_10009），而 10000 body
-// AppUid 是裸 SDKUid（如 10009）。含 "_" 视为已全量直接用；裸 ID 用
-// channelID 补全为 "channelID_SDKUid"；无 channel 时原样返回。
-// 信封优先：调用方应在信封非空时直接用信封，仅归一 body/平台 UID 时调本函数。
+// CanonicalAccountID 统一账号身份（去渠道前缀）：
+// 客户端 HTTP 信封 Account 与 TCP platformUid 会拼上 ChannelID_SDKUid（如 4_SakuraNight），
+// 而 10000 body AppUid 与玩家记忆中的登录账号均为裸账号（如 SakuraNight）。
+// 本函数统一剥离渠道前缀（最多剥离一次，避免误伤用户名本身含 "_" 的账号如 alice_01）：
+//   - 若传入非空 channelID 且账号以 "<channelID>_" 开头且剩余非空，则剥离该前缀；
+//   - 否则若以默认客户端渠道前缀 "4_" 开头且剩余非空，则剥离 "4_"；
+//   - 其余原样返回。
 func CanonicalAccountID(account, channelID string) string {
 	a := strings.TrimSpace(account)
-	if a == "" || strings.Contains(a, "_") {
-		return a
+	if a == "" {
+		return ""
 	}
 	if c := strings.TrimSpace(channelID); c != "" {
-		return c + "_" + a
+		prefix := c + "_"
+		if strings.HasPrefix(a, prefix) && len(a) > len(prefix) {
+			return a[len(prefix):]
+		}
+	}
+	if strings.HasPrefix(a, "4_") && len(a) > 2 {
+		return a[2:]
 	}
 	return a
 }
@@ -178,7 +186,47 @@ func (s *Store) ForgetLoginInfoServed(uid int32) {
 	}
 	s.loginInfoMu.Lock()
 	delete(s.loginInfoServed, uid)
+	delete(s.chatLoginPending, uid)
 	delete(s.signPushDay, uid)
+	s.loginInfoMu.Unlock()
+}
+
+// ArmChatLoginPending marks that HTTP 10002 PlayerLoginGetInfo just succeeded for uid,
+// so the immediately following non-TempSession TCP 5001 is the client's SocketType.chat
+// handshake (DataManager.lua:1030-1032) even if an unsettled BattleSession or offline MOH exists.
+func (s *Store) ArmChatLoginPending(uid int32) {
+	if s == nil || uid <= 0 {
+		return
+	}
+	s.loginInfoMu.Lock()
+	if s.chatLoginPending == nil {
+		s.chatLoginPending = make(map[int32]struct{})
+	}
+	s.chatLoginPending[uid] = struct{}{}
+	s.loginInfoMu.Unlock()
+}
+
+// ConsumeChatLoginPending atomically checks and clears the pending post-10002 chat handshake flag.
+func (s *Store) ConsumeChatLoginPending(uid int32) bool {
+	if s == nil || uid <= 0 {
+		return false
+	}
+	s.loginInfoMu.Lock()
+	_, ok := s.chatLoginPending[uid]
+	if ok {
+		delete(s.chatLoginPending, uid)
+	}
+	s.loginInfoMu.Unlock()
+	return ok
+}
+
+// ClearChatLoginPending clears any pending post-10002 chat handshake flag (e.g. on battle entry).
+func (s *Store) ClearChatLoginPending(uid int32) {
+	if s == nil || uid <= 0 {
+		return
+	}
+	s.loginInfoMu.Lock()
+	delete(s.chatLoginPending, uid)
 	s.loginInfoMu.Unlock()
 }
 

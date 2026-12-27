@@ -141,7 +141,7 @@ func (e *CombatEngine) HeroBatch01RoyceAwakeTurnStartLocked(holder *CombatFighte
 // 〈防护罩〉状态，持续 2 回合（幂等门内）。载体取 Desc2 护盾族（与 t311ShieldGrantLocked 同源）。
 // HOOK（主控）：battle_start_t311.go t311BattleStartActorLocked 末尾调用本函数（幂等门内）。
 func (e *CombatEngine) HeroBatch01RoyceAwakeBattleStartLocked(f *CombatFighter) {
-	if e == nil || f == nil || f.IsDead || e.passivesDisabled {
+	if e == nil || f == nil || f.IsDead || e.passivesDisabled || e.retainedWaveAlly(f) {
 		return
 	}
 	t311EachSkill(f, func(sk *CombatSkill) {
@@ -233,6 +233,7 @@ const (
 // 判据只看持有者当前存活敌方的烧伤状态；同目标多层仍只算一个目标。
 func (e *CombatEngine) heroBatch01PavnishBurnTurnEndLocked(actor *CombatFighter) {
 	if e == nil || e.passivesDisabled || actor == nil || actor.IsDead ||
+		e.fighterHasPassiveLockLocked(actor) ||
 		!hasSkillOverview(actor, heroBatch01PavnishBurnPassiveID) {
 		return
 	}

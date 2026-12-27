@@ -294,14 +294,8 @@ func autoSkillPlanButtonIndex(planID int32) int32 {
 
 // effectivePlanForFormLocked 按「编队选择号 + 当前形态」挑出生效方案（唯一实现）。
 //
-// 与 effectivePlanLocked 的区别：后者只会取原始 planID 同号档位（旧行为，永远优先
-// change==0），看不到变身档；本函数先做按钮映射，再按形态命中：
-//  1. 目标档位 (formPlanID(prefer, form), form) —— 变身后 planID=6、change=1；
-//  2. 目标档位的基础形态兜底 (target, 0) —— 变身方案未保存时沿用基础方案；
-//  3. 原始 prefer 键的形态/基础变体（兼容历史 (change=1, planID=1..4) 存量键）；
-//  4. 最后回到 effectivePlanLocked 的 Use/change==0/最小 change 旧退让链。
-//
-// prefer=0 时 target=0，直接走第 4 步，未配置编队/槽位的旧行为完全不变。
+// 先按按钮匹配现代形态档，再兼容旧同号形态档和基础档。
+// 指定按钮缺失时，将全局回退方案再次映射到当前形态。
 func effectivePlanForFormLocked(byTable AutoSkillPlansOfTable, preferPlanID, form int32) (model.AutoSkillPlan, bool) {
 	if len(byTable) == 0 {
 		return model.AutoSkillPlan{}, false
@@ -317,22 +311,39 @@ func effectivePlanForFormLocked(byTable AutoSkillPlansOfTable, preferPlanID, for
 		plan, ok := variants[change]
 		return plan, ok
 	}
-	target := formPlanID(preferPlanID, form)
-	if plan, ok := pick(target, form); ok {
+	byButton := func(id int32) (model.AutoSkillPlan, bool) {
+		button := autoSkillPlanButtonIndex(id)
+		if form == 1 {
+			if plan, ok := pick(formPlanID(button, 1), 1); ok {
+				return plan, true
+			}
+			if plan, ok := pick(button, 1); ok {
+				return plan, true
+			}
+		}
+		return pick(button, 0)
+	}
+	if plan, ok := byButton(preferPlanID); ok {
 		return plan, true
 	}
-	if plan, ok := pick(target, 0); ok {
+	// A missing formation preference still selects a button, not a fixed form.
+	fallback, ok := effectivePlanLocked(byTable, 0)
+	if !ok {
+		return model.AutoSkillPlan{}, false
+	}
+	if plan, ok := byButton(fallback.PlanID); ok {
 		return plan, true
 	}
-	if preferPlanID > 0 && preferPlanID != target {
-		if plan, ok := pick(preferPlanID, form); ok {
-			return plan, true
+	// Never apply a transformation-only plan to an untransformed fighter.
+	if form == 0 && fallback.Change == 1 {
+		for id := int32(1); id <= 4; id++ {
+			if plan, ok := pick(id, 0); ok {
+				return plan, true
+			}
 		}
-		if plan, ok := pick(preferPlanID, 0); ok {
-			return plan, true
-		}
+		return model.AutoSkillPlan{}, false
 	}
-	return effectivePlanLocked(byTable, 0)
+	return fallback, true
 }
 
 // GetAutoSkillPlanSlots 取该战姬当前启用方案的技能槽位（拷贝；无方案返回 nil）。
@@ -469,6 +480,37 @@ func GetAutoSkillPlansForSend(uid int32, prefer map[int32]int32) []model.AutoSki
 func (s *Store) SelectedAutoSkillPlanIDs(uid, squadID int32) map[int32]int32 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.selectedAutoSkillPlanIDsLocked(uid, squadID)
+}
+
+// AutoTurnPlan is a detached view, consistent even when tactics change between turns.
+type AutoTurnPlan struct {
+	Preferred, PlanID, BossFilter int32
+	BossOnly                      bool
+	Slots                         []model.SkillPlanSlot
+}
+
+func (s *Store) AutoPlanForTurn(uid, squadID, tableID, form int32) AutoTurnPlan {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out AutoTurnPlan
+	cfg := s.autoBattleConfigOrNilLocked(uid)
+	if cfg == nil {
+		return out
+	}
+	out.BossOnly = normalizeBossOnly(cfg.BossOnly) == 1
+	out.BossFilter = normalizeBossFilter(cfg.BossFilter)
+	if squadID > 0 {
+		out.Preferred = s.selectedAutoSkillPlanIDsLocked(uid, squadID)[tableID]
+	}
+	if plan, ok := effectivePlanForFormLocked(cfg.SkillPlans[tableID], out.Preferred, form); ok {
+		out.PlanID = plan.PlanID
+		out.Slots = append([]model.SkillPlanSlot(nil), plan.Slots...)
+	}
+	return out
+}
+
+func (s *Store) selectedAutoSkillPlanIDsLocked(uid, squadID int32) map[int32]int32 {
 	out := make(map[int32]int32)
 	f := s.findFormationLocked(uid, squadID)
 	if f == nil {
@@ -599,4 +641,14 @@ func (s *Store) GetAutoSkillPlanForChange(uid, tableID, planID, change int32) (m
 // GetAutoSkillPlanForChange 全局 store 快捷方式（见方法注释）。
 func GetAutoSkillPlanForChange(uid, tableID, planID, change int32) (model.AutoSkillPlan, bool) {
 	return GetStore().GetAutoSkillPlanForChange(uid, tableID, planID, change)
+}
+
+// SetAutoBattleBossSettings publishes both options from a single request together.
+func (s *Store) SetAutoBattleBossSettings(uid, filter, only int32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg := s.autoBattleConfigLocked(uid)
+	cfg.BossFilter = normalizeBossFilter(filter)
+	cfg.BossOnly = normalizeBossOnly(only)
+	s.savePlayerLocked(uid)
 }

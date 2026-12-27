@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 
+	"server/config"
 	"server/skilltext"
 )
 
@@ -118,7 +119,7 @@ func b03LeilaS1ChaseProb(ovID, level int32) float64 {
 	return p
 }
 
-// b03LeilaChaseAmmoSlot 取持有者当前弹药槽位（15000205 必须在槽内才可施放）。
+// b03LeilaChaseAmmoSlot 取持有者当前弹药槽位（15000205 已手工装槽时优先沿用）。
 func b03LeilaChaseAmmoSlot(f *CombatFighter) (int32, *CombatSkill) {
 	if f == nil {
 		return 0, nil
@@ -130,6 +131,66 @@ func b03LeilaChaseAmmoSlot(f *CombatFighter) (int32, *CombatSkill) {
 		}
 	}
 	return 0, nil
+}
+
+// b03LeilaResolveChaseAmmoLocked 解析猎犬蕾拉「自锐性航弹」(15000205) 追击弹药：
+//  1. 优先沿用已在槽内的 15000205（兼容手工装槽单测）；
+//  2. 若未装槽（正式 ArmorgirlData.skillInfo 仅含 15000201/02/03），检查持有者是否拥有
+//     蕾拉 S2(15000202) 或 S1(15000201)，按配置动态构造只读 *CombatSkill 并通过 t35ExtraReq.skill
+//     覆盖通道施放，不污染 f.Skills 与 SkillListPb，且不消耗 S2 冷却。
+func b03LeilaResolveChaseAmmoLocked(f *CombatFighter) (slot int32, ammo *CombatSkill, override bool) {
+	if f == nil {
+		return 0, nil, false
+	}
+	if s, a := b03LeilaChaseAmmoSlot(f); s != 0 && a != nil {
+		return s, a, false
+	}
+	var lv int32
+	for _, s := range skillFWLiveFighterSlots(f) {
+		sk := f.Skills[s]
+		if sk == nil {
+			continue
+		}
+		if b03LeilaS2[sk.OverviewID] {
+			lv = sk.SkillLevel
+			break
+		}
+		if b03LeilaS1[sk.OverviewID] && lv == 0 {
+			lv = sk.SkillLevel
+		}
+	}
+	if lv <= 0 {
+		hasLeila := false
+		for _, s := range skillFWLiveFighterSlots(f) {
+			sk := f.Skills[s]
+			if sk != nil && (b03LeilaS1[sk.OverviewID] || b03LeilaS2[sk.OverviewID]) {
+				hasLeila = true
+				break
+			}
+		}
+		if !hasLeila {
+			return 0, nil, false
+		}
+		lv = 1
+	}
+	mgr := config.GetConfigManager()
+	if mgr == nil {
+		return 0, nil, false
+	}
+	if ov, ok := mgr.GetSkillOverview(b03LeilaAmmo); ok && ov != nil && ov.MaxLevel > 0 && lv > ov.MaxLevel {
+		lv = ov.MaxLevel
+	}
+	resolved := mgr.ResolveSkill(b03LeilaAmmo, lv)
+	if resolved == nil {
+		return 0, nil, false
+	}
+	built := skillFromResolved(resolved)
+	if built == nil {
+		return 0, nil, false
+	}
+	built.Cooldown = 0
+	built.CurrentCD = 0
+	return 2, built, true
 }
 
 func (e *CombatEngine) b03LeilaS1ChaseLocked(actor *CombatFighter, sk *CombatSkill) {
@@ -150,7 +211,7 @@ func (e *CombatEngine) b03LeilaS1ChaseLocked(actor *CombatFighter, sk *CombatSki
 	if !e.rollT52PercentLocked(actor, int32(prob+0.5), "b03:leila:s1:chase", uint16(actor.Position)) {
 		return
 	}
-	slot, ammo := b03LeilaChaseAmmoSlot(actor)
+	slot, ammo, override := b03LeilaResolveChaseAmmoLocked(actor)
 	if slot == 0 || ammo == nil {
 		return
 	}
@@ -158,7 +219,11 @@ func (e *CombatEngine) b03LeilaS1ChaseLocked(actor *CombatFighter, sk *CombatSki
 	if target == nil {
 		return
 	}
-	e.t35RunExtraLocked(t35ExtraReq{actor: actor.ID, actorRef: t35ActorRefForEngineLocked(e, actor), actorRefRequired: true, slot: slot, targetPos: target.Position,
+	var ovSkill *CombatSkill
+	if override {
+		ovSkill = ammo
+	}
+	e.t35RunExtraLocked(t35ExtraReq{actor: actor.ID, actorRef: t35ActorRefForEngineLocked(e, actor), actorRefRequired: true, slot: slot, skill: ovSkill, targetPos: target.Position,
 		key: t35EventKey("b03-leila-chase", actor.ID, target.ID)})
 }
 
@@ -219,72 +284,47 @@ func b03LeilaS2DefAmp(sk *CombatSkill, target *CombatFighter) float64 {
 // 与 t35 裂隙箭雨族同构（engine_skill.go:1383/1392 同域同点），弹药 15000205。
 // HOOK：engine_skill.go:1383 反击域 + :1392 援助域。
 
-func b03LeilaAssistSlot(f *CombatFighter) (int32, bool) {
+func b03LeilaAssistSlot(f *CombatFighter) (int32, *CombatSkill, bool) {
 	if f == nil || f.IsDead {
-		return 0, false
+		return 0, nil, false
 	}
 	for _, slot := range skillFWLiveFighterSlots(f) {
 		sk := f.Skills[slot]
 		if sk != nil && b03LeilaS2[sk.OverviewID] {
-			if _, ammo := b03LeilaChaseAmmoSlot(f); ammo != nil {
-				return slotOfAmmo(f)
+			ammoSlot, ammo, override := b03LeilaResolveChaseAmmoLocked(f)
+			if ammoSlot == 0 || ammo == nil {
+				return 0, nil, false
 			}
-			return 0, false
+			if override {
+				return ammoSlot, ammo, true
+			}
+			return ammoSlot, nil, true
 		}
 	}
-	return 0, false
-}
-
-func slotOfAmmo(f *CombatFighter) (int32, bool) {
-	slot, ammo := b03LeilaChaseAmmoSlot(f)
-	if slot == 0 || ammo == nil {
-		return 0, false
-	}
-	return slot, true
+	return 0, nil, false
 }
 
 func (e *CombatEngine) b03LeilaCounterLocked(victim, attacker *CombatFighter) bool {
 	if e == nil || victim == nil || victim.IsDead || attacker == nil || attacker.IsDead || attacker.Side == victim.Side {
 		return false
 	}
-	if _, ok := b03LeilaAssistSlot(victim); !ok {
+	slot, ovSkill, ok := b03LeilaAssistSlot(victim)
+	if !ok {
 		return false
 	}
-	slot, _ := slotOfAmmo(victim)
-	return e.t35RunExtraLocked(t35ExtraReq{actor: victim.ID, actorRef: t35ActorRefForEngineLocked(e, victim), actorRefRequired: true, slot: slot, targetPos: attacker.Position,
+	return e.t35RunExtraLocked(t35ExtraReq{actor: victim.ID, actorRef: t35ActorRefForEngineLocked(e, victim), actorRefRequired: true, slot: slot, skill: ovSkill, targetPos: attacker.Position,
 		key: t35EventKey("b03-leila-counter", victim.ID, attacker.ID), stageparam: 3, counter: true})
-}
-
-// b03LeilaAssistFireOnCounterLocked 蕾拉 S2 反击域统一入口（engine_skill.go 同反击域同点）。
-// 原文无概率词（「将会」）⇒ 不掷骰：受击者自身持有 S2→用弹药反击攻击者；
-// 同侧其它 S2 持有者→用弹药援助（打攻击者）。调用方已保证「本次攻击可被反击」。
-func b03LeilaAssistFireOnCounterLocked(e *CombatEngine, attacker, victim *CombatFighter, sk *CombatSkill) {
-	if e == nil || attacker == nil || attacker.IsDead || victim == nil || victim.IsDead {
-		return
-	}
-	_ = sk
-	// 受击者自身反击。
-	e.b03LeilaCounterLocked(victim, attacker)
-	// 同侧其它持有者援护。
-	for _, pool := range []map[int32]*CombatFighter{e.Players, e.Enemies} {
-		for _, f := range pool {
-			if f == nil || f.IsDead || f == victim || f.Side != victim.Side {
-				continue
-			}
-			e.b03LeilaAssistLocked(f, attacker)
-		}
-	}
 }
 
 func (e *CombatEngine) b03LeilaAssistLocked(helper, enemy *CombatFighter) bool {
 	if e == nil || helper == nil || helper.IsDead || enemy == nil || enemy.IsDead || enemy.Side == helper.Side {
 		return false
 	}
-	if _, ok := b03LeilaAssistSlot(helper); !ok {
+	slot, ovSkill, ok := b03LeilaAssistSlot(helper)
+	if !ok {
 		return false
 	}
-	slot, _ := slotOfAmmo(helper)
-	return e.t35RunExtraLocked(t35ExtraReq{actor: helper.ID, actorRef: t35ActorRefForEngineLocked(e, helper), actorRefRequired: true, slot: slot, targetPos: enemy.Position,
+	return e.t35RunExtraLocked(t35ExtraReq{actor: helper.ID, actorRef: t35ActorRefForEngineLocked(e, helper), actorRefRequired: true, slot: slot, skill: ovSkill, targetPos: enemy.Position,
 		key: t35EventKey("b03-leila-assist", helper.ID, enemy.ID)})
 }
 
@@ -314,6 +354,7 @@ func (e *CombatEngine) b03LeilaS2ArmLocked(actor *CombatFighter, sk *CombatSkill
 		return
 	}
 	actor.B03LeilaS2Pending = 3
+	actor.B03LeilaS2Armed = true
 }
 
 func (e *CombatEngine) b03LeilaS2TickLocked(actor *CombatFighter, sk *CombatSkill) {
@@ -334,9 +375,10 @@ func (e *CombatEngine) b03LeilaS2TickLocked(actor *CombatFighter, sk *CombatSkil
 			}
 			if !b03LeilaHasS2(f) {
 				f.B03LeilaS2Pending = -1
+				f.B03LeilaS2Armed = false
 				continue
 			}
-			if f.B03LeilaS2Pending < 0 {
+			if !f.B03LeilaS2Armed || f.B03LeilaS2Pending < 0 {
 				continue
 			}
 			if f.B03LeilaS2Pending > 0 {
@@ -345,7 +387,8 @@ func (e *CombatEngine) b03LeilaS2TickLocked(actor *CombatFighter, sk *CombatSkil
 			}
 			// Pending == 0：下一次己方行动后追加并清零。
 			f.B03LeilaS2Pending = -1
-			slot, ammo := b03LeilaChaseAmmoSlot(f)
+			f.B03LeilaS2Armed = false
+			slot, ammo, override := b03LeilaResolveChaseAmmoLocked(f)
 			if slot == 0 || ammo == nil {
 				continue
 			}
@@ -353,7 +396,11 @@ func (e *CombatEngine) b03LeilaS2TickLocked(actor *CombatFighter, sk *CombatSkil
 			if target == nil {
 				continue
 			}
-			e.t35RunExtraLocked(t35ExtraReq{actor: f.ID, actorRef: t35ActorRefForEngineLocked(e, f), actorRefRequired: true, slot: slot, targetPos: target.Position,
+			var ovSkill *CombatSkill
+			if override {
+				ovSkill = ammo
+			}
+			e.t35RunExtraLocked(t35ExtraReq{actor: f.ID, actorRef: t35ActorRefForEngineLocked(e, f), actorRefRequired: true, slot: slot, skill: ovSkill, targetPos: target.Position,
 				key: t35EventKey("b03-leila-3act", f.ID, target.ID)})
 		}
 	}

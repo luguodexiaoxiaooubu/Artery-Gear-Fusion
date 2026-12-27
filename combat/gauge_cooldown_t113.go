@@ -62,12 +62,7 @@ func t113LowestSpdOwnedElsewhere(e *CombatEngine, actor *CombatFighter, sk *Comb
 	}
 	key := SkillFWLiveSkillKey(actor.usesEnemySkillDefinitions(), sk.OverviewID, sk.SkillLevel)
 	amount := -int64(lk*1000 + 0.5)
-	for _, audience := range []string{"selected", "enemies", "lowest-spd-enemy"} {
-		if e.skillFWLive.SkillAllOwnsEnemyKnockLocked(key, amount, audience) {
-			return true
-		}
-	}
-	return false
+	return e.skillFWLive.ownsEnemyKnockAudiencesLocked(key, amount, "selected", "enemies", "lowest-spd-enemy")
 }
 
 func t113ExtendCooldownLocked(e *CombatEngine, f *CombatFighter, n int32, res *SkillExecutionResult) {
@@ -85,7 +80,7 @@ func t113ExtendCooldownLocked(e *CombatEngine, f *CombatFighter, n int32, res *S
 	}
 	changed := false
 	for _, sk := range f.Skills {
-		if sk == nil || sk.IsPassive {
+		if sk == nil || sk.IsPassive || sk.Cooldown <= 0 {
 			continue
 		}
 		sk.CurrentCD += n
@@ -144,7 +139,7 @@ func t113ApplyCastGaugeCooldownFiltered(e *CombatEngine, actor *CombatFighter, s
 			if scope == "other_allies" {
 				audience = "other-allies"
 			}
-			owned := e.skillFWLive != nil && e.skillFWLive.SkillAllOwnsAllyGaugeLocked(SkillFWLiveSkillKey(actor.usesEnemySkillDefinitions(), sk.OverviewID, sk.SkillLevel), int64(p*1000+0.5), audience)
+			owned := e.skillFWLive.SkillAllOwnsAllyGaugeLocked(SkillFWLiveSkillKey(actor.usesEnemySkillDefinitions(), sk.OverviewID, sk.SkillLevel), int64(p*1000+0.5), audience)
 			if !owned {
 				for _, al := range t113LivingAllies(actor, e) {
 					if al == actor {
@@ -159,25 +154,8 @@ func t113ApplyCastGaugeCooldownFiltered(e *CombatEngine, actor *CombatFighter, s
 		}
 	}
 	if k, scope, ok := skilltext.EnemyKnockFor(sk.OverviewID, sk.SkillLevel); ok && k > 0 && k <= 1.0 && !t113FamilyOwnsKnock(sk) && sk.OverviewID != 15003601 {
-		var list []*CombatFighter
-		if scope == "all_enemies" {
-			for _, t := range t113LivingEnemies(actor, e) {
-				if !targetEvaded(t) {
-					list = append(list, t)
-				}
-			}
-		} else {
-			for _, t := range targets {
-				if t != nil && !t.IsDead && !targetEvaded(t) {
-					list = append(list, t)
-				}
-			}
-		}
-		audience := "selected"
-		if scope == "all_enemies" {
-			audience = "enemies"
-		}
-		owned := e.skillFWLive != nil && e.skillFWLive.SkillAllOwnsEnemyKnockLocked(SkillFWLiveSkillKey(actor.usesEnemySkillDefinitions(), sk.OverviewID, sk.SkillLevel), -int64(k*1000+0.5), audience)
+		list, audience := t113EnemyTargets(e, actor, targets, scope, targetEvaded)
+		owned := e.skillFWLive.SkillAllOwnsEnemyKnockLocked(SkillFWLiveSkillKey(actor.usesEnemySkillDefinitions(), sk.OverviewID, sk.SkillLevel), -int64(k*1000+0.5), audience)
 		if !owned {
 			for _, t := range list {
 				e.addProceedingLocked(t, -float32(k))
@@ -196,29 +174,30 @@ func t113ApplyCastGaugeCooldownFiltered(e *CombatEngine, actor *CombatFighter, s
 		}
 	}
 	if n, scope, ok := skilltext.EnemyCDExtendFor(sk.OverviewID, sk.SkillLevel); ok && n >= 1 && n <= 10 {
-		var list []*CombatFighter
-		if scope == "all_enemies" {
-			for _, t := range t113LivingEnemies(actor, e) {
-				if !targetEvaded(t) {
-					list = append(list, t)
-				}
-			}
-		} else {
-			for _, t := range targets {
-				if t != nil && !t.IsDead && !targetEvaded(t) {
-					list = append(list, t)
-				}
-			}
-		}
-		audience := "selected"
-		if scope == "all_enemies" {
-			audience = "enemies"
-		}
-		owned := e.skillFWLive != nil && e.skillFWLive.SkillAllOwnsEnemyCDExtendLocked(SkillFWLiveSkillKey(actor.usesEnemySkillDefinitions(), sk.OverviewID, sk.SkillLevel), n, audience)
+		list, audience := t113EnemyTargets(e, actor, targets, scope, targetEvaded)
+		owned := e.skillFWLive.SkillAllOwnsEnemyCDExtendLocked(SkillFWLiveSkillKey(actor.usesEnemySkillDefinitions(), sk.OverviewID, sk.SkillLevel), n, audience)
 		if !owned {
 			for _, t := range list {
 				t113ExtendCooldownLocked(e, t, n, res)
 			}
 		}
 	}
+}
+
+// Resolve each clause at its original execution point. Retain selected order
+// and duplicates and never filter the caller's target slice in place.
+func t113EnemyTargets(e *CombatEngine, actor *CombatFighter, selected []*CombatFighter, scope string, evaded func(*CombatFighter) bool) ([]*CombatFighter, string) {
+	audience := "selected"
+	pool := selected
+	if scope == "all_enemies" {
+		audience = "enemies"
+		pool = t113LivingEnemies(actor, e)
+	}
+	var eligible []*CombatFighter
+	for _, target := range pool {
+		if target != nil && !target.IsDead && !evaded(target) {
+			eligible = append(eligible, target)
+		}
+	}
+	return eligible, audience
 }

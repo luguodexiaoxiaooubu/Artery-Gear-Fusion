@@ -27,6 +27,63 @@ func t85IsFrozenState(stateID int32) bool {
 	return ok && inf == 1109
 }
 
+// t85HasFrozenBuff 判断角色身上当前是否挂有任一 1109 冰凝状态。
+func t85HasFrozenBuff(f *CombatFighter) bool {
+	if f == nil {
+		return false
+	}
+	for _, b := range f.Buffs {
+		if b != nil && t85IsFrozenState(b.StateID) {
+			return true
+		}
+	}
+	return false
+}
+
+// t85SyncFrozenStacks 在状态移除/到期/驱散/换场后同步冰凝层数：
+// 若角色身上已无任何 1109 冰凝状态，归零 FrozenStacks，避免永久减速与跨次累加残留。
+func t85SyncFrozenStacks(f *CombatFighter) {
+	if f == nil || f.FrozenStacks <= 0 {
+		return
+	}
+	if !t85HasFrozenBuff(f) {
+		f.FrozenStacks = 0
+	}
+}
+
+// t85EffectiveFrozenStacks 返回应由 t85 冰凝层数结算的有效层数（0..T85FrozenMaxStacks）。
+// 读侧强制要求角色身上仍持有至少 1 条 1109 状态，防止任何直接改写 f.Buffs 的路径留下幽灵减速。
+func t85EffectiveFrozenStacks(f *CombatFighter) int32 {
+	if f == nil || f.FrozenStacks <= 0 || !t85HasFrozenBuff(f) {
+		return 0
+	}
+	if f.FrozenStacks > T85FrozenMaxStacks {
+		return T85FrozenMaxStacks
+	}
+	return f.FrozenStacks
+}
+
+// t85IsFrozenFiveActive 判定目标当前是否处于「满 5 层冰凝封禁触发的冰冻态」：
+//   - 持有由满 5 层冰凝转化而来的眩晕实例（Label == "text:t85:frozen_to_stun" && Duration > 0），或
+//   - 当前 1109 冰凝有效层数达到 T85FrozenMaxStacks(5)（如夹具直接挂载 5 层态 50168004 或手动设置 FrozenStacks>=5）。
+func t85IsFrozenFiveActive(f *CombatFighter) bool {
+	if f == nil || f.IsDead {
+		return false
+	}
+	if t85EffectiveFrozenStacks(f) >= T85FrozenMaxStacks {
+		return true
+	}
+	for _, b := range f.Buffs {
+		if b == nil || b.Duration <= 0 {
+			continue
+		}
+		if b.Label == "text:t85:frozen_to_stun" && b.StateID == T85FrozenStunStateID {
+			return true
+		}
+	}
+	return false
+}
+
 func t85IsProtectState(stateID int32) bool {
 	inf, ok := t85BuffInfluence(stateID)
 	return ok && inf == 5053
@@ -99,7 +156,7 @@ func (e *CombatEngine) t84ConsumeProtectOnceLocked(target *CombatFighter, idx in
 		return
 	}
 	shielded := isShieldBuffState(b.StateID)
-	target.Buffs = append(target.Buffs[:idx], target.Buffs[idx+1:]...)
+	e.forgetBuffLocked(target.detachBuffAt(idx))
 	if shielded && e != nil {
 		e.syncShieldAfterBuffLossLocked(target)
 	}
@@ -133,9 +190,8 @@ func (e *CombatEngine) t85ApplyProtectorDamageWithEchoLocked(protector *CombatFi
 	hpBefore, shieldBefore := protector.HP, protector.Shield
 	shieldAbsorb, dmg := e.absorbShieldLocked(protector, dmg, "share")
 	if dmg > 0 {
-		protector.HP -= dmg
-		if protector.HP <= 0 {
-			protector.HP = 0
+		protector.HP = settleDamage(protector.HP, dmg).After
+		if protector.HP == 0 {
 			wasAlive := !protector.IsDead
 			protector.IsDead = true
 			counted := e.registerKillLocked(protector, wasAlive)

@@ -24,6 +24,10 @@ import (
 
 // 本文件由 tcp_server.go 机械切分而来（零语义变更），承载战斗回合域：6007/6009/6013/6015/6017/6019/6022/6025/6026/6028/6032。
 
+// prologueForceEndDelay 等待客户端完成 BattleToMap -> RealBattleToMap（CONST.COMBATINOUTDELAY.DELAY=20 帧 * 0.033s = 660ms，
+// EnemywaveData_Xls[22000201] 无 deadTime）后再推送 6024 ForceEnd_S2C_Push，避免 RealBattleToMap 内的 PlaySceneBgm() 覆盖剧情 BGM。
+var prologueForceEndDelay = 800 * time.Millisecond
+
 func tcpBattleLogCtx(state *tcpConnState) (uid, battleID int32, sid string) {
 	if state == nil {
 		return 0, 0, ""
@@ -64,6 +68,7 @@ func combatCarryoverToModel(snap *combat.SquadCarryoverSnapshot) *model.MapCarry
 		return nil
 	}
 	out := &model.MapCarryoverState{
+		EncounterJSON:    snap.EncodeEncounter(),
 		SectionID:        snap.SectionID,
 		PlaySessionID:    snap.PlaySessionID,
 		BattleType:       snap.BattleType,
@@ -152,6 +157,7 @@ func modelCarryoverToCombat(src *model.MapCarryoverState) *combat.SquadCarryover
 			out.Units[pos] = cu
 		}
 	}
+	out.DecodeEncounter(src.EncounterJSON)
 	return out
 }
 
@@ -1273,7 +1279,11 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 			state.markFought(nextID)
 			// t15：记下该场对应的地图事件，供收口持久化 SaveEventIds。
 			state.noteBattleEvent(nextID, nextEv)
-			state.combatEngine.LoadBattle(nextID)
+			if isMapCarryoverEligible(config.GetConfigManager(), state) {
+				state.combatEngine.ContinueMapEncounter(nextID)
+			} else {
+				state.combatEngine.LoadBattle(nextID)
+			}
 			state.fightingBattleID = nextID
 			state.battleEnded = false
 			state.lastBattleEndPush = nil
@@ -1431,6 +1441,10 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 				log.Printf("[MOH] battle %d cleared in section %d, not final battle (final=%d) -> wait for map chain to complete before settling MOH round",
 					bId, state.sectionID, finalBattleID)
 			} else {
+				var trainingBefore *handler.TrainingWatch
+				if s.store.IsMOHSessionActiveForSection(state.uid, state.sectionID) && s.isLoginInfoServedForState(state, state.uid) {
+					trainingBefore = s.experienceHandler.WatchTraining(state.uid, handler.TrainingPVE|handler.TrainingRoster|handler.TrainingEquip)
+				}
 				result, settleErr := s.store.SettleOnHookRound(state.uid, state.sectionID, true, state.combatEngine.SupportIDs())
 				if settleErr != nil {
 					log.Printf("[MOH] settle round failed uid=%d section=%d: %v", state.uid, state.sectionID, settleErr)
@@ -1462,6 +1476,7 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 					// 顺序在 6021 之前、与 levelInfo 同批。
 					s.pushOnHookRoundDelta(conn, state, state.uid, result.Grant, result.AgExp, result.Heart)
 					s.pushOnHookRoundHeart(conn, state, state.uid, result.AgExp, result.Support, result.Heart)
+					s.pushTrainingProgress(conn, state, state.uid, trainingBefore)
 				}
 			}
 		}
@@ -1480,6 +1495,8 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 		if !state.replaySettlement && !mohRoundSettled && isMapCarryoverEligible(cfg, state) && !isFinalMapEncounterBattle(cfg, state, bId) {
 			if snap := combat.ExportSquadCarryover(state.combatEngine, state.sectionID, state.playSessionID); snap != nil && snap.HasAliveUnit() {
 				state.mapCarryover = snap
+				endSquad = combat.ApplyCarryoverToBattleSquad(endSquad, snap)
+				snap.ApplyMapEnergy(endEnergy)
 				if s.store != nil {
 					s.store.SaveBattleSessionMapCarryover(state.uid, state.playSessionID, combatCarryoverToModel(snap))
 				}
@@ -1530,7 +1547,7 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 						log.Printf("[TCP] ForceEnd goroutine panicked (token=%s): %v", token, r)
 					}
 				}()
-				timer := time.NewTimer(500 * time.Millisecond)
+				timer := time.NewTimer(prologueForceEndDelay)
 				defer timer.Stop()
 				select {
 				case <-s.quit:
@@ -1552,17 +1569,36 @@ func (s *TCPServer) handleRoundEnd(conn net.Conn, pkt *TCPPacket, state *tcpConn
 					log.Printf("[TCP] Failed to marshal ForceEnd_S2C_Push (token=%s): %v", token, err)
 					return
 				}
+				// 原版客户端 AG_Net.CodeFactory.Decode（libil2cpp.so 0xB4A448: cmp w0, #0x8; b.gt）
+				// 以 LastBytes.Count > 8 为拆包循环条件；6024 ForceEnd_S2C_Push 为 0 字节空消息（总长恰为 8B），
+				// 单独发送会被卡在客户端缓冲区直到下一次 15s 心跳回包。
+				// 在同一次 TCP Write 中紧跟一包战斗服心跳 HeartBeat_S2C(type=2)（DataManager.lua:3301-3313
+				// 仅 type==1 校时/刷功能，type==2 为零副作用空操作），将收包缓冲撑到 > 8B 立即解出 6024 并清空缓冲。
+				flushHB := &pb.HeartBeat_S2C{
+					Time:     proto.Int32(int32(time.Now().Unix())),
+					TimeZone: proto.Int32(handler.ServerTimeZoneHours),
+					Type:     proto.Int32(2),
+				}
+				hbBytes, err := proto.Marshal(flushHB)
+				if err != nil {
+					log.Printf("[TCP] Failed to marshal ForceEnd flush HeartBeat_S2C (token=%s): %v", token, err)
+					return
+				}
 				if !state.isSessionActive(sessionDone) {
 					return
 				}
-				if _, err := writeTCPPacketIfSessionActive(conn, state, sessionDone, int32(pb.Cmd_ForceEndPush), feBytes); err != nil {
+				if _, err := writeTCPPacketsIfSessionActive(
+					conn, state, sessionDone,
+					tcpFrame{msgID: int32(pb.Cmd_ForceEndPush), body: feBytes},
+					tcpFrame{msgID: int32(pb.Cmd_HeartBeat), body: hbBytes},
+				); err != nil {
 					if errors.Is(err, errSessionCancelled) {
 						return
 					}
 					log.Printf("[TCP] ForceEnd write failed (token=%s): %v", token, err)
 					return
 				}
-				log.Printf("[TCP] Prologue boss defeated, ForceEnd pushed, temp session completed (token=%s)", token)
+				log.Printf("[TCP] Prologue boss defeated, ForceEnd+HeartBeatFlush pushed, temp session completed (token=%s)", token)
 			}()
 		} else {
 			log.Printf("[TCP] First battle cleared (battleId=%d), waiting for map event chain to second battle; NOT sending ForceEnd", bId)

@@ -252,7 +252,7 @@ func (e *CombatEngine) stealBuffsLocked(holder, victim *CombatFighter, count int
 		if count > 0 && int32(len(picks)) >= count {
 			break
 		}
-		if b.Duration <= 0 || isUnchangingBuffState(b.StateID) {
+		if b.Duration <= 0 || isUnchangingBuffState(b.StateID) || !isDisplayableBuffState(b.StateID) {
 			continue
 		}
 		st, ok := mgr.GetBuffState(b.StateID)

@@ -246,11 +246,27 @@ func (c *RTACoordinator) tick(now time.Time) {
 		winnerUID int32
 		surrender bool
 	}
+	type botTurnJob struct {
+		room        *liveRTARoom
+		b           *liveRTABattleState
+		actSeq      int64
+		round       int32
+		nextTurnCnt int32
+		surrenderOK bool
+		botUnitSide combat.UnitSide
+		opts        combat.RTABotAIOptions
+	}
 	var settlements []settleJob
+	var botTurnJobs []botTurnJob
+
+	rtaOpen := true
+	if c.cfg != nil {
+		rtaOpen = c.cfg.ResolveRTAAt(nowSec).Open
+	}
 
 	c.mu.Lock()
 	// 0a. 双人优先：若队列中已有 >=2 名真人且达到分段放宽窗口，优先互配成双人房。
-	for len(c.queue) >= 2 {
+	for rtaOpen && len(c.queue) >= 2 {
 		head := c.queue[0]
 		oppIdx := c.findQueueMatchLocked(head.uid, head.score, nowSec)
 		if oppIdx < 0 {
@@ -264,7 +280,7 @@ func (c *RTACoordinator) tick(now time.Time) {
 		c.pairTwoHumansFromQueueLocked(h, head, opp, nowSec, &pushes, &storeSyncs)
 	}
 	// 0b. 单人排队超时转最强 AI 影子：仅当队列中仅剩 1 名孤立真人且等待 >= soloBotFallbackDelay（默认 5s）时触发。
-	if len(c.queue) == 1 {
+	if rtaOpen && len(c.queue) == 1 {
 		t := c.queue[0]
 		if t != nil && t.uid > 0 {
 			enterMs := t.enterAtMs
@@ -359,20 +375,47 @@ func (c *RTACoordinator) tick(now time.Time) {
 			c.dispatchRoundStartLocked(room, now, &pushes)
 			continue
 		}
-		// 3b-bot. Bot 回合主动出招（支持必败/僵局安全认输；若人类断线则暂缓至重连 6015 后再推 6018）
-		if b.roundStartSent && !b.skillCastThisAct && !b.awaitingRoundEnd && b.botActAtMs > 0 && nowMs >= b.botActAtMs {
+		// 3b-bot. Bot 回合主动出招：仅在 c.mu 内标记在途并摘取只读快照，实际战术决策与真引擎影子推演在释放 c.mu 后执行，
+		// 避免高档 AI 计算阻塞全服其他房间的匹配、BP 与出招请求。
+		if b.roundStartSent && !b.skillCastThisAct && !b.awaitingRoundEnd && !b.botActInFlight && b.botActAtMs > 0 && nowMs >= b.botActAtMs {
 			human := room.humanSide()
 			if human == nil || human.disconnectedAt == 0 {
-				if c.executeBotTurnLocked(room, nowSec, &pushes) {
-					if human != nil && human.uid > 0 {
-						settlements = append(settlements, settleJob{room: room, winnerUID: human.uid, surrender: true})
-					}
+				botSide, humanSide := room.findBotAndHuman()
+				tactLevel := combat.RTATacticalLevelGrandmaster
+				apexMode := false
+				style := combat.RTAStyleBalanced
+				if botSide != nil && botSide.botProfile != nil {
+					tactLevel = botSide.botProfile.Tier.tacticalLevel()
+					apexMode = botSide.botProfile.Tier.isApexOrHigher()
+					style = rtaBotCombatStyle(botSide.botProfile)
 				}
+				botUnitSide := combat.UnitSide(b.internalSideA)
+				if room.botSideIndex() == 1 {
+					botUnitSide = combat.SideEnemy
+				}
+				b.botActInFlight = true
+				botTurnJobs = append(botTurnJobs, botTurnJob{
+					room:        room,
+					b:           b,
+					actSeq:      b.currentActSeq,
+					round:       b.engine.Round,
+					nextTurnCnt: b.botTurnCount + 1,
+					surrenderOK: c.botSurrenderEnabled && b.loaded[0] && b.loaded[1] && humanSide != nil && humanSide.uid > 0,
+					botUnitSide: botUnitSide,
+					opts: combat.RTABotAIOptions{
+						ApexMode:         apexMode,
+						TacticalLevel:    tactLevel,
+						UseTacticalLevel: true,
+						FairBeliefMode:   true,
+						EnableShadowSim:  apexMode,
+						Style:            style,
+					},
+				})
 				continue
 			}
 		}
 		// 3c. 15s 回合超时自动出招
-		if b.roundStartSent && !b.skillCastThisAct && !b.awaitingRoundEnd && b.turnDeadline > 0 && nowSec >= b.turnDeadline {
+		if b.roundStartSent && !b.skillCastThisAct && !b.awaitingRoundEnd && !b.botActInFlight && b.turnDeadline > 0 && nowSec >= b.turnDeadline {
 			c.autoActTurnTimeoutLocked(room, nowSec, &pushes)
 			continue
 		}
@@ -387,6 +430,34 @@ func (c *RTACoordinator) tick(now time.Time) {
 		}
 	}
 	c.mu.Unlock()
+
+	// 锁外执行 Bot 战术决策（仅持各自引擎读锁 e.mu.RLock），完成后再短时回持 c.mu 提交技能落库与 6018 组包。
+	if len(botTurnJobs) > 0 {
+		decisions := make([]combat.RTABotTurnDecision, len(botTurnJobs))
+		for i, job := range botTurnJobs {
+			decisions[i] = job.b.engine.DecideRTABotTurn(
+				job.botUnitSide,
+				job.round,
+				job.nextTurnCnt,
+				job.surrenderOK,
+				job.opts,
+			)
+		}
+		c.mu.Lock()
+		for i, job := range botTurnJobs {
+			job.b.botActInFlight = false
+			if job.room.status >= rtaPhaseEnd || job.room.battle != job.b || job.b.settled ||
+				job.b.skillCastThisAct || job.b.awaitingRoundEnd || job.b.currentActSeq != job.actSeq {
+				continue
+			}
+			if c.commitBotTurnDecisionLocked(job.room, job.opts, decisions[i], nowSec, &pushes) {
+				if human := job.room.humanSide(); human != nil && human.uid > 0 {
+					settlements = append(settlements, settleJob{room: job.room, winnerUID: human.uid, surrender: true})
+				}
+			}
+		}
+		c.mu.Unlock()
+	}
 
 	if len(storeSyncs) > 0 {
 		h := &RTAHandler{store: c.store, cfg: c.cfg, coord: c}
@@ -409,10 +480,11 @@ func (c *RTACoordinator) pairTwoHumansFromQueueLocked(h *RTAHandler, firstTicket
 		return
 	}
 	seasonID := int32(0)
+	var systemBans []int32
 	if c.cfg != nil {
-		if active, ok := c.cfg.ActiveRTASeason(nowSec); ok {
-			seasonID = active.ID
-		}
+		res := c.cfg.ResolveRTAAt(nowSec)
+		seasonID = res.SeasonID
+		systemBans = append([]int32(nil), res.BanList...)
 	}
 	battleID := int32(23999997)
 	if c.cfg != nil && seasonID > 0 {
@@ -444,6 +516,7 @@ func (c *RTACoordinator) pairTwoHumansFromQueueLocked(h *RTAHandler, firstTicket
 		battleID:      battleID,
 		status:        rtaPhaseEnter,
 		phaseDeadline: nowSec + rtaEnterRoomTimeoutS,
+		systemBans:    systemBans,
 		sides:         [2]*liveRTASide{s0, s1},
 	}
 	c.rooms[roomID] = room
@@ -676,12 +749,28 @@ func (c *RTACoordinator) spawnSoloBotRoom(ticket *rtaMatchTicket, now time.Time)
 	} else {
 		sides = [2]*liveRTASide{humanSide, botSide}
 	}
+	var systemBans []int32
+	if c.cfg != nil {
+		res := c.cfg.ResolveRTAAt(nowSec)
+		if !res.Open {
+			c.mu.Unlock()
+			return
+		}
+		if res.SeasonID > 0 {
+			seasonID = res.SeasonID
+		}
+		if res.Season != nil && res.Season.BattleFrenzy > 0 {
+			battleID = res.Season.BattleFrenzy
+		}
+		systemBans = append([]int32(nil), res.BanList...)
+	}
 	room := &liveRTARoom{
 		roomID:         roomID,
 		seasonID:       seasonID,
 		battleID:       battleID,
 		status:         rtaPhaseEnter,
 		phaseDeadline:  nowSec + rtaEnterRoomTimeoutS,
+		systemBans:     systemBans,
 		sides:          sides,
 		humanRecentBan: humanRecentBan,
 		humanRoster:    humanRoster,
@@ -747,21 +836,26 @@ func (c *RTACoordinator) buildBotBPContextLocked(room *liveRTARoom, bot, human *
 	}
 	var humanPreBans []int32
 	var humanPicks []model.RTAPick
+	var humanObservedPicks []int32
 	if human != nil {
 		humanPreBans = append([]int32(nil), human.preBans...)
 		humanPicks = append([]model.RTAPick(nil), human.picks...)
+		if human.uid > 0 {
+			humanObservedPicks = c.snapshotBotHistoryLocked(human.uid).HumanObservedPicks
+		}
 	}
 	return rtaBotBPContext{
-		Cfg:            c.cfg,
-		SystemBans:     append([]int32(nil), room.systemBans...),
-		BotPreBans:     append([]int32(nil), bot.preBans...),
-		HumanPreBans:   humanPreBans,
-		BotPicks:       append([]model.RTAPick(nil), bot.picks...),
-		HumanPicks:     humanPicks,
-		HumanRecentBan: append([]int32(nil), room.humanRecentBan...),
-		HumanRoster:    append([]model.RTAPick(nil), room.humanRoster...),
-		PreBanNum:      preBanNum,
-		BotIsFirstPick: bot.isFirstPick,
+		Cfg:                c.cfg,
+		SystemBans:         append([]int32(nil), room.systemBans...),
+		BotPreBans:         append([]int32(nil), bot.preBans...),
+		HumanPreBans:       humanPreBans,
+		BotPicks:           append([]model.RTAPick(nil), bot.picks...),
+		HumanPicks:         humanPicks,
+		HumanRecentBan:     append([]int32(nil), room.humanRecentBan...),
+		HumanObservedPicks: humanObservedPicks,
+		HumanRoster:        nil, // 公平信息边界：线上房间绝不向 PreBan 透视人类未公开机库
+		PreBanNum:          preBanNum,
+		BotIsFirstPick:     bot.isFirstPick,
 	}
 }
 
@@ -854,7 +948,7 @@ func (c *RTACoordinator) driveBotBPLocked(room *liveRTARoom, now time.Time, push
 		}
 		if human.trimDone && bot.trimDone {
 			if bot.botProfile != nil {
-				c.recordBotHistoryLocked(human.uid, bot.botProfile.Strategy, bot.picks)
+				c.recordBotHistoryLocked(human.uid, bot.botProfile.Strategy, bot.botProfile.Name, bot.picks, human.picks)
 			}
 			room.status = rtaPhaseStart
 			room.phaseDeadline = nowSec + int64(rtaSettingInt("battleLoadingTime", rtaBattleLoadTimeoutS))
@@ -951,7 +1045,7 @@ func (c *RTACoordinator) handleBPTimeoutLocked(room *liveRTARoom, now time.Time,
 				bot.botSrc = rtaBotBuildSquadSource(bot.botProfile, bot.picks)
 			}
 			if human != nil && bot.botProfile != nil {
-				c.recordBotHistoryLocked(human.uid, bot.botProfile.Strategy, bot.picks)
+				c.recordBotHistoryLocked(human.uid, bot.botProfile.Strategy, bot.botProfile.Name, bot.picks, human.picks)
 			}
 		}
 		c.clearBotBPScheduleLocked(room)
@@ -1458,8 +1552,8 @@ func (h *RTAHandler) LiveHandleRoundStart(uid int32, round int32) ([]byte, bool)
 	if room.sides[idx] != nil {
 		room.sides[idx].disconnectedAt = 0
 	}
-	reconnectPending := consumeReconnectRoundSync(b, idx)
-	if b.roundStartSent && (b.engine.Round == round || b.awaitingRoundEnd || reconnectPending) {
+	consumeReconnectRoundSync(b, idx)
+	if b.roundStartSent {
 		// 重连/重复 6015：仅补给当前请求的玩家重推当前轮 6016（不再推进时间轴，不重置 roundReady/skillCastThisAct）
 		push := c.buildProjectedRoundStartPush(room, b)
 		if raw, err := proto.Marshal(push); err == nil {
@@ -1581,7 +1675,7 @@ func (h *RTAHandler) LiveHandleRoundSkill(uid int32, agID, selectIdx, useIdx, ro
 	}
 
 	// 校验轮次与当前行动者归属
-	if !b.roundStartSent || b.skillCastThisAct || b.awaitingRoundEnd {
+	if !b.roundStartSent || b.skillCastThisAct || b.awaitingRoundEnd || b.botActInFlight {
 		empty := b.engine.BuildEmptyRoundSkillPush()
 		if empty != nil && empty.CombatRoundDataBag != nil {
 			rewriteRoundBagSides(empty.CombatRoundDataBag, b.internalSideA, b.wireSideA, b.wireSideB)
@@ -1677,9 +1771,15 @@ func (h *RTAHandler) LiveHandleRoundSkill(uid int32, agID, selectIdx, useIdx, ro
 	return rb, selfPush, true
 }
 
-// executeBotTurnLocked 在持有 c.mu 时通过统一 5 档战术 AI（异常自动回落 RTAAutoActLocked）驱动 Bot 出招并广播 6018；
+// commitBotTurnDecisionLocked 在持有 c.mu 时提交已在锁外计算完成的 Bot 战术决策（含认输、技能执行与 6018 广播）；
 // 若命中必败/超长僵局认输条件则返回 true，交由外层 tick 在锁外推送 300015(win=1, isSurrender=true)。
-func (c *RTACoordinator) executeBotTurnLocked(room *liveRTARoom, nowSec int64, pushes *[]rtaPendingPush) bool {
+func (c *RTACoordinator) commitBotTurnDecisionLocked(
+	room *liveRTARoom,
+	opts combat.RTABotAIOptions,
+	dec combat.RTABotTurnDecision,
+	nowSec int64,
+	pushes *[]rtaPendingPush,
+) bool {
 	b := room.battle
 	if b == nil || b.engine == nil || b.skillCastThisAct || b.awaitingRoundEnd {
 		return false
@@ -1689,28 +1789,18 @@ func (c *RTACoordinator) executeBotTurnLocked(room *liveRTARoom, nowSec int64, p
 
 	// 仅在双方加载完毕且已下发 6016（客户端已解除 RTABlocker）后的 Bot 自身回合评估认输，
 	// 严格遵守客户端 CDN v106067 300015(win=1, isSurrender=true) 安全契约（不发 6018/6008_S2C）。
-	if c.botSurrenderEnabled && b.loaded[0] && b.loaded[1] && humanSide != nil && humanSide.uid > 0 {
-		botUnitSide := combat.UnitSide(b.internalSideA)
-		if room.botSideIndex() == 1 {
-			botUnitSide = combat.SideEnemy
-		}
-		if b.engine.ShouldRTABotSurrenderLocked(botUnitSide, b.engine.Round, b.botTurnCount) {
-			b.skillCastThisAct = true
-			b.awaitingRoundEnd = true
-			b.turnDeadline = 0
-			b.botActAtMs = 0
-			log.Printf("[RTA-BOT] room=%d sid=%s round=%d botTurns=%d 触发必败/僵局安全认输 -> human=%d",
-				room.roomID, b.engine.SessionID, b.engine.Round, b.botTurnCount, humanSide.uid)
-			return true
-		}
+	if dec.ShouldSurrender && c.botSurrenderEnabled && b.loaded[0] && b.loaded[1] && humanSide != nil && humanSide.uid > 0 {
+		b.skillCastThisAct = true
+		b.awaitingRoundEnd = true
+		b.turnDeadline = 0
+		b.botActAtMs = 0
+		log.Printf("[RTA-BOT] room=%d sid=%s round=%d botTurns=%d 触发必败/僵局安全认输 -> human=%d",
+			room.roomID, b.engine.SessionID, b.engine.Round, b.botTurnCount, humanSide.uid)
+		return true
 	}
 
-	tactLevel := combat.RTATacticalLevelGrandmaster
-	apexMode := false
-	if botSide != nil && botSide.botProfile != nil {
-		tactLevel = botSide.botProfile.Tier.tacticalLevel()
-		apexMode = botSide.botProfile.Tier.isApexOrHigher()
-	}
+	tactLevel := opts.TacticalLevel
+	apexMode := opts.ApexMode
 	var humanAliveBefore int
 	if c.humanLikePacing && b.botEmoteCount < 2 {
 		humanUnitSide := combat.SideEnemy
@@ -1723,11 +1813,7 @@ func (c *RTACoordinator) executeBotTurnLocked(room *liveRTARoom, nowSec int64, p
 	var res *combat.SkillExecutionResult
 	b.engine.SkillFWWithLive(func(rt *combat.SkillFWLiveRuntime) {
 		key := fmt.Sprintf("rta-bot:room%d:act%d", room.roomID, b.currentActSeq)
-		res = b.engine.RTABotActWithOptionsLocked(rt, key, combat.RTABotAIOptions{
-			ApexMode:         apexMode,
-			TacticalLevel:    tactLevel,
-			UseTacticalLevel: true,
-		})
+		res = b.engine.ExecuteRTABotChosenActionLocked(rt, key, dec, opts)
 	})
 	b.skillCastThisAct = true
 	b.awaitingRoundEnd = true
@@ -1833,7 +1919,13 @@ func (c *RTACoordinator) autoActTurnTimeoutLocked(room *liveRTARoom, nowSec int6
 	var res *combat.SkillExecutionResult
 	b.engine.SkillFWWithLive(func(rt *combat.SkillFWLiveRuntime) {
 		key := fmt.Sprintf("rta-timeout:room%d:act%d", room.roomID, b.currentActSeq)
-		res = b.engine.RTAAutoActLocked(rt, key)
+		// 15s 超时托管升级为轻量级战术 AI（Veteran + 公平视野，异常自动回落 RTAAutoActLocked），
+		// 避免超时托管把大招砸进无敌/闪避或在高阶狂暴空放 0 治疗技能。
+		res = b.engine.RTABotActWithOptionsLocked(rt, key, combat.RTABotAIOptions{
+			UseTacticalLevel: true,
+			TacticalLevel:    combat.RTATacticalLevelVeteran,
+			FairBeliefMode:   true,
+		})
 	})
 	b.skillCastThisAct = true
 	b.awaitingRoundEnd = true
@@ -1928,20 +2020,21 @@ func (h *RTAHandler) LiveHandleRoundEnd(uid int32, round int32) ([]byte, bool) {
 	if room.sides[1] != nil && room.sides[1].uid == uid {
 		idx = 1
 	}
-	if !b.awaitingRoundEnd {
-		// 重复或过早 6019：只回 ACK+6020 防止卡死
+	if round != b.engine.Round || !b.awaitingRoundEnd {
+		// A retry for the just-completed nonterminal round may have missed
+		// 6020. Never count it against the next barrier or advance either side
+		// for a future or premature request.
+		replay := round > 0 && round == b.engine.Round-1
 		c.mu.Unlock()
-		if reRaw, err := proto.Marshal(&pb.RoundEnd_S2C_Push{Round: proto.Int32(round), HasResult: proto.Bool(false)}); err != nil {
-			log.Printf("[RTA] 6020 early RoundEndPush marshal failed uid=%d: %v", uid, err)
-		} else {
-			c.emit([]rtaPendingPush{{uid: uid, cmdID: int32(pb.Cmd_RoundEndPush), body: reRaw}})
+		if replay {
+			if raw, err := proto.Marshal(&pb.RoundEnd_S2C_Push{Round: proto.Int32(round), HasResult: proto.Bool(false)}); err == nil {
+				c.emit([]rtaPendingPush{{uid: uid, cmdID: int32(pb.Cmd_RoundEndPush), body: raw}})
+			} else {
+				log.Printf("[RTA] 6020 retry marshal failed uid=%d: %v", uid, err)
+			}
 		}
 		ack, err := proto.Marshal(&pb.RoundEnd_S2C{ErrorCode: proto.Int32(int32(pb.Err_Success))})
-		if err != nil {
-			log.Printf("[RTA] 6019 early RoundEnd_S2C marshal failed uid=%d: %v", uid, err)
-			return nil, false
-		}
-		return ack, true
+		return ack, err == nil
 	}
 
 	b.roundEnded[idx] = true

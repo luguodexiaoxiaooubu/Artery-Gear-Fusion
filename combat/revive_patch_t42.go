@@ -23,13 +23,12 @@ import (
 )
 
 const (
-	t42ReviveSingleSkill = 15010103 // 守护魔法：单个友方满血复活 + 无敌 / 无死亡时清减益+应急
+	t42ReviveSingleSkill = 15010103 // 守护魔法：单个友方满血复活 + 无敌 / 无死亡时清全部减益+满血+1T无敌
 	t42ReviveAllSkill    = 15010803 // 不朽福音：全部可复活友方 20% MaxHP 复活 + 全队减益-1
 	t93ReviveTinySkill   = 15021503 // SP蕾拉：10% MaxHP 单体复活
 	t93PostHealSkill     = 15010801 // 节制阿尔玛 S1：攻击后自身+最低血友方 7% MaxHP 回血
 	t93PostHealRate      = 0.07
 	t93TinyReviveRate    = 0.10
-	t93EmergencyBuffID   = 50057310 // bsInfluence=5002 应急装置
 )
 
 type t42AttackReviveSpec struct {
@@ -110,7 +109,7 @@ func t42OwnsDesc2Payload(overviewID int32) bool {
 		return true
 	}
 	switch overviewID {
-	case 15021503, 15021506, 15021507, 15021509:
+	case t42ReviveSingleSkill, 15021503, 15021506, 15021507, 15021509:
 		return true
 	default:
 		return false
@@ -260,21 +259,7 @@ func (e *CombatEngine) t42ReviveFighterLocked(f *CombatFighter, hp int32, res *S
 	if f.MaxHP > 0 && hp > f.MaxHP {
 		hp = f.MaxHP
 	}
-	// 清掉阵亡前留下的临时状态；先还原变身前基态技能与 ShowID（B7），再由 attachPassivesForLocked 幂等重装基态被动，
-	// 防止菲蒂 15001606 形态被动（50016311/50016312）或修罗/辛迪形态技能残留进 Patchlist。
-	e.removeFighterBuffsLocked(f, "revive_reset", func(*CombatBuff) bool { return true })
-	f.Shield = 0
-	f.ShieldBuffBacked = 0
-	f.supportRogueShields = nil
-	f.GuardEnergy = 0
-	f.IsDead = false
-	f.HP = hp
-	f.Proceeding = 0
-	markUnitRevivedLocked(f)
-	e.revertFighterMorphToBaseLocked(f)
-	e.attachPassivesForLocked(f)
-	e.applyEquipmentSuitPassivesForFighterLocked(f, false)
-	e.applyRankAuraBuffsCore()
+	e.resetRevivedFighterLocked(f, hp)
 	e.refreshSupportRogueAuraForReviveLocked(f)
 	f.SkillListPb = BuildSkillListPb(f, e.Players, e.Enemies)
 	e.noteSpawnedLocked(f)
@@ -295,7 +280,11 @@ func (e *CombatEngine) t42ApplyReviveActiveBuffsLocked(actor *CombatFighter, sk 
 	if actor == nil || sk == nil || target == nil || target.IsDead {
 		return
 	}
-	for _, sp := range ActiveBuffSpecsForSkill(sk.OverviewID, sk.SkillLevel) {
+	lv := sk.SkillLevel
+	if lv <= 0 {
+		lv = 1
+	}
+	for _, sp := range ActiveBuffSpecsForSkill(sk.OverviewID, lv) {
 		if sp.StateID <= 0 {
 			continue
 		}
@@ -312,6 +301,7 @@ func (e *CombatEngine) t42ApplyReviveActiveBuffsLocked(actor *CombatFighter, sk 
 		spec.Label = "t42revive:" + itoa32(sk.OverviewID)
 		spec.SourceSide = actor.Side
 		spec.SourcePos = actor.Position
+		spec.SkipFirstTick = target == actor && e.CurrentActor == actor
 		e.applyBuffLocked(target.Side, target.Position, spec)
 	}
 }
@@ -339,8 +329,9 @@ func (e *CombatEngine) t42SpawnedFightersLocked() []*CombatFighter {
 	return out
 }
 
-// t93NoDeadSupportLocked：15010103 无死亡目标时，指定存活己方清全部减益、
-// 恢复全部生命并挂应急装置；不得误改未选中的队友，也不得生成复活 patchlist。
+// t93NoDeadSupportLocked：15010103 无死亡目标时，按实机 I18n 原文对指定存活己方
+// 清除全部减益、恢复全部生命并赋予 1 回合〈无敌〉（不再硬编码旧表应急装置 50057310）；
+// 不得误改未选中的队友，也不得生成复活 patchlist。
 func (e *CombatEngine) t93NoDeadSupportLocked(actor *CombatFighter, sk *CombatSkill, targetPos int32, res *SkillExecutionResult) {
 	if e == nil || actor == nil || sk == nil {
 		return
@@ -352,14 +343,7 @@ func (e *CombatEngine) t93NoDeadSupportLocked(actor *CombatFighter, sk *CombatSk
 			continue
 		}
 		e.ExecuteDispelLocked(target, 2, 0)
-		spec := BuffSpecFromConfig(t93EmergencyBuffID, 1)
-		if spec == nil {
-			spec = &BuffSpec{StateID: t93EmergencyBuffID, Duration: 1}
-		}
-		spec.Label = "text:t93:emergency"
-		spec.SourceSide = actor.Side
-		spec.SourcePos = actor.Position
-		e.applyBuffLocked(target.Side, target.Position, spec)
+		e.t42ApplyReviveActiveBuffsLocked(actor, sk, target)
 	}
 	// stParam=1 即恢复目标全部生命；沿用通用比例治疗链以保留禁疗与 TargetHit 口径。
 	e.healRatioLocked(actor, sk, targetPos, res)
@@ -459,9 +443,10 @@ func (e *CombatEngine) t93PostAttackHealLocked(actor *CombatFighter, res *SkillE
 			heal = 0
 		}
 		if heal > 0 {
-			f.HP += e.applyHealReceivedModifiersLocked(f, heal)
-			if f.HP > mhp {
-				f.HP = mhp
+			healing := settleHealing[int32](f.HP, e.applyHealReceivedModifiersLocked(f, heal), mhp)
+			f.HP = healing.After
+			if actual := healing.effective(); actual > 0 {
+				e.ensureDamageTelLocked().RecordHeal(actor, f, int64(actual))
 			}
 		}
 		res.TargetHits = append(res.TargetHits, e.healHit(f, heal))
@@ -681,5 +666,31 @@ func (e *CombatEngine) runT42PostAttackReviveLocked(actor *CombatFighter, sk *Co
 			hp = 1
 		}
 		e.t42ReviveFighterLocked(f, hp, res)
+	}
+}
+
+// Reset temporary combat state only on an actual revival. The caller
+// reapplies mode-specific auras and any effects granted by the revive.
+func (e *CombatEngine) resetRevivedFighterLocked(f *CombatFighter, hp int32) {
+	f.reviveSeq++
+	// 清掉阵亡前留下的临时状态；先还原变身前基态技能与 ShowID（B7），再由 attachPassivesForLocked 幂等重装基态被动，
+	// 防止菲蒂 15001606 形态被动（50016311/50016312）或修罗/辛迪形态技能残留进 Patchlist。
+	e.removeFighterBuffsLocked(f, "revive_reset", func(*CombatBuff) bool { return true })
+	f.FrozenStacks = 0
+	f.Shield = 0
+	f.ShieldBuffBacked = 0
+	f.supportRogueShields = nil
+	f.GuardEnergy = 0
+	f.IsDead = false
+	f.HP = hp
+	f.Proceeding = 0
+	markUnitRevivedLocked(f)
+	e.revertFighterMorphToBaseLocked(f)
+	e.attachPassivesForLocked(f)
+	e.applyEquipmentSuitPassivesForFighterLocked(f, false)
+	e.applyRankAuraBuffsCore()
+	// Temporary max HP may have expired. Clamp after rebuilding permanent effects.
+	if cap := f.EffectiveMaxHP(); cap > 0 && f.HP > cap {
+		f.HP = cap
 	}
 }

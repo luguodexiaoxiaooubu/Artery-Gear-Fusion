@@ -77,6 +77,12 @@ type SkillFWLiveProject func(*SkillFWLiveRuntime, *SkillFWLiveResult) []SkillFWI
 // SkillFWLiveResult is a retained terminal fact. Committed partial failures are
 // never returned to a legacy runner. Replay does not prepare, execute or project.
 type SkillFWLiveResult struct {
+	// Shared with the battle index so a reconstructed result with the same
+	// cast and settlement identity sees the original causal claims.
+	deliveries map[skillAllEventKey]bool
+	// Request.Skill holds the resolved definition. Retain the original key
+	// only when binding changed it, so the original request can replay.
+	ingressSkill         *SkillFWSkillKey
 	HitFacts             []SkillAllHitFact // committed authoritative hit snapshots, retained for replay
 	ApplicationStart     uint64            // original buff application sequence before this committed frame
 	Request              SkillFWLiveRequest

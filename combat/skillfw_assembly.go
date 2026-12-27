@@ -2,6 +2,7 @@ package combat
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -339,12 +340,7 @@ func skillFWFreezeSkillOwnership(
 	preIssues []SkillFWIssue,
 ) ([]SkillFWOwnershipEntry, []SkillFWIssue) {
 	if len(SkillFWValidateSkillKey(sk)) > 0 || sk.Level <= 0 {
-		reason := skillFWJoinIssueCodes(preIssues, string(SkillFWCodeUnknownDomain))
-		return []SkillFWOwnershipEntry{{
-			Effect: SkillFWEffectKey{Skill: sk, Slot: 0},
-			Owner:  SkillFWOwnLegacy,
-			Reason: reason,
-		}}, nil
+		return skillFWFreezeFallback(sk, preIssues, nil, SkillFWCodeUnknownDomain)
 	}
 
 	var effDecs []SkillFWEnableDecision
@@ -371,66 +367,59 @@ func skillFWFreezeSkillOwnership(
 			"skill definition missing for assembly",
 			true,
 		)
-		combined := append(append([]SkillFWIssue{}, preIssues...), miss)
-		return []SkillFWOwnershipEntry{{
-			Effect: SkillFWEffectKey{Skill: sk, Slot: 0},
-			Owner:  SkillFWOwnLegacy,
-			Reason: skillFWJoinIssueCodes(combined, string(SkillFWCodeMissingRow)),
-		}}, []SkillFWIssue{miss}
+		return skillFWFreezeFallback(sk, preIssues, []SkillFWIssue{miss}, SkillFWCodeMissingRow)
 	}
 
+	if len(effDecs) == 0 {
+		return skillFWFreezeFallback(sk, preIssues, gateIssues, SkillFWCodeMissingRow)
+	}
 	preBlocked := skillFWHasBlockingIssue(preIssues)
 	preReason := skillFWJoinIssueCodes(preIssues, "")
 
-	if len(effDecs) == 0 {
-		return []SkillFWOwnershipEntry{{
-			Effect: SkillFWEffectKey{Skill: sk, Slot: 0},
-			Owner:  SkillFWOwnLegacy,
-			Reason: skillFWJoinIssueCodes(append(append([]SkillFWIssue{}, preIssues...), gateIssues...), string(SkillFWCodeMissingRow)),
-		}}, gateIssues
-	}
-
 	entries := make([]SkillFWOwnershipEntry, 0, len(effDecs))
 	for _, dec := range effDecs {
-		owner := dec.Owner
-		reason := "gate_passed"
-		if preBlocked {
-			owner = SkillFWOwnLegacy
-			reason = preReason
-		} else if !dec.Enabled {
-			owner = SkillFWOwnLegacy
-			reason = skillFWJoinIssueCodes(dec.Issues, string(SkillFWCodeUnknownDomain))
-		}
-		entries = append(entries, SkillFWOwnershipEntry{
-			Effect: dec.Key,
-			Owner:  owner,
-			Reason: reason,
-		})
+		entries = append(entries, skillFWFreezeEffect(dec, preBlocked, preReason))
 	}
 	return entries, gateIssues
 }
 
 func skillFWGateSkillEffects(defs SkillFWDefinitionSource, def SkillFWDefinition) ([]SkillFWEnableDecision, []SkillFWIssue) {
 	if egs, ok := defs.(skillFWEffectGateSource); ok {
-		return egs.GateEffects(def)
+		// A custom source may reuse its diagnostics. Do not hand borrowed
+		// storage to assembly callers that may annotate or change the result.
+		decisions, issues := egs.GateEffects(def)
+		return decisions, slices.Clone(issues)
 	}
 	skillDec, skillIssues := defs.GateSkill(def)
 	effDecs, effIssues := SkillFWEnableGateEffects(def)
-	mergedAll := skillFWMergeUniqueIssues(skillIssues, effIssues)
-	if !skillDec.Enabled && len(skillDec.Issues) > 0 {
+	// A basic source may report diagnostics in either result. A blocking
+	// issue wins over a contradictory success flag, only for its own scope.
+	skillIssues = skillFWMergeUniqueIssues(skillIssues, skillDec.Issues)
+	if !skillDec.Enabled || skillFWHasBlockingIssue(skillIssues) {
+		vetoed := false
 		for i := range effDecs {
-			for _, si := range skillDec.Issues {
-				if si.Key == effDecs[i].Key || si.Key.Slot == 0 && si.Key.Skill == def.Key {
-					effDecs[i].Issues = skillFWMergeUniqueIssues(effDecs[i].Issues, []SkillFWIssue{si})
+			d := &effDecs[i]
+			for _, si := range skillIssues {
+				if si.Key == d.Key || (si.Key.Skill == def.Key && si.Key.Slot == 0) {
+					d.Issues = skillFWMergeUniqueIssues(d.Issues, []SkillFWIssue{si})
 					if si.Blocking {
-						effDecs[i].Enabled = false
-						effDecs[i].Owner = SkillFWOwnLegacy
+						*d = skillFWDecision(d.Key, false, d.Issues)
+						vetoed = true
 					}
 				}
 			}
 		}
+		if !skillDec.Enabled && !vetoed && len(effDecs) > 0 {
+			// An explicit rejection without any applicable blocking reason cannot
+			// authorize the local definition. The source has no per-slot gate.
+			veto := SkillFWNewIssue(SkillFWClsValidation, SkillFWCodeUnknownDomain, SkillFWEffectKey{Skill: def.Key}, "definition source declined skill without a matching blocking issue", true)
+			skillIssues = append(skillIssues, veto)
+			for i, d := range effDecs {
+				effDecs[i] = skillFWDecision(d.Key, false, append(d.Issues, veto))
+			}
+		}
 	}
-	return effDecs, mergedAll
+	return effDecs, skillFWMergeUniqueIssues(skillIssues, effIssues)
 }
 
 func skillFWJoinIssueCodes(issues []SkillFWIssue, fallback string) string {

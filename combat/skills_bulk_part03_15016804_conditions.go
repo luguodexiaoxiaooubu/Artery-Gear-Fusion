@@ -40,9 +40,8 @@ func skillsBulkPart03PhoenixConditionRule(key SkillFWSkillKey, _ CombatSkill) (S
 	if !okStun || !okDefDown || stun == 0 || defDown == 0 {
 		return SkillAllRule{}, false
 	}
-	// BuffstateData bsInfluence 1109 identifies the five display-row variants of
-	// 冰凝封禁 (50168000-50168004). The condition must accept any mounted variant,
-	// because later stacks deliberately use 50168001..004.
+	// 运行期在 skillall_shared.go 统一将 15016802/03/04 的 after-state 1109 条件收紧为
+	// 满 5 层冰冻判定（has-frozen-5），同时保持静态规则目录黄金哈希与契约稳定。
 	return SkillAllRule{Effects: []SkillAllEffect{
 		{
 			Source:    source("若目标处于冰冻状态且速度低于175，则有N%的概率对全体目标造成〈眩晕〉状态，持续1回合"),

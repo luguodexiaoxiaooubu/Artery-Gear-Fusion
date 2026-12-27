@@ -184,7 +184,9 @@ type rtaUnitCache struct {
 	overchargeDR       float64
 	oathCritRes        int32
 	oathCritMit        int32
+	superCatCritMit    int32
 	oathCounterBps     int32
+	healRecvMul        float64 // 受治疗量最终倍率（含 RTA 狂暴 -5%..-100% 与减疗状态）
 	directCounterBps   int32
 	namedCounter       bool
 	evasion51300033    int32
@@ -265,6 +267,8 @@ type rtaTurnCache struct {
 	enemyPrishiaS2Lv           int32
 
 	basicKillMask uint16
+	frenzyStage   int32 // RTA 危险度上升阶段 (0=无, 1..11)
+	fairBelief    bool  // true=不透视敌方未暴露暗装/誓约/猫球
 	tlSnap        rtaTimelineSnapshot
 	basePlan      rtaTimelinePlan
 }
@@ -331,13 +335,28 @@ func (e *CombatEngine) ChooseApexRTAActionLocked(actor *CombatFighter) (skillPos
 // ChooseRTAActionWithLevelLocked 按结构化 5 档战术等级（0=Rookie, 1=Veteran, 2=Grandmaster, 3=Apex, 4=Mythic）
 // 统一走栈缓存战术引擎决策，保证所有等级无机制损坏且随搜索深度阶梯增强。
 func (e *CombatEngine) ChooseRTAActionWithLevelLocked(actor *CombatFighter, level uint8) (skillPos int32, targetPos int32, ok bool) {
+	return e.ChooseRTAActionWithOptionsLocked(actor, RTABotAIOptions{
+		UseTacticalLevel: true,
+		TacticalLevel:    level,
+		ApexMode:         level >= RTATacticalLevelApex,
+	})
+}
+
+// ChooseRTAActionWithOptionsLocked 按完整 RTABotAIOptions（含 FairBeliefMode / ShadowRollout）决策。
+func (e *CombatEngine) ChooseRTAActionWithOptionsLocked(actor *CombatFighter, opts RTABotAIOptions) (skillPos int32, targetPos int32, ok bool) {
+	level := opts.TacticalLevel
 	if level > RTATacticalLevelMythic {
 		level = RTATacticalLevelMythic
 	}
-	return e.chooseApexRTAActionWithLevelLocked(actor, level)
+	return e.chooseApexRTAActionWithOptionsLocked(actor, level, opts, rtaDefaultPolicy(level))
 }
 
-// chooseApexRTAActionWithLevelLocked 统一 5 档 RTA 战中战术 AI 主引擎。
+// chooseApexRTAActionWithLevelLocked 保留内部调用兼容包装。
+func (e *CombatEngine) chooseApexRTAActionWithLevelLocked(actor *CombatFighter, level uint8) (skillPos int32, targetPos int32, ok bool) {
+	return e.chooseApexRTAActionWithOptionsLocked(actor, level, RTABotAIOptions{}, rtaDefaultPolicy(level))
+}
+
+// chooseApexRTAActionWithOptionsLocked 统一 5 档 RTA 战中战术 AI 主引擎。
 //
 // 纯只读评估、零 RNG、零 actorKeyCache 写入：
 //  1. 一次构建栈上 rtaTurnCache 消除重复配表/Buff 扫描；
@@ -345,7 +364,7 @@ func (e *CombatEngine) ChooseRTAActionWithLevelLocked(actor *CombatFighter, leve
 //     Level 2 (Grandmaster) + 轻量对称 Minimax(0.25) + 基础陷阱安全；
 //     Level 3 (Apex) Top-K=4 跨单位 2-ply + 对称 Minimax(0.60) + 全反制陷阱 + 选择性 3-ply；
 //     Level 4 (Mythic) Top-K=6 跨单位 2-ply + 对称 Minimax(0.65) + 全 3-ply + 变身后 Ply-2 + 严格省大。
-func (e *CombatEngine) chooseApexRTAActionWithLevelLocked(actor *CombatFighter, level uint8) (skillPos int32, targetPos int32, ok bool) {
+func (e *CombatEngine) chooseApexRTAActionWithOptionsLocked(actor *CombatFighter, level uint8, opts RTABotAIOptions, policy rtaPolicy) (skillPos int32, targetPos int32, ok bool) {
 	if e == nil || actor == nil || actor.IsDead || IsFighterStunned(actor) {
 		return 0, 0, false
 	}
@@ -369,11 +388,16 @@ func (e *CombatEngine) chooseApexRTAActionWithLevelLocked(actor *CombatFighter, 
 	lvlCfg := rtaConfigForLevel(level)
 
 	var tc rtaTurnCache
+	tc.fairBelief = opts.FairBeliefMode
 	e.rtaBuildTurnCacheLocked(actor, &tc)
 	if tc.aliveCnt[1] == 0 {
 		return 0, 0, false
 	}
 
+	var plan rtaMatchPlan
+	if level >= RTATacticalLevelApex && opts.FairBeliefMode {
+		plan = e.rtaReadPlan(&tc)
+	}
 	// Ply 1：评估全部合法 (skill, anchor)，严格保持技能多样性（每个合法技能保留最优锚点）。
 	var allCands [32]rtaApexCand
 	nAll := 0
@@ -403,6 +427,11 @@ func (e *CombatEngine) chooseApexRTAActionWithLevelLocked(actor *CombatFighter, 
 				extraSide:   exSide,
 				extraPos:    exPos,
 			}
+			if level >= RTATacticalLevelGrandmaster {
+				sc += policy.combo*rtaComboValue(&tc, &allCands[idx]) + policy.plan*plan.value(&tc, &allCands[idx])
+			}
+			sc += opts.Style.preference(&tc, &allCands[idx], level)
+			allCands[idx].ply1Score = sc
 			nAll++
 			if prev := bestPerSkill[si]; prev < 0 || sc > allCands[prev].ply1Score+1e-6 ||
 				(math.Abs(sc-allCands[prev].ply1Score) <= 1e-6 &&
@@ -499,8 +528,7 @@ func (e *CombatEngine) chooseApexRTAActionWithLevelLocked(actor *CombatFighter, 
 	}
 
 	// Ply 2（自身/跨单位队友连携 + 对称敌方 Minimax）+ 选择性/完整 Ply 3（追加回合链）
-	bestTotal := -1e18
-	var bestCand *rtaApexCand
+	var topTotals [rtaApexMaxTopK]float64
 
 	for ti := 0; ti < nTop; ti++ {
 		c := &allCands[topIdx[ti]]
@@ -626,6 +654,19 @@ func (e *CombatEngine) chooseApexRTAActionWithLevelLocked(actor *CombatFighter, 
 			}
 		}
 
+		topTotals[ti] = total
+	}
+
+	// Apex/Mythic 关键回合轻量真引擎沙盒推演 + 顺/逆风 Expectimax 校准（严守 3.5ms 预算与公平信念边界）
+	if opts.EnableShadowSim && level >= RTATacticalLevelApex && nTop >= 2 {
+		e.applyShadowRolloutExpectimaxLocked(actor, allCands[:nAll], topIdx[:nTop], topTotals[:nTop], &tc, level, policy)
+	}
+
+	bestTotal := -1e18
+	var bestCand *rtaApexCand
+	for ti := 0; ti < nTop; ti++ {
+		c := &allCands[topIdx[ti]]
+		total := topTotals[ti]
 		if bestCand == nil || total > bestTotal+1e-6 ||
 			(math.Abs(total-bestTotal) <= 1e-6 &&
 				rtaActionTieBreakBetter(c.sk, c.anchor.pos, bestCand.sk, bestCand.anchor.pos)) {
@@ -672,7 +713,7 @@ func (e *CombatEngine) evalApexSymmetricEnemyThreatLocked(
 		if !eu.alive || (eu.flags&rtaFlagStunned) != 0 {
 			continue
 		}
-		r := e.bestApexEnemyReplyLocked(st.fighter, delta, tc)
+		r := e.bestApexEnemyReplyLocked(eu.fighter, delta, tc)
 		if activeEnemies == 0 {
 			total += r
 		} else {
@@ -883,6 +924,11 @@ func (e *CombatEngine) rtaBuildTurnCacheLocked(actor *CombatFighter, tc *rtaTurn
 				continue
 			}
 			u := &tc.units[sideIdx][pos]
+			if tc.fairBelief && sideIdx == 1 {
+				visible := *f
+				maskRTAEnemyGear(&visible, e.rtaBeliefUnitReadOnlyLocked(f))
+				f = &visible
+			}
 			u.fighter = f
 			u.pos = pos
 			u.maxHP = f.EffectiveMaxHP()
@@ -1228,13 +1274,23 @@ func (e *CombatEngine) rtaBuildTurnCacheLocked(actor *CombatFighter, tc *rtaTurn
 			if t320IgnoresElementCounter(f) || fighterIgnoresElementBeats(f) {
 				flags |= rtaFlagIgnoresElem
 			}
-			if hasT52SuitBuff(f, SuitBuffPenetrate) {
-				flags |= rtaFlagSuitPenetrate
+			hideEnemyGear := tc.fairBelief && sideIdx == 1
+			var bel *rtaUnitBelief
+			if hideEnemyGear {
+				bel = e.rtaBeliefUnitReadOnlyLocked(f)
 			}
-			if hasT52SuitBuff(f, SuitBuffVulnerable) {
-				flags |= rtaFlagSuitVulnerable
+			oathRevealed := !hideEnemyGear
+			hitsObserved := !hideEnemyGear || (bel != nil && bel.observedHitsTaken > 0)
+
+			if !hideEnemyGear {
+				if hasT52SuitBuff(f, SuitBuffPenetrate) {
+					flags |= rtaFlagSuitPenetrate
+				}
+				if hasT52SuitBuff(f, SuitBuffVulnerable) {
+					flags |= rtaFlagSuitVulnerable
+				}
 			}
-			if len(f.OathRippleIDs) > 0 {
+			if oathRevealed && len(f.OathRippleIDs) > 0 {
 				flags |= rtaFlagHasOath
 				u.oathCritRes = oathCritResPermyriad(f)
 				u.oathCritMit = oathCritMitPermille(f)
@@ -1242,20 +1298,32 @@ func (e *CombatEngine) rtaBuildTurnCacheLocked(actor *CombatFighter, tc *rtaTurn
 			}
 			u.flags = flags
 
-			u.evasionPermille = effectiveFlatAttrFighter(0, f, config.BuffAttrEvasion, 0) + superCatEvasionPermille(f)
+			if hitsObserved {
+				u.evasionPermille = effectiveFlatAttrFighter(0, f, config.BuffAttrEvasion, 0) + superCatEvasionPermille(f)
+				u.superCatCritMit = superCatCritMitPermille(f)
+			} else {
+				u.evasionPermille = effectiveFlatAttrFighter(0, f, config.BuffAttrEvasion, 0)
+			}
 			u.hitRatePermille = fighterAttackHitRateBuffPermille(f) + superCatHitRatePermille(f) + oathHitRatePermille(f)
 			u.singleHitCap = e.rtaSingleHitDamageCapLocked(f)
+			u.healRecvMul = e.rtaEffectiveHealReceivedMulLocked(f)
 			if f.ID == 10040022 || f.ID == 10000190 || f.ID == 10000060 {
 				u.hasDeflectCtr = true
 			}
 
-			u.reactionCap = t61ReactionCapFor(f)
+			if hideEnemyGear {
+				if bel != nil {
+					u.reactionCap = bel.observedReactionCap
+				}
+			} else {
+				u.reactionCap = t61ReactionCapFor(f)
+			}
 			u.overchargeDR = t114OverchargeDRMul(f)
 			if u.overchargeDR <= 0 {
 				u.overchargeDR = 1.0
 			}
 
-			// 反击基础参数
+			// 反击基础参数（公平模式下未触发过反击前不偷看敌方隐藏反击套/猫球/誓约反击，仅用角色先验+可见 Buff/被动）
 			directBps := f.Counter + f.T114CounterBonus + superCatCounterPermyriad(f) + fighterCounterRateBuffPermyriad(f) + u.oathCounterBps
 			if f.T35ForceCounterOnce && directBps < 10000 {
 				directBps = 10000
@@ -1268,7 +1336,7 @@ func (e *CombatEngine) rtaBuildTurnCacheLocked(actor *CombatFighter, tc *rtaTurn
 			}
 			u.directCounterBps = directBps
 			u.namedCounter = b26NamedCounterSkill(f) != nil
-			if superCatCanonicalID(f.SuperCatBallID) == 51300033 {
+			if (!hideEnemyGear || (bel != nil && bel.observedSuperCatID == 51300033)) && superCatCanonicalID(f.SuperCatBallID) == 51300033 {
 				idx := superCatLvIdx(f.SuperCatSkillLv)
 				u.evasion51300033 = sc51300033Evasion[idx]
 				u.deflectCounterProb = (float64(sc51300033Evasion[idx]) / 1000.0) * (float64(sc51300033CounterProb[idx]) / 1000.0)
@@ -1484,7 +1552,14 @@ func (e *CombatEngine) rtaBuildTurnCacheLocked(actor *CombatFighter, tc *rtaTurn
 				critMul = 1.5
 			}
 			power := bestScale * bestReadyMult * (1.0 + critProb*(critMul-1.0))
-			cv := math.Min(power/75.0, 220.0)
+			// 使用软饱和曲线替代 220 硬上限，避免高练度 6★ 主 C 与副 C 撞上同一天花板而丢失主 C 优先级。
+			cv := power / 75.0
+			if cv > 200.0 {
+				cv = 200.0 + (cv-200.0)*0.30
+				if cv > 380.0 {
+					cv = 380.0
+				}
+			}
 			if hasReadyBigAttack {
 				cv += 55.0
 			}
@@ -1577,21 +1652,29 @@ func (e *CombatEngine) rtaBuildTurnCacheLocked(actor *CombatFighter, tc *rtaTurn
 					bestRate = pct / 100.0
 					bestProtPos = hPos
 				}
-				switch superCatCanonicalID(hf.SuperCatBallID) {
-				case 51300025:
-					if r := sc51300025Share[superCatLvIdx(hf.SuperCatSkillLv)]; r > bestRate {
-						bestRate = r
-						bestProtPos = hPos
+				hCatVisible := !(tc.fairBelief && sideIdx == 1)
+				if !hCatVisible {
+					if hBel := e.rtaBeliefUnitReadOnlyLocked(hf); hBel != nil && hBel.observedHitsTaken > 0 {
+						hCatVisible = true
 					}
-				case 51300036:
-					if r := sc51300036Share[superCatLvIdx(hf.SuperCatSkillLv)]; r > bestRate {
-						bestRate = r
-						bestProtPos = hPos
-					}
-				case 51300050:
-					if r := sc51300050Share[superCatLvIdx(hf.SuperCatSkillLv)]; r > bestRate {
-						bestRate = r
-						bestProtPos = hPos
+				}
+				if hCatVisible {
+					switch superCatCanonicalID(hf.SuperCatBallID) {
+					case 51300025:
+						if r := sc51300025Share[superCatLvIdx(hf.SuperCatSkillLv)]; r > bestRate {
+							bestRate = r
+							bestProtPos = hPos
+						}
+					case 51300036:
+						if r := sc51300036Share[superCatLvIdx(hf.SuperCatSkillLv)]; r > bestRate {
+							bestRate = r
+							bestProtPos = hPos
+						}
+					case 51300050:
+						if r := sc51300050Share[superCatLvIdx(hf.SuperCatSkillLv)]; r > bestRate {
+							bestRate = r
+							bestProtPos = hPos
+						}
 					}
 				}
 				// 5108 共感
@@ -1605,7 +1688,13 @@ func (e *CombatEngine) rtaBuildTurnCacheLocked(actor *CombatFighter, tc *rtaTurn
 				}
 				// 51300015 护主反击 & t296 护盾/无敌/站位护主反击
 				if (hu.flags & rtaFlagHardCC) == 0 {
-					if superCatCanonicalID(hf.SuperCatBallID) == 51300015 {
+					cat15Visible := !(tc.fairBelief && sideIdx == 1)
+					if !cat15Visible {
+						if hBel := e.rtaBeliefUnitReadOnlyLocked(hf); hBel != nil && hBel.observedSuperCatID == 51300015 {
+							cat15Visible = true
+						}
+					}
+					if cat15Visible && superCatCanonicalID(hf.SuperCatBallID) == 51300015 {
 						idx := superCatLvIdx(hf.SuperCatSkillLv)
 						if sc51300015SingleBps[idx] > max15Single {
 							max15Single = sc51300015SingleBps[idx]
@@ -1617,7 +1706,9 @@ func (e *CombatEngine) rtaBuildTurnCacheLocked(actor *CombatFighter, tc *rtaTurn
 							ally15Dmg += rtaQuickCounterHitEstimate(hf, actor, false)
 						}
 					}
-					for _, hsk := range hf.Skills {
+					var slots [8]int32
+					for _, slot := range skillFWLiveFighterSlotsInto(hf, slots[:0]) {
+						hsk := hf.Skills[slot]
 						if hsk == nil {
 							continue
 						}
@@ -1754,6 +1845,8 @@ func (e *CombatEngine) rtaBuildTurnCacheLocked(actor *CombatFighter, tc *rtaTurn
 		}
 	}
 
+	tc.frenzyStage = e.rtaActiveFrenzyStageLocked()
+
 	// 预计算普攻稳杀掩码（保守估算：要求低偏斜、有效暴击 >=90% 或按不暴击下限、并计入单次锁血与夜烬 β 盾）
 	if basic := chooseBasicAttack(actor); basic != nil && basic.BoxType == 1 && !basic.IsPassive {
 		bProf := analyzeRTASkillProfile(basic)
@@ -1769,20 +1862,16 @@ func (e *CombatEngine) rtaBuildTurnCacheLocked(actor *CombatFighter, tc *rtaTurn
 			}
 			estDmg := e.estimateApexSkillDamageLocked(actor, au, fu, basic, bProf, rtaApexBoardDelta{}, 0)
 			if !bProf.alwaysCrit && !bProf.cannotCrit && !actor.CritForbidden {
-				critBps := actor.Crit - fu.oathCritRes
-				if critBps < 9000 {
-					critProb := float64(critBps) / 10000.0
-					if critProb < 0 {
-						critProb = 0
+				elemRel := 0
+				if (fu.flags & rtaFlagIgnoresElem) == 0 {
+					if bProf.forceAdvantageElem || (e != nil && e.skillFullForceAdvantageElementLocked(actor, fu.fighter, basic)) {
+						elemRel = 1
+					} else {
+						elemRel = rtaElementBeats(actor.Element, fu.fighter.Element)
 					}
-					critMulRaw := actor.CritMul - fu.oathCritMit
-					if critMulRaw < 1100 {
-						critMulRaw = 1100
-					}
-					critMul := float64(critMulRaw) / 1000.0
-					if critMul < 1.5 && fu.oathCritMit == 0 {
-						critMul = 1.5
-					}
+				}
+				critProb, critMul := rtaEstimateCritStatsLocked(actor, fu.fighter, elemRel, fu.oathCritRes, fu.oathCritMit, fu.superCatCritMit, false, bProf)
+				if critProb < 0.90 {
 					if f := 1.0 + critProb*(critMul-1.0); f > 1.0 {
 						estDmg /= f
 					}
@@ -2019,10 +2108,7 @@ func (e *CombatEngine) estimateApexSkillDamageLocked(
 		def *= (1.0 - T61ExtraPierce)
 	}
 	def *= (1.0 - pierceFrac)
-	defFactor := 1.0 - def/(def+500.0)
-	if defFactor < 0.15 {
-		defFactor = 0.15
-	}
+	defFactor := DefenseMitigation(def)
 
 	// 属性克制（严格尊重 t320IgnoresElementCounter 与 10000216/10000097/10000090 必克属性）
 	elemRel := 0
@@ -2038,41 +2124,9 @@ func (e *CombatEngine) estimateApexSkillDamageLocked(
 		elemFactor = 1.25
 	}
 
-	// 双暴（含誓约「格挡」暴抗与「捍卫」爆伤缓和）
-	critBps := actor.Crit
-	if delta.active && actorSideIdx == 0 && au.pos >= 0 && au.pos < 16 && (delta.allyCritUpMask&(1<<uint(au.pos))) != 0 {
-		critBps += 3000
-	}
-	if !prof.alwaysCrit && tu.oathCritRes > 0 {
-		critBps -= tu.oathCritRes
-	}
-	critProb := float64(critBps) / 10000.0
-	if critProb < 0 {
-		critProb = 0
-	} else if critProb > 1 {
-		critProb = 1
-	}
-	critMulRaw := actor.CritMul
-	if delta.active && actorSideIdx == 0 && au.pos >= 0 && au.pos < 16 && (delta.allyCritUpMask&(1<<uint(au.pos))) != 0 {
-		critMulRaw += 300
-	}
-	if tu.oathCritMit > 0 {
-		critMulRaw -= tu.oathCritMit
-		if critMulRaw < 1100 {
-			critMulRaw = 1100
-		}
-	}
-	critMul := float64(critMulRaw) / 1000.0
-	if critMul < 1.5 && tu.oathCritMit == 0 {
-		critMul = 1.5
-	} else if critMul < 1.1 {
-		critMul = 1.1
-	}
-	if actor.CritForbidden || prof.cannotCrit {
-		critProb = 0
-	} else if prof.alwaysCrit {
-		critProb = 1.0
-	}
+	// 双暴（对齐 damage_kernel.go & buff_query.go：含 EffectiveCrit/Res/Taken、克制+15%暴击、超猫球+誓约暴伤减免）
+	addCritUp := delta.active && actorSideIdx == 0 && au.pos >= 0 && au.pos < 16 && (delta.allyCritUpMask&(1<<uint(au.pos))) != 0
+	critProb, critMul := rtaEstimateCritStatsLocked(actor, target, elemRel, tu.oathCritRes, tu.oathCritMit, tu.superCatCritMit, addCritUp, prof)
 	critFactor := 1.0 + critProb*(critMul-1.0)
 
 	// 元素逆克制(~50% 偏斜)与 BuffAttrEvasion 回避偏斜：偏斜失去暴击且吃偏斜倍率（skillfw_live_effects.go:594-616）
@@ -2133,9 +2187,9 @@ func (e *CombatEngine) estimateApexSkillDamageLocked(
 		extraMul *= 1.36
 	}
 	if sk.OverviewID == 15013903 && tu.shield > 0 { // 玉藻前 S3: 护盾值 300% 真伤贯穿
-		return basePower*defFactor*hitOutcomeFactor*extraMul + float64(tu.shield)*3.0
+		return basePower*defFactor*hitOutcomeFactor*extraMul*e.rtaFieldDamageAmpLocked(actor, target, sk, prof) + float64(tu.shield)*3.0
 	}
-	dmg := basePower * defFactor * hitOutcomeFactor * extraMul
+	dmg := basePower * defFactor * hitOutcomeFactor * extraMul * e.rtaFieldDamageAmpLocked(actor, target, sk, prof)
 	// 莱莎 EW+10..+30 S3 附加 42.4% 攻击力 70% 贯穿追加伤害（未偏斜时）
 	if sk.OverviewID == 15400112 || sk.OverviewID == 15400113 || sk.OverviewID == 15400114 {
 		splashDef := tu.def * 0.30
@@ -3191,6 +3245,38 @@ func rtaApexGrantsSelfExtraTurn(
 	}
 }
 
+// 希琳先群疗，再按当前生命绝对值选取一名其他队友。预测只读棋盘，不改战斗对象。
+// hpRemain 包含护盾，比较生命与计算已损生命前先扣除护盾。
+func apexHileenHeal(actor *CombatFighter, sk *CombatSkill, tc *rtaTurnCache, in *rtaApexBoardDelta) (hp [16]int32, target int32) {
+	for i := 0; i < tc.aliveCnt[0]; i++ {
+		pos := tc.alivePos[0][i]
+		u := &tc.units[0][pos]
+		if !u.alive {
+			continue
+		}
+		bit := uint16(1 << uint(pos))
+		cur := u.hp
+		if in.active && in.hpTouchedMask[0]&bit != 0 {
+			cur = max(0, in.hpRemain[0][pos]-u.shield)
+		}
+		hp[pos] = cur
+		if cur <= 0 {
+			continue
+		}
+		if u.flags&rtaFlagBanHeal == 0 || (in.active && in.cleansedAllyMask&bit != 0) {
+			// Use the same level-specific missing-HP formula and caster modifiers as the cast.
+			projected := CombatFighter{HP: cur, MaxHP: u.maxHP, Position: pos, Side: actor.Side}
+			if amount, ok := HealAmountForSkill(actor, &projected, sk); ok {
+				hp[pos] = cur + min(max(0, u.maxHP-cur), max(0, amount))
+			}
+		}
+		if pos != actor.Position && (target == 0 || hp[pos] < hp[target] || hp[pos] == hp[target] && pos < target) {
+			target = pos
+		}
+	}
+	return hp, target
+}
+
 // scoreApexAllyActionLocked Apex 己方池评分（覆盖 5007/CoreBroken、BanIncrease、inDelta 友方叠加态、非攻触发零四/尤伊惩罚、精准 CD/推条/追加回合、防满血/混合空放）。
 func (e *CombatEngine) scoreApexAllyActionLocked(
 	actor *CombatFighter,
@@ -3213,6 +3299,16 @@ func (e *CombatEngine) scoreApexAllyActionLocked(
 		return -420.0, outDelta, false, "", 0
 	}
 
+	hileen := isHileenGroupHeal(sk.OverviewID)
+	var healed [16]int32
+	var lowest int32
+	if hileen {
+		healed, lowest = apexHileenHeal(actor, sk, tc, &inDelta)
+		if lowest == 0 {
+			prof.cleansesAllies = false
+			prof.pushesAllyGauge = false
+		}
+	}
 	var teamSaving bool
 	var didRevive, didCDCut, didCleanse, didExtendBuff bool
 
@@ -3431,7 +3527,10 @@ func (e *CombatEngine) scoreApexAllyActionLocked(
 	if prof.cleansesAllies && !prof.isSelfOnlyCDCut {
 		var tPosList [8]int32
 		nt := 0
-		if prof.cleansesSelfOnly || IsSelfOnlySkill(sk) {
+		if hileen {
+			tPosList[0] = lowest
+			nt = 1
+		} else if prof.cleansesSelfOnly || IsSelfOnlySkill(sk) {
 			tPosList[0] = actor.Position
 			nt = 1
 		} else if prof.isAOE {
@@ -3583,6 +3682,7 @@ func (e *CombatEngine) scoreApexAllyActionLocked(
 		var sumPct int32
 		minPct := int32(100)
 		validCnt := 0
+		var healEffSum float64
 		for i := 0; i < nt; i++ {
 			tp := tPosList[i]
 			tu := &tc.units[0][tp]
@@ -3593,7 +3693,9 @@ func (e *CombatEngine) scoreApexAllyActionLocked(
 			cleansed := inDelta.active && (inDelta.cleansedAllyMask&tpBit) != 0
 			banHeal := (tu.flags&rtaFlagBanHeal) != 0 && !cleansed
 			banInc := (tu.flags&rtaFlagBanIncrease) != 0 && !cleansed
-			if prof.isHeal && !prof.grantsShield && !prof.cleansesAllies && banHeal {
+			// 狂暴满阶（-100% 减疗）或重度减疗且无护盾保护时，纯治疗收益归零，视同无效治疗跳过
+			healMul := tu.healRecvMul
+			if prof.isHeal && !prof.grantsShield && (hileen || !prof.cleansesAllies) && (banHeal || healMul <= 0.05) {
 				continue
 			}
 			if !prof.isHeal && prof.grantsShield && !prof.cleansesAllies && banInc {
@@ -3612,11 +3714,31 @@ func (e *CombatEngine) scoreApexAllyActionLocked(
 			}
 			validCnt++
 			sumPct += curPct
+			if prof.grantsShield {
+				// 护盾不受受治疗量降低影响；兼有护盾时保留底线保命权重
+				effW := healMul
+				if !prof.isHeal || effW < 0.75 {
+					effW = 0.75
+					if !prof.isHeal {
+						effW = 1.0
+					}
+				}
+				healEffSum += effW
+			} else {
+				healEffSum += healMul
+			}
 			if curPct < minPct {
 				minPct = curPct
 			}
-			if prof.isHeal && (prof.cleansesAllies || !banHeal) {
-				healedHP := tu.hp + int32(float64(tu.maxHP)*0.30)
+			if hileen {
+				deltaHeal := int32(float64(healed[tp]-tu.hp) * healMul)
+				if deltaHeal < 0 {
+					deltaHeal = 0
+				}
+				outDelta.hpRemain[0][tp] = tu.hp + deltaHeal + tu.shield
+				outDelta.hpTouchedMask[0] |= tpBit
+			} else if prof.isHeal && (prof.cleansesAllies || !banHeal) {
+				healedHP := tu.hp + int32(float64(tu.maxHP)*0.30*healMul)
 				if healedHP > tu.maxHP {
 					healedHP = tu.maxHP
 				}
@@ -3626,19 +3748,27 @@ func (e *CombatEngine) scoreApexAllyActionLocked(
 		}
 		if validCnt > 0 {
 			avgPct := sumPct / int32(validCnt)
+			avgHealEff := healEffSum / float64(validCnt)
+			if avgHealEff > 1.25 {
+				avgHealEff = 1.25
+			}
 			hasActiveOtherUtility := didRevive || didCleanse || didCDCut || didExtendBuff ||
 				(prof.pushesAllyGauge && !prof.grantsAllyExtraTurn) || grantsExtra ||
 				prof.grantsAtkSpdBuff || prof.grantsAtkUp || prof.grantsCritUp ||
 				prof.grantsInvincible || (prof.grantsImmunity && !prof.isRevive)
 			switch {
 			case minPct < 40:
-				teamSaving = true
-				score += 325.0 + float64(40-minPct)*3.5
+				if avgHealEff >= 0.35 {
+					teamSaving = true
+				}
+				score += (325.0 + float64(40-minPct)*3.5) * avgHealEff
 			case avgPct < 55:
-				teamSaving = true
-				score += 245.0 + float64(55-avgPct)*2.5
+				if avgHealEff >= 0.35 {
+					teamSaving = true
+				}
+				score += (245.0 + float64(55-avgPct)*2.5) * avgHealEff
 			case minPct < 70:
-				score += 110.0 + float64(70-minPct)*1.5
+				score += (110.0 + float64(70-minPct)*1.5) * avgHealEff
 			case minPct <= 85:
 				// 闭合 70-85% 血量盲区与混合技无有效副收益时的空放漏洞
 				if prof.isPureSupportSkill && sk.Cooldown > 0 {
@@ -3679,21 +3809,24 @@ func (e *CombatEngine) scoreApexAllyActionLocked(
 		if pushPct <= 0 {
 			pushPct = 0.25
 		}
+		groupPush := prof.isAOE && !hileen
 		if tc.enemyZeroFourAlive {
-			if prof.isAOE {
+			if groupPush {
 				pushPct *= 0.65
 			} else {
 				pushPct *= 0.15
 			}
 		}
 		targetPos := anchor.pos
-		if prof.isAOE {
+		if hileen {
+			targetPos = lowest
+		} else if groupPush {
 			targetPos = -1
 		}
 		outDelta.tlDelta.pushAllySide = actor.Side
 		outDelta.tlDelta.pushAllyPos = targetPos
 		outDelta.tlDelta.pushAllyDelta = pushPct
-		score += e.rtaApexGaugePushScoreLocked(actor, targetPos, prof.isAOE, pushPct, tc)
+		score += e.rtaApexGaugePushScoreLocked(actor, targetPos, groupPush, pushPct, tc)
 	}
 
 	// 1i. 免疫与攻/速/暴强化（尊重 inDelta.cleansedAllyMask / allyImmuneMask / allyAtkUpMask，严格检查 BanIncrease！）
@@ -3863,6 +3996,9 @@ func (e *CombatEngine) scoreApexAllyActionLocked(
 		extraPos = actor.Position
 		outDelta.tlDelta.extraSide = actor.Side
 		outDelta.tlDelta.extraPos = actor.Position
+	} else if !grantsExtra && !teamSaving && prof.selfExtraTurnMode != rtaSelfExtraNone && (au.flags&rtaFlagForbidsExtra) != 0 {
+		// 非救命型自身追加回合铺垫技在 5115/5116 封锁下失去核心节奏，折价避免空交高 CD 辅助技
+		score -= 150.0
 	}
 
 	return score, outDelta, grantsExtra, extraSide, extraPos
@@ -4233,15 +4369,18 @@ func (e *CombatEngine) bestApexEnemyReplyLocked(
 						continue
 					}
 					u := &tc.units[1][p]
+					if u.healRecvMul <= 0.05 {
+						continue
+					}
 					hpPct := u.hpPct
 					if delta.active && (delta.hpTouchedMask[1]&bit) != 0 && u.maxHP > 0 {
 						hpPct = delta.hpRemain[1][p] * 100 / u.maxHP
 					}
 					if hpPct < 45 {
-						val += 220.0
+						val += 220.0 * u.healRecvMul
 						break
 					} else if hpPct < 70 {
-						val += 95.0
+						val += 95.0 * u.healRecvMul
 						break
 					}
 				}
@@ -5007,7 +5146,7 @@ func applyApexHeroSkillProfile(sk *CombatSkill, lv int32, p *rtaSkillProfile) bo
 		p.isHeal = true
 		p.cleansesAllies = true
 		p.pushesAllyGauge = true
-		p.allyGaugePushPct = 0.25
+		p.allyGaugePushPct = 0.35
 		return true
 	case 15010003:
 		p.isEnemyPool = false

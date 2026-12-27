@@ -304,6 +304,15 @@ func skillAllCountBuffs(f *CombatFighter, kind string) int {
 	return n
 }
 
+// 希琳二技只对除自身外当前生命值最低的一人净化及推条。
+func isHileenGroupHeal(id int32) bool {
+	switch id {
+	case 15010002, 15010004, 15010011, 15010012, 15010013, 15010014:
+		return true
+	}
+	return false
+}
+
 func (rt *SkillFWLiveRuntime) skillAllPickExtremeAlly(owner *CombatFighter, excludeSelf bool, pickHighestAtk bool, candidate SkillAllCondition, event SkillAllEvent) *CombatFighter {
 	if owner == nil {
 		return nil
@@ -331,6 +340,12 @@ func (rt *SkillFWLiveRuntime) skillAllPickExtremeAlly(owner *CombatFighter, excl
 			continue
 		}
 		// lowest HP ratio: compare ally.HP/ally.EffectiveMaxHP vs best.HP/best.EffectiveMaxHP via cross-product
+		if excludeSelf && isHileenGroupHeal(event.Skill.ID) && event.Actor == owner {
+			if ally.HP < best.HP || (ally.HP == best.HP && ally.Position < best.Position) {
+				best = ally
+			}
+			continue
+		}
 		m1 := int64(ally.EffectiveMaxHP())
 		if m1 <= 0 {
 			m1 = 1
@@ -390,6 +405,8 @@ func (rt *SkillFWLiveRuntime) skillAllAmount(v SkillAllValue, actor, target *Com
 	case "actor-losthp":
 		base = int64(actor.EffectiveMaxHP() - actor.HP)
 	case "actor-speed":
+		// EffectiveSpd() is in milli-points (1000 = 1.0 displayed speed); callers using
+		// this basis must account for the 1000x scale in Denominator.
 		base = int64(actor.EffectiveSpd())
 	case "actor-current-cp":
 		if actor != nil {
@@ -561,7 +578,9 @@ func skillAllCondition(c SkillAllCondition, owner, target *CombatFighter, event 
 	case "hp-positive":
 		return f.HP > 0 && !f.IsDead
 	case "speed-below":
-		return f.EffectiveSpd() < c.Value
+		// EffectiveSpd() is in milli-points (1000 = 1.0 displayed speed), whereas
+		// rule thresholds authored from skill text (e.g. 175 / 140) are in displayed speed points.
+		return int64(f.EffectiveSpd()) < int64(c.Value)*1000
 	case "lacks-influence":
 		c.Kind = "has-influence"
 		c.And = nil
@@ -601,6 +620,8 @@ func skillAllCondition(c SkillAllCondition, owner, target *CombatFighter, event 
 	case "lacks-shield":
 		c.Kind = "has-shield"
 		return !skillAllCondition(c, owner, target, event)
+	case "has-frozen-5":
+		return t85IsFrozenFiveActive(f)
 	case "has-buff", "has-debuff", "has-any-gain", "has-immortal", "has-shield", "has-influence", "has-state-influence":
 		for _, b := range f.Buffs {
 			if b == nil {

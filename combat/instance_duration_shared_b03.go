@@ -67,14 +67,7 @@ func (e *CombatEngine) pickSameCastSampleLocked(f *CombatFighter, req SameCastIn
 	if best != nil {
 		return best
 	}
-	cur := BuffApplicationKey{
-		SessionID:  e.SessionID,
-		Round:      e.Round,
-		Action:     e.currentActionIdentityLocked(),
-		TargetSide: f.Side,
-		TargetPos:  f.Position,
-		BuffID:     req.StateID,
-	}
+	cur := e.buffCastKeyLocked(f.Side, f.Position, req.StateID)
 	for _, b := range f.Buffs {
 		if b == nil || b.StateID != req.StateID || b.Uses > 0 {
 			continue
@@ -122,13 +115,7 @@ func refreshSameCastInstance(old, fresh *CombatBuff, dur int32, seq uint64) {
 	if dur <= 0 {
 		dur = fresh.Duration
 	}
-	if old.Duration > 0 && dur > 0 {
-		if dur > old.Duration {
-			old.Duration = dur
-		}
-	} else {
-		old.Duration = dur
-	}
+	old.Duration = refreshedDuration(old.Duration, dur)
 	old.IsNew = true
 	old.Mods = append([]AttrModifier(nil), fresh.Mods...)
 	old.EffectID = fresh.EffectID
@@ -148,6 +135,8 @@ func cloneSameCastInstance(fresh *CombatBuff, dur int32, seq uint64) *CombatBuff
 	if dur <= 0 {
 		dur = fresh.Duration
 	}
+	key := fresh.Application
+	key.Seq = seq
 	return &CombatBuff{
 		StateID:           fresh.StateID,
 		Duration:          dur,
@@ -159,19 +148,7 @@ func cloneSameCastInstance(fresh *CombatBuff, dur int32, seq uint64) *CombatBuff
 		SourceAtkSnapshot: fresh.SourceAtkSnapshot,
 		SourceSide:        fresh.SourceSide,
 		SourcePos:         fresh.SourcePos,
-		Application: BuffApplicationKey{
-			SessionID:  fresh.Application.SessionID,
-			Round:      fresh.Application.Round,
-			Action:     fresh.Application.Action,
-			CasterSide: fresh.Application.CasterSide,
-			CasterPos:  fresh.Application.CasterPos,
-			TargetSide: fresh.Application.TargetSide,
-			TargetPos:  fresh.Application.TargetPos,
-			BuffID:     fresh.Application.BuffID,
-			SourceSide: fresh.Application.SourceSide,
-			SourcePos:  fresh.Application.SourcePos,
-			Seq:        seq,
-		},
+		Application:       key,
 	}
 }
 
@@ -194,9 +171,8 @@ func (e *CombatEngine) ensureSameCastStateInstancesLocked(f *CombatFighter, req 
 			want = sameCastInstanceHardCap
 		}
 		for deficit := want - 1; deficit > 0; deficit-- {
-			e.buffApplySeq++
-			inst := cloneSameCastInstance(fresh, req.Dur, e.buffApplySeq)
-			f.Buffs = append(f.Buffs, inst)
+			inst := cloneSameCastInstance(fresh, req.Dur, e.nextBuffSequenceLocked())
+			f.attachBuffInstance(inst)
 			e.logBuffEventLocked("clone", f, inst, req.Reason)
 			cloned++
 		}
@@ -214,12 +190,7 @@ func (e *CombatEngine) ensureSameCastStateInstancesLocked(f *CombatFighter, req 
 	if want > sameCastInstanceHardCap {
 		want = sameCastInstanceHardCap
 	}
-	have := 0
-	for _, b := range f.Buffs {
-		if b != nil && b.StateID == fresh.StateID && b.Uses == 0 && sameCastApplication(b.Application, fresh.Application) {
-			have++
-		}
-	}
+	have, _ := f.sameCastInstances(fresh.StateID, fresh.Application)
 	deficit := want - have
 	if deficit <= 0 {
 		return 0, 0
@@ -235,17 +206,15 @@ func (e *CombatEngine) ensureSameCastStateInstancesLocked(f *CombatFighter, req 
 		if sameCastApplication(b.Application, fresh.Application) {
 			continue
 		}
-		e.buffApplySeq++
-		refreshSameCastInstance(b, fresh, req.Dur, e.buffApplySeq)
+		refreshSameCastInstance(b, fresh, req.Dur, e.nextBuffSequenceLocked())
 		e.logBuffEventLocked("refresh", f, b, req.Reason)
 		refreshed++
 		deficit--
 	}
 	// ② 旧条目不够才克隆本次样本（独立 Seq）。
 	for ; deficit > 0; deficit-- {
-		e.buffApplySeq++
-		inst := cloneSameCastInstance(fresh, req.Dur, e.buffApplySeq)
-		f.Buffs = append(f.Buffs, inst)
+		inst := cloneSameCastInstance(fresh, req.Dur, e.nextBuffSequenceLocked())
+		f.attachBuffInstance(inst)
 		e.logBuffEventLocked("clone", f, inst, req.Reason)
 		cloned++
 	}

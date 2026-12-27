@@ -12,12 +12,17 @@ extern int agfJniStopServer(long long timeoutMs);
 extern int agfJniIsRunning(void);
 extern void agfJniTrimMemory(void);
 extern char *agfJniGetVersion(void);
+extern char *agfJniCheckUpdate(char *reqJson, int reqLen);
+extern char *agfJniStageUpdate(char *reqJson, int reqLen);
+extern char *agfJniCommitUpdate(char *reqJson, int reqLen);
+extern void agfJniCancelUpdate(void);
 
 static pthread_mutex_t g_jni_mu = PTHREAD_MUTEX_INITIALIZER;
 static JavaVM *g_jvm = NULL;
 static jclass g_native_server_cls = NULL;
 static jmethodID g_on_log_bytes = NULL;
 static jmethodID g_on_server_stopped_bytes = NULL;
+static jmethodID g_on_update_progress_bytes = NULL;
 
 static void agf_cache_callbacks(JNIEnv *env, jclass clazz) {
     if (env == NULL || clazz == NULL) {
@@ -37,6 +42,12 @@ static void agf_cache_callbacks(JNIEnv *env, jclass clazz) {
             if ((*env)->ExceptionCheck(env)) {
                 (*env)->ExceptionClear(env);
                 g_on_server_stopped_bytes = NULL;
+            }
+            g_on_update_progress_bytes = (*env)->GetStaticMethodID(
+                env, g_native_server_cls, "onUpdateProgressBytes", "([B)V");
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+                g_on_update_progress_bytes = NULL;
             }
         }
     }
@@ -161,6 +172,81 @@ void agf_jni_notify_stopped(int exit_code, const char *err_msg, int err_len) {
     agf_jni_detach_current_thread(did_attach);
 }
 
+void agf_jni_emit_update_progress_bytes(const char *data, int len) {
+    if (data == NULL || len <= 0) {
+        return;
+    }
+    int did_attach = 0;
+    JNIEnv *env = (JNIEnv *)agf_jni_attach_current_thread(&did_attach);
+    if (env == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&g_jni_mu);
+    jclass cls = g_native_server_cls;
+    jmethodID mid = g_on_update_progress_bytes;
+    pthread_mutex_unlock(&g_jni_mu);
+    if (cls != NULL && mid != NULL) {
+        jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+        if (arr != NULL) {
+            (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)data);
+            (*env)->CallStaticVoidMethod(env, cls, mid, arr);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            }
+            (*env)->DeleteLocalRef(env, arr);
+        } else if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    agf_jni_detach_current_thread(did_attach);
+}
+
+static jbyteArray agf_jni_call_json_bytes(
+    JNIEnv *env, jclass clazz, jbyteArray reqBytes,
+    char *(*fn)(char *, int)) {
+    if (env != NULL) {
+        pthread_mutex_lock(&g_jni_mu);
+        int need_vm = (g_jvm == NULL);
+        pthread_mutex_unlock(&g_jni_mu);
+        if (need_vm) {
+            JavaVM *vm = NULL;
+            if ((*env)->GetJavaVM(env, &vm) == JNI_OK && vm != NULL) {
+                pthread_mutex_lock(&g_jni_mu);
+                if (g_jvm == NULL) {
+                    g_jvm = vm;
+                }
+                pthread_mutex_unlock(&g_jni_mu);
+            }
+        }
+    }
+    agf_cache_callbacks(env, clazz);
+
+    jbyte *reqPtr = NULL;
+    jsize reqLen = 0;
+    if (reqBytes != NULL) {
+        reqLen = (*env)->GetArrayLength(env, reqBytes);
+        if (reqLen > 0) {
+            reqPtr = (*env)->GetByteArrayElements(env, reqBytes, NULL);
+        }
+    }
+    char *resp = fn((char *)reqPtr, (int)reqLen);
+    if (reqPtr != NULL) {
+        (*env)->ReleaseByteArrayElements(env, reqBytes, reqPtr, JNI_ABORT);
+    }
+    if (resp == NULL) {
+        return NULL;
+    }
+    size_t respLen = strlen(resp);
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)respLen);
+    if (out != NULL) {
+        (*env)->SetByteArrayRegion(env, out, 0, (jsize)respLen, (const jbyte *)resp);
+    } else if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+    free(resp);
+    return out;
+}
+
 JNIEXPORT jint JNICALL
 Java_go_OtakuGames_ArteryGear_server_NativeServer_nativeStart(
     JNIEnv *env, jclass clazz, jobjectArray envPairs) {
@@ -234,4 +320,30 @@ Java_go_OtakuGames_ArteryGear_server_NativeServer_nativeGetVersion(
     jstring res = (*env)->NewStringUTF(env, ver);
     free(ver);
     return res;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_go_OtakuGames_ArteryGear_server_NativeServer_nativeCheckUpdate(
+    JNIEnv *env, jclass clazz, jbyteArray reqJsonUtf8) {
+    return agf_jni_call_json_bytes(env, clazz, reqJsonUtf8, agfJniCheckUpdate);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_go_OtakuGames_ArteryGear_server_NativeServer_nativeStageUpdate(
+    JNIEnv *env, jclass clazz, jbyteArray reqJsonUtf8) {
+    return agf_jni_call_json_bytes(env, clazz, reqJsonUtf8, agfJniStageUpdate);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_go_OtakuGames_ArteryGear_server_NativeServer_nativeCommitUpdate(
+    JNIEnv *env, jclass clazz, jbyteArray reqJsonUtf8) {
+    return agf_jni_call_json_bytes(env, clazz, reqJsonUtf8, agfJniCommitUpdate);
+}
+
+JNIEXPORT void JNICALL
+Java_go_OtakuGames_ArteryGear_server_NativeServer_nativeCancelUpdate(
+    JNIEnv *env, jclass clazz) {
+    (void)env;
+    (void)clazz;
+    agfJniCancelUpdate();
 }

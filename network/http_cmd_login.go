@@ -6,6 +6,7 @@ package network
 
 import (
 	"log"
+	"strings"
 	"time"
 
 	"server/config"
@@ -173,21 +174,21 @@ func (g *HTTPGateway) servePlayerRegist(call *httpCall) {
 		g.sendError(call.w, 9998)
 		return
 	}
-	// t4：10001 以信封 Account 为准（客户端 realUid 全量形式）；信封缺失则
-	// fail-closed，不得用空串建角（否则所有缺信封请求共用 "" 账号）。
-	accountID := call.req.Account
-	if accountID == "" {
+	// 10001 以信封 Account 归一后的裸账号为准；信封缺失则 fail-closed，
+	// 不得用空串建角（否则所有缺信封请求共用 "" 账号）。
+	rawAccountID := strings.TrimSpace(call.req.Account)
+	if rawAccountID == "" {
 		log.Printf("[HTTP] PlayerRegist missing account -> reject (fail-closed)")
 		g.sendError(call.w, int32(pb.Err_TokenError))
 		return
 	}
-	if !g.checkLoginGate(call, "PlayerRegist", accountID, regReq.GetChannelId(), regReq.GetDeviceInfo().GetDeviceId(), regReq.GetDeviceInfo().GetDeviceModel()) {
+	accountID := storage.CanonicalAccountID(rawAccountID, regReq.GetChannelId())
+	if !g.checkLoginGate(call, "PlayerRegist", rawAccountID, regReq.GetChannelId(), regReq.GetDeviceInfo().GetDeviceId(), regReq.GetDeviceInfo().GetDeviceModel()) {
 		return
 	}
 	if g.store != nil {
 		nowUnix := time.Now().Unix()
-		canonicalAcct := storage.CanonicalAccountID(accountID, regReq.GetChannelId())
-		if g.store.IsAccountBanned(accountID, nowUnix) || (canonicalAcct != "" && canonicalAcct != accountID && g.store.IsAccountBanned(canonicalAcct, nowUnix)) {
+		if g.store.IsAccountBanned(accountID, nowUnix) || (rawAccountID != accountID && g.store.IsAccountBanned(rawAccountID, nowUnix)) {
 			log.Printf("[HTTP][AUTH] PlayerRegist rejected: account=%q ip=%s reason=account_banned err=%d",
 				accountID, extractClientIP(call.rRemoteAddr), int32(pb.Err_BlackList))
 			g.sendError(call.w, int32(pb.Err_BlackList))
@@ -324,12 +325,31 @@ func (g *HTTPGateway) servePlayerLoginGetInfo(call *httpCall) {
 		}
 	}
 
-	// RequestUrlPush (10118) - 恒等占位（t104；url/开关真源待配表）。
+	// RequestUrlPush (10118) - 离线代理开关（默认 true，AGF_OFFLINE_MOH_ENABLED=0 可关）。
 	if len(infoRes.RequestUrlPushRaw) > 0 {
 		call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
 			Header:    proto.Int32(int32(pb.CmdEnum_CmdEnum_RequestUrlPush)),
 			BodyBytes: infoRes.RequestUrlPushRaw,
 		})
+	}
+
+	// 离线代理作战在断线期间已自动封单且本次登录未要求重连战斗时，随 10002 尾推 6029 离线战报：
+	// 客户端 DataManager.OnOfflineSettleAccountsCallBack 压入 m_offlineReportQuene，
+	// 进主界面后 ActivityManager.StartOpen 自动弹出 UIMultipleOnHookEnd 展示完整离线战报。
+	if !infoRes.MainACK.GetPlayerInfo().GetIsBattle() && g.store != nil && g.store.HasPendingCompletedOfflineMOHReport(uid) {
+		if offlineRsp, oErr := g.offlineHandler.HandleOfflineSettleAccounts(uid); oErr != nil {
+			log.Printf("[MOH][OFFLINE] login 6029 build error uid=%d: %v", uid, oErr)
+		} else if offlineRsp != nil && offlineRsp.GetErrorCode() == int32(pb.Err_Success) && len(offlineRsp.GetHistory()) > 0 {
+			if raw6029, mErr := proto.Marshal(offlineRsp); mErr != nil {
+				log.Printf("[MOH][OFFLINE] login 6029 marshal error uid=%d: %v", uid, mErr)
+			} else {
+				call.trailingPushes.PushBodys = append(call.trailingPushes.PushBodys, &pb.PushBody{
+					Header:    proto.Int32(int32(pb.CmdEnum_CmdEnum_OfflineSettleAccounts)),
+					BodyBytes: raw6029,
+				})
+				log.Printf("[MOH][OFFLINE] login trailing 6029 pushed uid=%d rounds=%d", uid, len(offlineRsp.GetHistory()))
+			}
+		}
 	}
 
 	// FunctionOpenPush (10125) - 功能开放列表（t106；恒时开，openTime=0）。

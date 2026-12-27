@@ -20,12 +20,31 @@ import (
 
 var errSessionCancelled = errors.New("tcp session cancelled")
 
+type tcpFrame struct {
+	msgID int32
+	body  []byte
+}
+
 // writeTCPPacketIfSessionActive writes a single framed TCP packet only if
 // expectedSession is still the active, uncancelled session for state.
 // Lock order: state.writeMu -> state.sessionDoneMu (leaf lock).
 func writeTCPPacketIfSessionActive(conn net.Conn, state *tcpConnState, expectedSession <-chan struct{}, msgID int32, body []byte) (int, error) {
+	return writeTCPPacketsIfSessionActive(conn, state, expectedSession, tcpFrame{msgID: msgID, body: body})
+}
+
+// writeTCPPacketsIfSessionActive encodes one or more framed TCP packets into a
+// single contiguous buffer and emits them in one atomic conn.Write while holding
+// state.writeMu and verifying expectedSession is still active.
+// Coalescing frames is essential whenever sending a zero-body push (8 bytes total)
+// such as 6024 ForceEnd_S2C_Push: the original client's AG_Net.CodeFactory.Decode
+// checks `LastBytes.Count > 8` (strictly greater than 8), so a standalone 8-byte
+// packet would sit stranded in LastBytes until the next unrelated server packet.
+func writeTCPPacketsIfSessionActive(conn net.Conn, state *tcpConnState, expectedSession <-chan struct{}, frames ...tcpFrame) (int, error) {
 	if conn == nil {
 		return 0, net.ErrClosed
+	}
+	if len(frames) == 0 {
+		return 0, nil
 	}
 	if state != nil {
 		state.writeMu.Lock()
@@ -43,11 +62,21 @@ func writeTCPPacketIfSessionActive(conn net.Conn, state *tcpConnState, expectedS
 	if _, isWrapped := conn.(*tcpWriteConn); !isWrapped {
 		_ = conn.SetWriteDeadline(time.Now().Add(tcpPacketWriteTimeout))
 	}
-	bp, buf := acquireWriteBuf(8 + len(body))
+	totalLen := 0
+	for _, f := range frames {
+		totalLen += 8 + len(f.body)
+	}
+	bp, buf := acquireWriteBuf(totalLen)
 	defer releaseWriteBuf(bp)
-	pkt := encodeTCPPacketInto(buf, msgID, body)
-	n, err := conn.Write(pkt)
-	if err == nil && n != len(pkt) {
+	out := buf[:totalLen]
+	off := 0
+	for _, f := range frames {
+		frameLen := 8 + len(f.body)
+		encodeTCPPacketInto(out[off:off+frameLen], f.msgID, f.body)
+		off += frameLen
+	}
+	n, err := conn.Write(out)
+	if err == nil && n != len(out) {
 		err = io.ErrShortWrite
 	}
 	return n, err

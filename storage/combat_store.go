@@ -16,6 +16,7 @@ import (
 	"errors"
 	mathrand "math/rand"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"server/config"
@@ -874,7 +875,7 @@ func (s *Store) CommitWorldBossSweep(
 
 	// 14 域分发奖励
 	grantRes := &GrantResult{}
-	rnd := mathrand.New(mathrand.NewSource(now))
+	rnd := mathrand.New(mathrand.NewSource(nextWorldBossSweepGrantSeed(uid)))
 	for _, rw := range rewards {
 		if rw == nil || rw.GetDefId() <= 0 || rw.GetCount() <= 0 {
 			continue
@@ -885,6 +886,14 @@ func (s *Store) CommitWorldBossSweep(
 	player.UpdatedAt = time.Now().Unix()
 	s.savePlayerLocked(uid)
 	return cloneWorldBossState(wb), grantRes, pb.Err_Success, nil
+}
+
+var wbSweepGrantRNGSeq uint64
+
+func nextWorldBossSweepGrantSeed(uid int32) int64 {
+	seq := atomic.AddUint64(&wbSweepGrantRNGSeq, 1)
+	mix := uint64(time.Now().UnixNano()) ^ (uint64(uint32(uid)) * 0x9e3779b97f4a7c15) ^ (seq * 0x517cc1b727220a95)
+	return int64(mix)
 }
 
 var pvpBusinessCSTLoc = time.FixedZone("CST", 8*3600)

@@ -91,12 +91,14 @@ func (e *CombatEngine) finishDeathLocked(f *CombatFighter, transitioned, counted
 	if f.IsDead {
 		f.T226ReturnPending = false
 		f.T226ReturnRound = 0
+		f.FrozenStacks = 0
 	}
 	if f.IsDead && transitioned {
 		// t12：死亡事件总线。只在「确实死亡」时派发，救回不派发（否则
 		// 15005384 的「己方角色死亡时」会在不屈挡下后照样触发，语义反了）。
 		e.onUnitDiedLocked(f)
 		e.wbFieldRuleOnDeathLocked(f)
+		e.skillFWLive.pruneStatusMetaLocked()
 	}
 	return f.IsDead
 }

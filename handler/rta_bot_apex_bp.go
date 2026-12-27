@@ -9,6 +9,7 @@ package handler
 //   - 不触碰 *storage.Store，不污染 2P 真人房，严格确定性复现。
 
 import (
+	"math/rand"
 	"sort"
 
 	"server/config"
@@ -73,10 +74,10 @@ const (
 	rtaBotStrategyApexAssistSnipe     = "apex_assist_snipe"     // 巅峰·双维多利亚援护点杀流
 	rtaBotStrategyApexReactiveCounter = "apex_reactive_counter" // 巅峰·后手反制闪避游击阵
 
-	rtaBotRookieGuildName  = "新锐拟态·I"
-	rtaBotVeteranGuildName = "精锐拟态·II"
-	rtaBotApexGuildName    = "巅峰拟态·EX"
-	rtaBotMythicGuildName  = "深研拟态·MAX"
+	rtaBotRookieGuildName  = "纽带新训舰队"
+	rtaBotVeteranGuildName = "阵线联合编队"
+	rtaBotApexGuildName    = "地月军演荣誉团"
+	rtaBotMythicGuildName  = "纽带最高司令部"
 	rtaBotRyzaTableID      = int32(10040001) // 炼金术士·莱莎琳·斯托特（被动 15400102 将自身 30% 伤害分摊给 1 号位友军，严禁站 1 号位）
 	rtaBotUrsulaTableID    = int32(10000144) // 乌苏拉（被动 15014402 使 1 号位友军为 4 号位友军分担 35% 伤害）
 
@@ -111,40 +112,263 @@ type rtaBotApexMetaEntry struct {
 	Tags          rtaApexMetaTag
 }
 
+// 5 档强游戏相关展示名池（均取材自《机动战姬：聚变》原版势力/系谱/演习荣誉，严格 <= 8 字对齐客户端创角上限）。
 var rtaBotRookieDisplayNames = []string{
-	"新锐拟态·初号阵列",
-	"新锐拟态·基准协议",
-	"新锐拟态·苍白回响",
-	"新锐拟态·试作回路",
-	"新锐拟态·青岚序列",
-	"新锐拟态·星火单元",
+	"山猫见习指挥",
+	"胡萝卜试飞员",
+	"锻米尔科研学员",
+	"阵线新晋飞行员",
+	"骨架学院预备生",
+	"奥特兰德见习生",
+	"燃风矿团整备员",
+	"十字星执勤委员",
 }
 
 var rtaBotVeteranDisplayNames = []string{
-	"精锐拟态·战术核心",
-	"精锐拟态·钢铁律动",
-	"精锐拟态·绯红编队",
-	"精锐拟态·雷霆序列",
-	"精锐拟态·寒霜阵线",
-	"精锐拟态·破晓矩阵",
+	"阵线卫队中队长",
+	"鹰身女妖突击手",
+	"蜘蛛特工联络官",
+	"空降师团领航员",
+	"纳诺克斯韧钢营",
+	"先锋粒子实验官",
+	"锻米尔荣誉学士",
+	"蝠音猎人侦察班",
 }
 
 var rtaBotApexDisplayNames = []string{
-	"巅峰拟态·终焉裁决",
-	"巅峰拟态·星穹极境",
-	"巅峰拟态·苍蓝圣域",
-	"巅峰拟态·赤红战线",
-	"巅峰拟态·虚空王座",
-	"巅峰拟态·深渊零式",
+	"奥托露娜的骑士",
+	"阵线传奇飞行员",
+	"先锋宇宙射线组",
+	"重锤工业夺魁者",
+	"纳诺克斯熔金卫",
+	"煌顶比武归真者",
+	"禁区无冕征服者",
+	"猫球贤王近卫团",
 }
 
 var rtaBotMythicDisplayNames = []string{
-	"神域拟态·深研零式",
-	"神域拟态·绝对领域",
-	"神域拟态·终末星环",
-	"神域拟态·苍穹极点",
-	"神域拟态·真理王座",
-	"神域拟态·无限矩阵",
+	"奥托露娜的统帅",
+	"锻米尔智慧之花",
+	"地月军演元帅",
+	"纽带舰队总指挥",
+	"奥托露娜大侯爵",
+	"傀儡战争终结者",
+	"苍蓝断穹元帅",
+	"深海遗民仲裁官",
+}
+
+// 分档原版已开放（isOpen=1）演习/段位头像框（源自 AvatarframeData_Xls）。
+var rtaBotRookieHeadFrames = []int32{2000, 3021, 3042, 3038}
+var rtaBotVeteranHeadFrames = []int32{3008, 3020, 3041, 3037}
+var rtaBotGrandmasterHeadFrames = []int32{3003, 3010, 3019, 3040}
+var rtaBotApexHeadFrames = []int32{3002, 3005, 3011, 3035, 3039}
+var rtaBotMythicHeadFrames = []int32{3001, 3007, 3018, 3048}
+
+// 全部经 AvatarData_Xls 核实 isOpen=1 且具备完整立绘 getSource 的原版战姬/指挥官头像池。
+var rtaBotAllLegalAvatarIcons = []int32{
+	4001, // 妮欧
+	4007, // 零四
+	4012, // 希尔维娅
+	4046, // 修罗
+	4058, // 千早
+	4062, // 伊莎贝尔
+	4063, // 爱丽丝
+	4068, // 杰西
+	4070, // 维多利亚
+	4075, // 北斗
+	4081, // 神乐
+	4090, // 希里乌斯
+	4096, // 洛可
+	4112, // 篝
+	4501, // 梅尔
+	4602, // 首脑
+	4603, // 占卜师-蕾拉
+	4606, // 猫球贤王
+	4608, // 迷你妮欧
+	4611, // 克拉丽丝(恋依旧)
+	4612, // 卡佩拉mini版
+	4615, // 梅尔向前冲
+	4617, // 战局交流会
+	4621, // 爱丽丝·白兔糖
+}
+
+// 按策略偏好匹配的同档位主题呼应展示名（每项均严格隶属对应档位池，供策略联动抽选）。
+var rtaBotStrategyPreferredNames = map[rtaBotTier]map[string][]string{
+	rtaBotTierRookie: {
+		rtaBotStrategyLowStarPerpetual: {"胡萝卜试飞员", "山猫见习指挥"},
+		rtaBotStrategyLowStarSuppress:  {"山猫见习指挥", "燃风矿团整备员"},
+		rtaBotStrategySpeedCleave:      {"阵线新晋飞行员", "胡萝卜试飞员"},
+		rtaBotStrategyDotDetonate:      {"锻米尔科研学员", "骨架学院预备生"},
+		rtaBotStrategyTempoControl:     {"十字星执勤委员", "锻米尔科研学员"},
+		rtaBotStrategyCounterBruiser:   {"燃风矿团整备员", "奥特兰德见习生"},
+		rtaBotStrategyImmortalCounter:  {"骨架学院预备生", "奥特兰德见习生"},
+		rtaBotStrategyBerserkLowHP:     {"燃风矿团整备员", "阵线新晋飞行员"},
+		rtaBotStrategyOpenMetaWildcard: {"奥特兰德见习生", "锻米尔科研学员"},
+	},
+	rtaBotTierVeteran: {
+		rtaBotStrategyLowStarPerpetual: {"鹰身女妖突击手", "空降师团领航员"},
+		rtaBotStrategyLowStarSuppress:  {"阵线卫队中队长", "纳诺克斯韧钢营"},
+		rtaBotStrategySpeedCleave:      {"鹰身女妖突击手", "空降师团领航员"},
+		rtaBotStrategyDotDetonate:      {"先锋粒子实验官", "锻米尔荣誉学士"},
+		rtaBotStrategyTempoControl:     {"蜘蛛特工联络官", "蝠音猎人侦察班"},
+		rtaBotStrategyCounterBruiser:   {"纳诺克斯韧钢营", "阵线卫队中队长"},
+		rtaBotStrategyImmortalCounter:  {"阵线卫队中队长", "锻米尔荣誉学士"},
+		rtaBotStrategyBerserkLowHP:     {"蝠音猎人侦察班", "鹰身女妖突击手"},
+		rtaBotStrategyOpenMetaWildcard: {"锻米尔荣誉学士", "先锋粒子实验官"},
+	},
+	rtaBotTierGrandmaster: {
+		rtaBotStrategyLowStarPerpetual: {"阵线王牌飞行员", "卫戍特派战术官"},
+		rtaBotStrategyLowStarSuppress:  {"白银骑士团参谋", "纳诺克斯锻银卫"},
+		rtaBotStrategySpeedCleave:      {"阵线王牌飞行员", "天之刃强袭指挥"},
+		rtaBotStrategyDotDetonate:      {"净化者特勤队长", "锻米尔才思导师"},
+		rtaBotStrategyTempoControl:     {"锻米尔才思导师", "卫戍特派战术官"},
+		rtaBotStrategyCounterBruiser:   {"白银骑士团参谋", "纳诺克斯锻银卫"},
+		rtaBotStrategyImmortalCounter:  {"七武士剑道教官", "净化者特勤队长"},
+		rtaBotStrategyBerserkLowHP:     {"天之刃强袭指挥", "七武士剑道教官"},
+		rtaBotStrategyOpenMetaWildcard: {"卫戍特派战术官", "白银骑士团参谋"},
+	},
+	rtaBotTierApex: {
+		rtaBotStrategyApexSpdCleave:       {"阵线传奇飞行员", "先锋宇宙射线组"},
+		rtaBotStrategyApexJessieWall:      {"奥托露娜的骑士", "重锤工业夺魁者"},
+		rtaBotStrategyApexImmortalRevive:  {"猫球贤王近卫团", "煌顶比武归真者"},
+		rtaBotStrategyApexStripLockdown:   {"奥托露娜的骑士", "禁区无冕征服者"},
+		rtaBotStrategyApexAssistSnipe:     {"纳诺克斯熔金卫", "先锋宇宙射线组"},
+		rtaBotStrategyApexReactiveCounter: {"煌顶比武归真者", "禁区无冕征服者"},
+	},
+	rtaBotTierMythic: {
+		rtaBotStrategyApexSpdCleave:       {"苍蓝断穹元帅", "地月军演元帅"},
+		rtaBotStrategyApexJessieWall:      {"奥托露娜的统帅", "奥托露娜大侯爵"},
+		rtaBotStrategyApexImmortalRevive:  {"深海遗民仲裁官", "纽带舰队总指挥"},
+		rtaBotStrategyApexStripLockdown:   {"锻米尔智慧之花", "奥托露娜大侯爵"},
+		rtaBotStrategyApexAssistSnipe:     {"傀儡战争终结者", "地月军演元帅"},
+		rtaBotStrategyApexReactiveCounter: {"纽带舰队总指挥", "傀儡战争终结者"},
+	},
+}
+
+// 按策略关联招牌战姬头像（全部隶属 rtaBotAllLegalAvatarIcons）。
+var rtaBotStrategyAvatarIcons = map[string][]int32{
+	rtaBotStrategyApexSpdCleave:       {4090, 4075, 4046},       // 希里乌斯 / 北斗 / 修罗
+	rtaBotStrategyApexJessieWall:      {4068, 4012, 4062},       // 杰西 / 希尔维娅 / 伊莎贝尔
+	rtaBotStrategyApexImmortalRevive:  {4081, 4611, 4606},       // 神乐 / 克拉丽丝 / 猫球贤王
+	rtaBotStrategyApexStripLockdown:   {4062, 4007, 4617},       // 伊莎贝尔 / 零四 / 战局交流会
+	rtaBotStrategyApexAssistSnipe:     {4070, 4603, 4112},       // 维多利亚 / 占卜师-蕾拉 / 篝
+	rtaBotStrategyApexReactiveCounter: {4007, 4075, 4081},       // 零四 / 北斗 / 神乐
+	rtaBotStrategyLowStarPerpetual:    {4001, 4608, 4063, 4501}, // 妮欧 / 迷你妮欧 / 爱丽丝 / 梅尔
+	rtaBotStrategyLowStarSuppress:     {4001, 4501, 4615, 4612}, // 妮欧 / 梅尔 / 梅尔向前冲 / 卡佩拉
+	rtaBotStrategyImmortalCounter:     {4046, 4611, 4081},       // 修罗 / 克拉丽丝 / 神乐
+	rtaBotStrategySpeedCleave:         {4090, 4063, 4621, 4075}, // 希里乌斯 / 爱丽丝 / 爱丽丝·白兔糖 / 北斗
+	rtaBotStrategyDotDetonate:         {4096, 4058, 4112},       // 洛可 / 千早 / 篝
+	rtaBotStrategyTempoControl:        {4062, 4007, 4617, 4612}, // 伊莎贝尔 / 零四 / 战局交流会 / 卡佩拉
+	rtaBotStrategyCounterBruiser:      {4068, 4012, 4070},       // 杰西 / 希尔维娅 / 维多利亚
+	rtaBotStrategyBerserkLowHP:        {4046, 4112, 4070},       // 修罗 / 篝 / 维多利亚
+	rtaBotStrategyOpenMetaWildcard:    {4602, 4606, 4603, 4001}, // 首脑 / 猫球贤王 / 占卜师-蕾拉 / 妮欧
+}
+
+func rtaBotDisplayNamesForTier(tier rtaBotTier) []string {
+	switch tier {
+	case rtaBotTierRookie:
+		return rtaBotRookieDisplayNames
+	case rtaBotTierVeteran:
+		return rtaBotVeteranDisplayNames
+	case rtaBotTierApex:
+		return rtaBotApexDisplayNames
+	case rtaBotTierMythic:
+		return rtaBotMythicDisplayNames
+	default:
+		return rtaBotDisplayNames
+	}
+}
+
+func rtaBotGuildNameForTier(tier rtaBotTier) string {
+	switch tier {
+	case rtaBotTierRookie:
+		return rtaBotRookieGuildName
+	case rtaBotTierVeteran:
+		return rtaBotVeteranGuildName
+	case rtaBotTierApex:
+		return rtaBotApexGuildName
+	case rtaBotTierMythic:
+		return rtaBotMythicGuildName
+	default:
+		return rtaBotGrandmasterGuildName
+	}
+}
+
+func rtaBotHeadFramesForTier(tier rtaBotTier) []int32 {
+	switch tier {
+	case rtaBotTierRookie:
+		return rtaBotRookieHeadFrames
+	case rtaBotTierVeteran:
+		return rtaBotVeteranHeadFrames
+	case rtaBotTierApex:
+		return rtaBotApexHeadFrames
+	case rtaBotTierMythic:
+		return rtaBotMythicHeadFrames
+	default:
+		return rtaBotGrandmasterHeadFrames
+	}
+}
+
+func pickRTABotIdentity(rng *rand.Rand, tier rtaBotTier, strategy string, recentNames []string) (name, guildName string, head, icon int32) {
+	guildName = rtaBotGuildNameForTier(tier)
+	fullPool := rtaBotDisplayNamesForTier(tier)
+	if len(fullPool) == 0 {
+		fullPool = rtaBotDisplayNames
+	}
+
+	recentSet := make(map[string]bool, len(recentNames))
+	for _, n := range recentNames {
+		if n != "" {
+			recentSet[n] = true
+		}
+	}
+
+	filterFresh := func(pool []string) []string {
+		if len(recentSet) == 0 {
+			return pool
+		}
+		out := make([]string, 0, len(pool))
+		for _, cand := range pool {
+			if cand != "" && !recentSet[cand] {
+				out = append(out, cand)
+			}
+		}
+		return out
+	}
+
+	// 优先以 70% 概率匹配当前策略对应主题名（仍受跨局去重约束），其余 30% 在同档全池轮换，兼顾策略契合与新鲜度。
+	var chosenPool []string
+	if prefMap := rtaBotStrategyPreferredNames[tier]; prefMap != nil {
+		if pref := prefMap[strategy]; len(pref) > 0 && rng.Intn(100) < 70 {
+			if freshPref := filterFresh(pref); len(freshPref) > 0 {
+				chosenPool = freshPref
+			}
+		}
+	}
+	if len(chosenPool) == 0 {
+		if freshAll := filterFresh(fullPool); len(freshAll) > 0 {
+			chosenPool = freshAll
+		} else {
+			chosenPool = fullPool
+		}
+	}
+	name = chosenPool[rng.Intn(len(chosenPool))]
+
+	frames := rtaBotHeadFramesForTier(tier)
+	if len(frames) > 0 {
+		head = frames[rng.Intn(len(frames))]
+	} else {
+		head = rtaBotProfileDefaultHead
+	}
+
+	if stratIcons := rtaBotStrategyAvatarIcons[strategy]; len(stratIcons) > 0 && rng.Intn(100) < 75 {
+		icon = stratIcons[rng.Intn(len(stratIcons))]
+	} else if len(rtaBotAllLegalAvatarIcons) > 0 {
+		icon = rtaBotAllLegalAvatarIcons[rng.Intn(len(rtaBotAllLegalAvatarIcons))]
+	} else {
+		icon = rtaBotProfileDefaultIcon
+	}
+	return name, guildName, head, icon
 }
 
 // rtaBotApexStrategies 为巅峰档专属 6 套节奏榜 Meta 蓝图列表。
@@ -310,17 +534,24 @@ var rtaBotApexBlueprintByID = func() map[string]rtaBotBlueprint {
 	return m
 }()
 
-// lookupRTABotBlueprint 统一检索 Standard(8) 与 Apex(6) 全部蓝图，不破坏既有 rtaBotBlueprintByID(8) 断言。
+// lookupRTABotBlueprint 统一检索原有蓝图和按档位分配的扩展阵容。
 func lookupRTABotBlueprint(id string) (rtaBotBlueprint, bool) {
 	if bp, ok := rtaBotBlueprintByID[id]; ok {
 		return bp, true
+	}
+	if _, ok := rtaPoolIndex.designs[id]; ok && config.GetConfigManager().IsLoaded() {
+		b, found := rtaExtendedBlueprints()[id]
+		return b, found
 	}
 	bp, ok := rtaBotApexBlueprintByID[id]
 	return bp, ok
 }
 
-// isRTABotApexStrategy 判断策略名是否属于 6 套 Apex 巅峰蓝图。
+// isRTABotApexStrategy 判断策略是否采用高阶构筑。
 func isRTABotApexStrategy(strategy string) bool {
+	if d, ok := rtaPoolIndex.designs[strategy]; ok {
+		return d.tier.isApexOrHigher()
+	}
 	_, ok := rtaBotApexBlueprintByID[strategy]
 	return ok
 }
@@ -869,7 +1100,7 @@ func rtaBotApexDecidePreBan(profile *rtaBotProfile, ctx rtaBotBPContext) []int32
 		want = 1
 	}
 	strategy := rtaBotStrategyOf(profile)
-	bp, hasBP := rtaBotApexBlueprintByID[strategy]
+	bp, hasBP := lookupRTABotBlueprint(strategy)
 	prefRank := make(map[int32]int, 4)
 	if hasBP {
 		for idx, id := range bp.PreferredPreBans {
@@ -894,13 +1125,25 @@ func rtaBotApexDecidePreBan(profile *rtaBotProfile, ctx rtaBotBPContext) []int32
 		}
 	}
 
-	candSeen := make(map[int32]bool, len(rosterByTable)+len(rtaBotApexMetaTable)+len(rtaBotCuratedPool))
-	cands := make([]int32, 0, len(rosterByTable)+len(rtaBotApexMetaTable)+len(rtaBotCuratedPool))
+	observedRank := make(map[int32]int, len(ctx.HumanObservedPicks))
+	for idx, id := range ctx.HumanObservedPicks {
+		if id > 0 {
+			if _, exists := observedRank[id]; !exists {
+				observedRank[id] = idx + 1
+			}
+		}
+	}
+
+	candSeen := make(map[int32]bool, len(rosterByTable)+len(observedRank)+len(rtaBotApexMetaTable)+len(rtaBotCuratedPool))
+	cands := make([]int32, 0, len(rosterByTable)+len(observedRank)+len(rtaBotApexMetaTable)+len(rtaBotCuratedPool))
 	addCand := func(id int32) {
 		if id > 0 && !candSeen[id] {
 			candSeen[id] = true
 			cands = append(cands, id)
 		}
+	}
+	for id := range observedRank {
+		addCand(id)
 	}
 	for id := range rosterByTable {
 		addCand(id)
@@ -936,6 +1179,13 @@ func rtaBotApexDecidePreBan(profile *rtaBotProfile, ctx rtaBotBPContext) []int32
 			continue
 		}
 		sc := rtaBotApexThreatScore(cfg, id)
+		if rank := observedRank[id]; rank > 0 {
+			bonus := int32(56 - (rank-1)*4)
+			if bonus < 28 {
+				bonus = 28
+			}
+			sc += bonus
+		}
 		if rp, owned := rosterByTable[id]; owned {
 			sc += 42 + rtaBotBuildPowerScore(rp)
 		}
@@ -992,7 +1242,7 @@ func rtaBotApexDecidePreBan(profile *rtaBotProfile, ctx rtaBotBPContext) []int32
 
 // rtaBotApexBlueprintViable 检查目标 Apex 蓝图核心前 2 名是否至少还有 1 名未冲突可用，避免切入被对手抢空/封死的阵型。
 func rtaBotApexBlueprintViable(cfg *config.ConfigManager, strategy string, ctx rtaBotBPContext) bool {
-	bp, ok := rtaBotApexBlueprintByID[strategy]
+	bp, ok := lookupRTABotBlueprint(strategy)
 	if !ok || len(bp.Core) == 0 {
 		return false
 	}
@@ -1177,16 +1427,28 @@ func rtaBotApexDecidePick(profile *rtaBotProfile, ctx rtaBotBPContext) (model.RT
 		strategy = rtaBotStrategyApexSpdCleave
 	}
 
-	// 后手未落子时按人类先手亮牌动态切换最优克制 Apex 蓝图
-	if len(ctx.BotPicks) == 0 && len(ctx.HumanPicks) > 0 && !ctx.BotIsFirstPick {
+	// 后手未落子时按人类先手亮牌动态切换最优克制 Apex 蓝图；2-3 楼若原核心被抢空/封死则平稳中途转轴
+	_, expanded := rtaPoolIndex.designs[strategy]
+	if profile != nil && profile.draftSwitched {
+		expanded = true
+	}
+	if !expanded && len(ctx.BotPicks) == 0 && len(ctx.HumanPicks) > 0 && !ctx.BotIsFirstPick {
 		countered := rtaBotApexChooseCounterStrategy(cfg, strategy, ctx)
 		strategy = countered
 		if profile != nil {
 			profile.Strategy = strategy
 		}
+	} else if !expanded && len(ctx.BotPicks) >= 1 && len(ctx.BotPicks) <= 2 {
+		pivoted := rtaBotApexMidDraftPivot(cfg, strategy, ctx)
+		if pivoted != strategy {
+			strategy = pivoted
+			if profile != nil {
+				profile.Strategy = strategy
+			}
+		}
 	}
 
-	bp, hasBP := rtaBotApexBlueprintByID[strategy]
+	bp, hasBP := lookupRTABotBlueprint(strategy)
 	adaptiveWildcard := profile != nil && profile.AdaptiveWildcard
 	matchSeed := rtaBotMatchSeedOf(profile)
 	recentHeroSet := rtaBotRecentHeroSet(profile)
@@ -1222,6 +1484,7 @@ func rtaBotApexDecidePick(profile *rtaBotProfile, ctx rtaBotBPContext) (model.RT
 	}
 	pickNum := len(ctx.BotPicks) // 0..4
 
+	fit := rtaDraftFitFor(strategy, ctx)
 	scoreCandidate := func(tableID int32) (score int32, arch game.RTABotBuildArchetype, spdPrio int, slowBuild bool, maxSpd int32) {
 		ag, _ := rtaBotGetAG(cfg, tableID)
 		role := rtaBotApexRoleOf(cfg, tableID)
@@ -1403,16 +1666,19 @@ func rtaBotApexDecidePick(profile *rtaBotProfile, ctx rtaBotBPContext) (model.RT
 			}
 		}
 
-		// 5. 先手 1 楼优先亮 RTA S 泛用强卡（压迫对手并隐藏后续变阵）
+		// 5. 先手 1-2 楼高摇摆泛用卡隐蔽意图 + 4-5 楼抗 Ban 双核冗余博弈加权
 		if ctx.BotIsFirstPick && pickNum == 0 && apexTags&rtaApexTagRTAS != 0 {
 			sc += 12
 		}
+		sc += rtaBotFlexPickBonus(tableID, pickNum)
+		sc += rtaBotPickAntiBanResilienceBonus(cfg, tableID, ctx.BotPicks, ctx.HumanPicks, pickNum, strategy)
 
 		// 6. 巅峰受控变阵抖动（普通 ±16，AdaptiveWildcard 拓宽至 ±26 鼓励百搭变阵）
 		jitterSpan := int32(16)
 		if adaptiveWildcard {
 			jitterSpan = 26
 		}
+		sc += fit.score(tableID) - profile.lineupPenalty(ctx.BotPicks, tableID)
 		sc += rtaBotSeedJitter(matchSeed, rtaBotJitterPhasePick, tableID, jitterSpan)
 		return sc, arch, spdPrio, slowBuild, maxSpd
 	}
@@ -1531,7 +1797,7 @@ func rtaBotApexNemesisBonus(humanTableID int32, botPicks []model.RTAPick, strate
 		}
 		bonus += hitBonus
 	}
-	if bp, ok := rtaBotApexBlueprintByID[strategy]; ok {
+	if bp, ok := lookupRTABotBlueprint(strategy); ok {
 		for idx, id := range bp.PreferredPreBans {
 			if id == humanTableID {
 				switch idx {
@@ -1573,6 +1839,7 @@ func rtaBotApexDecideBan2(profile *rtaBotProfile, ctx rtaBotBPContext) int32 {
 	}
 
 	matchSeed := rtaBotMatchSeedOf(profile)
+	minimaxBonuses := rtaBotBan2Minimax4v4Bonuses(cfg, ctx.BotPicks, ctx.HumanPicks, strategy)
 	var bestGUID int32
 	var bestTableID int32
 	bestScore := int32(-1 << 30)
@@ -1586,6 +1853,7 @@ func rtaBotApexDecideBan2(profile *rtaBotProfile, ctx rtaBotBPContext) int32 {
 		sc += rtaBotApexCounterStrategyThreat(hp.TableID, strategy)
 		sc += rtaBotApexNemesisBonus(hp.TableID, ctx.BotPicks, strategy)
 		sc += rtaBotBan2TacticalBonus(cfg, hp, ctx, strategy)
+		sc += minimaxBonuses[hp.ID]
 
 		if entry, ok := rtaBotApexMetaByID[hp.TableID]; ok && entry.Tags&rtaApexTagRTAS != 0 {
 			sc += 34

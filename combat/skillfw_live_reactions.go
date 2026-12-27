@@ -49,22 +49,26 @@ func (e *CombatEngine) t296AllowCounterLocked(actor *CombatFighter, sk *CombatSk
 	return (!t67SkillNoCounterForActor(actor, sk) || !heroBatch06NoCounterHoldsLocked(actor, sk)) && !noCounterB02 && !e.skillFullCannotBeCounterLocked(actor, sk)
 }
 
-// skillFWHitObserversLocked 是每次命中的受击侧观察者唯一入口。
-func (e *CombatEngine) skillFWHitObserversLocked(f skillFWHitObserverFacts) {
-	actor, target, sk, res := f.Actor, f.Target, f.Skill, f.Res
-	rt := e.SkillFWLiveLocked()
-	if rt.currentResult != nil {
-		frame := rt.currentResult
-		inv := rt.currentInvocation
-		event := rt.skillAllCastEvent(frame)
-		fact := SkillAllHitFact{Actor: rt.ActorLocked(actor), Target: rt.ActorLocked(target), Skill: frame.Request.Skill, BindingGen: frame.Plan.Binding.BindingGen, HPBefore: f.HPBefore, HPAfter: target.HP, Damage: f.Damage, Attack: frame.Plan.Attack, DesignSingle: frame.Plan.DesignSingle, Landed: f.Landed, Critical: f.DmgType == 3, Deflected: f.Deflected, Dodged: f.Dodged, DirectKill: frame.Plan.Attack && f.HPBefore > 0 && target.IsDead}
-		frame.HitFacts = append(frame.HitFacts, fact)
-		event.Name, event.Causal = "hit", fmt.Sprintf("%d:%v:%v:%d", inv, fact.Actor, fact.Target, fact.BindingGen)
-		event.Actor, event.Target, event.Damage, event.Landed, event.Critical = actor, target, f.Damage, f.Landed, f.DmgType == 3
-		event.HPBefore, event.HPAfter, event.DirectKill, event.Hits = fact.HPBefore, fact.HPAfter, fact.DirectKill, []SkillAllHitFact{fact}
-		issues := rt.SkillAllEmitLocked(event, res)
-		frame.Issues = append(frame.Issues, issues...)
+// HelpData 100701 grants one normal assist opportunity per basic attack.
+func (ctx *skillFWLiveCastContext) canAttemptOrdinaryAssist(f skillFWHitObserverFacts) bool {
+	if ctx == nil || ctx.ordinaryAssistAttempted || ctx.nested || ctx.isExtraAction || f.Dodged || f.SupportSkill || f.HealSkill {
+		return false
 	}
+	a, target, sk := f.Actor, f.Target, f.Skill
+	if a == nil || target == nil || a.IsDead || target.IsDead || a.Side == target.Side || sk == nil || sk.IsPassive {
+		return false
+	}
+	if sk.SkillPos != 0 {
+		return sk.SkillPos == 1
+	}
+	basic := a.Skills[1]
+	return basic != nil && !basic.IsPassive && basic.SkillPos <= 1 && (sk == basic || (sk.OverviewID > 0 && sk.OverviewID == basic.OverviewID))
+}
+
+// skillFWHitObserversLocked 是每次命中的受击侧观察者唯一入口。
+func (e *CombatEngine) skillFWHitObserversLocked(ctx *skillFWLiveCastContext, f skillFWHitObserverFacts) {
+	actor, target, sk, res := f.Actor, f.Target, f.Skill, f.Res
+	e.emitHitReactionLocked(f)
 	hpBefore, landedDamage, dmgType := f.HPBefore, f.Landed, f.DmgType
 	dodged, deflected, dmg, castCrit := f.Dodged, f.Deflected, f.Damage, f.CastCrit
 	// 15000194→191→192：191 反击子施放真实命中后，按原句「目标有减益时追加
@@ -93,8 +97,8 @@ func (e *CombatEngine) skillFWHitObserversLocked(f skillFWHitObserverFacts) {
 		// 15000194 L1：攻击者带 5107 挑衅时，持有者以真实 191 具名反击（guard 内继承
 		// t67/noCounter；191 执行期 !e.executingCounter 关闭本域 ⇒ 防反击互链）。
 		e.skillAllPart04OnNeoAttackedLocked(target, actor)
-		// B03-G01（lane01/t2）：蕊拉 S2 援护（同反击域同点，复用 t35RunExtra 额外行动通道）。
-		b03LeilaAssistFireOnCounterLocked(e, actor, target, sk)
+		// 猎犬蕾拉 S2（15000202 -> 15000205）与 SP 蕾拉 HERO-P0-02 同构：迁入 t60QueueCounterForHitLocked /
+		// t60QueueAdditionLocked 经真实反击率/援护率掷骰与受控/封被动校验后唯一派发，杜绝无条件必反与全队必援。
 	}
 	// t35：受击不是「援助攻击」。旧实现把被击中的受害者 target 当成援助者传给
 	// applyLifestealAdditionLocked(target, actor)，导致 SP 蕾拉一次受击同时打出
@@ -102,7 +106,9 @@ func (e *CombatEngine) skillFWHitObserversLocked(f skillFWHitObserverFacts) {
 	// 真正的援助在 t60QueueAdditionLocked 真正选中队友援助者后再以该队友本体结算。
 	// b02-lane03 组03：15002501 原文「不会触发援助攻击」，此前两条抑制通道都不含它，
 	// 导致该技能会触发援助攻击（与原文相反）。判据按原文逐级取证，同条件位。
-	if !dodged && !e.t125SuppressAssist && !H05SPClariceSuppressAssist(sk) && !l03SuppressAssist(sk) {
+	if ctx.canAttemptOrdinaryAssist(f) && !e.executingCounter && !e.executingAssist &&
+		!e.t125SuppressAssist && !H05SPClariceSuppressAssist(sk) && !l03SuppressAssist(sk) {
+		ctx.ordinaryAssistAttempted = true
 		e.t60QueueAdditionLocked(actor, target)
 	}
 	// t12：受击类被动族（E 行动条推进 / D 概率反击+追击+减冷）。
@@ -240,8 +246,8 @@ func (e *CombatEngine) skillFWCastReactionLocked(ctx *skillFWLiveCastContext) []
 		e.b03W05OnPostCastLocked(actor, sk, res)
 		// t12：族 F（攻击触发暴击 → 推进自身行动条 N%）与
 		// 族 G（本技能本次施放击杀过目标 → 推进自身行动条 N%）。
-		// 位置与 t213 暴击减 CD 同域（!isExtraAction），额外行动不重复推进。
-		e.t12OnCritTriggerLocked(actor, castCritOccurred)
+		// 位置与 t213 暴击减 CD 同域（!isExtraAction），累加进 postActionProceeding 在行动条归零后补回。
+		postActionProceeding += e.t12OnCritProceedDeltaLocked(actor, castCritOccurred)
 		if push, ok := heroB04CritSelfPush(actor, sk, castCritOccurred); ok {
 			postActionProceeding += push
 		}
@@ -284,7 +290,7 @@ func (e *CombatEngine) skillFWCastReactionLocked(ctx *skillFWLiveCastContext) []
 		// castCrit 汇总对象（t50CastCrit，含本次施放的每次命中记录）而不是 bool：
 		// F9 的「本次暴击了 N 次/受击暴击」子句需要命中级载荷，见 trigger_crit_t50.go:102。
 		e.t50OnCastCritLocked(castCrit, res)
-		e.t12KillProceedLocked(actor, sk, directKills)
+		postActionProceeding += e.t12KillProceedDeltaLocked(actor, sk, directKills)
 		// t47：F6 击杀族（17 组 / 48 ID）的其余真实击杀事件消费。
 		// 与 t12 族 G 同一判定域（!isExtraAction、kills=directKills），
 		// 因此「击杀目标时」「若目标被击杀」「使用「X」击杀目标时」的技能自指口径一致；
@@ -314,14 +320,15 @@ func (e *CombatEngine) skillFWCastReactionLocked(ctx *skillFWLiveCastContext) []
 		if actor != nil && sk != nil {
 			selfSkillKey = SkillFWLiveSkillKey(actor.usesEnemySkillDefinitions(), sk.OverviewID, sk.SkillLevel)
 		}
-		if t156Gauge := e.t156EnemyCastGaugeLocked(actor, sk); t156Gauge > 0 {
-			if e.skillFWLive == nil || !e.skillFWLive.SkillAllOwnsSelfGaugeLocked(selfSkillKey, int64(math.Round(t156Gauge*1000))) {
-				postActionProceeding += float32(t156Gauge)
-			}
+		var legacyPush float64
+		var matchedPush bool
+		if gauge := e.t156EnemyCastGaugeLocked(actor, sk); gauge > 0 {
+			legacyPush, matchedPush = gauge, true
 		} else if p, ok := t103SelfGaugePush(sk); ok && sk.OverviewID != h05ClariceS1 && sk.OverviewID != 15009701 {
-			if e.skillFWLive == nil || !e.skillFWLive.SkillAllOwnsSelfGaugeLocked(selfSkillKey, int64(math.Round(float64(p)*1000))) {
-				postActionProceeding += p
-			}
+			legacyPush, matchedPush = float64(p), true
+		}
+		if matchedPush && !e.skillFWLive.SkillAllOwnsSelfGaugeLocked(selfSkillKey, int64(math.Round(legacyPush*1000))) {
+			postActionProceeding += float32(legacyPush)
 		}
 		// B02-G06（lane06）：15004201「推进自身行动条 N%；目标存在减益状态时…推进行动条效果翻倍」。
 		// t103 的严格门对该技能整句拒绝（后段条件词回溯管辖 gauge 效果），故单独接管：
@@ -339,9 +346,7 @@ func (e *CombatEngine) skillFWCastReactionLocked(ctx *skillFWLiveCastContext) []
 		//  · 15006301「并推进随机 1 名我方目标行动条 15%」——收件人是**别个单位**，
 		//    不能并进施法者的 postActionProceeding（那份只作用于施法者自己），
 		//    故在下面「Proceeding 归零之后」的同一时点直接落到被抽中的友军（见该处注释）。
-		if !e.SkillFWLiveLocked().skillAllOwnsAliceRandomPushLocked(actor, sk) {
-			e.b3L03MarkAliceRandomAllyPush(actor, sk)
-		}
+		e.markLegacyAlicePushLocked(actor, sk)
 		// t113:友方推进/敌方击退/敌方冷却延长(无条件主动施放时).同一判定域
 		// (!isExtraAction),额外行动不触发;5109/死亡/开关由被调函数内守卫.
 		if sk != nil {
@@ -360,7 +365,10 @@ func (e *CombatEngine) skillFWCastReactionLocked(ctx *skillFWLiveCastContext) []
 		postActionProceeding += float32(l03MilvisSelfGauge(sk))
 		// B02-G06（lane06/t12）/ HERO-P1-32：15004202/204「延长目标附带的减益状态 N 回合」——过滤偏斜/闪避并走抗性门。
 		b02L06ExtendTargetDebuffsFilteredLocked(e, actor, sk, targets, ctx.deflectedTargets, ctx.dodgedTargets)
-		t113ApplyCastGaugeCooldownFiltered(e, actor, sk, targets, ctx.deflectedTargets, ctx.dodgedTargets, res, &postActionProceeding)
+		if sk.OverviewID != 15017603 || e.damageOnlyCast { // Kraken S3 runs before Bind in the hit step.
+			t113ApplyCastGaugeCooldownFiltered(e, actor, sk, targets, ctx.deflectedTargets, ctx.dodgedTargets, res, &postActionProceeding)
+		}
+		e.rosePrincessGaugeAbsorbLocked(actor, sk, targets, ctx.deflectedTargets, ctx.dodgedTargets, &postActionProceeding)
 		// B02-G06（lane06/t12）/ HERO-P1-32：15004204「目标身上每有 1 个减益状态，额外击退行动条 10%」——过滤偏斜/闪避并走抗性门。
 		e.b02L06ExtraKnockByDebuffFilteredLocked(actor, sk, targets, ctx.deflectedTargets, ctx.dodgedTargets)
 		postActionProceeding += e.b03MichelleAfterSkillLocked(actor, sk, targets, res)
@@ -415,11 +423,13 @@ func (e *CombatEngine) skillFWCastReactionLocked(ctx *skillFWLiveCastContext) []
 				e.b03L02HitoriUnitCDLocked(res, actor, true)
 			}
 			e.b03L02ChihayaCritProlongLocked(actor, sk, targets, true)
+			// 掌控卡罗琳 15002301：S2 暴击追击 S1 触发暴击时同样减少自身全技能 CD 1 回合。
+			if sk != nil && sk.OverviewID == 15002301 {
+				e.applyCritCooldownReductionSkillOnlyLocked(res, actor, sk, true)
+			}
 		}
 		e.b03L06HiddenPassiveLocked(actor, directKills)
-		if !e.SkillFWLiveLocked().skillAllOwnsAliceRandomPushLocked(actor, sk) {
-			e.b3L03MarkAliceRandomAllyPush(actor, sk)
-		}
+		e.markLegacyAlicePushLocked(actor, sk)
 		if sk != nil && sk.OverviewID == b03KaguraS1 {
 			e.b03KaguraS1CleanseLocked(actor)
 		}
@@ -430,7 +440,6 @@ func (e *CombatEngine) skillFWCastReactionLocked(ctx *skillFWLiveCastContext) []
 	if gauge := e.t125PostCastLocked(actor, sk, targets, res, isExtraAction); gauge > 0 {
 		postActionProceeding += gauge
 	}
-	e.spPavlisAfterSkillLocked(actor, sk, isExtraAction)
 	ctx.postActionProceeding = postActionProceeding
 	return nil
 }
@@ -489,4 +498,31 @@ func (e *CombatEngine) skillFWCastCDResetLocked(ctx *skillFWLiveCastContext) []S
 		}
 	}
 	return nil
+}
+
+// Snapshot the hit before any legacy observer can mutate the target. The
+// committed event runs synchronously before counters and queued extra attacks.
+func (e *CombatEngine) emitHitReactionLocked(f skillFWHitObserverFacts) {
+	actor, target, res := f.Actor, f.Target, f.Res
+	rt := e.SkillFWLiveLocked()
+	if rt.currentResult != nil {
+		frame := rt.currentResult
+		inv := rt.currentInvocation
+		event := rt.skillAllCastEvent(frame)
+		fact := SkillAllHitFact{Actor: rt.ActorLocked(actor), Target: rt.ActorLocked(target), Skill: frame.Request.Skill, BindingGen: frame.Plan.Binding.BindingGen, HPBefore: f.HPBefore, HPAfter: target.HP, Damage: f.Damage, Attack: frame.Plan.Attack, DesignSingle: frame.Plan.DesignSingle, Landed: f.Landed, Critical: f.DmgType == 3, Deflected: f.Deflected, Dodged: f.Dodged, DirectKill: frame.Plan.Attack && f.HPBefore > 0 && target.IsDead}
+		frame.HitFacts = append(frame.HitFacts, fact)
+		event.Name, event.Causal = "hit", fmt.Sprintf("%d:%v:%v:%d", inv, fact.Actor, fact.Target, fact.BindingGen)
+		event.Actor, event.Target, event.Damage, event.Landed, event.Critical = actor, target, f.Damage, f.Landed, f.DmgType == 3
+		event.HPBefore, event.HPAfter, event.DirectKill, event.Hits = fact.HPBefore, fact.HPAfter, fact.DirectKill, []SkillAllHitFact{fact}
+		issues := rt.SkillAllEmitLocked(event, res)
+		frame.Issues = append(frame.Issues, issues...)
+	}
+}
+
+// Regular and extra actions reach this handoff at different points. Read
+// the live frame here on each visit, preserving lazy initialization.
+func (e *CombatEngine) markLegacyAlicePushLocked(actor *CombatFighter, sk *CombatSkill) {
+	if !e.SkillFWLiveLocked().skillAllOwnsAliceRandomPushLocked(actor, sk) {
+		e.b3L03MarkAliceRandomAllyPush(actor, sk)
+	}
 }

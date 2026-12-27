@@ -36,7 +36,7 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 	if owner.IsDead && !rt.skillAllDeadOwnerTaggedExpiry(e, owner, step.Event, rt.skillAllTargets(e, owner, step.Selected, step.Event)) && !rt.skillAllDeadOwnerDeathTrigger(e, owner, step.Event) {
 		return nil
 	}
-	invocation := res.Operations[len(res.Operations)-1].InvocationID
+	invocation := rt.operationLocked(res).InvocationID
 	if !rt.skillAllLimitAllows(step.Owner, step.Spec.Key, e) {
 		return nil
 	}
@@ -46,7 +46,12 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 	if !rt.skillAllPeriodDue(step.Owner, step.Spec.Key, e) {
 		return nil
 	}
-	targets := rt.skillAllTargets(e, owner, step.Selected, step.Event)
+	// Active steps can have an empty event. Use the bound skill for target selection only.
+	selection := step.Event
+	if e.Event == "" && e.Audience == "lowest-hp-other-ally" && isHileenGroupHeal(step.Spec.Key.Skill.ID) {
+		selection.Skill, selection.Actor = step.Spec.Key.Skill, owner
+	}
+	targets := rt.skillAllTargets(e, owner, step.Selected, selection)
 	var issues []SkillFWIssue
 	if e.Audience == "random-allies" || e.Audience == "random-other-allies" || e.Audience == "random-enemies" {
 		id, scope := res.CastID, SkillFWIdemScopeCast
@@ -95,7 +100,27 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 			event = rt.skillAllCastEvent(res)
 		}
 		fact := SkillFWEffectResult{SourcePath: e.Source.Path, Effect: step.Spec.Key, Owner: SkillFWOwnNew, InvocationID: invocation, Actor: step.Owner, TriggerOwner: step.Owner, Targets: []SkillFWActorRef{ref}, Outcome: SkillFWOutcomeSkipped}
-		fact.Condition.Passed = rt.skillAllConditionLocked(e.Condition, owner, target, event)
+		effCond := e.Condition
+		// 国魂御敌刘星瑶·白 15016802/03/04：原文「若目标处于冰冻状态」指满 5 层冰凝封禁触发的冰冻转化，
+		// 运行期收紧为 has-frozen-5，避免 1 层 1109 即误触发不可恢复/眩晕/破防，且保持内嵌表黄金哈希不变。
+		if (step.Spec.Key.Skill.ID == 15016802 || step.Spec.Key.Skill.ID == 15016803 || step.Spec.Key.Skill.ID == 15016804) &&
+			e.Phase == "after-state" && e.Action == SkillFWOpApplyStatus &&
+			effCond.Kind == "has-influence" && effCond.Value == 1109 {
+			effCond.Kind = "has-frozen-5"
+			effCond.Value = 0
+		}
+		fact.Condition.Passed = rt.skillAllConditionLocked(effCond, owner, target, event)
+		// 15016463's two self-shield clauses are alternatives. The 20k
+		// branch must not itself enable the enhanced 32k branch (I18n lv1).
+		if step.Spec.Key.Skill.ID == 15016463 && step.Spec.Key.Slot == 3 && e.Action == SkillFWOpApplyStatus && e.StateID == 40101143 && ref == step.Owner {
+			for i := len(res.Effects) - 1; i >= 0; i-- {
+				prior := res.Effects[i]
+				if prior.Actor == step.Owner && prior.Effect.Skill == step.Spec.Key.Skill && prior.Effect.Slot == 2 {
+					fact.Condition.Passed = !prior.Condition.Passed
+					break
+				}
+			}
+		}
 		// Existing active-state dispatch excludes only an actually deflected target
 		// of this cast. Non-damaging state casts need no fabricated hit.
 		if e.Event == "" && e.Action == SkillFWOpApplyStatus && e.Debuff && e.Replaces == "active-state:"+itoa32(e.StateID) {
@@ -190,6 +215,12 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 		case SkillFWOpRemoveStatus:
 			applied = int64(rt.skillAllRemoveStatus(owner, target, e, step.Event, res))
 		case SkillFWOpTransferStatus:
+			if res != nil && (res.Plan.Definition.Key.ID == rosePrincessS1P1 || res.Plan.Definition.Key.ID == rosePrincessS1P2) {
+				// 暗区 8 蔷薇姬 15902001/15902003「将所有目标附带的 1/2 个增益状态转移给全体己方目标」
+				// 由 rosePrincessTransferBuffsLocked 接管（支持 AOE 多目标与全队受领，且受 !damageOnlyCast 门控）；
+				// 跳过内嵌单目标 primary 移动实现，避免错转与双转，同时保持内嵌规则表哈希不变。
+				break
+			}
 			var ti []SkillFWIssue
 			var transferred int
 			transferred, ti = rt.skillAllTransferStatus(owner, target, e, step.Event, roll.Key)
@@ -440,7 +471,7 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 			switch e.Action {
 			case SkillFWOpDamage:
 				field = SkillFWFieldDamage
-				before = int64(target.HP + target.Shield)
+				before = int64(target.HP) + int64(target.Shield)
 			case SkillFWOpHeal:
 				field = SkillFWFieldHeal
 				before = int64(target.HP)
@@ -450,7 +481,20 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 			case SkillFWOpShield:
 				field = SkillFWFieldShield
 				before = int64(target.Shield)
+				if e.Duration > 0 {
+					skipDefaultLines = true
+					if value > 0 {
+						skip := step.Owner == ref && rt.Engine.CurrentActor == target && res.Request.Boundary != SkillFWBoundaryRoundAdvance && e.Event == "" && step.Event.Name == ""
+						lines = append(lines, timedShieldDelta(step.Owner, e.StateID, e.Duration, value, skip))
+					}
+				}
 			case SkillFWOpGauge:
+				if res != nil && (res.Plan.Definition.Key.ID == roseMinionBasicStd || res.Plan.Definition.Key.ID == roseMinionBasicCage) {
+					// 蔷薇姬小怪 15106101/15106103「吸收目标 10% 行动条」由 rosePrincessGaugeAbsorbLocked 接管：
+					// 仅将目标实际扣减量（经免疫/钳制/闪避偏斜后）回流给施法者，跳过内嵌固定 +10% 自推，避免双扣与免疫白嫖。
+					skipDefaultLines = true
+					break
+				}
 				if value < 0 && e.Debuff && !e.IgnoreResistance {
 					resisted, ri := rt.skillAllResisted(owner, target, e, effectRollKey)
 					issues = append(issues, ri...)
@@ -466,6 +510,11 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 			case SkillFWOpResource:
 				field = SkillFWFieldCP
 				before = int64(target.CP)
+				// 与常规 cpGain 守卫保持一致：无能量条单位（BaseCP <= 0）跳过正向充能写入。
+				if value > 0 && target.BaseCP <= 0 {
+					skipDefaultLines = true
+					break
+				}
 				if target.BaseCP > 0 {
 					value = min(value, max(0, int64(target.BaseCP-target.CP)))
 				}
@@ -482,7 +531,12 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 			final := int64(0)
 			switch field {
 			case SkillFWFieldDamage:
-				final = int64(target.HP + target.Shield)
+				final = int64(target.HP) + int64(target.Shield)
+				if len(outcomes) > 0 && outcomes[0].AppliedLines > 0 {
+					// The effect owner may differ from the outer cast actor. A
+					// revival after this hit must not reduce the hit's credit.
+					rt.Engine.ensureDamageTelLocked().RecordDamage(owner, target, min(before, value))
+				}
 				applied = before - final
 			case SkillFWFieldHeal:
 				final = int64(target.HP)
@@ -528,11 +582,17 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 			// HERO-P0-07: after-state applied-count 自身推条（如死亡苏利尔 15010202/04 每挂 1 烧伤 +25%）
 			// 发生在行动条归零（Proceeding=0）之前；非额外行动且本回合将执行归零时，登记待补量在归零后补回，
 			// 避免被 Proceeding=0 抹除（额外回合不归零则直接保留当场生效量，不双推）。
-			if value != 0 && e.Action == SkillFWOpGauge && e.Phase == "after-state" && e.Value.Basis == "applied-count" && e.Source.State == SkillFWEvVerified &&
+			// Morris can select herself. The regular action reset would discard the
+			// after-hit push, including when the gauge is already capped.
+			id := step.Spec.Key.Skill.ID
+			morrisSelf := (id == 15009802 || id == 15009804) && e.Phase == "after-hit" && e.Audience == "selected" && value > 0
+			countPush := e.Phase == "after-state" && e.Value.Basis == "applied-count"
+			if value != 0 && e.Action == SkillFWOpGauge && (countPush || morrisSelf) && e.Source.State == SkillFWEvVerified &&
 				ref == res.Request.Actor && step.Owner == res.Request.Actor && !res.Request.CastInput.isExtraCast() && !res.SelfGaugeResetDone &&
 				!rt.Engine.isCurrentExtraTurnActorLocked(target) {
+				// Morris stores the raw grant. The normal gauge path applies Laila's aura once.
 				pending := value
-				if rt.Engine.spLailaAdjustGaugePermilleLocked(pending) != pending {
+				if !morrisSelf && rt.Engine.spLailaAdjustGaugePermilleLocked(pending) != pending {
 					pending *= 2
 				}
 				res.PendingSelfGauge += pending
@@ -541,8 +601,7 @@ func (rt *SkillFWLiveRuntime) skillAllExecute(op SkillFWLiveOperation, res *Skil
 		}
 		if applied != 0 {
 			fact.AppliedCount = 1
-			switch e.Action {
-			case SkillFWOpDispel, SkillFWOpCleanse, SkillFWOpRemoveStatus, SkillFWOpExtraTurn, SkillFWOpSummon, SkillFWOpTransferStatus, SkillFWOpExtendStatus, SkillFWOpShortenStatus, SkillFWOpDeriveAttr, SkillFWOpClearDerived, SkillFWOpDetonate, SkillFWOpAllyAssist:
+			if skillAllActions[e.Action].countUnits {
 				fact.AppliedCount = int32(applied)
 			}
 			success = true

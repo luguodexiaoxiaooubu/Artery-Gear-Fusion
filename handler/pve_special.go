@@ -132,6 +132,11 @@ func encodeDemageInfoWire(r combat.FighterDamageRecord) (*pb.DemageInfo, error) 
 func settleDemageInfo(records ...combat.FighterDamageRecord) []*pb.DemageInfo {
 	out := make([]*pb.DemageInfo, 0, len(records))
 	for _, record := range records {
+		// The original wire has only signed int32 counters. Limit only the
+		// display copy. Never wrap or discard the other units' valid reports.
+		record.Damage = min(record.Damage, math.MaxInt32)
+		record.Suffer = min(record.Suffer, math.MaxInt32)
+		record.Resume = min(record.Resume, math.MaxInt32)
 		item, err := encodeDemageInfoWire(record)
 		if err != nil {
 			return nil

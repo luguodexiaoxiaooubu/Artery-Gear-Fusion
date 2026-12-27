@@ -417,6 +417,18 @@ func SkillFWCompile(in SkillFWCompileInput) (SkillFWCompileOutput, []SkillFWIssu
 		return a.Level < b.Level
 	})
 
+	// Direct compiler callers can supply raw payloads without going through
+	// skillAllCompileRule. Never hash or freeze a cyclic condition chain.
+	valid := sortedSkills[:0]
+	for _, sk := range sortedSkills {
+		slot, why := skillAllFirstDependency(len(sk.Effects), func(i int) *SkillAllEffect { return sk.Effects[i].Payload.All })
+		if why != "" {
+			allIssues = append(allIssues, SkillFWNewIssue(SkillFWClsValidation, SkillFWCodeUnknownDomain, SkillFWEffectKey{Skill: sk.Key, Slot: uint16(slot)}, why, true))
+			continue
+		}
+		valid = append(valid, sk)
+	}
+	sortedSkills = valid
 	rules := skillFWComputeRuleVersion(in, sortedSkills)
 	regConds := skillFWBuildRegisteredConditions(in.RegisteredConditions)
 
@@ -639,24 +651,12 @@ func SkillFWCompile(in SkillFWCompileInput) (SkillFWCompileOutput, []SkillFWIssu
 		var skillAggIssues []SkillFWIssue
 		skillAggIssues = append(skillAggIssues, skillCompileIssues...)
 
-		allEffectsEnabled := len(rawEffectDecisions) > 0 && !skillFWHasBlockingIssue(skillCompileIssues)
 		for i, dec := range rawEffectDecisions {
 			merged := make([]SkillFWIssue, 0, len(skillCompileIssues)+len(effectCompileIssues[i])+len(dec.Issues))
 			merged = append(merged, skillCompileIssues...)
 			merged = append(merged, effectCompileIssues[i]...)
 			merged = append(merged, dec.Issues...)
-			enabled := !skillFWHasBlockingIssue(merged)
-			owner := SkillFWOwnNew
-			if !enabled {
-				owner = SkillFWOwnLegacy
-				allEffectsEnabled = false
-			}
-			finalEffectDecisions[i] = SkillFWEnableDecision{
-				Key:     dec.Key,
-				Enabled: enabled,
-				Owner:   owner,
-				Issues:  merged,
-			}
+			finalEffectDecisions[i] = skillFWDecision(dec.Key, !skillFWHasBlockingIssue(merged), merged)
 			skillAggIssues = append(skillAggIssues, effectCompileIssues[i]...)
 			skillAggIssues = append(skillAggIssues, dec.Issues...)
 		}
@@ -664,19 +664,9 @@ func SkillFWCompile(in SkillFWCompileInput) (SkillFWCompileOutput, []SkillFWIssu
 			// 0 条效果时，仍以 skillCompileIssues + draftDef 级 Gate 结果汇总。
 			skillDec, _ := skillFWEnableGateSkillInternal(draftDef, regConds)
 			skillAggIssues = append(skillAggIssues, skillDec.Issues...)
-			allEffectsEnabled = false
 		}
 
-		skillOwner := SkillFWOwnNew
-		if !allEffectsEnabled {
-			skillOwner = SkillFWOwnLegacy
-		}
-		skillDecision := SkillFWEnableDecision{
-			Key:     baseEffectKey,
-			Enabled: allEffectsEnabled,
-			Owner:   skillOwner,
-			Issues:  skillAggIssues,
-		}
+		skillDecision := skillFWBuildSkillGateDecision(baseEffectKey, finalEffectDecisions, skillAggIssues)
 
 		imm := skillFWNewImmutableDefinition(draftDef, skillDecision, finalEffectDecisions, fieldProvMap, splitMap)
 		out.Defs = append(out.Defs, imm)
@@ -700,23 +690,7 @@ func SkillFWEnableGateEffects(def SkillFWDefinition) ([]SkillFWEnableDecision, [
 
 func skillFWEnableGateSkillInternal(def SkillFWDefinition, regConds map[SkillFWConditionRef]bool) (SkillFWEnableDecision, []SkillFWIssue) {
 	effDecs, allIssues := skillFWEnableGateEffectsInternal(def, regConds, true)
-	allEnabled := len(effDecs) > 0 && !skillFWHasBlockingIssue(allIssues)
-	for _, d := range effDecs {
-		if !d.Enabled {
-			allEnabled = false
-			break
-		}
-	}
-	owner := SkillFWOwnNew
-	if !allEnabled {
-		owner = SkillFWOwnLegacy
-	}
-	return SkillFWEnableDecision{
-		Key:     SkillFWEffectKey{Skill: def.Key},
-		Enabled: allEnabled,
-		Owner:   owner,
-		Issues:  allIssues,
-	}, allIssues
+	return skillFWBuildSkillGateDecision(SkillFWEffectKey{Skill: def.Key}, effDecs, allIssues), allIssues
 }
 
 func skillFWEnableGateEffectsInternal(def SkillFWDefinition, regConds map[SkillFWConditionRef]bool, checkApplied bool) ([]SkillFWEnableDecision, []SkillFWIssue) {
@@ -744,6 +718,14 @@ func skillFWEnableGateEffectsInternal(def SkillFWDefinition, regConds map[SkillF
 	for i, eff := range def.Effects {
 		effectByKey[eff.Key] = i
 		perEffectIssues[i] = skillFWCheckSingleEffect(def, eff, condMap, regConds)
+		// Public gates may receive definitions that never passed through
+		// SkillFWCompile. Preserve sibling-level decisions on this path.
+		if checkApplied && eff.Payload.All != nil {
+			d := skillAllDependencyAt(len(def.Effects), func(j int) *SkillAllEffect { return def.Effects[j].Payload.All }, i)
+			if d.detail != "" && d.code != "condition-cycle" {
+				perEffectIssues[i] = append(perEffectIssues[i], SkillFWNewIssue(SkillFWClsValidation, SkillFWCodeUnknownDomain, eff.Key, d.detail, true))
+			}
+		}
 	}
 
 	// R11/U1: 候选集 vs 作者期裁决集检查。
@@ -806,17 +788,7 @@ func skillFWEnableGateEffectsInternal(def SkillFWDefinition, regConds map[SkillF
 		merged := make([]SkillFWIssue, 0, len(skillLevelIssues)+len(perEffectIssues[i]))
 		merged = append(merged, skillLevelIssues...)
 		merged = append(merged, perEffectIssues[i]...)
-		enabled := !skillFWHasBlockingIssue(merged)
-		owner := SkillFWOwnNew
-		if !enabled {
-			owner = SkillFWOwnLegacy
-		}
-		decisions[i] = SkillFWEnableDecision{
-			Key:     eff.Key,
-			Enabled: enabled,
-			Owner:   owner,
-			Issues:  merged,
-		}
+		decisions[i] = skillFWDecision(eff.Key, !skillFWHasBlockingIssue(merged), merged)
 		allIssues = append(allIssues, perEffectIssues[i]...)
 	}
 	return decisions, allIssues
@@ -989,7 +961,12 @@ func skillFWCheckSingleEffect(
 
 	// 5. Numeric payloads and authored typed payloads have separate validators.
 	if eff.Payload.All != nil {
-		if why := skillAllValidate(*eff.Payload.All); why != "" {
+		// Direct compile inputs can bypass skillAllCompileRule. Check the
+		// frozen owner and outer effect kind here as well as at assembly.
+		if rule, ok := skillAllActions[eff.Payload.All.Action]; ok && rule.kind != eff.Kind {
+			issues = append(issues, SkillFWNewIssue(SkillFWClsValidation, SkillFWCodeUnknownDomain, eff.Key, "effect kind disagrees with typed action", true))
+		}
+		if why := skillAllValidate(*eff.Payload.All, def.Key); why != "" {
 			issues = append(issues, SkillFWNewIssue(SkillFWClsValidation, SkillFWCodeUnknownDomain, eff.Key, why, true))
 		}
 	} else {

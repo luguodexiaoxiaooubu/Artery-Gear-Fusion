@@ -307,9 +307,41 @@ func NewServerController() *ServerController {
 	if ok {
 		sc.logs.AppendSystem("info", fmt.Sprintf("[GUI] 已定位服务端目录：%s", wd))
 	} else {
-		sc.logs.AppendSystem("warn", fmt.Sprintf("[GUI] 未检测到 data/config 配表目录（当前目录：%s），请将程序放到服务端根目录后使用", wd))
+		sc.logs.AppendSystem("info", fmt.Sprintf("[GUI] 当前目录尚未初始化配表与热更数据（%s），请点击上方「一键初始化并下载」自动拉取运行数据", wd))
 	}
 	return sc
+}
+
+// RefreshWorkDir re-checks whether data/config is now available (e.g. after first-run online bootstrap).
+func (c *ServerController) RefreshWorkDir() bool {
+	c.mu.Lock()
+	curDir := c.workDir
+	prevOK := c.workDirOK
+	running := c.status == "running" || c.status == "starting" || c.status == "stopping"
+	c.mu.Unlock()
+
+	newDir := curDir
+	newOK := hasServerConfigDir(curDir)
+	if !newOK && !running {
+		detectedDir, detectedOK := detectServerWorkDir()
+		if detectedOK {
+			newDir = detectedDir
+			newOK = true
+		} else if newDir == "" {
+			newDir = detectedDir
+		}
+	}
+
+	c.mu.Lock()
+	c.workDir = newDir
+	c.workDirOK = newOK
+	c.mu.Unlock()
+
+	if !prevOK && newOK {
+		c.logs.AppendSystem("info", fmt.Sprintf("[GUI] 运行数据已就绪（%s），现在可以启动服务端", newDir))
+		c.notifyStateChange()
+	}
+	return newOK
 }
 
 func (c *ServerController) SetOnStateChange(fn func()) {
@@ -458,9 +490,17 @@ func (c *ServerController) Start(req StartRequest) error {
 		return fmt.Errorf("服务端当前处于「%s」状态，请稍候或先停止", cur)
 	}
 	if !c.workDirOK {
-		wd := c.workDir
 		c.mu.Unlock()
-		return fmt.Errorf("未在 %s 找到 data/config/BattleData_Xls.json，请先将本程序放到完整服务端目录", wd)
+		if !c.RefreshWorkDir() {
+			wd := c.WorkDir()
+			return fmt.Errorf("当前目录（%s）尚未初始化配表数据（data/config），请先点击上方「一键初始化并下载」在线拉取运行数据，或放到完整服务端目录", wd)
+		}
+		c.mu.Lock()
+		if c.status == "running" || c.status == "starting" || c.status == "stopping" {
+			cur := c.status
+			c.mu.Unlock()
+			return fmt.Errorf("服务端当前处于「%s」状态，请稍候或先停止", cur)
+		}
 	}
 	c.lastStartReq = req
 	workDir := c.workDir
@@ -772,6 +812,11 @@ func (c *ServerController) StateSnapshot(forceFirewall bool) AppState {
 	fwTime := c.firewallChecked
 	c.mu.Unlock()
 
+	if !workDirOK && workDir != "" && hasServerConfigDir(workDir) {
+		workDirOK = c.RefreshWorkDir()
+		workDir = c.WorkDir()
+	}
+
 	envSettings := loadServerEnvSettings(workDir)
 	savedFRP := loadFRPConfigFile(filepath.Join(workDir, "rta_frp.env"))
 	lanIfaces := DetectLANInterfaces()
@@ -930,32 +975,80 @@ func (c *ServerController) SaveEnvSettings(in ServerEnvSettings) error {
 	return nil
 }
 
-func detectServerWorkDir() (string, bool) {
-	hasConfig := func(dir string) bool {
-		if dir == "" {
-			return false
+func hasServerConfigDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(dir, "data", "config", "BattleData_Xls.json"))
+	return err == nil && !info.IsDir()
+}
+
+func dirHasCDNBaseArchives(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	for _, pat := range []string{
+		filepath.Join(dir, "agf_cdn_*.zip"),
+		filepath.Join(dir, "cdn", "agf_cdn_*.zip"),
+	} {
+		if matches, err := filepath.Glob(pat); err == nil && len(matches) > 0 {
+			return true
 		}
-		info, err := os.Stat(filepath.Join(dir, "data", "config", "BattleData_Xls.json"))
-		return err == nil && !info.IsDir()
+	}
+	return false
+}
+
+func detectServerWorkDir() (string, bool) {
+	envWD := strings.TrimSpace(os.Getenv("AGF_WORKDIR"))
+	exeDir := ""
+	if exe, err := os.Executable(); err == nil {
+		exeDir = filepath.Dir(exe)
+	}
+	cwd, _ := os.Getwd()
+	return detectServerWorkDirFor(envWD, exeDir, cwd)
+}
+
+func detectServerWorkDirFor(envWD, exeDir, cwd string) (string, bool) {
+	normAbs := func(p string) string {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return ""
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			return abs
+		}
+		return p
+	}
+
+	envWD = normAbs(envWD)
+	exeDir = normAbs(exeDir)
+	cwd = normAbs(cwd)
+
+	if envWD != "" && hasServerConfigDir(envWD) {
+		return envWD, true
+	}
+	if exeDir != "" && hasServerConfigDir(exeDir) {
+		return exeDir, true
+	}
+	// If the user placed AGFNEW控制台.exe alongside agf_cdn_*.zip base packs in a fresh folder,
+	// lock to exeDir for cold bootstrap instead of drifting into an unrelated parent server/ folder.
+	if envWD == "" && exeDir != "" && dirHasCDNBaseArchives(exeDir) {
+		return exeDir, false
 	}
 
 	candidates := make([]string, 0, 16)
 	add := func(p string) {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return
+		p = normAbs(p)
+		if p != "" {
+			candidates = append(candidates, p)
 		}
-		if abs, err := filepath.Abs(p); err == nil {
-			p = abs
-		}
-		candidates = append(candidates, p)
 	}
 
-	if envWD := strings.TrimSpace(os.Getenv("AGF_WORKDIR")); envWD != "" {
+	if envWD != "" {
 		add(envWD)
 	}
-	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
+	if exeDir != "" {
+		dir := exeDir
 		for i := 0; i < 5; i++ {
 			add(dir)
 			add(filepath.Join(dir, "server"))
@@ -966,7 +1059,7 @@ func detectServerWorkDir() (string, bool) {
 			dir = parent
 		}
 	}
-	if cwd, err := os.Getwd(); err == nil {
+	if cwd != "" {
 		dir := cwd
 		for i := 0; i < 5; i++ {
 			add(dir)
@@ -980,14 +1073,13 @@ func detectServerWorkDir() (string, bool) {
 	}
 
 	for _, cand := range candidates {
-		if hasConfig(cand) {
+		if hasServerConfigDir(cand) {
 			return cand, true
 		}
 	}
-	if exe, err := os.Executable(); err == nil {
-		return filepath.Dir(exe), false
+	if exeDir != "" {
+		return exeDir, false
 	}
-	cwd, _ := os.Getwd()
 	return cwd, false
 }
 
@@ -1009,7 +1101,7 @@ func buildPreflightReport(workDir string, workDirOK, selfRunning, enableWebGM bo
 			ID:     "config",
 			Label:  "配表目录 data/config",
 			Status: "error",
-			Detail: "未检测到 data/config/BattleData_Xls.json，无法启动服务端",
+			Detail: "尚未初始化运行数据（data/config），请点击上方「一键初始化并下载」在线拉取，或将控制台放到已有服务端目录",
 		})
 	}
 
@@ -1042,17 +1134,20 @@ func buildPreflightReport(workDir string, workDirOK, selfRunning, enableWebGM bo
 	}
 
 	// 3. Ports check
+	// 运行态下嵌入式服务端由本进程直接托管并已确认监听端口，不再每 1.8 秒对 40007/40080/40090
+	// 发起空 TCP 拨号探测（避免在 server_traffic.log 里持续刷出 uid=0 duration_ms=0 reason="eof"）。
 	addPortCheck := func(id, label string, port int) {
-		inUse := CheckPortInUse(port)
-		switch {
-		case selfRunning && inUse:
+		if selfRunning && port > 0 {
 			checks = append(checks, CheckItem{
 				ID:     id,
 				Label:  label,
 				Status: "ok",
 				Detail: fmt.Sprintf("端口 %d 正在由本服务端监听", port),
 			})
-		case !selfRunning && inUse:
+			return
+		}
+		inUse := CheckPortInUse(port)
+		if inUse {
 			hasErr = true
 			checks = append(checks, CheckItem{
 				ID:     id,
@@ -1060,7 +1155,7 @@ func buildPreflightReport(workDir string, workDirOK, selfRunning, enableWebGM bo
 				Status: "error",
 				Detail: fmt.Sprintf("端口 %d 已被其他进程占用（可能已有旧的 server.exe 运行中）", port),
 			})
-		default:
+		} else {
 			checks = append(checks, CheckItem{
 				ID:     id,
 				Label:  label,

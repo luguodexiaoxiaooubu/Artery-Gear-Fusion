@@ -244,8 +244,8 @@ func (g *HTTPGateway) handleDesktopUpdate(w http.ResponseWriter, r *http.Request
 	}
 
 	sub := strings.TrimPrefix(r.URL.Path, "/__agf_update/")
-	if sub == "latest.json" {
-		manifestPath := filepath.Join(absDir, "latest.json")
+	if sub == "latest.json" || sub == "v2/latest.json" {
+		manifestPath := filepath.Join(absDir, filepath.FromSlash(sub))
 		f, err := os.Open(manifestPath)
 		if err != nil {
 			http.NotFound(w, r)

@@ -157,6 +157,12 @@ func cachedBuffStateMeta(mgr *config.ConfigManager, stateID int32) (buffStateMet
 		st.Influence == 5997 || st.Influence == buffStateInfluenceGospel) {
 		isUnchanging = true
 	}
+	isDisplayable := st.ItemShow > 0 && strings.TrimSpace(st.Icon) != ""
+	if isDisplayable {
+		if exists, loaded := mgr.HasItemShow(st.ItemShow); loaded && !exists {
+			isDisplayable = false
+		}
+	}
 	return buffStateMeta{
 		cfg:               st,
 		influence:         st.Influence,
@@ -167,6 +173,7 @@ func cachedBuffStateMeta(mgr *config.ConfigManager, stateID int32) (buffStateMet
 		isUnchanging:      isUnchanging,
 		isDamageReduction: st.ItemShow == buffItemShowDamageReduction,
 		isShield:          isShield,
+		isDisplayable:     isDisplayable,
 	}, true
 }
 

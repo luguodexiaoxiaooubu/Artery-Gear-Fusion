@@ -81,10 +81,20 @@ func (e *CombatEngine) EnemyActWithPlan(slots []SkillPlanSlot) *SkillExecutionRe
 		return nil
 	}
 	var sk *CombatSkill
-	if len(slots) > 0 {
-		sk = ChooseSkillForWithPlan(actor, slots, e.Enemies, e.Players)
-	} else {
-		sk = ChooseSkillForWithAllies(actor, e.Enemies, 0)
+	if actor.T311OpeningReviveCastOvID > 0 {
+		for _, slot := range skillFWLiveFighterSlots(actor) {
+			if cand := actor.Skills[slot]; cand != nil && !cand.IsPassive && cand.OverviewID == actor.T311OpeningReviveCastOvID && cand.CurrentCD <= 0 {
+				sk = cand
+				break
+			}
+		}
+	}
+	if sk == nil {
+		if len(slots) > 0 {
+			sk = ChooseSkillForWithPlan(actor, slots, e.Enemies, e.Players)
+		} else {
+			sk = ChooseSkillForWithAllies(actor, e.Enemies, 0)
+		}
 	}
 	if sk == nil {
 		log.Printf("[Combat] %s 敌人 %s 无可用技能", combatLogCtx(e), actor.Name)

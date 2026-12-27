@@ -506,17 +506,36 @@ func (e *CombatEngine) t296OnAttackedWithPolicyLocked(victim, attacker *CombatFi
 		if m, ok := e.t12MatchLocked(ov, lv, reT296SelfAtkUp); ok {
 			dur := parseT12Int(m[1], 0)
 			every := parseT12Int(m[2], 0)
-			if dur > 0 && e.t296EveryNRounds(victim, ov, "selfatkup", every) {
-				if spec := t296SpecFor(ov, lv); spec != nil {
-					spec.Duration = dur
-					spec.Label = "t296:atkup:" + itoa32(ov)
-					spec.SourceSide, spec.SourcePos = victim.Side, victim.Position
-					e.applyBuffLocked(victim.Side, victim.Position, spec)
+			if dur > 0 {
+				var gateOK bool
+				var passiveCDWrite *CombatSkill
+				if ov == 15002602 && every > 0 {
+					gateOK = sk.CurrentCD <= 0
+					if gateOK {
+						passiveCDWrite = sk
+					}
+				} else {
+					gateOK = e.t296EveryNRounds(victim, ov, "selfatkup", every)
+				}
+				if gateOK {
+					if spec := t296SpecFor(ov, lv); spec != nil {
+						spec.Duration = dur
+						spec.Label = "t296:atkup:" + itoa32(ov)
+						spec.SourceSide, spec.SourcePos = victim.Side, victim.Position
+						e.applyBuffLocked(victim.Side, victim.Position, spec)
+						if passiveCDWrite != nil {
+							passiveCDWrite.CurrentCD = every
+							victim.SkillListPb = BuildSkillListPb(victim, e.Players, e.Enemies)
+							if entry := buildCdlistEntry(victim, passiveCDWrite, e.Players, e.Enemies); entry != nil {
+								e.pendingExtraCooldowns = append(e.pendingExtraCooldowns, entry)
+							}
+						}
+					}
 				}
 			}
 		}
 		// S3 P% 概率对攻击者造成速度下降 M 回合（A-P1-02：SkillAll 已接管受击 ApplyStatus 时让位）
-		if e.skillFWLive == nil || !e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(victim, sk, "hit", SkillFWOpApplyStatus) {
+		if !e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(victim, sk, "hit", SkillFWOpApplyStatus) {
 			if m, ok := e.t12MatchLocked(ov, lv, reT296AtkSpeedLow); ok {
 				p := parseT12Int(m[1], 0)
 				dur := parseT12Int(m[2], 0)
@@ -531,7 +550,7 @@ func (e *CombatEngine) t296OnAttackedWithPolicyLocked(victim, attacker *CombatFi
 			}
 		}
 		// S4 不存在防御力上升则赋予防御力上升 M 回合（可带推条），每回合 1 次（A-P1-03：SkillAll 已接管受击 ApplyStatus 时让位，确保单一节流账本）
-		if e.skillFWLive == nil || !e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(victim, sk, "hit", SkillFWOpApplyStatus) {
+		if !e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(victim, sk, "hit", SkillFWOpApplyStatus) {
 			if m, ok := e.t12MatchLocked(ov, lv, reT296DefUpAbsent); ok {
 				dur := parseT12Int(m[1], 0)
 				pct := float64(0)

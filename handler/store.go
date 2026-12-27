@@ -27,6 +27,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"server/config"
+	"server/game"
 	"server/pb"
 	"server/storage"
 )
@@ -78,7 +79,7 @@ func shelfLimitForStore(storeID int32, poolLen int) int {
 	if giftCatalogueStore(storeID) && poolLen > 0 {
 		return poolLen
 	}
-	if storeID == 63000010 && poolLen > shelfMaxSize {
+	if (storeID == 63000010 || storeID == 63000101) && poolLen > shelfMaxSize {
 		return poolLen
 	}
 	return shelfMaxSize
@@ -160,7 +161,19 @@ func (h *StoreHandler) shelfForPool(uid int32, storeCfg *config.StoreConfig, rot
 	if len(rest) > 0 {
 		start := 0
 		if rotation > 0 {
-			start = int(rotation % int32(len(rest)))
+			step := int64(1)
+			// 可手动刷新随机商店（如 63004001，180 件取 48 件）：
+			// 旧实现每次刷新只平移 1 格（48 件中 47 件原封不动），改为整批步进切换
+			// （pool >= 2*limit+1 时步长取 limit+1=49，与 180 互素，相邻两次刷新 0 重叠且遍历全部 180 起点；
+			// 同日同 dbTimes 仍严格确定性一致）。
+			if storeCfg.RefreshCost > 0 && len(rest) > limit {
+				if len(rest) >= 2*limit+1 {
+					step = int64(limit + 1)
+				} else {
+					step = int64(limit)
+				}
+			}
+			start = int((int64(rotation) * step) % int64(len(rest)))
 		}
 		for i := 0; i < len(rest) && len(order) < limit; i++ {
 			order = append(order, rest[(start+i)%len(rest)])
@@ -208,6 +221,32 @@ func (h *StoreHandler) goodsPaymentID(storeID int32, g *config.GoodsConfig) int3
 	return mc.PaymentID
 }
 
+// equipGoodsGoldMinSpec 解析动员令等带 goldNumberMin 的装备商品的副词条条数与保底金词条数。
+func (h *StoreHandler) equipGoodsGoldMinSpec(g *config.GoodsConfig) (entryNum, goldMin, star, suitID int32, ok bool) {
+	if g == nil || g.GoldNumberMin <= 0 || h.cfg == nil {
+		return 0, 0, 0, 0, false
+	}
+	def, found := h.cfg.GetEquip(g.ItemID)
+	if !found || def == nil {
+		return 0, 0, 0, 0, false
+	}
+	entryNum = int32(game.MaxSubAttrHardCap)
+	if len(def.ExtraNum) > 0 && def.ExtraNum[0] > 0 {
+		entryNum = def.ExtraNum[0]
+	}
+	if entryNum > int32(game.MaxSubAttrHardCap) {
+		entryNum = int32(game.MaxSubAttrHardCap)
+	}
+	goldMin = g.GoldNumberMin
+	if goldMin > entryNum {
+		entryNum = goldMin
+	}
+	if len(def.SuitID) == 1 {
+		suitID = def.SuitID[0]
+	}
+	return entryNum, goldMin, def.Star, suitID, true
+}
+
 // goodsPb 把一件商品配置 + 存档购买次数组装成客户端 GOODS。
 func (h *StoreHandler) goodsPb(uid, storeID int32, g *config.GoodsConfig, position int32) *pb.Goods {
 	payment := h.goodsPaymentID(storeID, g)
@@ -218,7 +257,7 @@ func (h *StoreHandler) goodsPb(uid, storeID int32, g *config.GoodsConfig, positi
 	// t11：体力商品取消每日购买次数限制，配合客户端热更实现真正无限体力购买；
 	// 协议层如实下发真实购买次数 realBuyNum，不再做 buyNum=19 伪装。
 	realBuyNum := h.store.PurchaseCountForCycle(uid, purchaseLedgerStoreID(storeID), g.ID, storage.PurchaseCycleOf(g.RefreshType))
-	return &pb.Goods{
+	out := &pb.Goods{
 		ID:           g.ID,
 		Position:     position,
 		BuyNum:       realBuyNum,
@@ -228,6 +267,17 @@ func (h *StoreHandler) goodsPb(uid, storeID int32, g *config.GoodsConfig, positi
 		Star:         0,
 		QualityLevel: 0,
 	}
+	// 动员令等带 goldNumberMin 的装备商品（如 63000101 的 91411040..91411057）：
+	// 下发完整 QualityLevel/EntryNum/GoldenEntryNum/Star/SuitID，使客户端卡片与弹窗正确渲染
+	// 5(金)背景与「必出 2 金词条」预览（UIStoreCtrl.lua:5009-5025 / UITipStoreCtrl.lua:3235-3595）。
+	if entryNum, goldMin, star, suitID, hasGoldMin := h.equipGoodsGoldMinSpec(g); hasGoldMin {
+		out.EntryNum = entryNum
+		out.GoldenEntryNum = goldMin
+		out.QualityLevel = game.EquipQualityForSubAttrCount(int(entryNum))
+		out.Star = star
+		out.SuitID = suitID
+	}
+	return out
 }
 
 // storePb 组装 STORE 快照（3001/3003 回包与 3002 的 openGoodsList 同源）。
@@ -238,18 +288,32 @@ func (h *StoreHandler) goodsPb(uid, storeID int32, g *config.GoodsConfig, positi
 // 从不到达此处。nil 绝不能上 3001/3003 的 wire：pblua 对缺席 repeated 解
 // 出 nil，SetSingleData 的 #singleData.goodsList 会报错。
 func (h *StoreHandler) storePb(uid int32, storeCfg *config.StoreConfig) *pb.Store {
+	if storeCfg != nil && storeCfg.ID == randomEquipStoreID {
+		return h.storeRandomEquipPb(uid, storeCfg)
+	}
 	pool := h.shelfPool(storeCfg)
 	if len(pool) == 0 {
 		return nil
 	}
-	used := h.store.StoreRefreshCount(uid, storeCfg.ID)
+	used := h.store.StoreRefreshCountForStore(uid, storeCfg.ID, storeCfg.RefreshCost > 0)
+	goodsList := h.shelfForPool(uid, storeCfg, used, pool)
+	goldShowType := int32(0)
+	if storeCfg.ID != 63004001 {
+		for _, g := range goodsList {
+			if g != nil && g.GoldenEntryNum > 0 {
+				goldShowType = 3 // 展示具体金词条数量（读取客户端 GoodsData.goldNumberMin）
+				break
+			}
+		}
+	}
 	return &pb.Store{
 		ID:           storeCfg.ID,
 		RefreshTimes: storeRefreshPrice(storeCfg, used),
 		UnixTs:       storeResetUnix(storeCfg),
 		DbTimes:      used,
-		GoodsList:    h.shelfForPool(uid, storeCfg, used, pool),
+		GoodsList:    goodsList,
 		RedPoint:     false,
+		GoldShowType: goldShowType,
 	}
 }
 
@@ -385,37 +449,47 @@ func (h *StoreHandler) HandleStoreRefresh(uid int32, req *pb.StoreRefreshReq) (*
 			uid, storeCfg.ID, storeCfg.BigType)
 		return &pb.StoreRefreshRsp{ErrorCode: errStoreGoodsUnavailable}, nil
 	}
-	count := h.store.StoreRefreshCount(uid, storeCfg.ID)
-	if storeCfg.RefreshLimit > 0 && count >= storeCfg.RefreshLimit {
-		log.Printf("[STORE] uid=%d StoreRefresh 失败：store=%d 刷新次数已达上限 %d",
-			uid, storeCfg.ID, storeCfg.RefreshLimit)
-		return &pb.StoreRefreshRsp{ErrorCode: errStoreBuyLimit}, nil
+	if storeCfg.ID == randomEquipStoreID {
+		return h.handleRandomStoreRefresh(uid, storeCfg)
 	}
-	// 单价按「已用次数」查阈值档：免费窗口内 = 0。
+	dailyReset := storeCfg.RefreshCost > 0
+	resetPurchases := storeCfg.RefreshCost > 0
+	currencyID := storeCfg.RefreshCost
+	if currencyID <= 0 && len(storeCfg.CostID) > 0 {
+		currencyID = storeCfg.CostID[0]
+	}
+	// 单价按「当前周期已用次数」查阈值档：免费窗口内 = 0。
 	//
 	// 客户端 UIStoreCtrl.lua:6607-6609（OnImageFreshTimeObjBtnClick）在
 	// RandomTimeFrees > 0 时免确认直接发 3003、连货币都不检查 ⇒ 服务端
 	// 若照旧扣 refreshCost 就是凭空吞钻。反之进入付费档后客户端会比对
 	// CoinDataManager.GetCoin(refreshCost) >= _param.refreshTimes，价格必须
 	// 与回包 RefreshTimes 完全同源（否则确认框显示的价格与实扣不一致）。
-	price := storeRefreshPrice(storeCfg, count)
-	if price > 0 {
-		if len(storeCfg.CostID) == 0 {
-			log.Printf("[STORE] uid=%d StoreRefresh 失败：store=%d 有刷新单价 %d 但配表无 costId",
-				uid, storeCfg.ID, price)
-			return &pb.StoreRefreshRsp{ErrorCode: errStoreSys}, nil
-		}
-		currencyID := storeCfg.CostID[0]
-		if !h.store.DeductCurrency(uid, currencyID, price) {
-			log.Printf("[STORE] uid=%d StoreRefresh 失败：货币不足 need=%d(id=%d) have=%d",
-				uid, price, currencyID, h.store.CurrencyBalance(uid, currencyID))
-			return &pb.StoreRefreshRsp{ErrorCode: errStoreNoCurrency}, nil
-		}
+	// 对可刷新商店（63004001 随机装备商店，refreshCost > 0），RefreshStoreAtomic 在单锁内
+	// 同步完成跨 05:00 归零、上限校验、扣费、dbTimes+1 与清空该店已购记录（使刷新后所有格 buyNum=0）。
+	newCount, price, res := h.store.RefreshStoreAtomic(
+		uid, storeCfg.ID, storeCfg.RefreshLimit,
+		dailyReset, resetPurchases,
+		currencyID,
+		func(used int32) int32 { return storeRefreshPrice(storeCfg, used) },
+	)
+	switch res {
+	case storage.StoreRefreshOK:
+	case storage.StoreRefreshLimit:
+		log.Printf("[STORE] uid=%d StoreRefresh 失败：store=%d 刷新次数已达上限 %d",
+			uid, storeCfg.ID, storeCfg.RefreshLimit)
+		return &pb.StoreRefreshRsp{ErrorCode: errStoreBuyLimit}, nil
+	case storage.StoreRefreshNoCurrency:
+		log.Printf("[STORE] uid=%d StoreRefresh 失败：货币不足 id=%d have=%d",
+			uid, currencyID, h.store.CurrencyBalance(uid, currencyID))
+		return &pb.StoreRefreshRsp{ErrorCode: errStoreNoCurrency}, nil
+	default:
+		log.Printf("[STORE] uid=%d StoreRefresh 失败：store=%d res=%v", uid, storeCfg.ID, res)
+		return &pb.StoreRefreshRsp{ErrorCode: errStoreSys}, nil
 	}
-	newCount := h.store.AddStoreRefreshCount(uid, storeCfg.ID)
 	snap := h.storePb(uid, storeCfg)
-	log.Printf("[STORE] uid=%d StoreRefresh 成功 store=%d 次数=%d 本次单价=%d 货架 %d 件",
-		uid, storeCfg.ID, newCount, price, len(snap.GoodsList))
+	log.Printf("[STORE] uid=%d StoreRefresh 成功 store=%d 次数=%d 本次单价=%d 重置已购=%v 货架 %d 件",
+		uid, storeCfg.ID, newCount, price, resetPurchases, len(snap.GoodsList))
 	return &pb.StoreRefreshRsp{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_Success), Store: snap}, nil
 }
 
@@ -454,6 +528,9 @@ func (h *StoreHandler) HandleBuyGoods(uid int32, req *pb.BuyGoods) (*pb.BuyGoods
 		log.Printf("[STORE] uid=%d 购买失败：商品 %d 不属于商店 %d 的货架（storeId 伪造或商品已下架）",
 			uid, goods.ID, storeCfg.ID)
 		return &pb.BuyGoodsS2C{ErrorCode: errStoreGoodsUnavailable}, nil
+	}
+	if storeCfg.ID == randomEquipStoreID {
+		return h.handleBuyRandomEquip(uid, storeCfg, goods, req)
 	}
 	num := req.GetNum()
 	if num == 0 {
@@ -526,7 +603,7 @@ func (h *StoreHandler) HandleBuyGoods(uid int32, req *pb.BuyGoods) (*pb.BuyGoods
 			},
 			HasGoods:  true,
 			Rewards:   outRewards,
-			OpenGoods: h.shelfFor(uid, storeCfg, h.store.StoreRefreshCount(uid, storeCfg.ID)),
+			OpenGoods: h.shelfFor(uid, storeCfg, h.store.StoreRefreshCountForStore(uid, storeCfg.ID, storeCfg.RefreshCost > 0)),
 		}, nil
 	}
 
@@ -566,7 +643,7 @@ func (h *StoreHandler) HandleBuyGoods(uid int32, req *pb.BuyGoods) (*pb.BuyGoods
 			},
 			HasGoods:  true,
 			Rewards:   outRewards,
-			OpenGoods: h.shelfFor(uid, storeCfg, h.store.StoreRefreshCount(uid, storeCfg.ID)),
+			OpenGoods: h.shelfFor(uid, storeCfg, h.store.StoreRefreshCountForStore(uid, storeCfg.ID, storeCfg.RefreshCost > 0)),
 		}, nil
 	}
 
@@ -720,25 +797,23 @@ func (h *StoreHandler) HandleBuyGoods(uid int32, req *pb.BuyGoods) (*pb.BuyGoods
 		}
 		postSettleRewards = append(postSettleRewards, rw)
 	}
-	settledPost := h.store.SettleSpecialRewardsPostGrantExpanded(uid, postSettleRewards, h.cfg)
+	var equipSpecs map[int32]storage.EquipMintSpec
+	if entryNum, goldMin, _, suitID, hasGoldMin := h.equipGoodsGoldMinSpec(goods); hasGoldMin {
+		equipSpecs = map[int32]storage.EquipMintSpec{
+			goods.ItemID: {
+				SuitID:            suitID,
+				ExactSubAttrCount: int(entryNum),
+				MinGoldCount:      int(goldMin),
+				ForceRandom:       true,
+			},
+		}
+	}
+	settledPost := h.store.SettleSpecialRewardsPostGrantWithSpecs(uid, postSettleRewards, h.cfg, equipSpecs)
 	if len(settledPost) > len(postSettleRewards) {
 		merged := make([]*pb.Reward, 0, len(agSkipped)+len(settledPost))
 		merged = append(merged, agSkipped...)
 		merged = append(merged, settledPost...)
 		rewards = merged
-	}
-	// HOLD-CFG-07 (SpecialgoodsData_Xls): 随机商店 63004001 购得 SpecialgoodsData[1] 随机装备池
-	// 装备时，按 SpecialgoodsData[3]（金色词条权重 50/25/25）与 [4]（品质 5）施加权威词条品质。
-	if storeCfg.ID == 63004001 && h.cfg != nil && h.cfg.IsSpecialGoodsEquipID(goods.ItemID) {
-		mintedEquipIDs := make([]int32, 0, len(rewards))
-		for _, rw := range rewards {
-			if rw != nil && rw.GetExtral() > 0 && h.cfg.IsSpecialGoodsEquipID(rw.GetDefId()) {
-				mintedEquipIDs = append(mintedEquipIDs, rw.GetExtral())
-			}
-		}
-		if len(mintedEquipIDs) > 0 {
-			h.store.ApplySpecialGoodsGoldAffixes(uid, mintedEquipIDs, h.cfg, nil)
-		}
 	}
 	// 时装伴生头像（FashionData_Xls.showAvatar）：购买/解锁时装时同步解锁对应头像。
 	for _, rw := range rewards {
@@ -750,6 +825,8 @@ func (h *StoreHandler) HandleBuyGoods(uid int32, req *pb.BuyGoods) (*pb.BuyGoods
 		}
 	}
 
+	boughtGoodsPb := h.goodsPb(uid, storeCfg.ID, goods, req.GetPosition())
+	boughtGoodsPb.BuyNum = newBuyNum
 	rsp := &pb.BuyGoodsS2C{
 		ErrorCode:    int32(pb.ErrorEnum_ErrorEnum_Success),
 		StoreID:      storeCfg.ID,
@@ -758,19 +835,10 @@ func (h *StoreHandler) HandleBuyGoods(uid int32, req *pb.BuyGoods) (*pb.BuyGoods
 		HasStore:     true,
 		HasNum:       true,
 		HasPayAmount: true,
-		Goods: &pb.Goods{
-			ID:           goods.ID,
-			Position:     req.GetPosition(), // 客户端 0 基，原样回显
-			BuyNum:       newBuyNum,
-			Sort:         goods.Sort,
-			PayMent:      h.goodsPaymentID(storeCfg.ID, goods),
-			DisCount:     100, // 购买回包同步保持原价倍率 100
-			Star:         0,
-			QualityLevel: 0,
-		},
-		HasGoods:  true,
-		Rewards:   rewards,
-		OpenGoods: h.shelfFor(uid, storeCfg, h.store.StoreRefreshCount(uid, storeCfg.ID)),
+		Goods:        boughtGoodsPb,
+		HasGoods:     true,
+		Rewards:      rewards,
+		OpenGoods:    h.shelfFor(uid, storeCfg, h.store.StoreRefreshCount(uid, storeCfg.ID)),
 	}
 	return rsp, nil
 }

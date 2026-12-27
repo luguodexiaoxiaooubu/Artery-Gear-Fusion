@@ -41,8 +41,9 @@ func (e *CombatEngine) tickFighterSettlementLocked(f *CombatFighter) []buffEffec
 	// 避免在 range 期间重建切片。
 	hpLostToDot := false
 	buffs := append([]*CombatBuff(nil), f.Buffs...)
+	life := f.reviveSeq
 	for _, b := range buffs {
-		if f.IsDead {
+		if f.IsDead || f.reviveSeq != life {
 			break
 		}
 		if b == nil {
@@ -94,7 +95,8 @@ func (e *CombatEngine) tickFighterSettlementLocked(f *CombatFighter) []buffEffec
 			}
 			hpBeforeDot := f.HP
 			lifeBeforeDot := f.Life
-			f.HP -= loss
+			e.recordPeriodicDamageLocked(b, f, loss)
+			f.HP = settleDamage(f.HP, loss).After
 			hpLostToDot = true
 			wireHP := f.HP
 			if f.HP <= 0 {
@@ -150,20 +152,15 @@ func (e *CombatEngine) tickFighterSettlementLocked(f *CombatFighter) []buffEffec
 				continue
 			}
 			maxHP := f.EffectiveMaxHP()
-			if f.HP+gain > maxHP {
-				gain = maxHP - f.HP
-			}
+			gain = periodicHealBase(f.HP, maxHP, gain)
 			if gain <= 0 {
 				continue
 			}
-			hpBeforeRegen := f.HP
-			f.HP += e.applyHealReceivedModifiersLocked(f, gain)
-			if f.HP > maxHP {
-				f.HP = maxHP
-			}
-			actualRegen := f.HP - hpBeforeRegen
-			if actualRegen < 0 {
-				actualRegen = 0
+			healing := settleHealing[int32](f.HP, e.applyHealReceivedModifiersLocked(f, gain), maxHP)
+			f.HP = healing.After
+			actualRegen := max(0, healing.effective())
+			if actualRegen > 0 {
+				e.ensureDamageTelLocked().RecordHeal(nil, f, int64(actualRegen))
 			}
 			traceBuffID := b.EffectID
 			if traceBuffID == 0 {
@@ -172,7 +169,7 @@ func (e *CombatEngine) tickFighterSettlementLocked(f *CombatFighter) []buffEffec
 			// t225：持续回血（HOT）逐跳落一行。
 			damageTrace{
 				Engine: e, Source: "regen", Target: f, BuffID: traceBuffID,
-				Heal: true, HpBefore: hpBeforeRegen, HpAfter: f.HP,
+				Heal: true, HpBefore: healing.Before, HpAfter: f.HP,
 			}.emit()
 			wireEffect := b.EffectID
 			if wireEffect <= 0 {
@@ -184,10 +181,26 @@ func (e *CombatEngine) tickFighterSettlementLocked(f *CombatFighter) []buffEffec
 			})
 		}
 	}
-	if hpLostToDot {
+	if hpLostToDot && f.reviveSeq == life {
 		e.removeDowntimeOnDamageLocked(f)
 	}
 	return out
+}
+
+// periodicHealBase caps a periodic heal to the missing HP using int64
+// arithmetic to avoid overflow at int32 boundaries.
+func periodicHealBase(hp, maxHP, gain int32) int32 {
+	if gain <= 0 {
+		return 0
+	}
+	missing := int64(maxHP) - int64(hp)
+	if missing <= 0 {
+		return 0
+	}
+	if int64(gain) > missing {
+		gain = int32(missing)
+	}
+	return gain
 }
 
 // resolveFatalOutcomeLocked 在 HP 已被夹到 0 的死亡判定点消费不屈/急救两类
@@ -254,24 +267,9 @@ func (e *CombatEngine) resolveFatalOutcomeLocked(f *CombatFighter) {
 		if healed < 1 {
 			healed = 1
 		}
-		f.HP = healed
-		f.IsDead = false
-		markUnitRevivedLocked(f)
+		e.resetRevivedFighterLocked(f, healed)
 		e.wbFieldRuleOnEmergencyReviveLocked(f)
 		e.wbFieldRuleOnReviveLocked(f)
-		// 一次性：移除一个急救实例（同名唯一，同名刷新规则保证不叠加）。
-		kept := f.Buffs[:0]
-		for _, b := range f.Buffs {
-			if b == nil {
-				continue
-			}
-			st, ok := config.GetConfigManager().GetBuffState(b.StateID)
-			if ok && st != nil && IsFirstAidInfluence(st.Influence) {
-				continue // 消耗掉
-			}
-			kept = append(kept, b)
-		}
-		f.Buffs = kept
 	}
 }
 
@@ -283,8 +281,9 @@ func (e *CombatEngine) tickAutomaticStatusDOTLocked(f *CombatFighter) []buffEffe
 	// t46-downtime：机制类状态 DOT（烧伤/腐蚀/感电…）扣血同样解除宕机；同样循环外改 f.Buffs。
 	hpLostToAutoDot := false
 	autoBuffs := append([]*CombatBuff(nil), f.Buffs...)
+	life := f.reviveSeq
 	for _, b := range autoBuffs {
-		if f.IsDead {
+		if f.IsDead || f.reviveSeq != life {
 			break
 		}
 		if b == nil || b.Duration < 0 || b.EffectID != 0 || b.TickValue != 0 || isHOTBuffState(b.StateID) {
@@ -310,7 +309,8 @@ func (e *CombatEngine) tickAutomaticStatusDOTLocked(f *CombatFighter) []buffEffe
 		}
 		hpBeforeAutoDot := f.HP
 		lifeBeforeAutoDot := f.Life
-		f.HP -= loss
+		e.recordPeriodicDamageLocked(b, f, loss)
+		f.HP = settleDamage(f.HP, loss).After
 		hpLostToAutoDot = true
 		wireHP := f.HP
 		morphedOnAutoDot := false
@@ -345,7 +345,7 @@ func (e *CombatEngine) tickAutomaticStatusDOTLocked(f *CombatFighter) []buffEffe
 			break // 变身已清除全部减益，跳过后续已被驱散的 DOT
 		}
 	}
-	if hpLostToAutoDot {
+	if hpLostToAutoDot && f.reviveSeq == life {
 		e.removeDowntimeOnDamageLocked(f)
 	}
 	return out
@@ -499,8 +499,20 @@ func (e *CombatEngine) tickFighterBuffsLocked(f *CombatFighter) []string {
 // 同一次 6019 RunActorRoundEndLocked 中，防止 Slot 1 "turn-end" 刚挂上的 1T/2T 状态
 // 立刻被 Slot 3 自吞噬。
 func (e *CombatEngine) tickFighterBuffsExcludingSeqLocked(f *CombatFighter, excludeSeqStart, excludeSeqEnd uint64) []string {
+	return e.advanceFighterBuffsLocked(f, excludeSeqStart, excludeSeqEnd, nil)
+}
+
+// Count actual decrements in the same pass as expiry. A skipped instance,
+// nil slot or later reaction must not be counted as a clock transition.
+func (e *CombatEngine) advanceFighterBuffsLocked(f *CombatFighter, excludeSeqStart, excludeSeqEnd uint64, out *SkillFWLifecycleOutcome) []string {
+	return e.advanceStatusDurationsLocked(f, excludeSeqStart, excludeSeqEnd, out, nil)
+}
+
+// Only a live owner turn has a start boundary. Whole-battle and offline clocks
+// deliberately operate without one.
+func (e *CombatEngine) advanceStatusDurationsLocked(f *CombatFighter, excludeSeqStart, excludeSeqEnd uint64, out *SkillFWLifecycleOutcome, turn *SkillFWLiveRuntime) []string {
 	if f != nil {
-		defer e.tickSupportRogueShieldsLocked(f)
+		defer e.tickSupportRogueShieldsLocked(f, out)
 		defer e.rogueOnActorTurnEndTickLocked(f)
 		defer e.part04OnActorTurnEndLocked(f)
 		if e.CurrentActor == f {
@@ -518,52 +530,44 @@ func (e *CombatEngine) tickFighterBuffsExcludingSeqLocked(f *CombatFighter, excl
 		if b == nil {
 			continue
 		}
-		if excludeSeqEnd > excludeSeqStart && b.Application.Seq > excludeSeqStart && b.Application.Seq <= excludeSeqEnd {
-			kept = append(kept, b)
-			continue
-		}
-		// t189 首 tick 保护：跳过本次递减并消费标记一次。仅内部自增益经双重门禁
-		// 置位的实例会走到这里；外部通用 buff 的标记恒为 false，行为不变。
-		if b.SkipFirstTick {
+		// A status applied after its owner's start could not tick yet. Consume
+		// any existing skip at this same boundary, never on a second turn.
+		if turn != nil && turn.afterPeriodicStart(f, b.Application.Seq) && b.periodicAtOwnerStart() {
 			b.SkipFirstTick = false
 			kept = append(kept, b)
 			continue
 		}
-		// t35：次数型状态（Uses > 0）的有效期由**次数**决定，不参与回合递减与到期移除。
-		// 依据：原文「赋予〈受伤减轻〉状态 1 次」是次数刻度，BuffstateData/Itemshow 均无回合列
-		// （t34 复核）；「一次」不等于「一回合」。Duration 只作下发/显示值，本轮不改其 wire
-		// 语义，也不据此推算原版限期。消费点仍是命中减伤处（buff_query.go
-		// consumeDamageReductionChargeLocked），扣到 0 才移除实例。
-		if b.Uses > 0 {
+		if excludeSeqEnd > excludeSeqStart && b.Application.Seq > excludeSeqStart && b.Application.Seq <= excludeSeqEnd {
 			kept = append(kept, b)
 			continue
 		}
-		// Rogue 104001 standby-lock states persist until the active ally dies.
-		if rogueIs104001StandbyState(b.StateID) {
-			kept = append(kept, b)
-			continue
-		}
-		if b.Duration > 0 {
-			b.Duration--
-			if b.Duration == 0 {
-				// 有限时长的最后一回合：到期移除。
-				if isShieldBuffState(b.StateID) {
-					expiredShield = true
-				}
-				if b.StateID == t35StunStateID {
-					expiredStun = true
-				}
-				logs = append(logs, "expired side="+string(f.Side)+" pos="+itoa32(f.Position)+" buff="+itoa32(b.StateID))
-				e.logBuffEventLocked("expire", f, b, "")
-				continue
+		paused := b.Uses > 0 || rogueIs104001StandbyState(b.StateID)
+		step := stepStatusClock(b.Duration, b.SkipFirstTick, paused, b.Duration > 0)
+		b.SkipFirstTick = false
+		beforeDuration := b.Duration
+		b.Duration = step.remaining
+		if e.observations != nil && !step.expired && beforeDuration > 0 {
+			reason := "tick"
+			if paused {
+				reason = "paused"
+			} else if b.Duration == beforeDuration {
+				reason = "skip_first"
 			}
+			e.observeBuffLocked(reason, f, b, "clock=turn")
+		}
+		step.record(out)
+		if !step.expired {
 			kept = append(kept, b)
 			continue
 		}
-		// Duration<=0：永久 buff（含排异 50503000），保留且不递减。
-		kept = append(kept, b)
+		expiredShield = expiredShield || isShieldBuffState(b.StateID)
+		expiredStun = expiredStun || b.StateID == t35StunStateID
+		logs = append(logs, "expired side="+string(f.Side)+" pos="+itoa32(f.Position)+" buff="+itoa32(b.StateID))
+		e.logBuffEventLocked("expire", f, b, "")
+		e.forgetBuffLocked(b)
 	}
 	f.Buffs = kept
+	t85SyncFrozenStacks(f)
 	// t13/B4：护盾 buff 到期后必须把盾量收回 —— 否则 CombatFighter.Shield 会
 	// 作为「幽灵护盾」永久吸收伤害（客户端 6016 的 currentroundactor.shield
 	// 每回合都会把它重新画出来）。syncShieldAfterBuffLossLocked 只认护盾族，
@@ -604,16 +608,11 @@ func (e *CombatEngine) syncShieldAfterBuffLossLocked(f *CombatFighter) {
 	if sourceBest := f.supportRogueShieldBest(); sourceBest > best {
 		best = sourceBest
 	}
-	// 只回收 buff 背书的那一部分：nonBuff 是超猫球 51300003 等「直接 target.Shield +=」
-	// 的存量，必须原样保留，否则到期重算会把它们一起抹掉。
-	nonBuff := f.Shield - f.ShieldBuffBacked
-	if nonBuff < 0 {
-		nonBuff = 0
-	}
+	// 只回收 buff 背书的那一部分：nonBuff 是 SkillFW 直接盾增量等不挂状态护盾的存量
+	//（51300003 现已走 ShieldBuffSpec 计入背书层），必须原样保留，避免到期重算一并抹掉。
 	old := f.Shield
-	want := nonBuff + best
-	f.Shield = want
-	f.ShieldBuffBacked = best
+	f.replaceShieldBacking(best)
+	want := f.Shield
 	if want != old {
 		log.Printf("[Combat] %s 护盾收敛 side=%s pos=%d %d -> %d",
 			combatLogCtx(e), f.Side, f.Position, old, want)
@@ -661,6 +660,7 @@ func (e *CombatEngine) purgeBrokenShieldBuffsLocked(f *CombatFighter, reason str
 	for _, b := range f.Buffs {
 		if b != nil && isShieldBuffState(b.StateID) && b.TickValue <= 0 {
 			e.logBuffEventLocked("remove", f, b, "shield_broken:"+reason)
+			e.forgetBuffLocked(b)
 			continue
 		}
 		kept = append(kept, b)
@@ -679,17 +679,14 @@ func (e *CombatEngine) absorbShieldLocked(f *CombatFighter, dmg int32, label str
 		return 0, dmg
 	}
 	before := f.Shield
-	absorb := dmg
-	if absorb > f.Shield {
-		absorb = f.Shield
-	}
-	f.Shield -= absorb
+	split := splitShield(before, dmg)
+	f.Shield = split.ShieldAfter
 	e.clipShieldBuffsLocked(f)
 	if f.Shield <= 0 {
 		e.purgeBrokenShieldBuffsLocked(f, label)
 	}
 	e.logShieldEventLocked("absorb", f, before, f.Shield, 0, label)
-	return absorb, dmg - absorb
+	return split.Absorbed, split.Remaining
 }
 
 // stripShieldsLocked 显式除罩（15000802 / 菲蒂 S3 / SkillFWFieldShieldStrip）：
@@ -705,7 +702,7 @@ func (e *CombatEngine) stripShieldsLocked(f *CombatFighter, reason string) bool 
 	if len(f.Buffs) > 0 {
 		var kept []*CombatBuff
 		for i, b := range f.Buffs {
-			if b != nil && b.StateID != T67ShieldImmuneStateID && isShieldBuffState(b.StateID) {
+			if b != nil && isShieldBuffState(b.StateID) && !isUnchangingBuffState(b.StateID) {
 				if kept == nil {
 					kept = make([]*CombatBuff, i, len(f.Buffs)-1)
 					copy(kept, f.Buffs[:i])
@@ -713,6 +710,7 @@ func (e *CombatEngine) stripShieldsLocked(f *CombatFighter, reason string) bool 
 				removedBuff = true
 				if e != nil {
 					e.logBuffEventLocked("remove", f, b, reason)
+					e.forgetBuffLocked(b)
 				}
 				continue
 			}
@@ -825,6 +823,7 @@ func (e *CombatEngine) clearBuffsKeepLocked(keepStateID int32) {
 			f.supportRogueShields = nil
 			if keepStateID <= 0 || len(f.Buffs) == 0 {
 				f.Buffs = nil
+				f.FrozenStacks = 0
 				// t13/B4：换场/战斗结束清 buff 时盾量与记账一并归零，
 				// 否则下一场第一帧 6014/6016 会把上一场的盾重新画出来。
 				f.Shield = 0
@@ -844,6 +843,7 @@ func (e *CombatEngine) clearBuffsKeepLocked(keepStateID int32) {
 			} else {
 				f.Buffs = kept
 			}
+			t85SyncFrozenStacks(f)
 			// 保留路径（排异 50503000）：换场/LoadBattle 清场时非护盾保留白名单，
 			// 必须将 Shield 与 ShieldBuffBacked 全部清零，避免 nonBuff 盾量跨战泄漏。
 			if !isShieldBuffState(keepStateID) {
@@ -1033,4 +1033,73 @@ func automaticStatusDOTDamageFromProfile(target *CombatFighter, buff *CombatBuff
 		damage = 1
 	}
 	return damage, true
+}
+
+// Only the old player formation crosses a physical PvE wave boundary.
+// Battle entry, packet reconstruction and a rejected AdvanceWave never call this.
+func (e *CombatEngine) advanceWaveStatusesLocked() {
+	for _, pos := range combatPositions() {
+		f := e.Players[pos]
+		if f == nil || f.IsDead {
+			continue
+		}
+		kept := f.Buffs[:0]
+		shieldExpired := false
+		for _, b := range f.Buffs {
+			if b == nil {
+				continue
+			}
+			// Enemies leave the map. An old taunt must not target the new occupant.
+			if b.SourceSide == SideEnemy && b.SourcePos > 0 {
+				b.detachedSourcePos, b.SourcePos = b.SourcePos, 0
+			}
+			if b.Duration > 0 && b.Uses <= 0 && !rogueIs104001StandbyState(b.StateID) {
+				b.SkipFirstTick = false
+				b.Duration--
+				if b.Duration == 0 {
+					shieldExpired = shieldExpired || isShieldBuffState(b.StateID)
+					e.logBuffEventLocked("expire", f, b, "clock=wave")
+					e.forgetBuffLocked(b)
+					continue
+				}
+				e.logBuffEventLocked("tick", f, b, "clock=wave")
+			}
+			kept = append(kept, b)
+		}
+		clear(f.Buffs[len(kept):])
+		f.Buffs = kept
+		t85SyncFrozenStacks(f)
+		if len(f.supportRogueShields) > 0 {
+			// These are timed effects, not support units. Do not alter Active,
+			// holding costs, assist strikes, or the floating support schedule.
+			for i, s := range f.supportRogueShields {
+				if supportRogueShieldOwned(s) {
+					f.supportRogueShields[i].SkipFirstTick = false
+				}
+			}
+			e.tickSupportRogueShieldsLocked(f, nil)
+		}
+		if shieldExpired {
+			e.syncShieldAfterBuffLossLocked(f)
+		}
+	}
+	// 6014 replaces every unit's shield. Never play obsolete absolute values
+	// after this snapshot, including values belonging to a replaced enemy.
+	kept := e.pendingEffects[:0]
+	for _, w := range e.pendingEffects {
+		if w.EffectID != PseudoBuffEffectShield {
+			kept = append(kept, w)
+		}
+	}
+	e.pendingEffects = kept
+}
+
+// Opening sacrifices bypass damage. Clear even undispellable shield layers,
+// without emitting an absorb or dispel, before recording the boundary death.
+func (e *CombatEngine) clearSacrificeShieldsLocked(f *CombatFighter) {
+	e.removeFighterBuffsLocked(f, "opening_sacrifice", func(b *CombatBuff) bool {
+		return b != nil && isShieldBuffState(b.StateID)
+	})
+	f.Shield, f.ShieldBuffBacked = 0, 0
+	f.supportRogueShields = nil
 }

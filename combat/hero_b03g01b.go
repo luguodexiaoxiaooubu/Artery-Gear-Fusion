@@ -327,7 +327,7 @@ func (e *CombatEngine) b03MeiS3CDExtLocked(actor *CombatFighter, sk *CombatSkill
 			continue
 		}
 		for _, s := range foe.Skills {
-			if s == nil || s.IsPassive {
+			if s == nil || s.IsPassive || s.Cooldown <= 0 {
 				continue
 			}
 			s.CurrentCD += nCD

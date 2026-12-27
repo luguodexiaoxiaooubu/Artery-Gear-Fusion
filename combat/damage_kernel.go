@@ -66,15 +66,33 @@ func ApplyFlatDamageReduction800(dmg int32, minOne bool) int32 {
 	return out
 }
 
+// boundedCombatInt32 truncates after the caller's chosen rounding step.
+// Converting out-of-range floats directly to int32 is platform dependent.
+func boundedCombatInt32(v float64) int32 {
+	switch {
+	case v >= math.MaxInt32:
+		return math.MaxInt32
+	case v <= math.MinInt32:
+		return math.MinInt32
+	case math.IsNaN(v):
+		return 0
+	}
+	return int32(v)
+}
+
+func addHitBonus(dmg, bonus int32) int32 {
+	return boundedHP(int64(dmg) + int64(bonus))
+}
+
 // FinalizeMitigatedDamage converts a raw floating-point damage value to int32 using
 // the caller's explicit rounding mode (RoundTrunc vs RoundNearest) and optional min-1 clamp.
 func FinalizeMitigatedDamage(raw float64, roundMode DamageRoundMode, minOne bool) int32 {
 	var out int32
 	switch roundMode {
 	case RoundNearest:
-		out = int32(math.Round(raw))
+		out = boundedCombatInt32(math.Round(raw))
 	default:
-		out = int32(raw)
+		out = boundedCombatInt32(raw)
 	}
 	if minOne && out < 1 {
 		return 1

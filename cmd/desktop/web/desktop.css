@@ -1,5 +1,5 @@
 /* ==========================================================================
-   AGFNEW Unified Desktop Console — Native Extension over GM Fluent Acrylic
+   AGFNEW Unified Desktop Console — Soft Character-Palette Liquid Glass
    Reuses server/gm/web/styles.css tokens directly (zero iframe, single shell)
    ========================================================================== */
 
@@ -21,7 +21,7 @@
 
 /* Slightly wider sidebar to comfortably hold grouped nav + live server status */
 :root {
-  --sidebar-width: 232px;
+  --sidebar-width: 244px;
 }
 
 .sidebar {
@@ -30,7 +30,9 @@
 }
 
 .sidebar-brand {
-  padding-bottom: 10px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 6px;
 }
 
 /* Live server status card inside sidebar */
@@ -298,37 +300,66 @@ body:not(.desk-mode) #desk-topbar-meta {
   gap: 2px;
 }
 
+.desk-mt-sm { margin-top: 6px; }
+.desk-mt-xs { margin-top: 4px; }
+.desk-offline-mark { width: 46px; height: 46px; font-size: 15px; border-radius: 14px; }
+
 /* Mode selector cards */
 .desk-mode-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
+  gap: 14px;
 }
 
 .desk-mode-card {
+  position: relative;
   text-align: left;
-  padding: 14px 15px;
+  padding: 16px 18px;
   border-radius: var(--radius);
-  border: 1px solid var(--line);
-  background: var(--surface);
+  border: 0;
+  background-color: var(--surface);
+  background-image: var(--lg-panel-sheen);
   backdrop-filter: var(--card-blur);
+  -webkit-backdrop-filter: var(--card-blur);
   color: var(--ink);
   font-family: inherit;
   cursor: pointer;
-  box-shadow: var(--shadow-xs), inset 0 1px 0 var(--control-top-edge);
-  transition: transform 0.14s, border-color 0.15s, background-color 0.15s, box-shadow 0.15s;
+  box-shadow: var(--shadow-sm);
+  text-shadow: var(--lg-card-text-shadow, none);
+  transition: transform 200ms cubic-bezier(0.34, 1.24, 0.64, 1), background-color 200ms, box-shadow 200ms;
+}
+
+.desk-mode-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--lg-rim);
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.desk-mode-card > * {
+  position: relative;
+  z-index: 3;
 }
 
 .desk-mode-card:hover {
-  transform: translateY(-1px);
-  border-color: var(--line-strong);
-  background: var(--surface-elevated);
+  transform: translateY(-2px);
+  background-color: var(--surface-elevated);
 }
 
 .desk-mode-card.is-selected {
-  border-color: var(--brand-border);
-  background: linear-gradient(155deg, var(--brand-soft) 0%, var(--surface-elevated) 72%);
-  box-shadow: 0 0 0 1px var(--brand-border), var(--shadow-sm);
+  background-image: var(--lg-accent-sheen);
+  box-shadow: var(--shadow-sm), var(--brand-glow);
+}
+
+.desk-mode-card.is-selected::before {
+  background: var(--lg-rim-strong);
 }
 
 .desk-mode-top {
@@ -388,15 +419,46 @@ body:not(.desk-mode) #desk-topbar-meta {
 }
 
 .desk-card {
-  padding: 15px 16px;
+  position: relative;
+  padding: 18px 20px;
   border-radius: var(--radius);
-  border: 1px solid var(--line);
-  background: var(--surface);
+  border: 0;
+  background-color: var(--surface);
+  background-image: var(--lg-panel-sheen);
   backdrop-filter: var(--card-blur);
-  box-shadow: var(--shadow-xs), inset 0 1px 0 var(--control-top-edge);
+  -webkit-backdrop-filter: var(--card-blur);
+  box-shadow: var(--shadow-sm);
+  text-shadow: var(--lg-card-text-shadow, none);
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.desk-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--lg-rim);
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.desk-card > * {
+  position: relative;
+  z-index: 3;
+}
+
+.desk-card.lg-card-accent {
+  background-image: var(--lg-accent-sheen);
+}
+
+.desk-card.lg-card-accent::before {
+  background: var(--lg-rim-strong);
 }
 
 .desk-card-head {
@@ -678,44 +740,63 @@ body:not(.desk-mode) #desk-topbar-meta {
 .desk-log-toolbar input {
   flex: 1;
   min-width: 180px;
+  border-radius: 999px;
+  padding-left: 14px;
+  padding-right: 14px;
 }
 
 .desk-filter-group {
-  display: flex;
-  gap: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--input-bg);
   flex-wrap: wrap;
 }
 
 .desk-filter-btn {
-  padding: 4px 9px;
-  border-radius: 99px;
-  border: 1px solid var(--line);
-  background: var(--surface-soft);
+  min-height: 26px;
+  padding: 3px 11px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
   color: var(--muted);
-  font-family: inherit;
+  font-family: var(--font-ui);
   font-size: 11.5px;
+  font-weight: 600;
   cursor: pointer;
 }
 
+.desk-filter-btn:hover {
+  color: var(--ink);
+}
+
 .desk-filter-btn.is-active {
-  background: var(--brand-soft);
-  border-color: var(--brand-border);
-  color: var(--brand);
-  font-weight: 600;
+  background: var(--primary-bg-grad);
+  color: var(--primary-ink);
+  box-shadow: 0 2px 10px rgba(8, 6, 22, 0.25);
 }
 
 .desk-terminal {
-  height: 230px;
-  border-radius: var(--radius-md);
-  background: rgba(8, 12, 20, 0.88);
-  color: #dbe7f6;
+  min-height: 300px;
+  max-height: 380px;
+  border-radius: 14px;
+  background: rgba(20, 18, 40, 0.76);
+  color: #dcdaee;
   border: 1px solid var(--line);
-  padding: 10px 12px;
+  padding: 13px 15px;
   overflow-y: auto;
   font-family: var(--font-mono);
   font-size: 12px;
-  line-height: 1.55;
+  line-height: 1.68;
   user-select: text;
+  box-shadow: inset 0 2px 12px rgba(4, 3, 12, 0.34);
+}
+
+html[data-theme="dark"] .desk-terminal {
+  background: rgba(10, 9, 22, 0.48);
 }
 
 .desk-log-line {
@@ -726,14 +807,14 @@ body:not(.desk-mode) #desk-topbar-meta {
   word-break: break-all;
 }
 
-.desk-log-time { color: #6b7d96; flex-shrink: 0; }
-.desk-log-line.lv-error .desk-log-text { color: #ff7b72; }
-.desk-log-line.lv-warn .desk-log-text { color: #f6c453; }
-.desk-log-line.lv-http .desk-log-text { color: #79c0ff; }
-.desk-log-line.lv-tcp .desk-log-text { color: #7ee787; }
-.desk-log-line.lv-gm .desk-log-text { color: #d2a8ff; }
-.desk-log-line.lv-store .desk-log-text { color: #56d4dd; }
-.desk-log-empty { color: #6b7d96; text-align: center; padding: 24px 0; }
+.desk-log-time { color: #8482a8; flex-shrink: 0; }
+.desk-log-line.lv-error .desk-log-text { color: #e87d9a; }
+.desk-log-line.lv-warn .desk-log-text { color: #e2d2a8; }
+.desk-log-line.lv-http .desk-log-text { color: #b9c8f4; }
+.desk-log-line.lv-tcp .desk-log-text { color: #c7d9ee; }
+.desk-log-line.lv-gm .desk-log-text { color: #7ee0ec; }
+.desk-log-line.lv-store .desk-log-text { color: #b7b1dc; }
+.desk-log-empty { color: #8482a8; text-align: center; padding: 28px 0; }
 
 /* Checks & Settings grids */
 .desk-checks-grid {
@@ -821,17 +902,33 @@ body:not(.desk-mode) #desk-topbar-meta {
 }
 
 .desk-gm-offline-card {
-  max-width: 460px;
+  position: relative;
+  max-width: 440px;
   text-align: center;
   padding: 28px 26px;
-  border-radius: 14px;
-  background: var(--surface);
-  border: 1px solid var(--line);
+  border-radius: 20px;
+  background-color: var(--surface);
+  background-image: var(--lg-panel-sheen);
+  backdrop-filter: var(--card-blur);
+  -webkit-backdrop-filter: var(--card-blur);
   box-shadow: var(--shadow-md);
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 12px;
+}
+
+.desk-gm-offline-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--lg-rim);
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
 }
 
 .desk-gm-offline-card h2 {
@@ -872,6 +969,109 @@ body:not(.desk-mode) #desk-topbar-meta {
 
 .desk-toast.is-ok { border-color: var(--positive-border); }
 .desk-toast.is-error { border-color: var(--danger-border); color: var(--danger); }
+
+/* Player-first simplified desktop mode (default ON; toggled off via 运维/高级模式) */
+html[data-player-mode="1"] .desk-ops-only,
+html[data-player-mode="1"] #d-upd-sig-pill,
+html[data-player-mode="1"] #d-upd-banner-sig,
+html[data-player-mode="1"] #desk-workdir-pill,
+html[data-player-mode="1"] #desk-metrics-strip,
+html[data-player-mode="1"] #sidebar-endpoints-game {
+  display: none !important;
+}
+
+.sidebar-footer {
+  margin-top: auto;
+}
+
+/* Keep diagnostics visible automatically if a real preflight error/warn occurs */
+html[data-player-mode="1"] #desk-diagnostics-card[data-has-issue="1"] {
+  display: flex !important;
+}
+
+/* In player mode, hide redundant port list on local & LAN cards (keep for FRP 2nd port) */
+html[data-player-mode="1"] #desk-panel-launch[data-selected-mode="local"] .desk-ep-list,
+html[data-player-mode="1"] #desk-panel-launch[data-selected-mode="lan"] .desk-ep-list {
+  display: none;
+}
+
+/* Update 2-column grid cleanly when CDN card is hidden in player mode */
+html[data-player-mode="1"] .desk-upd-kv-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.desk-local-ready-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 13px 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+}
+
+.desk-local-ready-copy {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-soft);
+}
+
+.desk-advanced-fold {
+  margin-top: 2px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+  padding: 8px 12px;
+}
+
+.desk-advanced-fold > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+
+.desk-advanced-fold[open] > summary {
+  color: var(--ink);
+  margin-bottom: 10px;
+}
+
+.desk-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Collapsible console bar in player mode */
+.desk-console-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+#desk-console-card:not(.is-collapsed) #desk-console-collapsed-hint {
+  display: none;
+}
+
+#desk-console-card.is-collapsed {
+  padding-top: 13px;
+  padding-bottom: 13px;
+  gap: 0;
+}
+
+#desk-console-card.is-collapsed .desk-console-body,
+#desk-console-card.is-collapsed .desk-console-body-ctrl {
+  display: none;
+}
+
+.desk-console-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
 
 @media (max-width: 980px) {
   .desk-two-col,

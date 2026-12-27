@@ -56,7 +56,9 @@ type SkillFWLiveFloatingStep struct{}
 // skillFWLiveCastContext 是一次施放的执行上下文。它只持有本次请求的派生数据与
 // 事实（绝不是权威战斗副本）：权威单位/技能/BUFF 始终是 *CombatFighter 本体。
 type skillFWLiveCastContext struct {
+	ordinaryAssistAttempted                           bool
 	castMustCrit, castCannotCrit, castCounterElement  bool // compiled exact damage modifiers, frozen per cast
+	lobeliaStoryOrbital                               bool // 15004283 切换到天基武器 11004284（必暴/100%贯防/跳过常规减益）
 	e                                                 *CombatEngine
 	skillIdx                                          int32
 	targetPos                                         int32
@@ -102,7 +104,8 @@ type skillFWLiveCastContext struct {
 	castCrit                                          *t50CastCrit
 	castCritOccurred                                  bool
 	directKills                                       int
-	damageDealtTotal                                  int32
+	damageDealtTotal                                  int64
+	absorbedByShield                                  bool
 	postActionProceeding                              float32
 	l03StunLanded                                     bool
 }
@@ -180,6 +183,13 @@ func (e *CombatEngine) skillFWCastRequestCoreLocked(key string, input SkillFWLiv
 		}
 		return native
 	}
+	// A nested rejection must not overwrite the still-running parent below.
+	if admission := rt.admissionIssue(skillFWRequestID{liveCastRequest, key}); len(admission) != 0 {
+		if rt.trace != nil {
+			rt.traceOpen(SkillFWTraceEntry{Kind: "cast", Actor: actorRef}).close("aborted", admission)
+		}
+		return &SkillExecutionResult{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_SysError)}
+	}
 	rt.BeginBattleLocked()
 	var actor *CombatFighter
 	if explicitActor {
@@ -193,6 +203,9 @@ func (e *CombatEngine) skillFWCastRequestCoreLocked(key string, input SkillFWLiv
 	if actor == nil {
 		rejected := &SkillExecutionResult{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_SysError), TargetHits: []TargetHit{}, DeadUnits: []DeadUnit{}}
 		rt.casts[key] = SkillFWLiveResult{Request: SkillFWLiveRequest{Key: key, Boundary: SkillFWBoundaryCastRequest, Actor: actorRef, CastInput: &input}, Native: rejected, Terminal: SkillFWTerminalAborted, Issues: skillFWLiveIssue(SkillFWCodeMissingRow, "cast actor is absent, dead, foreign or stale")}
+		if rt.trace != nil {
+			rt.traceOpen(SkillFWTraceEntry{Kind: "cast", Actor: actorRef}).close("aborted", rt.casts[key].Issues)
+		}
 		return rejected
 	}
 	if !explicitActor {
@@ -213,7 +226,7 @@ func (e *CombatEngine) skillFWCastRequestCoreLocked(key string, input SkillFWLiv
 			if ctx.started {
 				rt.castDepth--
 				e.popCastFrameLocked(ctx)
-				e.logTurnEndLocked(ctx.actor, ctx.sk, ctx.nested, ctx.res)
+				e.logTurnEndLocked(ctx.actor, ctx.sk, ctx.targetPos, ctx.isExtraAction, ctx.nested, ctx.res)
 				if isExtraAction || ctx.nested {
 					e.CurrentActor = ctx.prevActor
 				}
@@ -284,6 +297,9 @@ func (e *CombatEngine) skillFWCastRequestCoreLocked(key string, input SkillFWLiv
 	}
 	if ctx.started {
 		rt.installChangedBindingsLocked()
+	}
+	if ctx.started && !ctx.nested && !isExtraAction && e.BattleType == 18 && !e.shadowSim {
+		e.observeRTACastLocked(actor, ctx.sk, ctx.targetPos, live.Native)
 	}
 	return live.Native
 }
@@ -582,6 +598,12 @@ func (e *CombatEngine) prepareCastSelectBranchLocked(ctx *skillFWLiveCastContext
 		segSumEff = gate.SegSum
 		branchSelected = true
 	}
+	if gate, gateOK := meiyingS3BranchGate(actor, sk); gateOK {
+		rates, amount, targetOnly = gate.Rates, gate.Amount, gate.TargetOnly
+		res.SkillSumID, res.SkillBranchID = gate.SumID, gate.BranchID
+		segSumEff = gate.SegSum
+		branchSelected = true
+	}
 	if jessie, jOK := heroBatch06JessieS3BranchForCast(actor, sk); jOK {
 		rates = jessie.Rates
 		res.SkillSumID, res.SkillBranchID = jessie.SumID, jessie.BranchID
@@ -608,6 +630,16 @@ func (e *CombatEngine) prepareCastSelectBranchLocked(ctx *skillFWLiveCastContext
 				break
 			}
 		}
+	}
+	if br, orbital, ok := e.lobeliaStoryS3BranchLocked(actor, sk); ok {
+		rates, amount, boxType, targetOnly = br.Rates, br.TargetAmount, br.BoxType, br.TargetOnly
+		res.SkillSumID, res.SkillBranchID = br.SumID, br.BranchID
+		segSumEff = br.SegSumRaw
+		if orbital {
+			ctx.lobeliaStoryOrbital = true
+			ctx.castMustCrit = true
+		}
+		branchSelected = true
 	}
 	if !branchSelected && len(sk.SumBranches) > 1 && sk.SegSumRaw > 1.01 {
 		if chosen, ok := selectDefaultMultiSumBranch(sk.SumBranches); ok {
@@ -684,7 +716,12 @@ func (e *CombatEngine) prepareCastResolveTargetsLocked(ctx *skillFWLiveCastConte
 	if tauntTarget != nil && !tauntTarget.IsDead {
 		targets = []*CombatFighter{tauntTarget}
 	}
-	if healSkill && sk != nil && tauntTarget == nil {
+	if sk != nil && sk.OverviewID == roseMinionHealPuppeteer && tauntTarget == nil {
+		if puppeteer := e.rosePrincess15106104TargetsLocked(actor); len(puppeteer) > 0 {
+			targets = puppeteer
+			finalTargetPos, ctx.targetPos = puppeteer[0].Position, puppeteer[0].Position
+		}
+	} else if healSkill && sk != nil && tauntTarget == nil {
 		scopeLv := max(sk.SkillLevel, 1)
 		if scope, ok := t16HealScopeFor(sk.OverviewID, scopeLv); ok {
 			switch scope {
@@ -738,10 +775,11 @@ func (e *CombatEngine) prepareCastResolveTargetsLocked(ctx *skillFWLiveCastConte
 }
 
 func prepareCastBuildOperations(ctx *skillFWLiveCastContext, definition SkillFWDefinition, actor *CombatFighter, refs []SkillFWActorRef, sk *CombatSkill, isExtraAction bool) []SkillFWLiveOperation {
-	ops := []SkillFWLiveOperation{
-		{Kind: SkillFWOpBeforeCast, Effect: SkillFWEffectKey{Slot: 1}, Data: SkillFWLiveOpenStep{}},
-		{Kind: SkillFWOpBeforeCast, Effect: SkillFWEffectKey{Slot: 2}, Targets: refs, Data: SkillFWLivePreDispelStep{}},
-	}
+	ops := make([]SkillFWLiveOperation, 0, 10)
+	ops = append(ops,
+		SkillFWLiveOperation{Kind: SkillFWOpBeforeCast, Effect: SkillFWEffectKey{Slot: 1}, Data: SkillFWLiveOpenStep{}},
+		SkillFWLiveOperation{Kind: SkillFWOpBeforeCast, Effect: SkillFWEffectKey{Slot: 2}, Targets: refs, Data: SkillFWLivePreDispelStep{}},
+	)
 	if sk != nil && IsSpecialSkillType(sk.SkillType) {
 		ops = append(ops, SkillFWLiveOperation{Kind: SkillFWOpSummon, Effect: SkillFWEffectKey{Slot: 3}, Data: SkillFWLiveSpecialStep{}})
 	}
@@ -784,31 +822,7 @@ func prepareCastBuildOperations(ctx *skillFWLiveCastContext, definition SkillFWD
 		}
 		ops[i].Effect.Skill = definition.Key
 	}
-	var expanded []SkillFWLiveOperation
-	for _, op := range ops {
-		if _, ok := op.Data.(SkillFWLiveHitStep); ok {
-			expanded = append(expanded, skillAllCastOperations(definition, actor.skillFWActor, refs, "before-hit")...)
-		}
-		expanded = append(expanded, op)
-		phase := ""
-		switch op.Data.(type) {
-		case SkillFWLiveHitStep:
-			phase = "after-hit"
-		case SkillFWLiveApplyStep:
-			phase = "after-state"
-		case SkillFWLiveAfterCastStep:
-			phase = "after-action"
-		}
-		if phase != "" {
-			for _, custom := range skillAllCastOperations(definition, actor.skillFWActor, refs, phase) {
-				step := custom.Data.(SkillAllStep)
-				step.Event.Extra = isExtraAction
-				custom.Data = step
-				expanded = append(expanded, custom)
-			}
-		}
-	}
-	return expanded
+	return skillAllExpandCast(ops, definition, actor.skillFWActor, refs, isExtraAction, ctx.lobeliaStoryOrbital)
 }
 
 // skillFWCastStepLocked 是唯一的 Operation 分派：一步一个 owner，没有整段转载。
@@ -846,6 +860,7 @@ func (e *CombatEngine) skillFWCastStepLocked(ctx *skillFWLiveCastContext, op Ski
 		if stHA := e.heroAuditState.Load(); stHA != nil {
 			stHA.gospelChaseCastActive = false
 			stHA.meiyingNoCPGainActive = false
+			stHA.meiyingCastActorHadBuff = false
 		}
 		return issues
 	}
@@ -1124,6 +1139,10 @@ func (e *CombatEngine) skillFWCastPreDispelLocked(ctx *skillFWLiveCastContext) [
 	e.heroAuditLobeliaPreDispelLocked(actor, sk, targets)
 	// HERO-P1-18: 神乐 S2（15008102）治疗前清除全体己方 2 减益（先清禁疗再治疗）。
 	e.heroAuditKaguraPreCleanseLocked(actor, sk)
+	// 觉醒修罗变身后 S3（15004608）施放前清除自身全部减益（先自净再结算伤害）。
+	e.heroBatch06ShuraS3PreCleanseLocked(actor, sk)
+	// 暗区 8 蔷薇姬 15902002（伤害前自净 2 减益）与伴生小怪 15106104（治疗前清傀儡师全部减益）。
+	e.rosePrincessPreCleanseLocked(actor, sk, targets)
 	// Freeze only the reviewed cast-wide conditional clause. Hit reactions may
 	// grant or remove gain states while traversing an area attack.
 	if t67GainConditionalNoCounter(sk) {
@@ -1137,6 +1156,12 @@ func (e *CombatEngine) skillFWCastPreDispelLocked(ctx *skillFWLiveCastContext) [
 	ctx.h05CounterHolders = h05CounterHolders
 	if !ctx.isExtraAction && sk != nil && !sk.IsPassive && (t124IsSkill221(sk.OverviewID) || t225ChunBai[sk.OverviewID]) {
 		e.t245BodyCostLocked(actor, sk, ctx.res)
+	}
+	if stHA := e.heroAuditState.Load(); stHA != nil {
+		stHA.meiyingCastActorHadBuff = false
+	}
+	if !ctx.isExtraAction && sk != nil && !sk.IsPassive && sk.BoxType == 1 && actor != nil {
+		e.heroAuditStateLocked().meiyingCastActorHadBuff = skillAllCondition(SkillAllCondition{Subject: "target", Kind: "has-buff"}, actor, actor, SkillAllEvent{})
 	}
 	e.skillFullRunPreCastLocked(actor, sk, targets, ctx.res)
 	e.bossAuditHolderPreCastDispelLocked(actor, sk, targets)
@@ -1223,6 +1248,7 @@ func (e *CombatEngine) skillFWCastSpecialLocked(ctx *skillFWLiveCastContext) []S
 			if !e.isCurrentExtraTurnActorLocked(actor) {
 				actor.Proceeding = 0.0
 				e.currentActorGaugeConsumed = true
+				e.stripPreResetSelfGaugeEffectsLocked(actor)
 			}
 			if frame := e.SkillFWLiveLocked().currentResult; frame != nil {
 				frame.SelfGaugeResetDone = true
@@ -1282,6 +1308,9 @@ func (e *CombatEngine) skillFWCastAfterCastLocked(ctx *skillFWLiveCastContext) [
 			}
 		}
 	}
+	// SP 小孔雀（10000185）15018502/03：排在本次施放 cpGain 写入并钳制至 BaseCP 之后，
+	// 确保满能或放完 S3 刚好充到 100 CP 时先封顶 100，再追放 15018502 扣光 100 → 最终精确为 0。
+	e.spPavlisAfterSkillLocked(actor, sk, isExtraAction)
 	// t11/B2：冷却下发。必须在 switch 的特殊归零（:700-753）之后调用，
 	// 这样 kill-reset 的 cd=0 条目优先，不会被本次施法的 cd 覆盖。
 	if !isExtraAction {
@@ -1323,6 +1352,7 @@ func (e *CombatEngine) skillFWCastAfterCastLocked(ctx *skillFWLiveCastContext) [
 	e.superCatAfterCastLocked(actor, sk, targets, directKills, isExtraAction, e.executingCounter, res)
 	e.oathAfterCastLocked(actor, sk, targets, healSkill, supportSkill, res)
 	e.TriggerSupportNextSkillPostLocked(actor, sk)
+	e.recordLobeliaStoryActionLocked(actor, isExtraAction)
 	e.refreshStagePostStatesLocked()
 	// Check battle victory condition
 	res.AllEnemiesDead = e.checkVictoryLocked()
@@ -1335,6 +1365,7 @@ func (e *CombatEngine) skillFWCastAfterCastLocked(ctx *skillFWLiveCastContext) [
 		if !e.isCurrentExtraTurnActorLocked(actor) {
 			actor.Proceeding = 0.0
 			e.currentActorGaugeConsumed = true
+			e.stripPreResetSelfGaugeEffectsLocked(actor)
 		}
 		if frame := e.SkillFWLiveLocked().currentResult; frame != nil {
 			frame.SelfGaugeResetDone = true

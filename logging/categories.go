@@ -41,6 +41,7 @@ var (
 		[]byte("[DMG]"),
 		[]byte("[BUFF]"),
 		[]byte("[SHIELD]"),
+		[]byte("[GAUGE]"),
 		[]byte("[COMBAT]"),
 		[]byte("[Combat]"),
 		[]byte("[TCP-BATTLE]"),

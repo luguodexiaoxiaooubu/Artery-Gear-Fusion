@@ -138,7 +138,7 @@ func (e *CombatEngine) spPavlisAfterSkillLocked(actor *CombatFighter, sk *Combat
 				continue
 			}
 			_, s2 := spPavlisS2Slot(holder)
-			if s2 == nil {
+			if s2 == nil || e.fighterHasPassiveLockLocked(holder) {
 				continue
 			}
 			if isExtraAction && actor == holder && sk != nil && spIsPavlisS2(sk.OverviewID) {
@@ -202,7 +202,7 @@ func (e *CombatEngine) spPavlisCheckChaseLocked(holder *CombatFighter) {
 		return
 	}
 	slot, s2 := spPavlisS2Slot(holder)
-	if s2 == nil || slot == 0 {
+	if s2 == nil || slot == 0 || e.fighterHasPassiveLockLocked(holder) {
 		return
 	}
 	reqCP := s2.Cost

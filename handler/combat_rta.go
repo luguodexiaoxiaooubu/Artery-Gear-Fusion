@@ -117,13 +117,15 @@ func rtaGradeForRankAndScore(rank, score int32) int32 {
 // RTADataManager.SetRTAServerInfo(msg)，因此 host/port 是硬要求：
 // 成功分支必须写满，失败分支只回 errorCode（客户端会走 ErrorMessageHandler）。
 func (h *RTAHandler) HandleServerInfo(uid int32, body []byte) []byte {
+	now := time.Now().Unix()
+	res := h.resolveRTAState(now)
 	// 赛季/段位/积分以存档为准；赛季表 RealtimearenaseasonData_Xls 已转入
 	// server/data/config（config/rta_config.go 加载），存档缺赛季时按赛季表补齐；
 	// 跨赛季时按 RealtimearenaseasonData.seasonRewardGrade1..8 幂等补发上赛季段位奖励。
 	if h.liveCoord() != nil {
 		h.ensureInitializedRTA(uid)
 	} else {
-		h.settleRTASeasonTransitionIfNeeded(uid, time.Now().Unix())
+		h.settleRTASeasonTransitionIfNeeded(uid, now)
 	}
 	rta, _ := h.rtaSnapshot(uid)
 	var seasonID, rank, score int32
@@ -132,28 +134,26 @@ func (h *RTAHandler) HandleServerInfo(uid int32, body []byte) []byte {
 	}
 	// 赛季必须命中 RealtimearenaseasonData_Xls：客户端 UIRTAPreBanCtrl.lua:88 用
 	// seasonId 去查 preBanNum，查不到就是 nil 索引崩溃。存档没记赛季时用当前生效赛季
-	// （时间窗优先，否则最大 id）并落库，保证后续 300006/300007 口径一致。
-	if seasonID == 0 {
-		if season, ok := h.cfg.ActiveRTASeason(time.Now().Unix()); ok {
-			seasonID = season.ID
-			if _, err := h.store.WithCombat(uid, func(c *model.CombatState, p *model.Player) error {
-				r := storage.EnsureRTALocked(p)
-				if r.SeasonID == 0 {
-					r.SeasonID = season.ID
-				}
-				return nil
-			}); err != nil {
-				log.Printf("[RTA] 300000 落库赛季失败 uid=%d err=%v", uid, err)
+	// （GM 覆写优先，其次时间窗，否则最大 id）并落库，保证后续 300006/300007 口径一致。
+	if seasonID == 0 && res.SeasonID > 0 {
+		seasonID = res.SeasonID
+		if _, err := h.store.WithCombat(uid, func(c *model.CombatState, p *model.Player) error {
+			r := storage.EnsureRTALocked(p)
+			if r.SeasonID == 0 {
+				r.SeasonID = res.SeasonID
 			}
+			return nil
+		}); err != nil {
+			log.Printf("[RTA] 300000 落库赛季失败 uid=%d err=%v", uid, err)
 		}
 	}
 	if rta != nil {
 		if rta.InRoom && rta.LastBattleTime != 0 &&
-			time.Now().Unix()-int64(rta.LastBattleTime) > rtaCancelMatchTTLSec() {
+			now-int64(rta.LastBattleTime) > rtaCancelMatchTTLSec() {
 			// 排队超时复位：本地会话没有真实对局服负责回收，由读取侧兜底
 			if _, err := h.store.WithCombat(uid, func(c *model.CombatState, p *model.Player) error {
 				r := storage.EnsureRTALocked(p)
-				if r.InRoom && time.Now().Unix()-int64(r.LastBattleTime) > rtaSessionTTL {
+				if r.InRoom && now-int64(r.LastBattleTime) > rtaSessionTTL {
 					r.InRoom = false
 					r.RoomID = 0
 				}
@@ -164,8 +164,75 @@ func (h *RTAHandler) HandleServerInfo(uid int32, body []byte) []byte {
 		}
 	}
 	host, port := rtaBattleEndpoint(uid)
-	log.Printf("[RTA] 300000 uid=%d 下发本地会话战斗服 %s:%d", uid, host, port)
-	return pb.BuildRTAServerInfoS2C(int32(pb.Err_Success), host, port, seasonID, rank, score, true)
+	log.Printf("[RTA] 300000 uid=%d 下发本地会话战斗服 %s:%d season=%d open=%v", uid, host, port, seasonID, res.Open)
+	return pb.BuildRTAServerInfoS2CWithWindow(int32(pb.Err_Success), host, port, seasonID, rank, score, true,
+		int32(res.EffectiveStart), int32(res.EffectiveEnd), h.cfg != nil)
+}
+
+func (h *RTAHandler) resolveRTAState(now int64) config.RTASeasonResolution {
+	if h == nil || h.cfg == nil {
+		return config.RTASeasonResolution{Open: true, Source: "default"}
+	}
+	return h.cfg.ResolveRTAAt(now)
+}
+
+func rtaMatchClosedErrCode(res config.RTASeasonResolution) int32 {
+	if res.Source == "closed" {
+		return int32(pb.ErrorEnum_ErrorEnum_RTAClose)
+	}
+	return int32(pb.ErrorEnum_ErrorEnum_RTAMatchClose)
+}
+
+func (h *RTAHandler) rtaEffectiveBanList(rta *model.RTAState, res config.RTASeasonResolution) []int32 {
+	if h != nil && h.cfg != nil {
+		if len(res.BanList) == 0 {
+			return nil
+		}
+		return append([]int32(nil), res.BanList...)
+	}
+	if rta == nil || len(rta.BanList) == 0 {
+		return nil
+	}
+	return append([]int32(nil), rta.BanList...)
+}
+
+func (h *RTAHandler) isTableSystemBanned(systemBans []int32, tableID int32) bool {
+	if tableID <= 0 || len(systemBans) == 0 {
+		return false
+	}
+	for _, b := range systemBans {
+		if b == tableID {
+			return true
+		}
+		if h != nil && h.cfg != nil && h.cfg.AreArmorGirlsSameAGConflict(b, tableID) {
+			return true
+		}
+	}
+	return false
+}
+
+// rtaAvailablePickCount 统计玩家剔除系统全局禁选后可供 RTA 上阵的战姬数量。
+func (h *RTAHandler) rtaAvailablePickCount(uid int32, systemBans []int32) int {
+	if h == nil || h.store == nil || uid <= 0 {
+		return 0
+	}
+	ags := h.store.SnapshotPlayerArmorGirls(uid)
+	count := 0
+	for _, ag := range ags {
+		if ag == nil || ag.TableID <= 0 {
+			continue
+		}
+		if h.cfg != nil {
+			if cfgAG, ok := h.cfg.GetArmorGirl(ag.TableID); ok && cfgAG != nil && cfgAG.Type != 1 {
+				continue
+			}
+		}
+		if h.isTableSystemBanned(systemBans, ag.TableID) {
+			continue
+		}
+		count++
+	}
+	return count
 }
 
 // rtaSnapshot 读 RTA 状态快照（无则 nil）。
@@ -179,12 +246,14 @@ func (h *RTAHandler) rtaSnapshot(uid int32) (*model.RTAState, error) {
 
 // settleRTASeasonTransitionIfNeeded 在 RTA 玩家赛季切换时（oldSeasonID > 0 且 != active.ID）
 // 原子推进至当前生效赛季，并在锁外幂等发放上赛季 RealtimearenaseasonData.seasonRewardGrade1..8 奖励。
+// 若 GM 覆写勾选 ResetScore=true，切换赛季时一并重置积分回初始分与排名清零。
 func (h *RTAHandler) settleRTASeasonTransitionIfNeeded(uid int32, now int64) {
 	if h == nil || h.store == nil || h.cfg == nil || uid <= 0 {
 		return
 	}
-	active, ok := h.cfg.ActiveRTASeason(now)
-	if !ok || active == nil || active.ID <= 0 {
+	res := h.resolveRTAState(now)
+	active := res.Season
+	if active == nil || active.ID <= 0 {
 		return
 	}
 	var (
@@ -214,6 +283,10 @@ func (h *RTAHandler) settleRTASeasonTransitionIfNeeded(uid int32, now int64) {
 			rta.DrawNum = 0
 			rta.RepeatedWinNum = 0
 			rta.PlacementNum = 0
+			if res.ResetScore {
+				rta.Score = rtaSettingInt("initPoint", rtaDefaultInitPoint)
+				rta.Rank = 0
+			}
 		}
 		return nil
 	})

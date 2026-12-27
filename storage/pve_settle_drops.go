@@ -293,12 +293,13 @@ func (s *Store) buildSettleDropsRawLocked(uid, sectionID int32, isFirstPass bool
 			typ = 1
 		}
 		out.rewards = append(out.rewards, &pb.Reward{
-			DefId:  proto.Int32(tableID),
-			Count:  proto.Int32(1),
-			IsNew:  proto.Bool(true),
-			Type:   proto.Int32(typ),
-			Extral: proto.Int32(e.ID),
-			Sold:   proto.Bool(false),
+			DefId:   proto.Int32(tableID),
+			Count:   proto.Int32(1),
+			IsNew:   proto.Bool(true),
+			Type:    proto.Int32(typ),
+			Extral:  proto.Int32(e.ID),
+			Sold:    proto.Bool(false),
+			Quality: proto.Int32(e.Quality),
 		})
 	}
 	addArmorGirl := func(agID int32, isFirst bool) {
@@ -1035,17 +1036,36 @@ func (s *Store) buildMaterialSettleDropsLocked(uid, sectionID int32, mat *config
 	return out
 }
 
-// mintDropEquipLocked 按 EquiplistData_Xls 现场铸造一件掉落装备并挂入玩家背包。
-//
-// 新实例规则：ID 取该玩家现有最大实例 id + 1（下限 70000001，与测试夹具同段，
-// 远离 41xxxxxx 配表段）；SuitID 在配表 suitId 列表内均匀抽取（rnd 注入时用 rnd，
-// 生产传 nil 走全局随机源；单系列表天然确定）；主属性走 InitEquipMainAttrsOnInsert
-// 收口（固定槽配表真源，部位 4~6 现场 roll）；副词条恒按 game.RollInitialSubAttrsWithRand
-// 落袋全锁定初始副词条（解锁模型起点）：buildSettleDropsLocked:168 传 nil 仍走
-// 全局随机源照常生成；pve_store.go:1026 传显式 rnd，suit/主/副全贯穿可复现。
-// t25 源头守卫：suitId 必须命中 EquipsuitData_Xls，否则拒绝铸造（见下）。
+// EquipMintSpec 指定单次铸造装备时的可选权威覆盖（用于动员令商店 goldNumberMin 保底、
+// 随机商店 63004001 货架槽位兑现等场景）。零值表示走默认掉落/预设规则。
+type EquipMintSpec struct {
+	SuitID            int32 // >0 时强制指定套装（须命中 EquiplistData.SuitID 且存在于 EquipsuitData）
+	ExactSubAttrCount int   // >0 时按精确条数生成随机副词条
+	MinGoldCount      int   // >0 时保底生成至少 MinGoldCount 条 5 档金词条
+	ForceRandom       bool  // true 时忽略 ItemshowEquipAttr 预设副词条，强制走随机抽取
+}
+
+// mintDropEquipLocked 按 EquiplistData_Xls 现场铸造一件掉落/商店装备并挂入玩家背包。
+// 默认走 mintDropEquipWithSpecLocked 的零值规格（有预设 description_ex2 则按原版
+// 精确落盘，否则按星级隔离池随机抽取）。
 // Caller must hold s.mu (write)。
 func (s *Store) mintDropEquipLocked(uid int32, cfg *config.ConfigManager, tableID int32, rnd *mathrand.Rand) *model.PlayerEquip {
+	return s.mintDropEquipWithSpecLocked(uid, cfg, tableID, EquipMintSpec{}, rnd)
+}
+
+// mintDropEquipWithSpecLocked 按 EquiplistData_Xls 与可选 EquipMintSpec 权威铸造装备实例：
+//   - SuitID：spec.SuitID > 0 且命中配表时直接使用，否则在 EquiplistData.SuitID 均匀抽取；
+//   - 主属性：InitEquipMainAttrsOnInsertWithRand 统一收口；
+//   - 副词条：
+//     1. 若 spec 显式要求 ExactSubAttrCount / MinGoldCount / ForceRandom，按 RollInitialSubAttrsWithSpec
+//     在装备星级标准池内抽取（排除主属性同枚举）；
+//     2. 否则若 ItemshowEquipAttr_Xls 存在非空预设 SubAttrs（竞技场/活动/首通固定词条装备），
+//     精确落盘预设的 PropEnum/Intensify/Value，PropID 映射到本星级标准行，全部 Lock=true；
+//     3. 否则按 RollInitialSubAttrsForEquipWithRand 在本星级标准池随机生成；
+//   - Quality：统一由 game.EquipQualityForSubAttrCount(len(ExtraAttrs)) 算出（0白..4金）。
+//
+// Caller must hold s.mu (write)。
+func (s *Store) mintDropEquipWithSpecLocked(uid int32, cfg *config.ConfigManager, tableID int32, spec EquipMintSpec, rnd *mathrand.Rand) *model.PlayerEquip {
 	def, ok := cfg.GetEquip(tableID)
 	if !ok || def == nil {
 		return nil
@@ -1056,17 +1076,27 @@ func (s *Store) mintDropEquipLocked(uid int32, cfg *config.ConfigManager, tableI
 			maxID = e.ID
 		}
 	}
-	// 系列抽取：多系列模板在 suitId 列表内等概率选择（t1 §8 三系列 1:1:1）。
+	// 系列抽取：若 spec.SuitID 指定且属于模板合法集合，直接采用；否则在 suitId 列表内等概率选择。
 	var suitID int32
-	switch len(def.SuitID) {
-	case 0:
-	case 1:
-		suitID = def.SuitID[0]
-	default:
-		if rnd != nil {
-			suitID = def.SuitID[rnd.Intn(len(def.SuitID))]
-		} else {
-			suitID = def.SuitID[mathrand.Intn(len(def.SuitID))]
+	if spec.SuitID > 0 {
+		for _, cand := range def.SuitID {
+			if cand == spec.SuitID {
+				suitID = spec.SuitID
+				break
+			}
+		}
+	}
+	if suitID == 0 {
+		switch len(def.SuitID) {
+		case 0:
+		case 1:
+			suitID = def.SuitID[0]
+		default:
+			if rnd != nil {
+				suitID = def.SuitID[rnd.Intn(len(def.SuitID))]
+			} else {
+				suitID = def.SuitID[mathrand.Intn(len(def.SuitID))]
+			}
 		}
 	}
 	// t25 源头守卫：suitId 必须命中 EquipsuitData_Xls，否则铸出来的实例会让
@@ -1094,8 +1124,21 @@ func (s *Store) mintDropEquipLocked(uid int32, cfg *config.ConfigManager, tableI
 	}
 	// 主属性走入库统一收口（显式 rnd 全贯穿 suit/主/副；nil 走各全局源，合法随机）。
 	InitEquipMainAttrsOnInsertWithRand(e, cfg, rnd)
-	{
-		if inits := game.RollInitialSubAttrsWithRand(tableID, rnd); len(inits) > 0 {
+	mainEnum := int32(0)
+	if e.MainAttrs != nil && e.MainAttrs.PropEnum > 0 {
+		mainEnum = e.MainAttrs.PropEnum
+	}
+
+	useExplicitSpec := spec.ExactSubAttrCount > 0 || spec.MinGoldCount > 0 || spec.ForceRandom
+	if useExplicitSpec {
+		count := spec.ExactSubAttrCount
+		if count <= 0 {
+			count = game.RollInitialSubAttrCountWithRand(tableID, rnd)
+		}
+		if count < spec.MinGoldCount {
+			count = spec.MinGoldCount
+		}
+		if inits := game.RollInitialSubAttrsWithSpec(tableID, mainEnum, count, spec.MinGoldCount, spec.ForceRandom || spec.MinGoldCount > 0, rnd); len(inits) > 0 {
 			e.ExtraAttrs = make([]model.EquipSubAttr, 0, len(inits))
 			for _, a := range inits {
 				e.ExtraAttrs = append(e.ExtraAttrs, model.EquipSubAttr{
@@ -1108,13 +1151,54 @@ func (s *Store) mintDropEquipLocked(uid int32, cfg *config.ConfigManager, tableI
 				})
 			}
 		}
+	} else if showCfg := cfg.GetEquipShowAttr(tableID); showCfg != nil && len(showCfg.SubAttrs) > 0 {
+		// 原版固定预设副词条装备（ItemshowData.description_ex2 非空，如竞技场 49053xxx / 活动 49052011 / 首通 41005001）：
+		// 精确按预设生成并映射至本星级标准 PropID，+0 时全部 Lock=true（强化 3/6/10/15 依次解锁）。
+		e.ExtraAttrs = make([]model.EquipSubAttr, 0, len(showCfg.SubAttrs))
+		for _, sa := range showCfg.SubAttrs {
+			if len(e.ExtraAttrs) >= game.MaxSubAttrHardCap {
+				break
+			}
+			if sa.PropEnum <= 0 || sa.Value <= 0 {
+				continue
+			}
+			intensify := sa.Intensify
+			if intensify < game.SubAttrTierMin {
+				intensify = game.SubAttrTierMin
+			} else if intensify > game.SubAttrTierMax {
+				intensify = game.SubAttrTierMax
+			}
+			propID, _ := cfg.SubAttrPropIDForStarAndEnum(def.Star, sa.PropEnum)
+			e.ExtraAttrs = append(e.ExtraAttrs, model.EquipSubAttr{
+				PropEnum:  sa.PropEnum,
+				PropID:    propID,
+				Intensify: intensify,
+				Value:     sa.Value,
+				No:        int32(len(e.ExtraAttrs) + 1),
+				Lock:      true,
+			})
+		}
+	} else if inits := game.RollInitialSubAttrsForEquipWithRand(tableID, mainEnum, rnd); len(inits) > 0 {
+		e.ExtraAttrs = make([]model.EquipSubAttr, 0, len(inits))
+		for _, a := range inits {
+			e.ExtraAttrs = append(e.ExtraAttrs, model.EquipSubAttr{
+				PropEnum:  a.PropEnum,
+				PropID:    a.PropID,
+				Intensify: a.Intensify,
+				Value:     a.Value,
+				No:        a.No,
+				Lock:      a.Lock,
+			})
+		}
 	}
+	// 原版品质口径：Quality = clamp(1 + len(ExtraAttrs), 1, 5)（0白/1绿/2蓝/3紫/4金）。
+	e.Quality = game.EquipQualityForSubAttrCount(len(e.ExtraAttrs))
 	if s.playerEquips == nil {
 		s.playerEquips = make(map[int32][]*model.PlayerEquip)
 	}
 	s.playerEquips[uid] = append(s.playerEquips[uid], e)
-	log.Printf("[DROP] uid=%d mint 装备实例 id=%d tableId=%d suitId=%d quality=%d",
-		uid, e.ID, e.TableID, e.SuitID, e.Quality)
+	log.Printf("[DROP] uid=%d mint 装备实例 id=%d tableId=%d suitId=%d quality=%d subAttrs=%d",
+		uid, e.ID, e.TableID, e.SuitID, e.Quality, len(e.ExtraAttrs))
 	return e
 }
 

@@ -341,9 +341,9 @@ func heroBatch06NashaS1Ratio(level int32) (float64, bool) {
 }
 
 // heroBatch06NashaS1Locked S1 伤害结算后的回血（调用方持 e.mu；调用点见 HOOK_B06 H4）。
-// damage = 本次施放实际 HP 损失合计（调用方按 t31 口径传入 damageDealtTotal）。
+// damage = 本次施放破盾后扣血合计（调用方按 t31 口径传入 damageDealtTotal，护盾已剔除、含致死前溢出）。
 // res.textDamageHealDone 已置位（通用通道先结算）时直接返回 0，不双算。
-func (e *CombatEngine) heroBatch06NashaS1Locked(actor *CombatFighter, sk *CombatSkill, damage int32, res *SkillExecutionResult) int {
+func (e *CombatEngine) heroBatch06NashaS1Locked(actor *CombatFighter, sk *CombatSkill, damage int64, res *SkillExecutionResult) int {
 	if e == nil || actor == nil || sk == nil || res == nil {
 		return 0
 	}
@@ -374,7 +374,7 @@ func (e *CombatEngine) heroBatch06NashaS1Locked(actor *CombatFighter, sk *Combat
 		return 0
 	}
 	res.textDamageHealDone = true
-	amount := int32(float64(damage) * ratio)
+	amount := boundedCombatInt32(float64(damage) * ratio)
 	if amount <= 0 {
 		return 0
 	}
@@ -572,7 +572,7 @@ func (e *CombatEngine) heroBatch06ShuraCapLocked(victim *CombatFighter, dmg int3
 	if e == nil || victim == nil || dmg <= 0 {
 		return dmg, false
 	}
-	if e.passivesDisabled {
+	if e.passivesDisabled || e.fighterHasPassiveLockLocked(victim) {
 		return dmg, false
 	}
 	sk := heroBatch06ShuraHolderSkill(victim)
@@ -614,7 +614,7 @@ func heroBatch06ShuraShieldPct(sk *CombatSkill) (float64, bool) {
 // 条件：持有家族技能 + 处于修罗模式 + 存活。盾量=已损失生命值×原文比，持续走通用 spec
 // （原文持续 2 回合）。基量用 EffectiveMaxHP-HP（与上限口径一致），下限钳 0。
 func (e *CombatEngine) heroBatch06ShuraAttackedShieldLocked(victim *CombatFighter) bool {
-	if e == nil || victim == nil || victim.IsDead {
+	if e == nil || victim == nil || victim.IsDead || e.passivesDisabled || e.fighterHasPassiveLockLocked(victim) {
 		return false
 	}
 	sk := heroBatch06ShuraHolderSkill(victim)
@@ -860,7 +860,7 @@ func heroBatch06ShuraTurnStartRule(ovID, level int32) (minCP, costCP, cdDown, du
 // 若处于修罗模式且持有 15004603 族且自身能量 >= 80：消耗 30 CP，自身全部冷却 >0 的技能减 1 回合，
 // 并随机赋予〈攻击力上升〉(50046323) 或〈贯穿模块〉(50046324) 状态，持续 1 回合。
 func (e *CombatEngine) heroBatch06ShuraModeTurnStartLocked(actor *CombatFighter) bool {
-	if e == nil || actor == nil || actor.IsDead || e.passivesDisabled {
+	if e == nil || actor == nil || actor.IsDead || e.passivesDisabled || e.fighterHasPassiveLockLocked(actor) {
 		return false
 	}
 	if !heroBatch06ShuraInMode(actor) {
@@ -903,6 +903,22 @@ func (e *CombatEngine) heroBatch06ShuraModeTurnStartLocked(actor *CombatFighter)
 	log.Printf("[Combat] b06 修罗模式回合开始 holder=%s cost=%d cp=%d cdDown=%d state=%d dur=%d",
 		actor.Name, costCP, actor.CP, cdDown, stID, dur)
 	return true
+}
+
+// heroBatch06ShuraS3PreCleanseLocked 觉醒修罗变身后 S3（15004608）施放前清除自身全部减益，
+// 与未变身觉醒 S3（15004607，在 morphLocked 变身前自净）保持同口径，保证攻击伤害计算不受
+// 施放前挂在自身的〈攻击力下降〉等减益影响；并在 activeDispelExclusiveOwned 独占防止伤害后重复净化。
+func (e *CombatEngine) heroBatch06ShuraS3PreCleanseLocked(actor *CombatFighter, sk *CombatSkill) {
+	if e == nil || actor == nil || actor.IsDead || sk == nil || sk.OverviewID != 15004608 {
+		return
+	}
+	if !t286SelfDispelClause(sk.OverviewID, sk.SkillLevel) {
+		return
+	}
+	if removed := e.ExecuteDispelLocked(actor, 2, 0); len(removed) > 0 {
+		log.Printf("[Combat] b06 觉醒修罗 S3 施放前自净 battleId=%d side=%s pos=%d skillOv=%d 解除弱化=%d",
+			e.BattleID, actor.Side, actor.Position, sk.OverviewID, len(removed))
+	}
 }
 
 // HOOK_B06（主控串行接入用精准 hunk，专属 primitive 已在本文件/skill_heal_shield.go 实现）：

@@ -253,12 +253,7 @@ func (b *SkillFWBattleState) skillFWNextSnapLocked() SkillFWSnapshotRef {
 func skillFWShieldBackedLocked(u *SkillFWUnitState) int32 {
 	var sum int32
 	for _, s := range u.Statuses {
-		if s == nil {
-			continue
-		}
-		if s.EffectRef.Space == SkillFWSpaceBuffEffect && s.EffectRef.ID == -1 && s.Applied.Value > 0 {
-			sum += int32(s.Applied.Value)
-		}
+		sum = boundedHP(int64(sum) + int64(boundedHP(statusShieldAmount(s))))
 	}
 	return sum
 }

@@ -126,20 +126,11 @@ func (e *CombatEngine) t299ReductionPctLocked(victim, attacker *CombatFighter, i
 					}
 				}
 			}
-			// M3 攻击者速度档位
+			// M3 攻击者速度档位（EffectiveSpd 为千分点，原文阈值 t1/t2/t3 为面板显示速度点）
 			if m, ok := e.t12MatchLocked(ov, lv, reT299Speed); ok {
 				t1, t2, t3 := t299Atoi(m[1]), t299Atoi(m[2]), t299Atoi(m[3])
 				s1, s2, s3 := t299Atoi(m[4]), t299Atoi(m[5]), t299Atoi(m[6])
-				spd := attacker.EffectiveSpd()
-				v := int32(0)
-				if t3 > 0 && spd > t3 {
-					v = s3
-				} else if t2 > 0 && spd > t2 {
-					v = s2
-				} else if t1 > 0 && spd > t1 {
-					v = s1
-				}
-				if v > best {
+				if v := t299SpeedTierPct(attacker.EffectiveSpd(), t1, t2, t3, s1, s2, s3); v > best {
 					best, tag = v, "speed:"+itoa32(ov)
 				}
 			}
@@ -221,16 +212,7 @@ func (e *CombatEngine) t299SideReductionPctLocked(victim, attacker *CombatFighte
 					if m, ok := e.t12MatchLocked(ov, lv, reT299Speed); ok {
 						t1, t2, t3 := t299Atoi(m[1]), t299Atoi(m[2]), t299Atoi(m[3])
 						s1, s2, s3 := t299Atoi(m[4]), t299Atoi(m[5]), t299Atoi(m[6])
-						spd := attacker.EffectiveSpd()
-						v := int32(0)
-						if t3 > 0 && spd > t3 {
-							v = s3
-						} else if t2 > 0 && spd > t2 {
-							v = s2
-						} else if t1 > 0 && spd > t1 {
-							v = s1
-						}
-						if v > best {
+						if v := t299SpeedTierPct(attacker.EffectiveSpd(), t1, t2, t3, s1, s2, s3); v > best {
 							best, tag = v, "speed-aoe:"+itoa32(ov)
 						}
 					}
@@ -249,6 +231,21 @@ func (e *CombatEngine) t299SideReductionPctLocked(victim, attacker *CombatFighte
 		}
 	}
 	return best, tag
+}
+
+// t299SpeedTierPct 按攻击者千分点速度（EffectiveSpd，1000 = 1.0 显示速度）与原文显示速度档位阈值比较。
+func t299SpeedTierPct(spdMilli, t1, t2, t3, s1, s2, s3 int32) int32 {
+	spd := int64(spdMilli)
+	if t3 > 0 && spd > int64(t3)*1000 {
+		return s3
+	}
+	if t2 > 0 && spd > int64(t2)*1000 {
+		return s2
+	}
+	if t1 > 0 && spd > int64(t1)*1000 {
+		return s1
+	}
+	return 0
 }
 
 // t299OwnsSkill 判该单位是否持有指定 overview 技能（任意槽位）。
@@ -343,18 +340,30 @@ func (e *CombatEngine) t299ClearOnHighDamageLocked(victim *CombatFighter, dmg in
 	}
 }
 
-// t299RemoveGainBuffsLocked 清除 n 个增益（按 bsInfluence ∈ (0,5000) 口径，与计数一致），
-// 经 removeFighterBuffsLocked 自动同步护盾账本与轨迹日志。
+// t299RemoveGainBuffsLocked 清除 n 个可驱散真实增益（与 part01CountGainBuffs / dispellableBuffConfig 口径对齐，
+// 跳过不可解除态与减益/无图标被动载体），经 removeFighterBuffsLocked 自动同步护盾账本与轨迹日志。
 func (e *CombatEngine) t299RemoveGainBuffsLocked(f *CombatFighter, n int32) {
+	if f == nil || n <= 0 {
+		return
+	}
 	mgr := config.GetConfigManager()
 	removed := int32(0)
 	e.removeFighterBuffsLocked(f, "t299_remove_gain", func(b *CombatBuff) bool {
-		if removed >= n {
+		if removed >= n || b == nil || b.Duration <= 0 {
 			return false
 		}
-		if st, ok := mgr.GetBuffState(b.StateID); ok && st != nil && st.Influence > 0 && st.Influence < 5000 {
+		if isUnchangingBuffState(b.StateID) {
+			return false
+		}
+		if isShieldBuffState(b.StateID) {
 			removed++
 			return true
+		}
+		if mgr != nil {
+			if st, ok := mgr.GetBuffState(b.StateID); ok && st != nil && st.Type == 1 {
+				removed++
+				return true
+			}
 		}
 		return false
 	})
@@ -367,7 +376,11 @@ func (e *CombatEngine) t299RefreshCPAtkLocked() {
 	}
 	for _, team := range []map[int32]*CombatFighter{e.Players, e.Enemies} {
 		for _, f := range team {
-			if f == nil || f.IsDead || !t299OwnsSkill(f, 15001502) && !b03KabulaS2Owned(f) {
+			if f == nil || f.IsDead || (!t299OwnsSkill(f, 15001502) && !b03KabulaS2Owned(f)) {
+				continue
+			}
+			if e.passivesDisabled || e.fighterHasPassiveLockLocked(f) {
+				f.T299CPAtkPctMilli = 0
 				continue
 			}
 			per, pct := int32(0), int32(0)
@@ -420,19 +433,29 @@ func (e *CombatEngine) t299FirstHit(f *CombatFighter, ov int32) (bool, bool) {
 }
 
 func t299BuffCount(f *CombatFighter) int32 {
+	if f == nil {
+		return 0
+	}
 	n := int32(0)
 	mgr := config.GetConfigManager()
 	for _, b := range f.Buffs {
-		if b == nil {
+		if b == nil || b.Duration <= 0 {
+			continue
+		}
+		if isShieldBuffState(b.StateID) {
+			n++
+			continue
+		}
+		if mgr == nil {
 			continue
 		}
 		st, ok := mgr.GetBuffState(b.StateID)
 		if !ok || st == nil {
 			continue
 		}
-		// 「增益状态」口径：BuffstateData.bsInfluence 的上升/增益族（<5000）。
-		// 减益与 DOT（烧伤 5xxx 等）不在其内，故不加 buff 时计数为 0。
-		if st.Influence > 0 && st.Influence < 5000 {
+		// 「增益状态」统一口径（与 part01CountGainBuffs 一致）：仅计真实增益（bsType == 1）及护盾，
+		// 杜绝把 bsType=2 减益或 bsType=0 无图标被动载体计入增益。
+		if st.Type == 1 {
 			n++
 		}
 	}

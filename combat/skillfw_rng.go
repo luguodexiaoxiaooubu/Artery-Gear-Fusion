@@ -137,7 +137,45 @@ type SkillFWBattleRNG struct {
 	seed       uint64
 	drawSeq    uint64
 	ambientSeq uint64
-	records    []SkillFWRollRecord
+	// Only the pointer index grows. Once published, a slot and its target
+	// remain immutable even while another goroutine reads an old prefix.
+	records       []*SkillFWRollRecord
+	unusedRecords []SkillFWRollRecord
+	unusedTargets []SkillFWActorRef
+}
+
+// recordLocked owns the input target independently of the caller and the
+// returned record. Keeping the shared pointer would let a later cast rewrite
+// the audit trail of an already sampled operation.
+func (r *SkillFWBattleRNG) recordLocked(rec SkillFWRollRecord) {
+	if rec.Key.Target != nil {
+		// Consume each slot once. Old pages remain reachable through records;
+		// snapshots never expose these pointers to the caller.
+		if len(r.unusedTargets) == 0 {
+			// Long battles allocate several pages at once. Advance only
+			// into the untouched tail, never back into published slots.
+			if cap(r.unusedTargets) == 0 {
+				size := 64
+				if len(r.records) >= 256 {
+					size = 512
+				}
+				r.unusedTargets = make([]SkillFWActorRef, 0, size)
+			}
+			r.unusedTargets = r.unusedTargets[:64]
+		}
+		r.unusedTargets[0] = *rec.Key.Target
+		rec.Key.Target = &r.unusedTargets[0]
+		r.unusedTargets = r.unusedTargets[1:]
+	}
+	// Ramp up small battles gradually and cap the unused tail at 255.
+	// No record is ever moved, reused or exposed to a snapshot.
+	if len(r.unusedRecords) == 0 {
+		r.unusedRecords = make([]SkillFWRollRecord, max(1, min(len(r.records), 256)))
+	}
+	slot := &r.unusedRecords[0]
+	r.unusedRecords = r.unusedRecords[1:]
+	*slot = rec
+	r.records = append(r.records, slot)
 }
 
 func (r *SkillFWBattleRNG) nextAmbientID() uint64 {
@@ -197,7 +235,7 @@ func (r *SkillFWBattleRNG) skillFWDrawScaled(key SkillFWRollKey, permille, scale
 	if permille == 0 || permille == scale {
 		rec.Distribution = SkillFWRollDistCertain
 		rec.Outcome = permille == scale
-		r.records = append(r.records, rec)
+		r.recordLocked(rec)
 		return rec, nil
 	}
 	r.drawSeq++
@@ -205,7 +243,7 @@ func (r *SkillFWBattleRNG) skillFWDrawScaled(key SkillFWRollKey, permille, scale
 	rec.Distribution = distribution
 	rec.Sample = skillFWRollSample(r.seed, key)
 	rec.Outcome = int64(rec.Sample%uint64(scale)) < int64(permille)
-	r.records = append(r.records, rec)
+	r.recordLocked(rec)
 	return rec, nil
 }
 
@@ -216,14 +254,25 @@ func (r *SkillFWBattleRNG) SkillFWChooseTargets(key SkillFWRollKey, pool []Skill
 	if key.Axis != SkillFWRollAxisTargetSelection || count <= 0 {
 		return nil, skillFWLiveIssue(SkillFWCodeUnknownDomain, "target selection requires explicit axis/count")
 	}
-	candidates := append([]SkillFWActorRef(nil), pool...)
-	var selected []SkillFWActorRef
+	if len(pool) == 0 {
+		return nil, nil
+	}
+	// A caller may make several independent one-target draws in the same
+	// invocation. Keep its base ordinal and reject wrap before recording anything.
+	take := min(len(pool), int(count))
+	if take-1 > int(^uint16(0)-key.Ordinal) {
+		return nil, skillFWLiveIssue(SkillFWCodeUnknownDomain, "target selection ordinal overflow")
+	}
+	// Preserve stable removal order. Most formations fit on the stack.
+	var local [32]SkillFWActorRef
+	candidates := append(local[:0], pool...)
+	selected := make([]SkillFWActorRef, 0, take)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for len(candidates) > 0 && len(selected) < int(count) {
 		k := key
 		k.Distribution = "uniform_index"
-		k.Ordinal = uint16(len(selected))
+		k.Ordinal = key.Ordinal + uint16(len(selected))
 		rec := SkillFWRollRecord{Key: k, Population: int32(len(candidates)), Distribution: "uniform_index", ProbabilitySource: source, Outcome: true}
 		index := 0
 		if len(candidates) > 1 {
@@ -233,7 +282,7 @@ func (r *SkillFWBattleRNG) SkillFWChooseTargets(key SkillFWRollKey, pool []Skill
 			index = int(rec.Sample % uint64(len(candidates)))
 		}
 		rec.SelectedIndex = int32(index)
-		r.records = append(r.records, rec)
+		r.recordLocked(rec)
 		selected = append(selected, candidates[index])
 		candidates = append(candidates[:index], candidates[index+1:]...)
 	}
@@ -271,7 +320,7 @@ func (r *SkillFWBattleRNG) SkillFWDrawIndex(key SkillFWRollKey, population int32
 	if population == 1 {
 		rec.Distribution = SkillFWRollDistCertain
 		rec.SelectedIndex = 0
-		r.records = append(r.records, rec)
+		r.recordLocked(rec)
 		return 0, nil
 	}
 	r.drawSeq++
@@ -279,7 +328,7 @@ func (r *SkillFWBattleRNG) SkillFWDrawIndex(key SkillFWRollKey, population int32
 	rec.Sample = skillFWRollSample(r.seed, k)
 	index := int32(rec.Sample % uint64(population))
 	rec.SelectedIndex = index
-	r.records = append(r.records, rec)
+	r.recordLocked(rec)
 	return index, nil
 }
 
@@ -298,12 +347,62 @@ func skillFWCompatInt32n(n int32) int32 {
 	return int32(z % uint64(n))
 }
 
-// SkillFWRollLedger 返回全部抽样记录的深拷贝（按抽样先后）。
+// SkillFWRollPageMax bounds one incremental read.
+const SkillFWRollPageMax = 512
+
+type SkillFWRollPage struct {
+	Records     []SkillFWRollRecord
+	Next        int
+	More, Valid bool
+}
+
+// SkillFWRollLedgerPage reads from a record offset, including deterministic
+// entries. More describes the captured prefix only. Reuse Next after appends.
+func (r *SkillFWBattleRNG) SkillFWRollLedgerPage(cursor, limit int) SkillFWRollPage {
+	if cursor < 0 || limit <= 0 {
+		return SkillFWRollPage{}
+	}
+	r.mu.Lock()
+	n := len(r.records)
+	if cursor > n {
+		r.mu.Unlock()
+		return SkillFWRollPage{}
+	}
+	end := cursor + min(limit, SkillFWRollPageMax, n-cursor)
+	src := r.records[cursor:end:end]
+	r.mu.Unlock()
+	return SkillFWRollPage{Records: skillFWCloneRolls(src), Next: end, More: end < n, Valid: true}
+}
+
+// SkillFWRollLedger returns an independent snapshot in record order.
 func (r *SkillFWBattleRNG) SkillFWRollLedger() []SkillFWRollRecord {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make([]SkillFWRollRecord, len(r.records))
-	copy(out, r.records)
+	src := r.records
+	r.mu.Unlock()
+	return skillFWCloneRolls(src)
+}
+
+// recordLocked only appends and never overwrites a published record or
+// target. Cloning a captured prefix need not block unrelated draws.
+func skillFWCloneRolls(src []*SkillFWRollRecord) []SkillFWRollRecord {
+	out := make([]SkillFWRollRecord, len(src))
+	n := 0
+	for i, rec := range src {
+		out[i] = *rec
+		if rec.Key.Target != nil {
+			n++
+		}
+	}
+	if n > 0 {
+		targets := make([]SkillFWActorRef, n)
+		for i := range out {
+			if ref := out[i].Key.Target; ref != nil {
+				targets[0] = *ref
+				out[i].Key.Target = &targets[0]
+				targets = targets[1:]
+			}
+		}
+	}
 	return out
 }
 
@@ -318,9 +417,10 @@ func (r *SkillFWBattleRNG) SkillFWRollCount() int {
 // 供 EffectResult.RollRefs 按 Invocation 记账。Key 为规范化键串。
 func (r *SkillFWBattleRNG) SkillFWRollRefsFor(castOrSettlementID, invocationID uint64) []SkillFWRollRef {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	src := r.records
+	r.mu.Unlock()
 	var out []SkillFWRollRef
-	for _, rec := range r.records {
+	for _, rec := range src {
 		if rec.Key.CastOrSettlementID != castOrSettlementID || rec.Key.InvocationID != invocationID {
 			continue
 		}

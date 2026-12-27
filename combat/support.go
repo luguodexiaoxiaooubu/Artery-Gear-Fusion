@@ -236,13 +236,12 @@ func (e *CombatEngine) supportReadyLocked() int32 {
 	return SupportReadyDisabled
 }
 
-// AdvanceSupportEnergy 推进一个回合的支援自然回能（+supportGain，维持消耗由 CheckFloatingSupportUpkeep 扣减）。
+// AdvanceSupportEnergy 推进一个回合的支援自然回能（+supportGain）。
 //
-// 口径锁定（2026-11-24，依据 SupportagData.holdingCost + UISupportAGCtrl SkillCost2 + Wiki「每回合消耗：3」）：
-//   - 浮空支援入场消耗 supportCost（7），在场期间每回合（6019 RoundEnd）先回 supportGain(+2)，
-//     再于 CheckFloatingSupportUpkeepLocked 扣除当回合维持消耗 holdingCost(3)（净 -1/回合）；
-//   - 第 4 回合触发周期支援攻击时总共只扣当回合的 holdingCost(3)，不再额外重复扣费；
-//   - 战术点不足以支付 holdingCost(3) 时触发 SupportActionAutoLeave(24) 自动离场。
+// 口径校准（2026-12-24 E0–E6，依据 I18nData_Xls_1.lua:4748/4780 Skilloverview_lv1Desc_15700101/15700201 与用户确认）：
+//   - 任何在场支援（浮空 supportType=2 与设备 supportType=3 立场）生效期间均停止自然回能，离场/召回/立场到期后恢复；
+//   - 浮空支援入场消耗 supportCost（7），普通行动不扣除 holdingCost，仅在实际触发周期支援攻击时扣除一次 holdingCost（3）；
+//   - 攻击后剩余战术点不足以支持下次支援攻击（< holdingCost）时当回合同步离场（APPEND 23 + SPSKILL 24），本回合末不回能、下回合起恢复自然回能。
 //
 // 返回 (新能量, 是否发生变化)，供调用方决定是否下发。
 func (e *CombatEngine) AdvanceSupportEnergy() (int32, bool) {

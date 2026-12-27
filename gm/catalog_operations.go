@@ -194,9 +194,11 @@ func (s *Server) handleCatalogOperations(w http.ResponseWriter, r *http.Request)
 	worldBosses := make([]gmCatalogWorldBoss, 0)
 	var activeWorldBoss *gmActiveWorldBossSummary
 	var fleetPlan *gmFleetPlanCatalog
+	var rtaCatalog *gmRTACatalog
 	if s != nil && s.cfg != nil {
 		now := time.Now()
 		fleetPlan = s.buildFleetPlanCatalog(now.Unix())
+		rtaCatalog = s.buildRTACatalog(now.Unix())
 		for _, poolID := range s.cfg.CardpoolIDs() {
 			pool, ok := s.cfg.GetCardpool(poolID)
 			if !ok || pool == nil {
@@ -331,6 +333,7 @@ func (s *Server) handleCatalogOperations(w http.ResponseWriter, r *http.Request)
 		WorldBosses     []gmCatalogWorldBoss      `json:"worldBosses"`
 		ActiveWorldBoss *gmActiveWorldBossSummary `json:"activeWorldBoss,omitempty"`
 		FleetPlan       *gmFleetPlanCatalog       `json:"fleetPlan,omitempty"`
+		RTA             *gmRTACatalog             `json:"rta,omitempty"`
 		ServerTime      string                    `json:"serverTime"`
 	}{
 		Pools:           pools,
@@ -338,6 +341,7 @@ func (s *Server) handleCatalogOperations(w http.ResponseWriter, r *http.Request)
 		WorldBosses:     worldBosses,
 		ActiveWorldBoss: activeWorldBoss,
 		FleetPlan:       fleetPlan,
+		RTA:             rtaCatalog,
 		ServerTime:      config.NowCST().Format(time.RFC3339),
 	})
 }

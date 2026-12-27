@@ -13,7 +13,6 @@ const (
 	errPreinstallSet  = int32(pb.ErrorEnum_ErrorEnum_EquipPreinstallSet)
 	errPreinstallHave = int32(pb.ErrorEnum_ErrorEnum_EquipPreinstallHave)
 	errComposeOnGirl  = int32(pb.ErrorEnum_ErrorEnum_EquipOnArmorGirl)
-	errComposeSamePos = int32(pb.ErrorEnum_ErrorEnum_EquipSamePosOnlyOne)
 )
 
 func pbPreinstallToModel(p *pb.EquipPreinstall) *model.EquipPreinstall {
@@ -82,7 +81,8 @@ func (h *EquipExtHandler) HandleEquipCompose(uid int32, req *pb.EquipComposeReq)
 }
 
 // HandleEquipComposeWithSync 处理 4023 EquipCompose（科研舰装备合成）：
-//   - 按 EquipfusionData_Xls(masterCfg.Star, masterCfg.Type) 校验材料品质 changeStar，并扣除 extraCostID；
+//   - 按原版客户端口径允许跨部位合成（UIEquipBagCtrl.lua:387-433,468-493，EquipDataManager.lua:425-493）；
+//   - 按 EquipfusionData_Xls(masterCfg.Star, masterCfg.Type) 校验素材本体星级与材料词条品质均在 changeStar 内，并扣除 extraCostID；
 //   - 禁止白装（Quality==1）、1★ 主/副装备、已觉醒装备、锁定/穿戴中副装备及待决重塑冲突装备（4036）；
 //   - 接入 Systemconfig 99900196（重复词条禁合）与 99900197（限同歼灭套装类型合成，按 EquipSuit.Type 比较）；
 //   - 将副装备全部副词条及副词条品质（ExtraQuality）转移给主装备；若某条副词条与主装备主属性同枚举且未禁合，
@@ -136,9 +136,6 @@ func (h *EquipExtHandler) HandleEquipComposeWithSync(uid int32, req *pb.EquipCom
 	if masterCfg.Star <= 1 || slaveCfg.Star <= 1 {
 		return fail(int32(pb.Err_ParamError))
 	}
-	if slaveCfg.Type != masterCfg.Type {
-		return fail(errComposeSamePos)
-	}
 	if cfg.IsEquipComposeSameSuitOnly() {
 		masterSuitID := master.SuitID
 		if masterSuitID <= 0 && len(masterCfg.SuitID) > 0 {
@@ -162,7 +159,7 @@ func (h *EquipExtHandler) HandleEquipComposeWithSync(uid int32, req *pb.EquipCom
 	if slaveExtraQuality <= 0 {
 		slaveExtraQuality = slaveCfg.Star
 	}
-	if !fusionCfg.AllowsSlaveQuality(slaveExtraQuality) {
+	if !fusionCfg.AllowsSlaveQuality(slaveCfg.Star) || !fusionCfg.AllowsSlaveQuality(slaveExtraQuality) {
 		return fail(int32(pb.Err_ParamError))
 	}
 
@@ -275,14 +272,8 @@ func (h *EquipExtHandler) HandleEquipComposeWithSync(uid int32, req *pb.EquipCom
 
 	updated := storage.EquipInstToModel(inst)
 	updated.ExtraQuality = slaveExtraQuality
-	// 对齐 Systemconfig 99900160=2（READ_SERVER）与 HelpData_Xls:21：装备品质 = clamp(1 + 副词条数量, 1, 5)。
-	quality := int32(1 + len(updated.ExtraAttrs))
-	if quality < 1 {
-		quality = 1
-	} else if quality > 5 {
-		quality = 5
-	}
-	updated.Quality = quality
+	// 对齐 Systemconfig 99900160=2（READ_SERVER）与 Help_content_100501：装备品质 = clamp(1 + 副词条数量, 1, 5)。
+	updated.Quality = game.EquipQualityForSubAttrCount(len(updated.ExtraAttrs))
 
 	syncSnap := takeSyncSnapshot(h.store, uid)
 	failure, committed := h.store.CommitEquipCompose(uid, master.ID, slave.ID, master.UpdateTime, updated, costs)

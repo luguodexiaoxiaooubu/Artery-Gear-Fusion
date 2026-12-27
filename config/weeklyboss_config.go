@@ -107,24 +107,20 @@ type WeeklyBossLevelConfig struct {
 	// 本轮（t16）只如实登记缺口与挂点，**不实现**（缺真源：combatBuff→具体
 	// BuffSpec 的映射表在工作区不存在，硬套等于发明战斗数值）。
 	CombatBuff int32 `json:"combatBuff"`
-	// MopupLevel 是**扫荡提示文案的参照关**，不是发奖池来源（t16 D2）。
+	// MopupLevel 是跨周自动扫荡的「已扫荡末尾关 ID」（-1 表示未达自动扫荡门槛）。
 	//
-	// 实测：group1 五关全是 -1；group2 五关都是 1005；group3 的 3001-3004=1005、
-	// 3005=2005；即「本组第 1 关指向上一组末关、第 5 关指向再上一组末关」；
-	// group11-15 各 10 关（11001..11015 与 11011..11015），例如 13005 指向自身。
+	// 实测：group1 全关与 group2 的 2001..2004 为 -1；2005 与 3001..3004 为 1005；
+	// 3005 与 4001..4004 为 2005 … 12005 与 13001..13004 为 11005；13005..15015 为 13005。
 	//
-	// 客户端唯一消费点 UIWeekBossCtrl.lua:270-286 用它拼「下周首次进入异化航点
-	// 时会自动扫荡到 X」的提示文案（I18n WeeklyBoss_Sweep_tips =
-	// "※下周首次进入异化航点时，会自动扫荡到 %s"，I18nData_Xls_2.lua:5808）：
-	//   :274 mopupLevel == -1      -> 文案取 1001
-	//   :276 mopupLevel == 13005   -> 文案取 14001（特判）
-	//   :279-283 其它              -> 取 mopupLevel 所在组的 section 组的 start
-	// 三处都有 nil 保护，不会因缺行崩。
-	// ⇒ 服务端计算 16001 奖励时**不得**改成读本字段指向的关的 mopupReward。
+	// 客户端 UIWeekBossCtrl.lua:270-286 与 I18n WeeklyBoss_Sweep_Relevant_Description
+	// （I18nData_Xls_2.lua:5808-5810）按该字段推导下周自动扫荡后的起始关：
+	//   - mopupLevel == -1      -> 1001（不扫荡）
+	//   - mopupLevel == 13005   -> 14001（扫荡 1..13 组，从 14-1 开始）
+	//   - 其它                  -> mopupLevel 所在组的 section 组的 start（扫荡 1..group 组）
 	MopupLevel int32 `json:"mopupLevel"`
-	// MopupReward 是自动扫荡的**实际奖励池**（16001 唯一奖池真源）。
-	// 配表事实：全表只有 group1-10 末关非空 = 1005/2005/…/10005，
-	// 池 id 6881101..6881110；group11-15 的 50 个关卡 id 一个都没配。
+	// MopupReward 是自动扫荡的关卡基础汇总奖池（group1-10 末关 1005..10005 配有 6881101..6881110，
+	// 数值严格等于 1..N 组逐关 serverRewardid 之和；group11-15 该列为空，由服务端按被扫荡关卡
+	// 的 serverRewardid 逐关汇总，并统一叠加被扫荡各组的 WeeklybossgroupData.pointRewardId）。
 	MopupReward LooseIntList `json:"mopupReward"`
 	// PointRewardID 是累计通关奖励（组表侧也有一份同名列）。
 	PointRewardID []RewardAmount `json:"pointRewardId"`

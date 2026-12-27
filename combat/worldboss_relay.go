@@ -40,6 +40,7 @@ func (e *CombatEngine) SwapWorldBossPlayerTeam(nextSnap *SquadInput) bool {
 	e.LastSkillRes = nil
 	e.actedThisRound = make(map[string]bool)
 	e.extraTurnQueue = nil
+	e.traceResetTurns()
 	e.currentTurnIsExtra = false
 	e.chaseKillCounts = nil
 	// Batch5 #20（20261201）：换队复用 (playerSide, pos=1..4)，Team 1 期间经

@@ -140,6 +140,12 @@ func SaveIntDatasReq(data []byte) ([]int32, error) {
 
 // BuildRTAServerInfoS2C 编码 300000 GetRTAServerInfo_S2C。
 func BuildRTAServerInfoS2C(errCode int32, host string, port, seasonID, rank, score int32, isUnlock bool) []byte {
+	return BuildRTAServerInfoS2CWithWindow(errCode, host, port, seasonID, rank, score, isUnlock, 0, 0, false)
+}
+
+// BuildRTAServerInfoS2CWithWindow 编码 300000 GetRTAServerInfo_S2C，并在 hasWindow=true 时写入
+// 可选的 seasonStart(10)/seasonEnd(11)（0 表示该侧无边界；1 表示 GM 已关闭）。
+func BuildRTAServerInfoS2CWithWindow(errCode int32, host string, port, seasonID, rank, score int32, isUnlock bool, seasonStart, seasonEnd int32, hasWindow bool) []byte {
 	msg := &GetRTAServerInfo_S2C{
 		ErrorCode: proto.Int32(errCode),
 	}
@@ -150,6 +156,10 @@ func BuildRTAServerInfoS2C(errCode int32, host string, port, seasonID, rank, sco
 		msg.Rank = proto.Int32(rank)
 		msg.Score = proto.Int32(score)
 		msg.IsUnlock = proto.Bool(isUnlock)
+		if hasWindow {
+			msg.SeasonStart = proto.Int32(seasonStart)
+			msg.SeasonEnd = proto.Int32(seasonEnd)
+		}
 	}
 	return marshalProtoOrLog("BuildRTAServerInfoS2C", msg)
 }
@@ -169,6 +179,12 @@ func BuildGetIntDatasS2C(errCode int32, datas []int32) []byte {
 
 // BuildRTAMainS2C 编码 RTAMain_S2C（errorCode required，其余 optional）。
 func BuildRTAMainS2C(errCode int32, repeatedWinNum, winNum, loseNum int32, banList []int32, rank, score, placementNum, placementAll, drawNum int32, inRoom bool, lastBattleTime int32) []byte {
+	return BuildRTAMainS2CWithWindow(errCode, repeatedWinNum, winNum, loseNum, banList, rank, score, placementNum, placementAll, drawNum, inRoom, lastBattleTime, 0, 0, false)
+}
+
+// BuildRTAMainS2CWithWindow 编码 300006 RTAMain_S2C，并在 hasWindow=true 时写入
+// 可选的 seasonStart(13)/seasonEnd(14)，供战后返大厅刷新倒计时与赛季结束态。
+func BuildRTAMainS2CWithWindow(errCode int32, repeatedWinNum, winNum, loseNum int32, banList []int32, rank, score, placementNum, placementAll, drawNum int32, inRoom bool, lastBattleTime int32, seasonStart, seasonEnd int32, hasWindow bool) []byte {
 	msg := &RTAMain_S2C{
 		ErrorCode: proto.Int32(errCode),
 	}
@@ -184,6 +200,10 @@ func BuildRTAMainS2C(errCode int32, repeatedWinNum, winNum, loseNum int32, banLi
 		msg.DrawNum = proto.Int32(drawNum)
 		msg.InRoom = proto.Bool(inRoom)
 		msg.LastBattleTime = proto.Int32(lastBattleTime)
+		if hasWindow {
+			msg.SeasonStart = proto.Int32(seasonStart)
+			msg.SeasonEnd = proto.Int32(seasonEnd)
+		}
 	}
 	return marshalProtoOrLog("BuildRTAMainS2C", msg)
 }

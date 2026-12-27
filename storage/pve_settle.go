@@ -379,6 +379,11 @@ func (s *Store) SettleBattleWithReceipt(uid int32, sectionID int32, isWin bool, 
 			)
 			receipt.PowerCost = powerCost
 			receipt.Exp = outcome.Exp
+			// Consume only a fresh report, in the same critical section as
+			// receipt creation. A settled epoch belongs to an earlier session.
+			if tel := s.battleTelemetry[uid]; tel != nil && tel.SectionID == sectionID && tel.DamageEpoch > tel.SettledEpoch {
+				receipt.DamageRecords = s.consumeBattleDamageRecordsLocked(uid, sectionID)
+			}
 			if pve.SettledReceipts == nil {
 				pve.SettledReceipts = make(map[int32]*model.SettleReceipt)
 			}

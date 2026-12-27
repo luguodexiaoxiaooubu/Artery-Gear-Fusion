@@ -42,6 +42,7 @@ type httpCall struct {
 	// funcOpenUID / beforeFuncIDs 记录请求前功能开放快照，finish 时差量补推 10023 FunctionPush。
 	funcOpenUID          int32
 	beforeFuncIDs        []int32
+	trainingBefore       *handler.TrainingWatch
 	uid                  int32
 	lockedBucket         int
 	errCode              int32

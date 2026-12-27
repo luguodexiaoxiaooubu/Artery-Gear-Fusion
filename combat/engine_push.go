@@ -25,6 +25,12 @@ func cloneSkillListPb(in []*pb.SkillInfoDataBag) []*pb.SkillInfoDataBag {
 	return out
 }
 
+// Refresh the cloned skills only. Cached entries may precede the most recent
+// cooldown adjustment, including one performed between waves.
+func snapshotSkills(f *CombatFighter) []*pb.SkillInfoDataBag {
+	return syncSkillListPbFromFighter(f, cloneSkillListPb(f.SkillListPb))
+}
+
 // displayMaxHP returns the authoritative MaxHP displayed to the client.
 // In Rogue runs (where derived MaxHP blessings/cores keep base f.MaxHP intact
 // while scaling f.HP from EffectiveMaxHP), expose EffectiveMaxHP; elsewhere
@@ -68,7 +74,7 @@ func (e *CombatEngine) BuildBattleStartPush() *pb.BattleStart_S2C_Push {
 				Cp:           proto.Int32(p.CP),
 				Shield:       proto.Int32(p.Shield),
 				Proceeding:   proto.Float32(displayProceeding(disp, p)),
-				Skilllist:    cloneSkillListPb(p.SkillListPb),
+				Skilllist:    snapshotSkills(p),
 				Level:        proto.Int32(p.Level),
 				Isag:         proto.Bool(true),
 				Iselite:      proto.Bool(false),
@@ -93,7 +99,7 @@ func (e *CombatEngine) BuildBattleStartPush() *pb.BattleStart_S2C_Push {
 				Cp:           proto.Int32(em.CP),
 				Shield:       proto.Int32(em.Shield),
 				Proceeding:   proto.Float32(displayProceeding(disp, em)),
-				Skilllist:    cloneSkillListPb(em.SkillListPb),
+				Skilllist:    snapshotSkills(em),
 				Level:        proto.Int32(em.Level),
 				Isag:         proto.Bool(em.skillsFromPlayerSquad),
 				Iselite:      proto.Bool(e.BattleID == 23000201),
@@ -443,6 +449,7 @@ func (e *CombatEngine) BuildRoundStartPush() *pb.RoundStart_S2C_Push {
 	boundaryPatches := e.drainBoundaryPatchListLocked()
 	e.pruneBoundaryPatchedMorphStagesLocked(boundaryPatches)
 	prepareEffects := dedupeNonActorCPSyncEffects(e.reconcilePendingSilentHPSyncLocked(e.pendingEffects))
+	e.reconcilePrepareShieldsLocked(prepareEffects)
 
 	// t20：preparebelist(6)/preparebslist(7) 在服务端 pb 里缺失，用 unknown-field 注入补齐；
 	// 客户端 CombatDataManager.ReciveRoundStartPush（CombatDataManager.lua:160-161）逐字段还原这两个列表。
@@ -463,7 +470,7 @@ func (e *CombatEngine) BuildRoundStartPush() *pb.RoundStart_S2C_Push {
 			// 但同一单位的「原始进度」与「投影进度」混发会让行动条在
 			// 6016/6018 之间出现两种坐标系，故统一成投影。
 			Proceeding:   proto.Float32(displayProceeding(disp, actor)),
-			Skilllist:    cloneSkillListPb(actor.SkillListPb),
+			Skilllist:    snapshotSkills(actor),
 			Level:        proto.Int32(actor.Level),
 			Isag:         proto.Bool(actor.Side == e.playerSide || actor.skillsFromPlayerSquad),
 			Iselite:      proto.Bool(false),
@@ -491,6 +498,7 @@ func (e *CombatEngine) BuildRoundStartPush() *pb.RoundStart_S2C_Push {
 	}
 	attachBuffEffects(startBag, fActionPrepareBE, prepareEffects)
 	attachBuffStates(startBag, fActionPrepareBS, e.buffStateBagsLocked(true))
+	e.captureRoundVitalsLocked()
 	return &pb.RoundStart_S2C_Push{
 		CombatActionDataBag: startBag,
 		Timeout:             proto.Int32(30),
@@ -928,7 +936,14 @@ func (e *CombatEngine) buildRoundSkillPushLocked() *pb.RoundSkill_S2C_Push {
 	}
 	drainPendingExtra()
 	// t60：同一 6018 包内追加 COUNTER/ADDITION stage；放在先结算的 pendingExtraStages 之后。
+	// Keep the combat ordering unchanged. Only the original helper may
+	// occupy the client's single APPEND slot after the full list is known.
+	soloAssist := len(e.t60Actions) == 1 && e.t60Actions[0].ordinaryAssist
+	var helperStage *pb.CombatStageDataBag
 	for _, st := range e.t60TakeStagesSettledLocked(res) {
+		if soloAssist {
+			helperStage = st
+		}
 		roundBag.Fightlist = append(roundBag.Fightlist, st)
 	}
 	drainPendingExtra()
@@ -967,12 +982,12 @@ func (e *CombatEngine) buildRoundSkillPushLocked() *pb.RoundSkill_S2C_Push {
 	// 浮空支援的周期攻击（supportparam=23，APPEND）同样紧跟在这个包里：支援出手
 	// 发生在玩家行动之后，一次 6018 消费完，不再单独占一包（旧实现那样做会让客户
 	// 端把它当成玩家这一回合的行动）。
-	if res.ActorSide != SideEnemy {
-		if st := e.takePendingSupportStageLocked(); st != nil {
-			roundBag.Fightlist = append(roundBag.Fightlist, st)
-		}
-		if st := e.takePendingSupportEffectStageLocked(); st != nil {
-			roundBag.Fightlist = append(roundBag.Fightlist, st)
+	if (e.playerSide != "" && res.ActorSide == e.playerSide) || (e.playerSide == "" && res.ActorSide != SideEnemy) {
+		suppress := mergeBuffAppliances(stageAppliances, e.stageStateAppliances)
+		pendingStage, priorExit, pendingKeys := e.takePendingSupportStageForPushLocked(suppress)
+		if pendingStage != nil && pendingStage.GetStageparam() == SupportStageParamPrepare {
+			roundBag.Fightlist = append(roundBag.Fightlist, pendingStage)
+			pendingStage = nil
 		}
 		if e.pendingStrike != nil {
 			roundBag.Fightlist = append(roundBag.Fightlist, e.pendingStrike)
@@ -982,6 +997,26 @@ func (e *CombatEngine) buildRoundSkillPushLocked() *pb.RoundSkill_S2C_Push {
 			e.pendingStrike = nil
 			e.pendingStrikeAllDead = false
 		}
+		if pendingStage != nil {
+			roundBag.Fightlist = append(roundBag.Fightlist, pendingStage)
+		}
+		if priorExit != nil {
+			roundBag.Fightlist = append(roundBag.Fightlist, priorExit)
+		}
+		if st := e.takePendingSupportEffectStageLocked(); st != nil {
+			roundBag.Fightlist = append(roundBag.Fightlist, st)
+		}
+		if len(pendingKeys) > 0 {
+			stageAppliances = mergeBuffAppliances(stageAppliances, pendingKeys)
+		}
+	}
+	// CombatDataManager stores APPEND as a single value and plays it before
+	// counters. Never overwrite a device strike or reorder a reaction chain.
+	if helperStage != nil && len(roundBag.Fightlist) == 2 && roundBag.Fightlist[1] == helperStage &&
+		stage.GetStageparam() == 1 && helperStage.GetStageparam() == 4 &&
+		helperStage.GetActpos() >= 1 && helperStage.GetActpos() <= 6 &&
+		helperStage.GetActside() == stage.GetActside() && helperStage.GetActpos() != stage.GetActpos() {
+		helperStage.Stageparam = proto.Int32(2)
 	}
 	e.reconcileRoundFightlistLocked(roundBag)
 	// A-02：客户端 CombatMainController.lua 仅在 MAIN(1)/APPEND(2) 下消费
@@ -993,12 +1028,15 @@ func (e *CombatEngine) buildRoundSkillPushLocked() *pb.RoundSkill_S2C_Push {
 	stageAppliances = mergeBuffAppliances(stageAppliances, e.stageStateAppliances)
 	e.stageStateAppliances = nil
 	// roundendbe / roundendbs 放在状态终局变更之后拼装，保证退出修罗模式时已移除的 50046310 不再写入包尾状态。
-	attachBuffEffects(roundBag, fRoundEndBE, dedupeNonActorCPSyncEffects(e.pendingEffects))
+	roundEndEffects := dedupeNonActorCPSyncEffects(e.pendingEffects)
+	roundEndEffects = e.reconcileMainActorRoundEndGaugeLocked(roundBag, res, roundEndEffects)
+	attachBuffEffects(roundBag, fRoundEndBE, roundEndEffects)
 	attachBuffStates(roundBag, fRoundEndBS, e.buffStateBagsForLocked(true, stageAppliances))
 	// BUG-WIRE-01：客户端强制按 PREPARE(6)->MAIN(1)->APPEND(2)->COUNTER(3)->ADDITION(4)->SPSKILL(5)
 	// 分桶回放（CombatDataManager.lua:238-282）。当晚结算的 COUNTER(3) 排到早结算的 ADDITION(4)
 	// 之前时，按客户端回放顺序反推多段 FinalHp/FinalShield 与段内 HP BuffEffect，保证血条单调且包尾对齐引擎。
 	e.reconcileStagePlaybackFinalStateLocked(roundBag)
+	e.reconcileRoundVitalsLocked(roundBag)
 	// B8：本包已消费掉入场登记 —— 召唤只属于产生它的那一段演出，
 	// 下一段不能重复「重新入场」（客户端 DelayDisplayPatch 会再 Kill 一次）。
 	e.clearSpawnedLocked()
@@ -1437,28 +1475,7 @@ func (e *CombatEngine) reconcileRoundFightlistLocked(roundBag *pb.CombatRoundDat
 		return
 	}
 	n := len(roundBag.Fightlist)
-	order := make([]int, 0, n)
-	for i := 1; i < n; i++ {
-		if st := roundBag.Fightlist[i]; st != nil && st.GetStageparam() == 6 {
-			order = append(order, i)
-		}
-	}
-	order = append(order, 0)
-	rest := make([]int, 0, n-1)
-	for i := 1; i < n; i++ {
-		if st := roundBag.Fightlist[i]; st != nil && st.GetStageparam() != 6 {
-			rest = append(rest, i)
-		}
-	}
-	sort.SliceStable(rest, func(a, b int) bool {
-		ra := stagePlaybackRank(roundBag.Fightlist[rest[a]].GetStageparam())
-		rb := stagePlaybackRank(roundBag.Fightlist[rest[b]].GetStageparam())
-		if ra != rb {
-			return ra < rb
-		}
-		return rest[a] < rest[b]
-	})
-	order = append(order, rest...)
+	order := roundPlaybackOrder(roundBag)
 
 	deadSet := make(map[pushUnitKey]bool)
 	reportedDead := make(map[pushUnitKey]bool)
@@ -1727,29 +1744,7 @@ func (e *CombatEngine) reconcileStagePlaybackFinalStateLocked(roundBag *pb.Comba
 	if e == nil || roundBag == nil || len(roundBag.Fightlist) <= 1 {
 		return
 	}
-	n := len(roundBag.Fightlist)
-	order := make([]int, 0, n)
-	for i := 1; i < n; i++ {
-		if st := roundBag.Fightlist[i]; st != nil && st.GetStageparam() == 6 {
-			order = append(order, i)
-		}
-	}
-	order = append(order, 0)
-	rest := make([]int, 0, n-1)
-	for i := 1; i < n; i++ {
-		if st := roundBag.Fightlist[i]; st != nil && st.GetStageparam() != 6 {
-			rest = append(rest, i)
-		}
-	}
-	sort.SliceStable(rest, func(a, b int) bool {
-		ra := stagePlaybackRank(roundBag.Fightlist[rest[a]].GetStageparam())
-		rb := stagePlaybackRank(roundBag.Fightlist[rest[b]].GetStageparam())
-		if ra != rb {
-			return ra < rb
-		}
-		return rest[a] < rest[b]
-	})
-	order = append(order, rest...)
+	order := roundPlaybackOrder(roundBag)
 
 	patched := make(map[pushUnitKey]bool, len(roundBag.GetPatchlist()))
 	for _, u := range roundBag.GetPatchlist() {
@@ -2272,7 +2267,7 @@ func (e *CombatEngine) unitBagLocked(f *CombatFighter, disp map[string]float32) 
 		Cp:           proto.Int32(f.CP),
 		Shield:       proto.Int32(f.Shield),
 		Proceeding:   proto.Float32(displayProceeding(disp, f)),
-		Skilllist:    cloneSkillListPb(f.SkillListPb),
+		Skilllist:    snapshotSkills(f),
 		Level:        proto.Int32(f.Level),
 		Isag:         proto.Bool(f.Side == e.playerSide || f.skillsFromPlayerSquad),
 		Iselite:      proto.Bool(f.Side != e.playerSide && e.BattleID == 23000201),
@@ -2475,6 +2470,121 @@ func (e *CombatEngine) reconcileSilentHPSyncEffectsLocked(res *SkillExecutionRes
 		})
 	}
 	return nonSilent
+}
+
+// reconcileMainActorRoundEndGaugeLocked 在 6018.roundendbe 拼装前对齐主行动者的最终行动条值。
+// 客户端按 PREPARE(6)->MAIN(1)->APPEND(2)->COUNTER(3)->ADDITION(4)->SPSKILL(5)->roundendbe
+// 依次消费 51158241 并在 RoundEnd() 播放滑条动画。若各 stage.postbe 播完后主行动者已得到
+// 与包尾权威值一致的 51158241 且 roundendbe 无冲突条目，则不重复下发；否则去重并补发 1 条
+// 终值 51158241，防止清零前受击旧值或跨段顺序差异污染客户端 RoundEnd 滑条。
+func (e *CombatEngine) reconcileMainActorRoundEndGaugeLocked(roundBag *pb.CombatRoundDataBag, res *SkillExecutionResult, effects []buffEffectWire) []buffEffectWire {
+	if e == nil || roundBag == nil || res == nil || e.isProloguePresentationSuppressedLocked() {
+		return effects
+	}
+	actor := e.fighterBySidePosLocked(res.ActorSide, res.ActorPos)
+	if actor == nil || actor.IsDead {
+		return effects
+	}
+	finalVal := actor.Proceeding
+	if finalVal < 0 {
+		finalVal = 0
+	} else if finalVal > 1.0 {
+		finalVal = 1.0
+	}
+	side := string(actor.Side)
+	pos := actor.Position
+
+	// 按客户端真实播放顺序计算最后一个 stage.postbe 中针对主行动者的 51158241 落点值。
+	stageRank := func(sp int32) int {
+		switch sp {
+		case 6: // PREPARE
+			return 0
+		case 1: // MAIN
+			return 1
+		case 2: // APPEND
+			return 2
+		case 3: // COUNTER
+			return 3
+		case 4: // ADDITION
+			return 4
+		case 5: // SPSKILL
+			return 5
+		default:
+			return 6
+		}
+	}
+	orderedStages := make([]*pb.CombatStageDataBag, 0, len(roundBag.GetFightlist()))
+	for _, st := range roundBag.GetFightlist() {
+		if st != nil {
+			orderedStages = append(orderedStages, st)
+		}
+	}
+	sort.SliceStable(orderedStages, func(i, j int) bool {
+		return stageRank(orderedStages[i].GetStageparam()) < stageRank(orderedStages[j].GetStageparam())
+	})
+	hasStageGauge := false
+	var lastStageVal float32
+	for _, st := range orderedStages {
+		for _, be := range st.GetPrebe() {
+			if be != nil && be.GetBuffeffectid() == proceedingEffectID && be.GetSide() == side && be.GetPos() == pos {
+				hasStageGauge = true
+				lastStageVal = be.GetParameter1()
+			}
+		}
+		for _, be := range st.GetPostbe() {
+			if be != nil && be.GetBuffeffectid() == proceedingEffectID && be.GetSide() == side && be.GetPos() == pos {
+				hasStageGauge = true
+				lastStageVal = be.GetParameter1()
+			}
+		}
+	}
+
+	hasRoundEndGauge := false
+	out := make([]buffEffectWire, 0, len(effects)+1)
+	for _, w := range effects {
+		if w.EffectID == proceedingEffectID && w.Side == side && w.Pos == pos {
+			hasRoundEndGauge = true
+			continue
+		}
+		out = append(out, w)
+	}
+
+	diff := lastStageVal - finalVal
+	stageMatches := hasStageGauge && diff >= -1e-4 && diff <= 1e-4
+	if !hasRoundEndGauge && stageMatches {
+		return effects
+	}
+	if !hasRoundEndGauge && !hasStageGauge && finalVal == 0 {
+		return effects
+	}
+	out = append(out, buffEffectWire{
+		Side:     side,
+		Pos:      pos,
+		EffectID: proceedingEffectID,
+		Param1:   finalVal,
+	})
+	return out
+}
+
+// Keep intermediate shield changes in order. Only the last absolute value in
+// a 6016 prepare queue must agree with the snapshot for this recipient.
+func (e *CombatEngine) reconcilePrepareShieldsLocked(effects []buffEffectWire) {
+	var seen map[*CombatFighter]bool
+	for i := len(effects) - 1; i >= 0; i-- {
+		w := &effects[i]
+		if w.EffectID != PseudoBuffEffectShield {
+			continue
+		}
+		f := e.fighterBySidePosLocked(UnitSide(w.Side), w.Pos)
+		if f == nil || seen[f] {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[*CombatFighter]bool)
+		}
+		seen[f] = true
+		w.Param1 = float32(f.Shield)
+	}
 }
 
 // reconcilePendingSilentHPSyncLocked 在 6016 打包前刷新/剔除已死单位的 51999004 静默血量同步。

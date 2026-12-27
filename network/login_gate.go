@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -374,8 +375,25 @@ func (g *LoginGate) Authorize(rawAccount, channelID, deviceID, deviceModel, remo
 	model := strings.TrimSpace(deviceModel)
 
 	acctBind := bindings.Accounts[canonical]
+	migratedBindKey := ""
+	if acctBind == nil {
+		for _, legacyKey := range legacyPrefixedAccountKeys(canonical, rawAccount, channelID) {
+			if b := bindings.Accounts[legacyKey]; b != nil {
+				acctBind = b
+				migratedBindKey = legacyKey
+				break
+			}
+		}
+	}
 	if acctBind == nil {
 		acctBind = &LoginAccountBindings{}
+	}
+	if migratedBindKey != "" {
+		bindings.Accounts[canonical] = acctBind
+		delete(bindings.Accounts, migratedBindKey)
+		if err := g.saveBindingsLocked(bindPath, bindings); err != nil {
+			log.Printf("[AUTH] failed to migrate device bindings key %s -> %s (%s): %v", migratedBindKey, canonical, bindPath, err)
+		}
 	}
 
 	for i := range acctBind.Devices {
@@ -574,6 +592,30 @@ func resolveMaxDevices(cfg *LoginAllowlistConfig, rule LoginAllowAccount) int {
 	return defaultLoginMaxDevices
 }
 
+func legacyPrefixedAccountKeys(canonical, rawAccount, channelID string) []string {
+	var out []string
+	add := func(k string) {
+		k = strings.TrimSpace(k)
+		if k == "" || k == canonical {
+			return
+		}
+		for _, prev := range out {
+			if prev == k {
+				return
+			}
+		}
+		out = append(out, k)
+	}
+	add(rawAccount)
+	if ch := strings.TrimSpace(channelID); ch != "" && !strings.HasPrefix(canonical, ch+"_") {
+		add(ch + "_" + canonical)
+	}
+	if !strings.HasPrefix(canonical, "4_") {
+		add("4_" + canonical)
+	}
+	return out
+}
+
 func lookupAllowAccount(accounts map[string]LoginAllowAccount, canonical, rawAccount, channelID string) (LoginAllowAccount, bool) {
 	if len(accounts) == 0 {
 		return LoginAllowAccount{}, false
@@ -581,9 +623,8 @@ func lookupAllowAccount(accounts map[string]LoginAllowAccount, canonical, rawAcc
 	if rule, ok := accounts[canonical]; ok {
 		return rule, true
 	}
-	trimmedRaw := strings.TrimSpace(rawAccount)
-	if trimmedRaw != "" {
-		if rule, ok := accounts[trimmedRaw]; ok {
+	for _, alt := range legacyPrefixedAccountKeys(canonical, rawAccount, channelID) {
+		if rule, ok := accounts[alt]; ok {
 			return rule, true
 		}
 	}
@@ -668,4 +709,438 @@ func writeJSONAtomic(path string, v any) error {
 	}
 	cleanup = false
 	return nil
+}
+
+// AllowlistAccountSnapshot merges one allowlist account entry with its bound devices for GM views.
+type AllowlistAccountSnapshot struct {
+	Account             string              `json:"account"`
+	Note                string              `json:"note,omitempty"`
+	Disabled            bool                `json:"disabled"`
+	MaxDevices          *int                `json:"maxDevices,omitempty"`
+	EffectiveMaxDevices int                 `json:"effectiveMaxDevices"`
+	AllowedDevices      []string            `json:"allowedDevices,omitempty"`
+	BoundDevices        []BoundDeviceRecord `json:"boundDevices,omitempty"`
+}
+
+// AllowlistSnapshot is a point-in-time GM management view of LoginGate configuration and bindings.
+type AllowlistSnapshot struct {
+	Configured        bool                           `json:"configured"`
+	FilePath          string                         `json:"filePath"`
+	BindingsPath      string                         `json:"bindingsPath"`
+	OnlineStrict      bool                           `json:"onlineStrict"`
+	Posture           string                         `json:"posture"`
+	Error             string                         `json:"error,omitempty"`
+	Enabled           bool                           `json:"enabled"`
+	AllowOpenRegister bool                           `json:"allowOpenRegister"`
+	DefaultMaxDevices int                            `json:"defaultMaxDevices"`
+	RequireDeviceID   bool                           `json:"requireDeviceId"`
+	Accounts          []AllowlistAccountSnapshot     `json:"accounts"`
+	UnlistedBindings  map[string][]BoundDeviceRecord `json:"unlistedBindings,omitempty"`
+}
+
+func cloneLoginAllowlistConfig(src *LoginAllowlistConfig) *LoginAllowlistConfig {
+	out := &LoginAllowlistConfig{
+		AllowAccounts: make(map[string]LoginAllowAccount),
+	}
+	if src == nil {
+		return out
+	}
+	if src.Enabled != nil {
+		v := *src.Enabled
+		out.Enabled = &v
+	}
+	if src.AllowOpenRegister != nil {
+		v := *src.AllowOpenRegister
+		out.AllowOpenRegister = &v
+	}
+	if src.DefaultMaxDevices != nil {
+		v := *src.DefaultMaxDevices
+		out.DefaultMaxDevices = &v
+	}
+	if src.RequireDeviceID != nil {
+		v := *src.RequireDeviceID
+		out.RequireDeviceID = &v
+	}
+	for k, rule := range src.AllowAccounts {
+		cp := LoginAllowAccount{
+			Note:     rule.Note,
+			Disabled: rule.Disabled,
+		}
+		if rule.MaxDevices != nil {
+			v := *rule.MaxDevices
+			cp.MaxDevices = &v
+		}
+		if len(rule.AllowedDevices) > 0 {
+			cp.AllowedDevices = append([]string(nil), rule.AllowedDevices...)
+		}
+		out.AllowAccounts[k] = cp
+	}
+	return out
+}
+
+func cloneBindingsFile(src *LoginDeviceBindingsFile) *LoginDeviceBindingsFile {
+	out := &LoginDeviceBindingsFile{
+		Accounts: make(map[string]*LoginAccountBindings),
+	}
+	if src == nil {
+		return out
+	}
+	for k, v := range src.Accounts {
+		if v == nil || len(v.Devices) == 0 {
+			continue
+		}
+		cp := &LoginAccountBindings{
+			Devices: append([]BoundDeviceRecord(nil), v.Devices...),
+		}
+		out.Accounts[k] = cp
+	}
+	return out
+}
+
+func bindingKeyMatchesAccount(bindingKey, accountKey string) bool {
+	bk := strings.TrimSpace(bindingKey)
+	ak := strings.TrimSpace(accountKey)
+	if bk == "" || ak == "" {
+		return false
+	}
+	if bk == ak {
+		return true
+	}
+	if idx := strings.IndexByte(bk, '_'); idx > 0 && idx+1 < len(bk) {
+		if bk[idx+1:] == ak {
+			return true
+		}
+	}
+	if idx := strings.IndexByte(ak, '_'); idx > 0 && idx+1 < len(ak) {
+		if ak[idx+1:] == bk {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *LoginGate) buildSnapshotLocked(allowPath string) AllowlistSnapshot {
+	snap := AllowlistSnapshot{
+		Configured:   allowPath != "",
+		FilePath:     allowPath,
+		OnlineStrict: IsOnlineStrictMode(),
+		Posture:      "disabled",
+		Accounts:     make([]AllowlistAccountSnapshot, 0),
+	}
+	if allowPath == "" {
+		return snap
+	}
+	bindPath := resolveBindingsPath(allowPath)
+	snap.BindingsPath = bindPath
+
+	cfg, err := g.loadConfigLocked(allowPath)
+	if err != nil {
+		snap.Posture = "config_error"
+		snap.Error = err.Error()
+		return snap
+	}
+
+	enabled := cfg.Enabled == nil || *cfg.Enabled
+	openReg := isOpenRegister(cfg)
+	defMax := defaultLoginMaxDevices
+	if cfg.DefaultMaxDevices != nil {
+		defMax = *cfg.DefaultMaxDevices
+	}
+	reqDev := cfg.RequireDeviceID == nil || *cfg.RequireDeviceID
+
+	snap.Enabled = enabled
+	snap.AllowOpenRegister = openReg
+	snap.DefaultMaxDevices = defMax
+	snap.RequireDeviceID = reqDev
+	switch {
+	case !enabled:
+		snap.Posture = "disabled"
+	case openReg:
+		snap.Posture = "open_register"
+	default:
+		snap.Posture = "strict"
+	}
+
+	bindings, bindErr := g.loadBindingsLocked(bindPath)
+	if bindErr != nil {
+		snap.Error = "设备绑定文件读取失败: " + bindErr.Error()
+		bindings = &LoginDeviceBindingsFile{Accounts: make(map[string]*LoginAccountBindings)}
+	}
+
+	keys := make([]string, 0, len(cfg.AllowAccounts))
+	for k := range cfg.AllowAccounts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	matchedBindingKeys := make(map[string]struct{})
+	for _, k := range keys {
+		rule := cfg.AllowAccounts[k]
+		item := AllowlistAccountSnapshot{
+			Account:             k,
+			Note:                rule.Note,
+			Disabled:            rule.Disabled,
+			EffectiveMaxDevices: resolveMaxDevices(cfg, rule),
+		}
+		if rule.MaxDevices != nil {
+			v := *rule.MaxDevices
+			item.MaxDevices = &v
+		}
+		if len(rule.AllowedDevices) > 0 {
+			item.AllowedDevices = append([]string(nil), rule.AllowedDevices...)
+		}
+		for bKey, bVal := range bindings.Accounts {
+			if bVal == nil || len(bVal.Devices) == 0 {
+				continue
+			}
+			if bindingKeyMatchesAccount(bKey, k) {
+				matchedBindingKeys[bKey] = struct{}{}
+				item.BoundDevices = append(item.BoundDevices, bVal.Devices...)
+			}
+		}
+		sort.Slice(item.BoundDevices, func(i, j int) bool {
+			return item.BoundDevices[i].LastSeenAt > item.BoundDevices[j].LastSeenAt
+		})
+		snap.Accounts = append(snap.Accounts, item)
+	}
+
+	for bKey, bVal := range bindings.Accounts {
+		if bVal == nil || len(bVal.Devices) == 0 {
+			continue
+		}
+		if _, ok := matchedBindingKeys[bKey]; ok {
+			continue
+		}
+		if snap.UnlistedBindings == nil {
+			snap.UnlistedBindings = make(map[string][]BoundDeviceRecord)
+		}
+		snap.UnlistedBindings[bKey] = append([]BoundDeviceRecord(nil), bVal.Devices...)
+	}
+	return snap
+}
+
+// GetAllowlistSnapshot returns the current LoginGate allowlist config and device bindings.
+func (g *LoginGate) GetAllowlistSnapshot() AllowlistSnapshot {
+	allowPath := strings.TrimSpace(os.Getenv("AGF_LOGIN_ALLOWLIST_FILE"))
+	if g == nil {
+		return AllowlistSnapshot{
+			Configured:   allowPath != "",
+			FilePath:     allowPath,
+			OnlineStrict: IsOnlineStrictMode(),
+			Posture:      "disabled",
+			Accounts:     make([]AllowlistAccountSnapshot, 0),
+		}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.buildSnapshotLocked(allowPath)
+}
+
+// UpdateAllowlistSettings atomically updates global allowlist policy fields.
+func (g *LoginGate) UpdateAllowlistSettings(enabled, allowOpenRegister, requireDeviceID *bool, defaultMaxDevices *int) (AllowlistSnapshot, error) {
+	allowPath := strings.TrimSpace(os.Getenv("AGF_LOGIN_ALLOWLIST_FILE"))
+	if allowPath == "" {
+		return g.GetAllowlistSnapshot(), fmt.Errorf("未配置 AGF_LOGIN_ALLOWLIST_FILE 环境变量，无法保存白名单配置")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	cur, err := g.loadConfigLocked(allowPath)
+	if err != nil {
+		return g.buildSnapshotLocked(allowPath), fmt.Errorf("读取白名单文件失败: %w", err)
+	}
+	next := cloneLoginAllowlistConfig(cur)
+
+	if enabled != nil {
+		v := *enabled
+		next.Enabled = &v
+	}
+	if allowOpenRegister != nil {
+		v := *allowOpenRegister
+		next.AllowOpenRegister = &v
+	}
+	if requireDeviceID != nil {
+		v := *requireDeviceID
+		next.RequireDeviceID = &v
+	}
+	if defaultMaxDevices != nil {
+		if *defaultMaxDevices < 0 || *defaultMaxDevices > 100 {
+			return g.buildSnapshotLocked(allowPath), fmt.Errorf("默认最大设备数必须在 0~100 之间")
+		}
+		v := *defaultMaxDevices
+		next.DefaultMaxDevices = &v
+	}
+
+	if IsOnlineStrictMode() {
+		if next.Enabled != nil && !*next.Enabled {
+			return g.buildSnapshotLocked(allowPath), fmt.Errorf("当前已开启 AGF_ONLINE_STRICT=1 严苛模式，禁止关闭白名单")
+		}
+		if isOpenRegister(next) {
+			return g.buildSnapshotLocked(allowPath), fmt.Errorf("当前已开启 AGF_ONLINE_STRICT=1 严苛模式，禁止开启开放自动注册")
+		}
+	}
+
+	if err := g.saveConfigLocked(allowPath, next); err != nil {
+		return g.buildSnapshotLocked(allowPath), fmt.Errorf("保存白名单配置失败: %w", err)
+	}
+	return g.buildSnapshotLocked(allowPath), nil
+}
+
+// UpsertAllowlistAccount adds or updates a single allowlisted account entry atomically.
+func (g *LoginGate) UpsertAllowlistAccount(account string, rule LoginAllowAccount) (AllowlistSnapshot, error) {
+	allowPath := strings.TrimSpace(os.Getenv("AGF_LOGIN_ALLOWLIST_FILE"))
+	if allowPath == "" {
+		return g.GetAllowlistSnapshot(), fmt.Errorf("未配置 AGF_LOGIN_ALLOWLIST_FILE 环境变量，无法保存白名单账号")
+	}
+	acct := strings.TrimSpace(account)
+	if acct == "" {
+		return g.GetAllowlistSnapshot(), fmt.Errorf("账号不能为空")
+	}
+	if len(acct) > 128 || strings.ContainsAny(acct, "\r\n\t\x00") {
+		return g.GetAllowlistSnapshot(), fmt.Errorf("账号格式非法或过长")
+	}
+	if rule.MaxDevices != nil && (*rule.MaxDevices < 0 || *rule.MaxDevices > 100) {
+		return g.GetAllowlistSnapshot(), fmt.Errorf("最大设备数必须在 0~100 之间")
+	}
+
+	cleanRule := LoginAllowAccount{
+		Note:     strings.TrimSpace(rule.Note),
+		Disabled: rule.Disabled,
+	}
+	if len(cleanRule.Note) > 200 {
+		cleanRule.Note = cleanRule.Note[:200]
+	}
+	if rule.MaxDevices != nil {
+		v := *rule.MaxDevices
+		cleanRule.MaxDevices = &v
+	}
+	if len(rule.AllowedDevices) > 0 {
+		seen := make(map[string]struct{}, len(rule.AllowedDevices))
+		for _, dev := range rule.AllowedDevices {
+			d := strings.TrimSpace(dev)
+			if d == "" {
+				continue
+			}
+			if _, dup := seen[d]; dup {
+				continue
+			}
+			seen[d] = struct{}{}
+			cleanRule.AllowedDevices = append(cleanRule.AllowedDevices, d)
+		}
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	cur, err := g.loadConfigLocked(allowPath)
+	if err != nil {
+		return g.buildSnapshotLocked(allowPath), fmt.Errorf("读取白名单文件失败: %w", err)
+	}
+	next := cloneLoginAllowlistConfig(cur)
+	next.AllowAccounts[acct] = cleanRule
+
+	if err := g.saveConfigLocked(allowPath, next); err != nil {
+		return g.buildSnapshotLocked(allowPath), fmt.Errorf("保存白名单账号失败: %w", err)
+	}
+	return g.buildSnapshotLocked(allowPath), nil
+}
+
+// DeleteAllowlistAccount removes an account from allow_accounts and optionally clears its device bindings.
+func (g *LoginGate) DeleteAllowlistAccount(account string, clearBindings bool) (AllowlistSnapshot, error) {
+	allowPath := strings.TrimSpace(os.Getenv("AGF_LOGIN_ALLOWLIST_FILE"))
+	if allowPath == "" {
+		return g.GetAllowlistSnapshot(), fmt.Errorf("未配置 AGF_LOGIN_ALLOWLIST_FILE 环境变量")
+	}
+	acct := strings.TrimSpace(account)
+	if acct == "" {
+		return g.GetAllowlistSnapshot(), fmt.Errorf("账号不能为空")
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	cur, err := g.loadConfigLocked(allowPath)
+	if err != nil {
+		return g.buildSnapshotLocked(allowPath), fmt.Errorf("读取白名单文件失败: %w", err)
+	}
+	if _, exists := cur.AllowAccounts[acct]; !exists {
+		return g.buildSnapshotLocked(allowPath), fmt.Errorf("白名单中不存在账号 %q", acct)
+	}
+	next := cloneLoginAllowlistConfig(cur)
+	delete(next.AllowAccounts, acct)
+	if err := g.saveConfigLocked(allowPath, next); err != nil {
+		return g.buildSnapshotLocked(allowPath), fmt.Errorf("删除白名单账号失败: %w", err)
+	}
+
+	if clearBindings {
+		bindPath := resolveBindingsPath(allowPath)
+		if bindings, bErr := g.loadBindingsLocked(bindPath); bErr == nil {
+			nextBindings := cloneBindingsFile(bindings)
+			changed := false
+			for bKey := range nextBindings.Accounts {
+				if bindingKeyMatchesAccount(bKey, acct) {
+					delete(nextBindings.Accounts, bKey)
+					changed = true
+				}
+			}
+			if changed {
+				_ = g.saveBindingsLocked(bindPath, nextBindings)
+			}
+		}
+	}
+	return g.buildSnapshotLocked(allowPath), nil
+}
+
+// ClearAccountDeviceBindings removes either one bound device (when deviceID != "") or all bound devices
+// matching account from login_devices.json.
+func (g *LoginGate) ClearAccountDeviceBindings(account, deviceID string) (AllowlistSnapshot, error) {
+	allowPath := strings.TrimSpace(os.Getenv("AGF_LOGIN_ALLOWLIST_FILE"))
+	if allowPath == "" {
+		return g.GetAllowlistSnapshot(), fmt.Errorf("未配置 AGF_LOGIN_ALLOWLIST_FILE 环境变量")
+	}
+	acct := strings.TrimSpace(account)
+	if acct == "" {
+		return g.GetAllowlistSnapshot(), fmt.Errorf("账号不能为空")
+	}
+	dev := strings.TrimSpace(deviceID)
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	bindPath := resolveBindingsPath(allowPath)
+	bindings, err := g.loadBindingsLocked(bindPath)
+	if err != nil {
+		return g.buildSnapshotLocked(allowPath), fmt.Errorf("读取设备绑定文件失败: %w", err)
+	}
+	nextBindings := cloneBindingsFile(bindings)
+	removed := 0
+	for bKey, bVal := range nextBindings.Accounts {
+		if !bindingKeyMatchesAccount(bKey, acct) {
+			continue
+		}
+		if dev == "" {
+			removed += len(bVal.Devices)
+			delete(nextBindings.Accounts, bKey)
+			continue
+		}
+		kept := bVal.Devices[:0]
+		for _, rec := range bVal.Devices {
+			if strings.TrimSpace(rec.DeviceID) == dev {
+				removed++
+				continue
+			}
+			kept = append(kept, rec)
+		}
+		if len(kept) == 0 {
+			delete(nextBindings.Accounts, bKey)
+		} else {
+			bVal.Devices = kept
+		}
+	}
+	if removed > 0 {
+		if err := g.saveBindingsLocked(bindPath, nextBindings); err != nil {
+			return g.buildSnapshotLocked(allowPath), fmt.Errorf("保存设备绑定文件失败: %w", err)
+		}
+	}
+	return g.buildSnapshotLocked(allowPath), nil
 }

@@ -15,9 +15,6 @@ func (e *CombatEngine) SkillsBulkPart02TeammateActiveCastGaugeLocked(caster *Com
 	if frame.Request.CastInput != nil && frame.Request.CastInput.isExtraCast() {
 		return 0
 	}
-	if rt.allEvents == nil {
-		rt.allEvents = make(map[skillAllEventKey]bool)
-	}
 	if rt.allLimits == nil {
 		rt.allLimits = make(map[skillAllLimitKey]skillAllLimitStamp)
 	}
@@ -36,10 +33,9 @@ func (e *CombatEngine) SkillsBulkPart02TeammateActiveCastGaugeLocked(caster *Com
 			}
 			effectKey := SkillFWEffectKey{Skill: SkillFWLiveSkillKey(holder.usesEnemySkillDefinitions(), held.OverviewID, held.SkillLevel), Slot: uint16(slot)}
 			idem := skillAllEventKey{Cast: frame.CastID, Settlement: frame.SettlementID, Event: "part02-teammate-active-cast", Causal: frame.Request.Key, Owner: holder.skillFWActor, Effect: effectKey}
-			if rt.allEvents[idem] {
+			if !rt.claimDeliveryLocked(frame, idem) {
 				continue
 			}
-			rt.allEvents[idem] = true
 			counterKey := skillAllLimitKey{Owner: holder.skillFWActor, Effect: effectKey, Clock: "part02-teammate-active-cast"}
 			stamp := rt.allLimits[counterKey]
 			stamp.Count++

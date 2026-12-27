@@ -420,13 +420,7 @@ func (e *CombatEngine) b03L06KandallPostCastLocked(actor *CombatFighter, sk *Com
 	actor.CP = 0
 	log.Printf("[b03L06] 康德尔能量充满追加 battleId=%d slot=%d ov=%d target=%d",
 		e.BattleID, slot, target.OverviewID, targetPos)
-	e.executeExtraSkillStageLocked(t35ExtraReq{
-		actor:      actor.ID,
-		actorRef:   actorRef,
-		slot:       slot,
-		targetPos:  targetPos,
-		stageparam: 4,
-	})
+	e.executeImmediateFollowUpLocked(actor, actorRef, slot, targetPos)
 }
 
 // ---------------------------------------------------------------------------
@@ -610,6 +604,12 @@ func (e *CombatEngine) b03L06AngelicaS1DispelLocked(actor *CombatFighter, sk *Co
 // G. 15009402 / 15009404：目标血量一半以上 ⇒ 防御力下降；一半以下 ⇒ 击退行动条
 // ---------------------------------------------------------------------------
 
+// b03L06AtLeastHalf 判定 hp 是否达到 maxHP 的一半（含恰好一半 ⇒ 走高血分支）。
+// 用 int64 比较，避免 hp*2 在 int32 上溢出。
+func b03L06AtLeastHalf(hp, maxHP int32) bool {
+	return int64(hp)*2 >= int64(maxHP)
+}
+
 // b03L06AngelicaS2ConditionalLocked「目标生命值一半以上时，对目标造成〈防御力下降〉状态，持续 2 回合。
 // 目标生命值一半以下时，击退目标行动条 25%（觉醒 40%）。」
 //
@@ -646,7 +646,7 @@ func (e *CombatEngine) b03L06AngelicaS2ConditionalLocked(actor *CombatFighter, s
 		if t == nil || t.IsDead || t.MaxHP <= 0 {
 			continue
 		}
-		if t.HP*2 >= t.MaxHP {
+		if b03L06AtLeastHalf(t.HP, t.MaxHP) {
 			if !okDur || !okState {
 				continue
 			}

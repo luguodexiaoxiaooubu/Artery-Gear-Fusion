@@ -145,6 +145,13 @@ func (e *CombatEngine) applyCritCooldownReductionLocked(res *SkillExecutionResul
 	}
 	// B03-G02(lane02) L02-08：15005802 持有者任一攻击暴击 → 全技能 CD-N（与 t221 同域互补）。
 	e.b03L02HitoriUnitCDLocked(res, actor, crit)
+	e.applyCritCooldownReductionSkillOnlyLocked(res, actor, sk, crit)
+}
+
+func (e *CombatEngine) applyCritCooldownReductionSkillOnlyLocked(res *SkillExecutionResult, actor *CombatFighter, sk *CombatSkill, crit bool) {
+	if e == nil || res == nil || actor == nil || sk == nil || !crit {
+		return
+	}
 	if sk.IsPassive || !critCooldownReductionSkills[sk.OverviewID] {
 		return
 	}

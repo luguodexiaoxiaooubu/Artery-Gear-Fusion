@@ -34,9 +34,12 @@ type SkillOverviewConfig struct {
 	// 不得自造默认值；实测 1364 行中两列普遍为 0（0 = 无条件 / 未配置）。
 	DefaultAutoCondition int32
 	DefaultAutoPriority  int32
-	IsCharge             int32
-	IsPassive            int32
-	SkillPos             int32
+	// Explicit zero requests random selection. Missing data retains the legacy fallback.
+	BaseAutoPriority    int32
+	HasBaseAutoPriority bool
+	IsCharge            int32
+	IsPassive           int32
+	SkillPos            int32
 	// TargetNum = 配表 targetNum 列（默认命中目标数，浮空支援周期攻击用）。
 	TargetNum int32
 	MaxLevel  int32
@@ -140,11 +143,18 @@ func (s *SkillOverviewConfig) CD(n int32) int32 {
 	if v, ok := s.CDs[n]; ok {
 		return v
 	}
+	bestKey := int32(0)
 	best := int32(0)
+	found := false
 	for k, v := range s.CDs {
-		if k <= n {
+		if k <= n && (!found || k > bestKey) {
+			bestKey = k
 			best = v
+			found = true
 		}
+	}
+	if !found {
+		return 0
 	}
 	return best
 }
@@ -981,6 +991,13 @@ func (m *ConfigManager) loadSkillOverviews(dir string, names ...string) error {
 				case "defaultAutoCondition":
 					if err := decodeTolerantInt32(val, &cfg.DefaultAutoCondition); err != nil {
 						return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+					}
+				case "baseAutoPriority":
+					if !isJSONNull(val) && !isJSONEmptyObject(val) && !isJSONEmptyString(val) {
+						if err := decodeTolerantInt32(val, &cfg.BaseAutoPriority); err != nil {
+							return fmt.Errorf("skill %d %s: %w", cfg.ID, field, err)
+						}
+						cfg.HasBaseAutoPriority = true
 					}
 				case "defaultAutoPriority":
 					if err := decodeTolerantInt32(val, &cfg.DefaultAutoPriority); err != nil {

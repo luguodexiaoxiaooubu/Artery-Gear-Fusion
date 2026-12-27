@@ -49,7 +49,7 @@ func t103ExtraAttackBonus(actor *CombatFighter, isExtraAction, supportSkill bool
 	if !ok {
 		return dmg
 	}
-	out := int32(float64(dmg) * (1.0 + pct/100.0))
+	out := boundedCombatInt32(float64(dmg) * (1.0 + pct/100.0))
 	if out < 1 {
 		out = 1
 	}

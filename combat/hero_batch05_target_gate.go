@@ -57,7 +57,66 @@ import (
 const (
 	// h05PrishiaS1AwakenSkill 普莉西亚（10000219）1 技能觉醒。
 	h05PrishiaS1AwakenSkill int32 = 15021904
+	// meiyingS3Skill 梅莺（10000172）3 技能：配表每级给双 sum（[1101725x, 1101723x]），
+	// 分别对应 100 CP 强化与常规形态，每次施放只走单套 [0.2×5]（SegSum=1.0）。
+	meiyingS3Skill int32 = 15017203
 )
+
+// meiyingS3BranchGate 为梅莺 S3（15017203）在目标池与公式结算前按本次是否满 100 CP
+// 选择单套 sum/branch（单套 SkillsSeg=[0.2×5]、SegSum=1.0），从而让 stat_scale.go 自动按
+// 原文 ATK% + MaxHP% 混合公式结算，不再将双 sum 拼接成 10 段 SegSumRaw=2.0。
+func meiyingS3BranchGate(actor *CombatFighter, sk *CombatSkill) (h05TargetGate, bool) {
+	if actor == nil || sk == nil || sk.OverviewID != meiyingS3Skill || actor.IsDead {
+		return h05TargetGate{}, false
+	}
+	mgr := config.GetConfigManager()
+	if mgr == nil {
+		return h05TargetGate{}, false
+	}
+	ov, ok := mgr.GetSkillOverview(sk.OverviewID)
+	if !ok || ov == nil {
+		return h05TargetGate{}, false
+	}
+	lv := sk.SkillLevel
+	if lv < 1 || lv > ov.MaxLevel || lv > 6 {
+		return h05TargetGate{}, false
+	}
+	sums := ov.Level(lv)
+	if len(sums) < 2 {
+		return h05TargetGate{}, false
+	}
+	strong := actor.CP >= 100
+	pick := sums[1] // 常规形态 1101723x
+	if strong {
+		pick = sums[0] // 100 CP 强化形态 1101725x
+	}
+	sum, ok := mgr.GetSkillSum(pick)
+	if !ok || sum == nil {
+		return h05TargetGate{}, false
+	}
+	br, ok := mgr.GetSkillBranch(sum.FloorBranch)
+	if !ok || br == nil || len(br.SkillsSeg) == 0 {
+		return h05TargetGate{}, false
+	}
+	rates := make([]float64, len(br.SkillsSeg))
+	copy(rates, br.SkillsSeg)
+	segSum := 0.0
+	for _, v := range rates {
+		segSum += v
+	}
+	if segSum <= 0 {
+		return h05TargetGate{}, false
+	}
+	return h05TargetGate{
+		Rates:      rates,
+		Amount:     sum.TargetAmount,
+		TargetOnly: sum.TargetOnly,
+		SumID:      pick,
+		BranchID:   sum.FloorBranch,
+		SegSum:     segSum,
+		Strong:     strong,
+	}, true
+}
 
 // h05TargetGate 是本次施放选中的形态快照（只读，不含任何状态写）。
 type h05TargetGate struct {

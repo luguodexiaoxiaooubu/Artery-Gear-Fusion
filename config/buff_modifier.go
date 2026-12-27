@@ -595,9 +595,67 @@ func (m *ConfigManager) CalibratedHealReceivedInfluencePermille(stateID int32) (
 const ReflectionRatioPerMille int32 = 300
 
 var reflectDescPctRe = regexp.MustCompile(`反射\s*([0-9]+(?:\.[0-9]+)?)\s*%`)
+var reflectMaxHPCapRe = regexp.MustCompile(`不超过自身最大生命值的\s*([0-9]+(?:\.[0-9]+)?)\s*%`)
 
 // ReflectionRatio 返回反射默认比例（千分比刻度，300=30%）。
 func ReflectionRatio() int32 { return ReflectionRatioPerMille }
+
+// ParseReflectionMaxHPCapDescription 从描述文本解析「不超过自身最大生命值的 N%」上限（千分比，50%→500）。
+func ParseReflectionMaxHPCapDescription(desc string) (int32, bool) {
+	if desc == "" {
+		return 0, false
+	}
+	m := reflectMaxHPCapRe.FindStringSubmatch(normalizeBuffDesc(desc))
+	if m == nil {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	pm := int32(math.Round(v * 10))
+	if pm <= 0 {
+		return 0, false
+	}
+	return pm, true
+}
+
+// ReflectionMaxHPCapForState 返回反射状态是否携带最大生命值百分比上限（千分比，0 表示无上限）。
+// 依次检查 stateID 自身对应 Itemshow（如 50165210 武装兔佩佩「该伤害不会超过自身最大生命值的 50%」）
+// 与 BuffstateData.buffItemShow 的 I18n/JSON 描述。
+func (m *ConfigManager) ReflectionMaxHPCapForState(stateID int32) (int32, bool) {
+	if m == nil || stateID == 0 {
+		return 0, false
+	}
+	checkItemShow := func(itemID int32) (int32, bool) {
+		if itemID == 0 {
+			return 0, false
+		}
+		if idesc, ok := itemShowDescFromI18n(itemID); ok && idesc != "" {
+			if pm, parsed := ParseReflectionMaxHPCapDescription(idesc); parsed {
+				return pm, true
+			}
+		}
+		if show, ok := m.GetItemShow(itemID); ok && show != nil && show.Description != "" {
+			if pm, parsed := ParseReflectionMaxHPCapDescription(show.Description); parsed {
+				return pm, true
+			}
+		}
+		return 0, false
+	}
+	if pm, ok := checkItemShow(stateID); ok {
+		return pm, true
+	}
+	if def, ok := m.GetBuffState(stateID); ok && def != nil && def.ItemShow != 0 && def.ItemShow != stateID {
+		if pm, ok := checkItemShow(def.ItemShow); ok {
+			return pm, true
+		}
+	}
+	if stateID == 50165210 {
+		return 500, true
+	}
+	return 0, false
+}
 
 // ParseReflectionRatioDescription 从描述文本解析「反射 N%」比例（千分比，50%→500）。
 func ParseReflectionRatioDescription(desc string) (int32, bool) {

@@ -112,7 +112,7 @@ func t35CounterQueuedFor(e *CombatEngine, f *CombatFighter) bool {
 	}
 	for i := range e.t60Actions {
 		a := e.t60Actions[i]
-		if a.Stageparam == 3 && a.ActorSide == f.Side && a.ActorPos == f.Position {
+		if a.Stageparam == 3 && a.actorOwner == f && a.reviveSeq == f.reviveSeq && a.ActorSide == f.Side && a.ActorPos == f.Position {
 			return true
 		}
 	}

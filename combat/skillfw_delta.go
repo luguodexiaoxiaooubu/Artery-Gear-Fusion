@@ -1,5 +1,7 @@
 package combat
 
+import "math"
+
 // SkillFW delta gate — ApplyDelta 唯一新状态写门（R-05）。
 //
 // 业务操作顺序即调用方传入的 delta / 行顺序，L4 不按种类重排。幂等：
@@ -40,6 +42,13 @@ func skillFWDeltaStructuralIssues(d SkillFWStateDelta) []SkillFWIssue {
 		case SkillFWDeltaAdd, SkillFWDeltaSet, SkillFWDeltaRemove:
 		default:
 			out = append(out, SkillFWNewIssue(SkillFWClsValidation, SkillFWCodeUnknownDomain, d.IdemKey.Effect, "delta line with unknown op", true))
+		}
+		// Reject the entire batch before either implementation narrows a magnitude.
+		if (l.Field == SkillFWFieldDamage || l.Field == SkillFWFieldHeal || l.Field == SkillFWFieldShield) && l.Value > math.MaxInt32 {
+			out = append(out, SkillFWNewIssue(SkillFWClsValidation, SkillFWCodeUnknownDomain, d.IdemKey.Effect, "delta magnitude exceeds int32", true))
+		}
+		if l.Buff != nil && l.Op != SkillFWDeltaRemove && (l.Buff.Applied.Value > math.MaxInt32 || l.Buff.Applied.Value < math.MinInt32) {
+			out = append(out, SkillFWNewIssue(SkillFWClsValidation, SkillFWCodeUnknownDomain, d.IdemKey.Effect, "status value exceeds int32", true))
 		}
 		if l.Field == SkillFWFieldStatus && l.Buff == nil {
 			out = append(out, SkillFWNewIssue(SkillFWClsValidation, SkillFWCodeUnknownDomain, d.IdemKey.Effect, "status field without status instance", true))
@@ -150,7 +159,7 @@ func (b *SkillFWBattleState) skillFWApplyDeltaLocked(d SkillFWStateDelta) (Skill
 	for _, l := range d.Lines {
 		if u.IsDead {
 			if l.Op == SkillFWDeltaRemove && l.Buff != nil {
-				if b.skillFWRemoveStatusLocked(u, l.Buff.StateID) {
+				if b.skillFWRemoveInstanceLocked(u, l.Buff) {
 					applied++
 					subset = append(subset, l)
 				} else {
@@ -203,7 +212,7 @@ func (b *SkillFWBattleState) skillFWApplyDeadCleanupLocked(u *SkillFWUnitState, 
 	hasNonRemove := false
 	for _, l := range d.Lines {
 		if l.Op == SkillFWDeltaRemove && l.Buff != nil {
-			if b.skillFWRemoveStatusLocked(u, l.Buff.StateID) {
+			if b.skillFWRemoveInstanceLocked(u, l.Buff) {
 				applied++
 			}
 			continue
@@ -233,7 +242,7 @@ func (b *SkillFWBattleState) skillFWApplyLineLocked(u *SkillFWUnitState, d Skill
 		return true, false, nil
 	}
 	if l.Op == SkillFWDeltaRemove {
-		if b.skillFWRemoveStatusLocked(u, l.Buff.StateID) {
+		if b.skillFWRemoveInstanceLocked(u, l.Buff) {
 			return true, false, nil
 		}
 		return false, true, []SkillFWIssue{
@@ -250,20 +259,14 @@ func (b *SkillFWBattleState) skillFWApplyLineLocked(u *SkillFWUnitState, d Skill
 				SkillFWNewIssue(SkillFWClsExecutionRefuse, SkillFWCodeUnknownDomain, d.IdemKey.Effect, "heal on full hp", false),
 			}
 		}
-		hp := u.HP + int32(l.Value)
-		if hp > u.MaxHP {
-			hp = u.MaxHP
-		}
-		u.HP = hp
+		u.HP = settleHealing[int32](u.HP, int32(l.Value), u.MaxHP).After
 		return true, false, nil
 	case SkillFWFieldShield:
+		backed := u.ShieldBuffBacked
 		if l.Op == SkillFWDeltaSet {
-			backed := skillFWShieldBackedLocked(u)
-			u.Shield = int32(l.Value) + backed
-			b.skillFWSyncShieldLocked(u)
-			return true, false, nil
+			backed = skillFWShieldBackedLocked(u)
 		}
-		u.Shield += int32(l.Value)
+		u.Shield = shieldAfterDelta(u.Shield, backed, l.Op, int32(l.Value))
 		b.skillFWSyncShieldLocked(u)
 		return true, false, nil
 	case SkillFWFieldGauge:
@@ -306,40 +309,36 @@ func (b *SkillFWBattleState) skillFWDamageLocked(u *SkillFWUnitState, value int6
 	}
 	rest := int32(value)
 	if !bypassShield && u.Shield > 0 {
-		absorb := rest
-		if absorb > u.Shield {
-			absorb = u.Shield
-		}
-		u.Shield -= absorb
-		b.skillFWClipBackingLocked(u, absorb)
-		rest -= absorb
+		before := u.Shield
+		split := splitShield(before, rest)
+		u.Shield, rest = split.ShieldAfter, split.Remaining
+		b.skillFWClipBackingLocked(u, before, split.Absorbed)
 	}
 	if rest <= 0 {
 		return
 	}
-	u.HP -= rest
-	if u.HP <= 0 {
-		u.HP = 0
+	u.HP = settleDamage(u.HP, rest).After
+	if u.HP == 0 {
 		b.skillFWKillLocked(u, false, true, source)
 	}
 }
 
-// skillFWClipBackingLocked 按吸收量同步压低盾背书态的记账值。
-func (b *SkillFWBattleState) skillFWClipBackingLocked(u *SkillFWUnitState, absorb int32) {
-	need := int64(absorb)
+// skillFWClipBackingLocked 与 live（buff_tick.go absorbShieldLocked）对齐：
+// 先消耗非背书直接盾，直接盾耗尽后再按挂身态顺序压低状态盾记账值。
+func (b *SkillFWBattleState) skillFWClipBackingLocked(u *SkillFWUnitState, shieldBefore, absorb int32) {
+	backedBefore := int64(0)
+	for _, s := range u.Statuses {
+		backedBefore += statusShieldAmount(s)
+	}
+	unbacked := max(int64(0), int64(shieldBefore)-backedBefore)
+	need := max(int64(0), int64(absorb)-unbacked)
 	for _, s := range u.Statuses {
 		if need <= 0 {
 			break
 		}
-		if s == nil || s.EffectRef.Space != SkillFWSpaceBuffEffect || s.EffectRef.ID != -1 {
+		take := min(need, statusShieldAmount(s))
+		if take == 0 {
 			continue
-		}
-		if s.Applied.Value <= 0 {
-			continue
-		}
-		take := need
-		if take > s.Applied.Value {
-			take = s.Applied.Value
 		}
 		s.Applied.Value -= take
 		need -= take
@@ -360,23 +359,21 @@ func (b *SkillFWBattleState) skillFWMergeStatusLocked(u *SkillFWUnitState, targe
 	cp.IsNew = true
 	b.buffApplySeq++
 	cp.ApplyIdentity = b.buffApplySeq
-	newBacked := int32(0)
-	if cp.EffectRef.Space == SkillFWSpaceBuffEffect && cp.EffectRef.ID == -1 && cp.Applied.Value > 0 {
-		newBacked = int32(cp.Applied.Value)
+	// Remove the replaced contribution before reserving room for the new
+	// one. Expiry must only withdraw shield that was actually granted.
+	idx := skillFWFindStatusLocked(u, cp.StateID)
+	if idx >= 0 {
+		u.Shield = boundedHP(int64(u.Shield) - statusShieldAmount(u.Statuses[idx]))
 	}
-	if idx := skillFWFindStatusLocked(u, cp.StateID); idx >= 0 {
+	if requested := statusShieldAmount(&cp); requested > 0 {
+		cp.Applied.Value = min(requested, int64(math.MaxInt32-u.Shield))
+		u.Shield += int32(cp.Applied.Value)
+	}
+	if idx >= 0 {
 		old := u.Statuses[idx]
-		oldBacked := int32(0)
-		if old.EffectRef.Space == SkillFWSpaceBuffEffect && old.EffectRef.ID == -1 && old.Applied.Value > 0 {
-			oldBacked = int32(old.Applied.Value)
-		}
 		if old.Remaining.Total > 0 && cp.Remaining.Total > 0 {
-			if cp.Remaining.Total > old.Remaining.Total {
-				old.Remaining.Total = cp.Remaining.Total
-			}
-			if cp.Remaining.Remaining > old.Remaining.Remaining {
-				old.Remaining.Remaining = cp.Remaining.Remaining
-			}
+			old.Remaining.Total = max(old.Remaining.Total, cp.Remaining.Total)
+			old.Remaining.Remaining = max(old.Remaining.Remaining, cp.Remaining.Remaining)
 		} else {
 			old.Remaining = cp.Remaining
 		}
@@ -390,26 +387,35 @@ func (b *SkillFWBattleState) skillFWMergeStatusLocked(u *SkillFWUnitState, targe
 		if cp.Uses > 0 {
 			old.Uses = cp.Uses
 		}
-		u.Shield += newBacked - oldBacked
 		b.skillFWSyncShieldLocked(u)
 		return
 	}
 	u.Statuses = append(u.Statuses, &cp)
-	u.Shield += newBacked
 	b.skillFWSyncShieldLocked(u)
 }
 
 // skillFWRemoveStatusLocked 移除挂身态并回收其盾背书。不存在返回 false。
 func (b *SkillFWBattleState) skillFWRemoveStatusLocked(u *SkillFWUnitState, stateID int32) bool {
-	idx := skillFWFindStatusLocked(u, stateID)
+	return b.skillFWRemoveInstanceLocked(u, &SkillFWStatusInstance{StateID: stateID})
+}
+
+func (b *SkillFWBattleState) skillFWRemoveInstanceLocked(u *SkillFWUnitState, want *SkillFWStatusInstance) bool {
+	if want == nil {
+		return false
+	}
+	idx := -1
+	for i, status := range u.Statuses {
+		if status != nil && want.matchesApplication(status.StateID, status.ApplyIdentity) {
+			idx = i
+			break
+		}
+	}
 	if idx < 0 {
 		return false
 	}
 	rm := u.Statuses[idx]
 	u.Statuses = append(append([]*SkillFWStatusInstance{}, u.Statuses[:idx]...), u.Statuses[idx+1:]...)
-	if rm != nil && rm.EffectRef.Space == SkillFWSpaceBuffEffect && rm.EffectRef.ID == -1 && rm.Applied.Value > 0 {
-		u.Shield -= int32(rm.Applied.Value)
-	}
+	u.Shield -= int32(statusShieldAmount(rm))
 	b.skillFWSyncShieldLocked(u)
 	return true
 }

@@ -111,7 +111,7 @@ func (s *TCPServer) buildMOHFinalReportEnterSection(
 		AllWawe:      proto.Int32(int32(len(history))),
 		Type:         proto.Int32(battleType),
 		Auto:         proto.Bool(false),
-		Config: buildAutoConfigFor(
+		Config: buildStoreAutoConfig(s.store,
 			squad,
 			uid,
 			autoSkillPreferForBattle(s.store, uid, battleType, squad.GetId()),

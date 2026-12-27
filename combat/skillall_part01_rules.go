@@ -214,53 +214,36 @@ func registerBatch07KnifePushRules(playerOut map[SkillFWSkillKey]SkillAllRule) {
 			if _, exists := playerOut[key]; exists {
 				panic(fmt.Sprintf("part01 batch07 duplicate key %+v", key))
 			}
-			knockPath := fmt.Sprintf("%s#%d:lv%dDesc#knock", skillAllPart01ConfigPath, ov, lv)
-			selfPath := fmt.Sprintf("%s#%d:lv%dDesc#self-push", skillAllPart01ConfigPath, ov, lv)
-			knockClause := fmt.Sprintf("对敌方全体目标造成伤害并击退行动条%d%%", pct/10)
-			selfClause := fmt.Sprintf("每成功击退一个目标行动条，推进自身行动条%d%%", pct/10)
-			playerOut[key] = SkillAllRule{
-				Effects: []SkillAllEffect{
-					{
-						Source: SkillFWSourceRef{
-							Kind:                  SkillFWSrcOriginalConfig,
-							Path:                  knockPath,
-							Hash:                  "unknown",
-							Version:               skillAllPart01EvidenceVersion,
-							ExtractionTime:        skillAllPart01ExtractTime,
-							ModifiedStatus:        "unknown",
-							AdoptedInterpretation: knockClause,
-							State:                 SkillFWEvVerified,
-						},
-						Phase:     "after-action",
-						Audience:  "enemies",
-						Condition: SkillAllCondition{Subject: "self", Kind: "always"},
-						Chance:    1000,
-						Action:    SkillFWOpGauge,
-						Value:     SkillAllValue{Basis: "flat", Numerator: int64(-pct), Denominator: 1},
-						Replaces:  "cast-enemy-knock",
-					},
-					{
-						Source: SkillFWSourceRef{
-							Kind:                  SkillFWSrcOriginalConfig,
-							Path:                  selfPath,
-							Hash:                  "unknown",
-							Version:               skillAllPart01EvidenceVersion,
-							ExtractionTime:        skillAllPart01ExtractTime,
-							ModifiedStatus:        "unknown",
-							AdoptedInterpretation: selfClause,
-							State:                 SkillFWEvVerified,
-						},
-						Phase:     "after-action",
-						Audience:  "self",
-						Condition: SkillAllCondition{Subject: "self", Kind: "always"},
-						Chance:    1000,
-						Action:    SkillFWOpGauge,
-						Value:     SkillAllValue{Basis: "applied-count", ResultSource: knockPath, Numerator: int64(pct), Denominator: 1},
-					},
-				},
-			}
+			playerOut[key] = SkillAllRule{Effects: skillAllBatch07Effects(ov, lv, pct)}
 		}
 	}
+}
+
+func skillAllBatch07Effects(ov, lv, pct int32) []SkillAllEffect {
+	base := fmt.Sprintf("%s#%d:lv%dDesc", skillAllPart01ConfigPath, ov, lv)
+	src := func(suffix, clause string) SkillFWSourceRef {
+		return SkillFWSourceRef{
+			Kind: SkillFWSrcOriginalConfig, Path: base + suffix, Hash: "unknown",
+			Version: skillAllPart01EvidenceVersion, ExtractionTime: skillAllPart01ExtractTime,
+			ModifiedStatus: "unknown", AdoptedInterpretation: clause, State: SkillFWEvVerified,
+		}
+	}
+	cond := SkillAllCondition{Subject: "self", Kind: "always"}
+	return skillAllMustSequence(
+		skillAllClause{slot: "knock", effect: SkillAllEffect{
+			Source: src("#knock", fmt.Sprintf("对敌方全体目标造成伤害并击退行动条%d%%", pct/10)),
+			Phase:  "after-action", Audience: "enemies", Condition: cond, Chance: 1000,
+			Action:   SkillFWOpGauge,
+			Value:    SkillAllValue{Basis: "flat", Numerator: -int64(pct), Denominator: 1},
+			Replaces: "cast-enemy-knock",
+		}},
+		skillAllClause{slot: "self-push", resultFrom: "knock", effect: SkillAllEffect{
+			Source: src("#self-push", fmt.Sprintf("每成功击退一个目标行动条，推进自身行动条%d%%", pct/10)),
+			Phase:  "after-action", Audience: "self", Condition: cond, Chance: 1000,
+			Action: SkillFWOpGauge,
+			Value:  SkillAllValue{Basis: "applied-count", Numerator: int64(pct), Denominator: 1},
+		}},
+	)
 }
 
 // skillAllPart01EnemyTable 是**敌方命名空间**（SkillFWSpaceEnemy）的独立键表。

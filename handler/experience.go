@@ -41,6 +41,7 @@ package handler
 import (
 	"log"
 	"sort"
+	"sync"
 
 	"server/config"
 	"server/model"
@@ -53,8 +54,11 @@ const coinTrainingPoint int32 = 1023
 
 // ExperienceHandler 承载 10028 训练树推送（10029/10030 由 ProfileHandler 直接处理）。
 type ExperienceHandler struct {
-	store *storage.Store
-	cfg   *config.ConfigManager
+	// 仅索引静态配表。进度、领取记录与阶段锁在当前请求内读取。
+	trainingOnce  sync.Once
+	trainingRules map[TrainingScope][]*config.ExperienceTaskConfig
+	store         *storage.Store
+	cfg           *config.ConfigManager
 }
 
 // NewExperienceHandler 构造训练处理器。
@@ -104,11 +108,12 @@ func (h *ExperienceHandler) buildStages(uid, expID int32, claimed map[int32]bool
 		return nil
 	}
 	out := make([]*pb.WireExperience, 0, len(perStage))
+	v := trainingView{h: h, uid: uid}
 	for i, ids := range perStage {
 		stageNo := int32(i + 1)
 		stage := &pb.WireExperience{ID: expID, Stage: stageNo, IsLock: !h.stageUnlocked(expID, i, claimed)}
 		for _, taskID := range ids {
-			if info := h.buildTaskInfo(uid, taskID, claimed); info != nil {
+			if info := v.taskInfo(taskID, claimed); info != nil {
 				stage.Tasks = append(stage.Tasks, info)
 			}
 		}
@@ -185,11 +190,15 @@ func (h *ExperienceHandler) materialStageGroups() []storage.MaterialStageGroup {
 
 // buildTaskInfo 组装一条 EXPERIENCEINFO。
 func (h *ExperienceHandler) buildTaskInfo(uid, taskID int32, claimed map[int32]bool) *pb.WireExperienceInfo {
-	taskCfg, ok := h.cfg.GetExperienceTask(taskID)
+	return (&trainingView{h: h, uid: uid}).taskInfo(taskID, claimed)
+}
+
+func (v *trainingView) taskInfo(taskID int32, claimed map[int32]bool) *pb.WireExperienceInfo {
+	taskCfg, ok := v.h.cfg.GetExperienceTask(taskID)
 	if !ok || taskCfg == nil {
 		return nil
 	}
-	maxSchedule, cur := h.trainingProgress(uid, taskCfg)
+	maxSchedule, cur := v.progress(taskCfg)
 	state := int32(model.TaskStateDoing)
 	if claimed[taskID] {
 		state = int32(model.TaskStateClaimed)
@@ -246,6 +255,11 @@ func (h *ExperienceHandler) buildTaskInfo(uid, taskID int32, claimed map[int32]b
 //	  funType 15/17/28/45/46/47/48/51/55/57/84（t59 补齐）→ 均已接入真实存档事实/计数器（见下方各 case）
 //	其余未映射 funType 保持 cur=0：客户端按 state 渲染，未推进的任务不会亮「可领取」。
 func (h *ExperienceHandler) trainingProgress(uid int32, taskCfg *config.ExperienceTaskConfig) (max int32, cur int32) {
+	return (&trainingView{h: h, uid: uid}).progress(taskCfg)
+}
+
+func (v *trainingView) progress(taskCfg *config.ExperienceTaskConfig) (max, cur int32) {
+	h, uid := v.h, v.uid
 	max = 1
 	if n := len(taskCfg.Parameter); n > 0 {
 		if v := taskCfg.Parameter[n-1]; v > 1 {
@@ -262,27 +276,15 @@ func (h *ExperienceHandler) trainingProgress(uid int32, taskCfg *config.Experien
 		}
 	case 18: // [强化等级, 件数]：强化到该等级的装备件数
 		if len(param) >= 1 && param[0] > 0 {
-			var n int32
-			for _, eq := range h.store.GetPlayerEquips(uid) {
-				if eq != nil && eq.Enhanced >= param[0] {
-					n++
-				}
-			}
-			cur = n
+			cur = v.gearAtLeast(param[0])
 		}
-	case 21: // [次数]：任一卡池累计抽数（只增不减的存档量）
-		total := int32(0)
-		for _, poolID := range h.cfg.CardpoolIDs() {
-			if st := h.store.GetGachaState(uid, poolID); st != nil {
-				total += st.Times
-			}
-		}
-		cur = total
+	case 21: // 累计招募次数，仅统计当前配表中的卡池。
+		cur = h.store.TrainingDrawCount(uid, h.cfg.CardpoolIDs())
 	case 23: // [星级, 件数]：达到该星级的战姬件数
 		if len(param) >= 1 && param[0] > 0 {
 			var n int32
-			for _, ag := range h.store.GetPlayerArmorGirls(uid) {
-				if ag != nil && ag.Star >= param[0] {
+			for _, ag := range v.units() {
+				if ag.Star >= param[0] {
 					n++
 				}
 			}
@@ -293,8 +295,8 @@ func (h *ExperienceHandler) trainingProgress(uid int32, taskCfg *config.Experien
 	case 25: // [起始星, 目标星, 件数]：由低星升到目标星的件数
 		if len(param) >= 2 && param[1] > 0 {
 			var n int32
-			for _, ag := range h.store.GetPlayerArmorGirls(uid) {
-				if ag != nil && ag.Star >= param[1] {
+			for _, ag := range v.units() {
+				if ag.Star >= param[1] {
 					n++
 				}
 			}
@@ -309,8 +311,8 @@ func (h *ExperienceHandler) trainingProgress(uid int32, taskCfg *config.Experien
 	case 56: // [表id, 星级, 件数]：指定战姬达到该星级
 		if len(param) >= 2 && param[0] > 0 && param[1] > 0 {
 			var n int32
-			for _, ag := range h.store.GetPlayerArmorGirls(uid) {
-				if ag != nil && ag.TableID == param[0] && ag.Star >= param[1] {
+			for _, ag := range v.units() {
+				if ag.TableID == param[0] && ag.Star >= param[1] {
 					n++
 				}
 			}
@@ -365,10 +367,7 @@ func (h *ExperienceHandler) trainingProgress(uid int32, taskCfg *config.Experien
 			}
 		}
 	case 46: // [次数]：进行 N 次演习
-		// 1431 [5]「进行5次演习」。演习=竞技场 PVP（page=14 →
-		// m_JumpIdToUIName[JJCMAIN]=UIJJCMain）。既有 TaskCounterExercise 在
-		// 非测试代码里零写入点（task_counter_map.go:76-82 已注明玩法未实现），
-		// 故读真实 PVP 场次 Wins+Attack（见 storage.PVPExerciseCount）。
+		// Attack 已含胜负。旧档 Wins 较高时取较大者，避免把胜场重复计入。
 		cur = h.store.PVPExerciseCount(uid)
 	case 47: // [次数]：军备舰收取 N 次（1423）
 		cur = h.store.TaskCounterValue(uid, storage.TaskCounterHomeCollectCatFactory)
@@ -385,8 +384,8 @@ func (h *ExperienceHandler) trainingProgress(uid int32, taskCfg *config.Experien
 		// 因此 8003 与 10028 两条链路不会给出互相矛盾的进度。
 		if len(param) >= 2 && param[0] > 0 && param[1] > 0 {
 			var n int32
-			for _, ag := range h.store.GetPlayerArmorGirls(uid) {
-				if ag != nil && ag.Rank >= param[0] {
+			for _, ag := range v.units() {
+				if ag.Rank >= param[0] {
 					n++
 				}
 			}

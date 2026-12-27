@@ -138,6 +138,26 @@ func HealBasisForSkill(overviewID int32, level int32) HealBasis {
 	return basis
 }
 
+// skillHealAmount keeps authored percentages exact through both factors.
+// Truncate once after applying the bonus. Preserve finer, non-table ratios.
+func skillHealAmount(base int32, ratio, bonus float64) int32 {
+	if base <= 0 || ratio <= 0 || bonus <= -1 {
+		return 0
+	}
+	r, b := ratio*10000, (1+bonus)*10000
+	rp, bp := math.Round(r), math.Round(b)
+	if rp > 0 && rp <= math.MaxInt32 && bp > 0 && bp <= math.MaxInt32 &&
+		math.Abs(r-rp) <= 1e-9 && math.Abs(b-bp) <= 1e-9 {
+		product := int64(base) * int64(rp)
+		const limit = int64(math.MaxInt32) * 100000000
+		if product > (limit-1)/int64(bp) {
+			return math.MaxInt32
+		}
+		return int32(product * int64(bp) / 100000000)
+	}
+	return boundedCombatInt32(float64(base) * ratio * (1 + bonus))
+}
+
 // HealAmountForSkill 计算技能治疗量。
 //
 // 返回 (healAmount, hasRatio)。系数来源按优先级：
@@ -241,7 +261,7 @@ func HealAmountForSkill(actor *CombatFighter, target *CombatFighter, sk *CombatS
 	// 覆盖表、独立增疗语义）⇒ 一律保留旧行为，不猜。
 	sameSourceGrowth := textRatioHit && t141HealTextGrowthIsSameSource(sk.OverviewID, sk.SkillLevel, ratio)
 	if sameSourceGrowth {
-		return applyHealDoneModifiers(actor, int32(float64(base)*ratio)), true
+		return applyHealDoneModifiers(actor, skillHealAmount(base, ratio, 0)), true
 	}
 	bonus := sk.HealBonus
 	if bonus <= 0 {
@@ -251,7 +271,8 @@ func HealAmountForSkill(actor *CombatFighter, target *CombatFighter, sk *CombatS
 			}
 		}
 	}
-	amount := applyHealDoneModifiers(actor, int32(float64(base)*ratio*(1.0+bonus)))
+	raw := skillHealAmount(base, ratio, bonus)
+	amount := applyHealDoneModifiers(actor, raw)
 	if amount < 0 {
 		amount = 0
 	}
@@ -472,11 +493,21 @@ func applyHealDoneModifiers(healer *CombatFighter, heal int32) int32 {
 	if scale10k < 0 {
 		scale10k = 0
 	}
-	out := int32(int64(heal) * scale10k / 10000)
-	if out < 0 {
+	return scaleReceivedHeal(heal, scale10k)
+}
+
+// scaleReceivedHeal computes floor(heal*scale10k/10000), returning zero for
+// nonpositive inputs and saturating at math.MaxInt32 before multiplication
+// could overflow int64.
+func scaleReceivedHeal(heal int32, scale10k int64) int32 {
+	if heal <= 0 || scale10k <= 0 {
 		return 0
 	}
-	return out
+	const maxProduct = int64(math.MaxInt32) * 10000
+	if scale10k > (maxProduct-1)/int64(heal) {
+		return math.MaxInt32
+	}
+	return int32(int64(heal) * scale10k / 10000)
 }
 
 // applyHealReceivedModifiersLocked applies the single receive-side healing
@@ -502,13 +533,13 @@ func (e *CombatEngine) applyHealReceivedModifiersLocked(target *CombatFighter, h
 		}
 	}
 	buffMod := effectiveFlatAttrFighter(0, target, config.BuffAttrHealReceived, -1<<31)
-	var ruleMod int32
+	var ruleMod int64
 	if e != nil {
-		ruleMod = e.skillFullHealReceivedDeltaLocked(target)
+		ruleMod = int64(e.skillFullHealReceivedDeltaLocked(target))
 	}
-	ruleMod += t311HealReceivedPermille(target)
-	ruleMod += heroAuditDuelHealReceivedDeltaPermille(target)
-	ruleMod += holdEngineHealReceivedInfluenceDeltaLocked(target)
+	ruleMod += int64(t311HealReceivedPermille(target))
+	ruleMod += int64(heroAuditDuelHealReceivedDeltaPermille(target))
+	ruleMod += int64(holdEngineHealReceivedInfluenceDeltaLocked(target))
 
 	if target.HealReceivedDownPermille == 0 && buffMod == 0 && ruleMod == 0 {
 		return heal
@@ -516,15 +547,8 @@ func (e *CombatEngine) applyHealReceivedModifiersLocked(target *CombatFighter, h
 	scale10k := int64(10000) -
 		int64(target.HealReceivedDownPermille) +
 		int64(buffMod)*10 +
-		int64(ruleMod)*10
-	if scale10k < 0 {
-		scale10k = 0
-	}
-	out := int32(int64(heal) * scale10k / 10000)
-	if out < 0 {
-		return 0
-	}
-	return out
+		ruleMod*10
+	return scaleReceivedHeal(heal, scale10k)
 }
 
 // t262TurnStartHealSkills 返回该持有者身上「回合开始治疗」的被动 id（原文时机确定者）。

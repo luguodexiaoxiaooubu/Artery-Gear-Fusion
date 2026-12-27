@@ -48,20 +48,21 @@ type part04RuntimeState struct {
 	// s5002CritCast 记录 15905002 最近一次已减 CD 的施放 CastID：
 	// 该技能是全体群攻（targetAmount=-1），PostHit 逐目标触发；同一施放哪怕
 	// 暴击多个目标也只能减 1 回合 CD，故用 CastID 做施放级幂等门。
-	s5002CritCast        map[part04BattleActorKey]uint64
-	radarBurnUntilEnd    map[part04BattleActorKey]bool
-	radarBurnTurnsLeft   map[part04BattleActorKey]int32
-	puppetStacks         map[part04BattleActorKey]int32
-	s2016CounterRound    map[part04BattleRoundKey]bool
-	s5105CounterRound    map[part04BattleRoundKey]bool
-	s8208PushRound       map[part04BattleRoundKey]bool
-	allyLethalLastRound  map[part04BattleWaveKey]int32
-	s04WindowHits        map[part04BattleActorKey]int32
-	s04WindowCleanseUsed map[part04BattleActorKey]bool
-	s04ReporterAllyTurns map[part04BattleActorKey]int32
-	s04HawkAllyAttacks   map[part04BattleActorKey]int32
-	s04PreCastBuffSeq    map[part04BattleActorKey]uint64
-	s10604Hits           map[part04BattleActorKey]int32
+	s5002CritCast         map[part04BattleActorKey]uint64
+	radarBurnUntilEnd     map[part04BattleActorKey]bool
+	radarBurnTurnsLeft    map[part04BattleActorKey]int32
+	puppetStacks          map[part04BattleActorKey]int32
+	s2016CounterRound     map[part04BattleRoundKey]bool
+	s5105CounterRound     map[part04BattleRoundKey]bool
+	s8208PushRound        map[part04BattleRoundKey]bool
+	allyLethalLastRound   map[part04BattleWaveKey]int32
+	s04WindowHits         map[part04BattleActorKey]int32
+	s04WindowCleanseUsed  map[part04BattleActorKey]bool
+	s04ReporterAllyTurns  map[part04BattleActorKey]int32
+	s04HawkAllyAttacks    map[part04BattleActorKey]int32
+	s04PreCastBuffSeq     map[part04BattleActorKey]uint64
+	s10604Hits            map[part04BattleActorKey]int32
+	rimariTimeLockApplied map[part04BattleActorKey]bool
 }
 
 func (e *CombatEngine) part04RuntimeStateLocked() *part04RuntimeState {
@@ -70,38 +71,39 @@ func (e *CombatEngine) part04RuntimeStateLocked() *part04RuntimeState {
 	}
 	if e.part04Runtime == nil {
 		e.part04Runtime = &part04RuntimeState{
-			firstHitTaken:        make(map[part04BattleActorKey]bool),
-			turnStarted:          make(map[part04BattleActorKey]bool),
-			attackedHits:         make(map[part04BattleActorKey]int32),
-			castCounts:           make(map[part04BattleActorKey]int32),
-			skillTotalCasts:      make(map[part04BattleActorKey]int32),
-			deflectLastRound:     make(map[part04BattleWaveKey]int32),
-			s2ThrottleRound:      make(map[part04BattleWaveKey]int32),
-			s2ThrottleCount:      make(map[part04BattleWaveKey]int32),
-			s3WasReadyOnPreCast:  make(map[part04BattleActorKey]bool),
-			critPulsed:           make(map[part04BattleActorKey]int32),
-			critChainPenalty:     make(map[part04BattleActorKey]int32),
-			counter100CP:         make(map[part04BattleActorKey]bool),
-			immortalUsed:         make(map[part04BattleActorKey]bool),
-			immortalPending:      make(map[part04BattleActorKey]bool),
-			followupDmgAmp:       make(map[part04BattleActorKey]bool),
-			onceBelow50Used:      make(map[part04BattleActorKey]bool),
-			threshold70Used:      make(map[part04BattleActorKey]bool),
-			threshold30Used:      make(map[part04BattleActorKey]bool),
-			s5002CritCast:        make(map[part04BattleActorKey]uint64),
-			radarBurnUntilEnd:    make(map[part04BattleActorKey]bool),
-			radarBurnTurnsLeft:   make(map[part04BattleActorKey]int32),
-			puppetStacks:         make(map[part04BattleActorKey]int32),
-			s2016CounterRound:    make(map[part04BattleRoundKey]bool),
-			s5105CounterRound:    make(map[part04BattleRoundKey]bool),
-			s8208PushRound:       make(map[part04BattleRoundKey]bool),
-			allyLethalLastRound:  make(map[part04BattleWaveKey]int32),
-			s10604Hits:           make(map[part04BattleActorKey]int32),
-			s04WindowHits:        make(map[part04BattleActorKey]int32),
-			s04WindowCleanseUsed: make(map[part04BattleActorKey]bool),
-			s04ReporterAllyTurns: make(map[part04BattleActorKey]int32),
-			s04HawkAllyAttacks:   make(map[part04BattleActorKey]int32),
-			s04PreCastBuffSeq:    make(map[part04BattleActorKey]uint64),
+			firstHitTaken:         make(map[part04BattleActorKey]bool),
+			turnStarted:           make(map[part04BattleActorKey]bool),
+			attackedHits:          make(map[part04BattleActorKey]int32),
+			castCounts:            make(map[part04BattleActorKey]int32),
+			skillTotalCasts:       make(map[part04BattleActorKey]int32),
+			deflectLastRound:      make(map[part04BattleWaveKey]int32),
+			s2ThrottleRound:       make(map[part04BattleWaveKey]int32),
+			s2ThrottleCount:       make(map[part04BattleWaveKey]int32),
+			s3WasReadyOnPreCast:   make(map[part04BattleActorKey]bool),
+			critPulsed:            make(map[part04BattleActorKey]int32),
+			critChainPenalty:      make(map[part04BattleActorKey]int32),
+			counter100CP:          make(map[part04BattleActorKey]bool),
+			immortalUsed:          make(map[part04BattleActorKey]bool),
+			immortalPending:       make(map[part04BattleActorKey]bool),
+			followupDmgAmp:        make(map[part04BattleActorKey]bool),
+			onceBelow50Used:       make(map[part04BattleActorKey]bool),
+			threshold70Used:       make(map[part04BattleActorKey]bool),
+			threshold30Used:       make(map[part04BattleActorKey]bool),
+			s5002CritCast:         make(map[part04BattleActorKey]uint64),
+			radarBurnUntilEnd:     make(map[part04BattleActorKey]bool),
+			radarBurnTurnsLeft:    make(map[part04BattleActorKey]int32),
+			puppetStacks:          make(map[part04BattleActorKey]int32),
+			s2016CounterRound:     make(map[part04BattleRoundKey]bool),
+			s5105CounterRound:     make(map[part04BattleRoundKey]bool),
+			s8208PushRound:        make(map[part04BattleRoundKey]bool),
+			allyLethalLastRound:   make(map[part04BattleWaveKey]int32),
+			s10604Hits:            make(map[part04BattleActorKey]int32),
+			s04WindowHits:         make(map[part04BattleActorKey]int32),
+			s04WindowCleanseUsed:  make(map[part04BattleActorKey]bool),
+			s04ReporterAllyTurns:  make(map[part04BattleActorKey]int32),
+			s04HawkAllyAttacks:    make(map[part04BattleActorKey]int32),
+			s04PreCastBuffSeq:     make(map[part04BattleActorKey]uint64),
+			rimariTimeLockApplied: make(map[part04BattleActorKey]bool),
 		}
 	}
 	return e.part04Runtime
@@ -299,6 +301,9 @@ func part04AdjustAllCDsLocked(f *CombatFighter, delta int32) {
 		if sk == nil || sk.IsPassive {
 			continue
 		}
+		if delta > 0 && sk.Cooldown <= 0 {
+			continue
+		}
 		if delta < 0 && sk.CurrentCD <= 0 {
 			continue
 		}
@@ -342,6 +347,9 @@ func part04AdjustAllCDsWithResultLocked(e *CombatEngine, f *CombatFighter, delta
 	for _, slot := range skillFullSortedSkillSlots(f) {
 		sk := f.Skills[slot]
 		if sk == nil || sk.IsPassive {
+			continue
+		}
+		if delta > 0 && sk.Cooldown <= 0 {
 			continue
 		}
 		if delta < 0 && sk.CurrentCD <= 0 {
@@ -1166,11 +1174,41 @@ func part04S022103Rule(withPush, withCap bool) SkillFullModifierRule {
 func part04S022203Rule(cannotCounter bool) SkillFullModifierRule {
 	return SkillFullModifierRule{
 		CannotBeCounter: func(_ *CombatEngine, _ *CombatFighter, _ *CombatSkill) bool { return cannotCounter },
+		// 原文：「清除全体敌方目标 2 个增益状态后，有 85%/85%/90%/90%/100%/100% 概率对全体敌方目标
+		// 造成〈时序封锁〉状态，持续 2 回合，对全体敌方目标造成伤害，其后…造成〈束缚〉状态」。
+		// 在伤害前先驱散 2 增益再挂〈时序封锁〉(50222310)，确保击杀前已封锁亡语/保命被动。
+		PreCast: func(e *CombatEngine, actor *CombatFighter, sk *CombatSkill, _ []*CombatFighter, _ *SkillExecutionResult) {
+			if e == nil || actor == nil || actor.IsDead || sk == nil {
+				return
+			}
+			probs := [6]int32{85, 85, 90, 90, 100, 100}
+			idx := int(sk.SkillLevel) - 1
+			if idx < 0 {
+				idx = 0
+			} else if idx >= len(probs) {
+				idx = len(probs) - 1
+			}
+			prob := probs[idx]
+			appliedAny := false
+			for _, foe := range e.t47LivingFoesLocked(actor) {
+				if foe == nil || foe.IsDead {
+					continue
+				}
+				e.ExecuteHostileDispelWithResistLocked(actor, foe, sk, 2, "part04:15022203:dispel")
+				if part04ApplyDebuffWithResist(e, actor, foe, 50222310, 2, prob, false, "part04:15022203:timelock") {
+					appliedAny = true
+				}
+			}
+			e.part04RuntimeStateLocked().rimariTimeLockApplied[part04Key(e, actor)] = appliedAny
+		},
 		PostCastAfterReset: func(e *CombatEngine, actor *CombatFighter, _ *CombatSkill, _ []*CombatFighter, _ int, _ bool, _ *SkillExecutionResult) {
 			if e == nil || actor == nil || actor.IsDead {
 				return
 			}
-			hasTimeLock := false
+			key := part04Key(e, actor)
+			st := e.part04RuntimeStateLocked()
+			hasTimeLock := st.rimariTimeLockApplied[key]
+			delete(st.rimariTimeLockApplied, key)
 			debuffPts := int32(0)
 			for _, foe := range e.t47LivingFoesLocked(actor) {
 				if foe == nil || foe.IsDead {
@@ -1391,7 +1429,12 @@ func part04TriggerS040102Hit(e *CombatEngine, holder, attacker *CombatFighter, p
 	if holder.CP >= 100 {
 		// HERO-P2-09: 在反击/追击排空（t35Draining）期间满 100 能量不得吞掉追击，挂起待排空后立刻补放。
 		if e.t35Draining {
-			e.heroAuditStateLocked().ryzaPendingChase[e.heroAuditActorRefLocked(holder)] = true
+			pending := e.heroAuditStateLocked().ryzaPendingChase
+			ref := e.heroAuditActorRefLocked(holder)
+			if !pending[ref] {
+				e.tracePendingChase(ref)
+			}
+			pending[ref] = true
 			return
 		}
 		if foes := e.t47LivingFoesLocked(holder); len(foes) > 0 {
@@ -1914,6 +1957,9 @@ func part04S044103Rule(alwaysFirst bool) SkillFullModifierRule {
 				return
 			}
 			deflected := part04DeflectCountFromRes(res, target.Side, target.Position)
+			if stHA := e.heroAuditState.Load(); stHA != nil && stHA.lastHitDeflected {
+				deflected = true
+			}
 			isExtra := e.t35Draining
 			idx := part04LvIdx(sk, len(part04AddByLv044103))
 			coef := part04AddByLv044103[idx]
@@ -1931,7 +1977,9 @@ func part04S044103Rule(alwaysFirst bool) SkillFullModifierRule {
 					}
 				}
 			}
-			part04CoralApplyMark(e, actor, target, sk, res, part04CoralHitCount(actor, sk, isExtra))
+			if !deflected {
+				part04CoralApplyMark(e, actor, target, sk, res, part04CoralHitCount(actor, sk, isExtra))
+			}
 			if deflected && !isExtra && !target.IsDead {
 				syn := part04SyntheticSkill(sk.OverviewID, sk.SkillLevel, 1, 1, 1.272, actor.Side == SideEnemy)
 				part04RunExtraSkill(e, actor, 3, syn, target.Position, 4, true, false, "part04:15404103:follow")
@@ -2792,8 +2840,14 @@ var skillsFullPart04Modifiers = map[int32]SkillFullModifierRule{
 				return
 			}
 			isExtra := e.t35Draining
-			part04CoralApplyMark(e, actor, target, sk, res, part04CoralHitCount(actor, sk, isExtra))
-			if !isExtra && !target.IsDead && part04DeflectCountFromRes(res, target.Side, target.Position) {
+			deflected := part04DeflectCountFromRes(res, target.Side, target.Position)
+			if stHA := e.heroAuditState.Load(); stHA != nil && stHA.lastHitDeflected {
+				deflected = true
+			}
+			if !deflected {
+				part04CoralApplyMark(e, actor, target, sk, res, part04CoralHitCount(actor, sk, isExtra))
+			}
+			if !isExtra && !target.IsDead && deflected {
 				rate := part04RateByLv044101[part04LvIdx(sk, len(part04RateByLv044101))]
 				syn := part04SyntheticSkill(sk.OverviewID, sk.SkillLevel, 1, 1, rate, actor.Side == SideEnemy)
 				part04RunExtraSkill(e, actor, 1, syn, target.Position, 4, true, false, "part04:15404101:follow")

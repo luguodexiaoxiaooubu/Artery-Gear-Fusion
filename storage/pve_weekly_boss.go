@@ -206,22 +206,147 @@ func firstWeeklyBossGroup(cfg *config.ConfigManager) int32 {
 	return ids[0]
 }
 
-// ensureWeeklyBossLocked 补齐/滚动周 BOSS 进度结构。
+// weeklyBossLevelRank 返回关卡在 15 组×5 关阶梯中的顺序 (group, stageIdx, ok)。
+// 仅对存在于 WeeklybossData_Xls 的关卡返回 ok=true。
+func weeklyBossLevelRank(cfg *config.ConfigManager, levelID int32) (int32, int32, bool) {
+	if cfg == nil || levelID <= 0 {
+		return 0, 0, false
+	}
+	lv, ok := cfg.GetWeeklyBossLevel(levelID)
+	if !ok || lv == nil {
+		return 0, 0, false
+	}
+	levels := cfg.WeeklyBossLevelsOfGroup(lv.Group)
+	for i, lid := range levels {
+		if lid == levelID {
+			return lv.Group, int32(i), true
+		}
+	}
+	// 兜底：group11-15 的备选变体行（11011..15015）不在 group.leves 中，按 code("1".."5") 定序。
+	if codeIdx, err := strconv.Atoi(strings.TrimSpace(lv.Code)); err == nil && codeIdx > 0 {
+		return lv.Group, int32(codeIdx - 1), true
+	}
+	return lv.Group, levelID % 10, true
+}
+
+// weeklyBossIsHigherLevel 判断 candidate 的阶梯位置是否严格高于 current。
+func weeklyBossIsHigherLevel(cfg *config.ConfigManager, candidate, current int32) bool {
+	cg, cs, cok := weeklyBossLevelRank(cfg, candidate)
+	if !cok {
+		return false
+	}
+	eg, es, eok := weeklyBossLevelRank(cfg, current)
+	if !eok {
+		return true
+	}
+	if cg != eg {
+		return cg > eg
+	}
+	return cs > es
+}
+
+// weeklyBossHighestLevelFromSlice 返回切片中阶梯位置最高的合法关卡 ID；无合法关返回 0。
+func weeklyBossHighestLevelFromSlice(cfg *config.ConfigManager, levels []int32) int32 {
+	best := int32(0)
+	for _, id := range levels {
+		if weeklyBossIsHigherLevel(cfg, id, best) {
+			best = id
+		}
+	}
+	return best
+}
+
+// weeklyBossSweepPlan 描述一次跨周自动扫荡的权威推导结果。
+type weeklyBossSweepPlan struct {
+	MopupLevel    int32   // WeeklybossData_Xls[maxHistory].mopupLevel（>0 表示触发自动扫荡，如 1005..13005）
+	TargetGroupID int32   // 自动扫荡后本周起始挑战航点组（如 mopupLevel=1005 -> 2，13005 -> 14）
+	SweptGroups   []int32 // 本周已被自动扫荡完成的航点组（升序，如 1..1 / 1..13）
+	SweptLevels   []int32 // 本周已被自动扫荡完成的全部关卡 ID（按组与 leves 顺序）
+}
+
+// weeklyBossSweepPlanForMopupLevel 根据扫荡目标关 ID（如 1005..10005 / 11005 / 13005）
+// 推导自动扫荡覆盖的组、关卡以及本周起始挑战组。
 //
-// 返回是否发生改动（调用方据此决定落盘）。跨周时清空本周通关与扫荡记录：
-// 周 BOSS 是「每周重置」玩法（客户端 WeeklyBoss_refresh_tips_1
-// ="本周进度已刷新，请重新进入"），旧周进度绝不能被当成新周进度继续算。
-// 本函数**不预填** ClearLevels：新周必须全 0 通关，否则客户端一进页面
-// 就显示全部已通关、WeeklyCurrentIndex 直接返回 #levels。
+// 客户端与配表依据：
+//   - UIWeekBossCtrl.lua:270-286：mopupLevel==-1 -> 1001；mopupLevel==13005 -> 14001；
+//     其余 -> WeeklybossgroupData[WeeklybossData[mopupLevel].group].section -> .start
+//   - I18n WeeklyBoss_Sweep_Relevant_Description（I18nData_Xls_2.lua:5810）：
+//     通关 13-5 前自动扫荡到历史最高进度的上一个航点第 1 关；通关 13-5 后自动扫荡到航点 14-1。
+func weeklyBossSweepPlanForMopupLevel(cfg *config.ConfigManager, mopupLevel int32) weeklyBossSweepPlan {
+	firstGid := firstWeeklyBossGroup(cfg)
+	plan := weeklyBossSweepPlan{TargetGroupID: firstGid}
+	if cfg == nil || mopupLevel <= 0 {
+		return plan
+	}
+	mRow, ok := cfg.GetWeeklyBossLevel(mopupLevel)
+	if !ok || mRow == nil {
+		return plan
+	}
+	sweptMaxGroup := mRow.Group
+	mGrp, gok := cfg.GetWeeklyBossGroup(sweptMaxGroup)
+	if !gok || mGrp == nil {
+		return plan
+	}
+	targetGroup := mGrp.Section
+	if mopupLevel == 13005 {
+		if lv14001, ok14 := cfg.GetWeeklyBossLevel(14001); ok14 && lv14001 != nil && lv14001.Group > 0 {
+			targetGroup = lv14001.Group
+		}
+	}
+	if _, tok := cfg.GetWeeklyBossGroup(targetGroup); !tok {
+		targetGroup = sweptMaxGroup
+	}
+	groupIDs := cfg.WeeklyBossGroupIDs()
+	sweptGroups := make([]int32, 0, len(groupIDs))
+	sweptLevels := make([]int32, 0, len(groupIDs)*5)
+	for _, gid := range groupIDs {
+		if gid <= sweptMaxGroup {
+			sweptGroups = append(sweptGroups, gid)
+			sweptLevels = append(sweptLevels, cfg.WeeklyBossLevelsOfGroup(gid)...)
+		}
+	}
+	if len(sweptGroups) == 0 || len(sweptLevels) == 0 {
+		return plan
+	}
+	return weeklyBossSweepPlan{
+		MopupLevel:    mopupLevel,
+		TargetGroupID: targetGroup,
+		SweptGroups:   sweptGroups,
+		SweptLevels:   sweptLevels,
+	}
+}
+
+// weeklyBossAutoSweepPlan 按历史最高通关关推导跨周自动扫荡方案。
+func weeklyBossAutoSweepPlan(cfg *config.ConfigManager, maxHistory int32) weeklyBossSweepPlan {
+	firstGid := firstWeeklyBossGroup(cfg)
+	plan := weeklyBossSweepPlan{TargetGroupID: firstGid}
+	if cfg == nil || maxHistory <= 0 {
+		return plan
+	}
+	lv, ok := cfg.GetWeeklyBossLevel(maxHistory)
+	if !ok || lv == nil || lv.MopupLevel <= 0 {
+		return plan
+	}
+	return weeklyBossSweepPlanForMopupLevel(cfg, lv.MopupLevel)
+}
+
+// ensureWeeklyBossLocked 补齐/滚动周 BOSS 进度结构并在真实跨周时执行自动扫荡。
+//
+// 返回是否发生改动（调用方据此决定落盘）。
+// 规则：
+//   - 老存档幂等迁移：先从既有 ClearLevels 回填永久历史最高关 MaxHistoryLevel（绝不丢失跨周前进度）。
+//   - 真实跨周（周一 05:00 CST，prevWeek != 0）：
+//     1) 历史最高关满足扫荡条件（WeeklybossData[MaxHistoryLevel].mopupLevel > 0，即至少通关 2-5）：
+//     自动将已扫荡航点组（1..sweptMaxGroup）写入本周 ClearLevels，起始档位推进到目标航点组
+//     （如 2-5 -> 2-1，13-5 及以上 -> 14-1），并置 PendingMopupLevel = mopupLevel 待 16001 领奖。
+//     2) 历史最高关未达扫荡条件（未通关或 1-1..2-4，mopupLevel == -1）：
+//     清空本周 ClearLevels，档位回第 1 组（0/75），PendingMopupLevel = 0。
 func (s *Store) ensureWeeklyBossLocked(pve *model.PlayerPveState, now int64) bool {
 	if pve == nil {
 		return false
 	}
 	cfg := config.GetConfigManager()
 	weekKey := weeklyBossWeekKey(time.Unix(now, 0))
-	// 配表缺失时无法确定第 1 组：直接放弃装配（调用方回空骨架，不发假组号）。
-	// 注意这里**不再**调用 weeklyBossGroupForWeek（按周取模），档位只由
-	// 本周真实通关数 + 运营钉组决定，见下方不变式说明。
 	firstGid := firstWeeklyBossGroup(cfg)
 	if firstGid == 0 {
 		return false
@@ -241,64 +366,90 @@ func (s *Store) ensureWeeklyBossLocked(pve *model.PlayerPveState, now int64) boo
 		return true
 	}
 	wb := pve.WeeklyBoss
+	// 老存档幂等迁移：必须在跨周清 ClearLevels 之前回填 MaxHistoryLevel，
+	// 这样跨周前尚未升级的老存档在首次登录触发跨周时也能正常触发自动扫荡。
+	if best := weeklyBossHighestLevelFromSlice(cfg, wb.ClearLevels); weeklyBossIsHigherLevel(cfg, best, wb.MaxHistoryLevel) {
+		wb.MaxHistoryLevel = best
+		changed = true
+	}
 	if wb.WeekIndex != weekKey {
-		// 【口径 B（用户 2026-11-06 明确选择）：每周从 0/75 重开】
-		// 业务周刷新（周一 05:00，见 weeklyBossWeekKey）时清空**本周**进度并
-		// 把默认档位放回第 1 组，界面回到 0/75。
-		// 只清与本周同源的数据，绝不连带清其它系统的永久历史。
 		prevWeek := wb.WeekIndex
 		wb.WeekIndex = weekKey
-		wb.ClearLevels = []int32{}
-		wb.ClearedAt = map[int32]int64{}
 		wb.MopupClaimed = []int32{}
-		// 档位回第 1 组；运营显式钉组仍然优先（保持 t12/t16 契约）。
-		if configured := weeklyBossConfiguredGroup(cfg); configured != 0 {
-			wb.GroupID = configured
-		} else {
-			wb.GroupID = firstGid
-		}
-		changed = true
-		// 跨周是一次**真实发生的业务事件**，需要播报一次刷新提示。
-		//
-		// 关键：这里只「解除已播报标记」，让它不等于新周键，从而由
-		// BuildWeeklyBoss 在**本次回包**里置 weekRefresh=1 并在确认构造成功后
-		// 才记账。绝不在这里直接写「已播报」，否则就成了「只记已播报就假定
-		// 客户端收到了」，客户端可能永远收不到那个 1。
-		if prevWeek != 0 {
-			// 真实跨周：把标记退回旧周 ⇒ 与新周键不等 ⇒ 本次下发播报一次。
-			// 不能简单地「保持原值」：若旧值已因某种原因等于新周键（时钟回拨、
-			// 旧档被前向对齐过），保持原值会导致这次跨周静默丢失提示。
+		wb.PendingMopupLevel = 0
+		plan := weeklyBossAutoSweepPlan(cfg, wb.MaxHistoryLevel)
+		if prevWeek != 0 && plan.MopupLevel > 0 {
+			// 真实跨周且历史最高进度达到自动扫荡门槛：直接置好已扫荡关卡与起始组，并挂起 16001 领奖资格。
+			wb.ClearLevels = cloneInt32Slice(plan.SweptLevels)
+			wb.ClearedAt = make(map[int32]int64, len(plan.SweptLevels))
+			for _, lid := range plan.SweptLevels {
+				wb.ClearedAt[lid] = now
+			}
+			wb.PendingMopupLevel = plan.MopupLevel
+			if configured := weeklyBossConfiguredGroup(cfg); configured != 0 {
+				wb.GroupID = configured
+			} else {
+				wb.GroupID = plan.TargetGroupID
+			}
 			wb.RefreshNoticeWeek = prevWeek
-			log.Printf("[WEEKLYBOSS] 跨周重置(口径B) uid=%d week %d -> %d：清本周通关/扫荡、档位回第 1 组 group=%d，本次播报刷新提示",
-				pve.UID, prevWeek, weekKey, wb.GroupID)
+			log.Printf("[WEEKLYBOSS] 跨周重置并自动扫荡 uid=%d week %d -> %d：maxHistory=%d mopupLevel=%d 扫荡组=%v(%d关) 起始组=%d，待 16001 领奖",
+				pve.UID, prevWeek, weekKey, wb.MaxHistoryLevel, plan.MopupLevel, plan.SweptGroups, len(plan.SweptLevels), wb.GroupID)
 		} else {
-			// 旧档首次补齐：静默对齐到本周键，不播报，避免「升级即误弹」。
-			wb.RefreshNoticeWeek = weekKey
-			log.Printf("[WEEKLYBOSS] 旧档初始化(口径B) uid=%d week=%d：静默对齐，不播报刷新提示 group=%d",
-				pve.UID, weekKey, wb.GroupID)
+			// 历史进度不足（未通关或 <=2-4，mopupLevel=-1）或旧档首次补齐：本周从 0/75 第 1 组开始。
+			wb.ClearLevels = []int32{}
+			wb.ClearedAt = map[int32]int64{}
+			if configured := weeklyBossConfiguredGroup(cfg); configured != 0 {
+				wb.GroupID = configured
+			} else {
+				wb.GroupID = firstGid
+			}
+			if prevWeek != 0 {
+				wb.RefreshNoticeWeek = prevWeek
+				log.Printf("[WEEKLYBOSS] 跨周重置(无自动扫荡) uid=%d week %d -> %d：maxHistory=%d 未达扫荡门槛，清本周进度并回第 1 组 group=%d",
+					pve.UID, prevWeek, weekKey, wb.MaxHistoryLevel, wb.GroupID)
+			} else {
+				wb.RefreshNoticeWeek = weekKey
+				log.Printf("[WEEKLYBOSS] 旧档初始化 uid=%d week=%d：静默对齐，不播报刷新提示 group=%d",
+					pve.UID, weekKey, wb.GroupID)
+			}
+		}
+		wb.UpdatedAt = now
+		changed = true
+	}
+	// 防御性清理：若 PendingMopupLevel 已记入本周 MopupClaimed 或配表无效，归零。
+	if wb.PendingMopupLevel > 0 {
+		alreadyClaimed := false
+		for _, claimed := range wb.MopupClaimed {
+			if claimed == wb.PendingMopupLevel {
+				alreadyClaimed = true
+				break
+			}
+		}
+		if alreadyClaimed || weeklyBossSweepPlanForMopupLevel(cfg, wb.PendingMopupLevel).MopupLevel == 0 {
+			wb.PendingMopupLevel = 0
+			changed = true
 		}
 	}
-	// 【口径 B 已定（用户 2026-11-06 明确选择「每周从 0/75 开始」）】
-	//
-	// 客户端 UI 分子是 (id-1)*5 + 本组 clear 数，分母恒为 15*5=75，因此
-	// **档位绝不能再按周取模产生**（那正是虚假 50/75 的来源：实测
-	// uid=100004 group=11 cleared=0 => 50/75）。现在的不变式是：
-	//     档位 = 第 1 组 + 本周已通关数推导，且档位与通关数**同源**。
-	// 跨周时两者一起归零（见上面口径 B 分支），同周内由
-	// BuildWeeklyBoss → weeklyBossLadderPos 按本周真实通关数推进。
-	//   - 显式配置 AGF_WEEKLYBOSS_GROUP（运营钉组）仍然最高优先，保持 t12/t16 契约。
-	//
-	// 旧档（本字段曾被按周取模写坏）在这里纠正为第 1 组，而不是沿用脏值：
-	// 否则老账号升级后仍会看到虚假档位。此项只在同周内做一次，跨周分支
-	// 已经覆盖绝大多数情形。
+	// 同步 GroupID：显式配置 AGF_WEEKLYBOSS_GROUP 优先；否则与本周真实通关阶梯位置同源。
 	if configured := weeklyBossConfiguredGroup(cfg); configured != 0 {
 		if wb.GroupID != configured {
 			wb.GroupID = configured
 			changed = true
 		}
-	} else if wb.GroupID == 0 {
-		wb.GroupID = firstWeeklyBossGroup(cfg)
-		changed = true
+	} else {
+		clearedSet := make(map[int32]struct{}, len(wb.ClearLevels))
+		for _, id := range wb.ClearLevels {
+			clearedSet[id] = struct{}{}
+		}
+		if ladderGroup, _, _ := weeklyBossLadderPos(cfg, cfg.WeeklyBossGroupIDs(), int32(len(clearedSet))); ladderGroup != 0 {
+			if wb.GroupID != ladderGroup {
+				wb.GroupID = ladderGroup
+				changed = true
+			}
+		} else if wb.GroupID == 0 {
+			wb.GroupID = firstGid
+			changed = true
+		}
 	}
 	// 旧档缺 RefreshNoticeWeek（字段为 0）⇒ 视为「从未播报」，静默对齐到
 	// 本周键，**不**弹提示。绝不能把 0 当成「实际发生了跨周」。
@@ -350,11 +501,25 @@ func (s *Store) recordWeeklyBossClearWithStatusLocked(pve *model.PlayerPveState,
 		}
 	}
 	wb.ClearLevels = appendUniqueInt32(wb.ClearLevels, sectionID)
+	if weeklyBossIsHigherLevel(cfg, sectionID, wb.MaxHistoryLevel) {
+		wb.MaxHistoryLevel = sectionID
+	}
 	if wb.ClearedAt == nil {
 		wb.ClearedAt = map[int32]int64{}
 	}
 	if !alreadyCleared {
 		wb.ClearedAt[sectionID] = now
+	}
+	if configured := weeklyBossConfiguredGroup(cfg); configured != 0 {
+		wb.GroupID = configured
+	} else {
+		clearedSet := make(map[int32]struct{}, len(wb.ClearLevels))
+		for _, id := range wb.ClearLevels {
+			clearedSet[id] = struct{}{}
+		}
+		if ladderGroup, _, _ := weeklyBossLadderPos(cfg, cfg.WeeklyBossGroupIDs(), int32(len(clearedSet))); ladderGroup != 0 {
+			wb.GroupID = ladderGroup
+		}
 	}
 	wb.UpdatedAt = now
 	if alreadyCleared {
@@ -438,51 +603,51 @@ func weeklyBossLadderPos(cfg *config.ConfigManager, groupIDs []int32, cleared in
 	return groupID, clearInGroup, frontier
 }
 
-// weeklyBossMaxHistoryLevel 推导 maxHistoryLevel（客户端 GetWeeklyBossMaxHistoryLevel）。
+// weeklyBossMaxHistoryLevel 返回下发给客户端的 maxHistoryLevel（客户端 GetWeeklyBossMaxHistoryLevel）。
 //
-// 语义：本周已通关关卡里「最深」的一关 id，没有则 -1（客户端缺省值）。
-// 客户端 :270-286 用它算自动扫荡提示，:274 直接
-// WeeklybossData_Xls.GetExcelData(m_maxHistoryLevel).mopupLevel 且无 nil 守卫，
-// 所以这里**只能**返回真实存在的 WeeklybossData id 或 -1，绝不发 0/越界值。
-func weeklyBossMaxHistoryLevel(cfg *config.ConfigManager, levels []int32, cleared []int32) int32 {
-	if cfg == nil || len(levels) == 0 || len(cleared) == 0 {
+// 语义：玩家跨周累计的历史最高已通关关卡 ID（无历史通关则 -1，客户端缺省值）。
+// 客户端 UIWeekBossCtrl.lua:270-286 用它算「下周自动扫荡到 X」提示，:209 + UIGetRewardsCtrl.lua:404
+// 用它展示「您历史最高进度为 %s，本次自动为您扫荡至 %s」，且 :274 无 nil 守卫，
+// 因此只能返回存在于 WeeklybossData_Xls 的真实关卡 ID 或 -1。
+func weeklyBossMaxHistoryLevel(cfg *config.ConfigManager, wb *model.PlayerWeeklyBoss) int32 {
+	if cfg == nil || wb == nil {
 		return -1
 	}
-	clearedSet := make(map[int32]bool, len(cleared))
-	for _, id := range cleared {
-		clearedSet[id] = true
+	best := wb.MaxHistoryLevel
+	if bestFromClear := weeklyBossHighestLevelFromSlice(cfg, wb.ClearLevels); weeklyBossIsHigherLevel(cfg, bestFromClear, best) {
+		best = bestFromClear
 	}
-	// 按组内关卡顺序取最深的已通关关（levels 是 leves 顺序，非数值大小）。
-	deepest := int32(-1)
-	for _, levelID := range levels {
-		if clearedSet[levelID] {
-			if _, ok := cfg.GetWeeklyBossLevel(levelID); ok {
-				deepest = levelID
-			}
-		}
+	if best <= 0 {
+		return -1
 	}
-	return deepest
+	if _, ok := cfg.GetWeeklyBossLevel(best); !ok {
+		return -1
+	}
+	return best
 }
 
-// weeklyBossMopupFlag 推导 2005 的 mopup 字段。
+// weeklyBossMopupFlag 推导 2005/2006 的 weeklyBoss.mopup 字段。
 //
-// 客户端 :257-261：mopup>0 时立刻 SendMsgGetMopUpReward（16001）自动扫荡。
-// 只有在「历史最高关存在 + 该关配了 mopupReward + 本周尚未领过」时才置 1，
-// 否则发 0，避免每次进页面都弹一次扫荡奖励。
-func weeklyBossMopupFlag(cfg *config.ConfigManager, maxHistory int32, wb *model.PlayerWeeklyBoss) int32 {
-	if cfg == nil || wb == nil || maxHistory <= 0 {
-		return 0
-	}
-	lv, ok := cfg.GetWeeklyBossLevel(maxHistory)
-	if !ok || lv == nil || len(lv.MopupReward) == 0 {
+// 客户端两处消费点：
+//   - UIWeekBossCtrl.lua:258-261：mopup > 0 时进入页面立刻 SendMsgGetMopUpReward（16001）；
+//   - UICopyMainCtrl.lua:993：unlock and GetWeeklyBossMopUp() > 1 时点亮副本大厅红点。
+//
+// 因此有待领跨周自动扫荡时必须下发扫荡目标关 ID（1005..10005 / 11005 / 13005，均 > 1），
+// 无待领或已领过时下发 0。
+func weeklyBossMopupFlag(cfg *config.ConfigManager, wb *model.PlayerWeeklyBoss) int32 {
+	if cfg == nil || wb == nil || wb.PendingMopupLevel <= 0 {
 		return 0
 	}
 	for _, claimed := range wb.MopupClaimed {
-		if claimed == maxHistory {
+		if claimed == wb.PendingMopupLevel {
 			return 0
 		}
 	}
-	return 1
+	plan := weeklyBossSweepPlanForMopupLevel(cfg, wb.PendingMopupLevel)
+	if plan.MopupLevel <= 0 {
+		return 0
+	}
+	return plan.MopupLevel
 }
 
 // BuildWeeklyBoss 组装 2005 的 weeklyBoss。
@@ -527,7 +692,7 @@ func (s *Store) buildWeeklyBoss(uid int32, consumeRefreshNotice bool) *pb.Weekly
 		state = s.initDefaultPveState(uid)
 		s.playerPveStates[uid] = state
 	}
-	s.ensureWeeklyBossLocked(state, now)
+	ensureChanged := s.ensureWeeklyBossLocked(state, now)
 	wb := state.WeeklyBoss
 	if wb == nil {
 		log.Printf("[WEEKLYBOSS] uid=%d 无周进度结构：2005 weeklyBoss 不下发", uid)
@@ -538,15 +703,10 @@ func (s *Store) buildWeeklyBoss(uid int32, consumeRefreshNotice bool) *pb.Weekly
 		clearedSet[id] = true
 	}
 
-	// 【口径 B（t9，用户明确选择「每周从 0/75 开始」）】展示组号只由**本周**
-	// 已通关数推导：跨周时 ClearLevels 已被 ensureWeeklyBossLocked 清空，
-	// 因此这里自然回到第 1 组、界面 0/75。绝不再按周取模制造档位。
-	// 唯一例外是运营显式钉组 AGF_WEEKLYBOSS_GROUP —— 保留 t12/t16 既有契约
-	//（设置即生效），并在日志里标明来源。
 	groupIDs := cfg.WeeklyBossGroupIDs()
 	frontier := int32(len(clearedSet))
 	gid := wb.GroupID
-	groupSource := "按本周通关进度推导（t9 口径B：每周从0/75重开，档位不取模）"
+	groupSource := "按本周通关/自动扫荡进度推导"
 	if configured := weeklyBossConfiguredGroup(cfg); configured != 0 {
 		gid = configured
 		groupSource = "显式配置 " + weeklyBossGroupEnv
@@ -583,8 +743,8 @@ func (s *Store) buildWeeklyBoss(uid int32, consumeRefreshNotice bool) *pb.Weekly
 			uid, factorMissing)
 	}
 
-	maxHistory := weeklyBossMaxHistoryLevel(cfg, levels, wb.ClearLevels)
-	mopup := weeklyBossMopupFlag(cfg, maxHistory, wb)
+	maxHistory := weeklyBossMaxHistoryLevel(cfg, wb)
+	mopup := weeklyBossMopupFlag(cfg, wb)
 
 	// 【weekRefresh 一次性播报（t9）】
 	// 只有「本周还没播报过」才置 1。是否播报由 RefreshNoticeWeek（业务周键）
@@ -609,19 +769,14 @@ func (s *Store) buildWeeklyBoss(uid int32, consumeRefreshNotice bool) *pb.Weekly
 		MaxHistoryLevel: proto.Int32(maxHistory),
 	}
 
-	// 走到这里说明回包已完整构造，本次 2005 **一定会**把这个 1 发出去，
-	// 此时才把「本周已播报」记账并落盘。
-	//
-	// 复位（0）的送达路径：**1 只由 2005 携带**；0 既随之后的 2005（重进
-	// 副本界面/重登/周刷新计时器到点），也随 2006 PvePush 的只读视图
-	// （t10：network/http_push.go appendPvePush 现在会带 weeklyBoss，
-	// 走 BuildWeeklyBossView ⇒ weekRefresh 恒 0、不记账不落盘）。
-	// 客户端对这两个通道都是整块覆盖缓存（PveDataManager.lua:169-171），
-	// 所以玩家只要收到任意一份后续状态同步，标志就会复位。
-	if consumeRefreshNotice && weekRefresh == 1 {
-		wb.RefreshNoticeWeek = weekKey
+	// 走到这里说明回包已完整构造，本次 2005 **一定会**把结果发出去：
+	// 若本次触发了跨周重置/自动扫荡、老档迁移或一次性刷新播报，立刻落盘，
+	// 确保进程重启前已扫荡进度与待领 PendingMopupLevel 持久化不丢失。
+	if consumeRefreshNotice && (weekRefresh == 1 || ensureChanged) {
+		if weekRefresh == 1 {
+			wb.RefreshNoticeWeek = weekKey
+		}
 		wb.UpdatedAt = now
-		// 立刻落盘：否则进程重启后重算会再次置 1，造成重复播报。
 		s.savePlayerLocked(uid)
 	}
 
@@ -820,32 +975,21 @@ func (s *Store) settleWeeklyBossLocked(uid, sectionID int32, isWin bool) (*model
 	return chapter, rewards, nil, agExpList, granted, nil
 }
 
-// BuildWeeklyBossMopupRewards 计算 16001 自动扫荡的真实奖励（t12）。
+// BuildWeeklyBossMopupRewards 计算并原子发放 16001 异化航点跨周自动扫荡奖励。
 //
-// 语义（客户端 UIWeekBossCtrl.lua:196-213 + UIGetRewardsCtrl.lua:394-419）：
+// 客户端与配表依据：
+//   - UIWeekBossCtrl.lua:257-261：进入页面时 mopup > 0 自动发 16001；
+//   - UIWeekBossCtrl.lua:196-213 + UIGetRewardsCtrl.lua:399-412：
+//     展示「您历史最高进度为 <maxHistoryLevel>，本次自动为您扫荡至 <waypointLevel[1].id>，并获得以下通关奖励」；
+//   - UISectionRewardListCtrl.lua:117-134：((weeklyBoss.id-1)*5+clearNum)/5 >= index 即标「已领取」，
+//     故被自动扫荡跳过的航点组（1..sweptMaxGroup）的关卡基础奖励与组全通奖励（WeeklybossgroupData.pointRewardId）
+//     必须一并汇总发放，与玩家手动逐关打通该范围的总收益严格一致：
+//     1) 关卡奖励：mopupLevel 自身配了 WeeklybossData.mopupReward（1005..10005 -> 池 6881101..6881110，
+//     数值严格等于 1..N 组逐关 serverRewardid 之和）时直接读该池；group11-13（11005/13005）
+//     mopupReward 列为空时，按被扫荡的每一关的 WeeklybossData.serverRewardid 逐关汇总。
+//     2) 航点全通额外奖励：按 WeeklybossgroupData_Xls[g].pointRewardId 逐组汇总（含资金、钻石、异化样本、猫球/道具）。
 //
-//	打到历史最高关 maxHistory 后，服务端把**该关自身**配的 mopupReward 池
-//	逐池加权抽取一次性发放，客户端弹「扫荡奖励」面板。
-//
-// 【t16 D2：三个概念必须分清，别混成一个「扫荡关」】
-//   - 领取资格 / 扫荡范围 = 历史最高已通关关卡（本函数里的 maxHistory，来自
-//     wb.ClearLevels）。客户端 :209 用 m_maxHistoryLevel 作「历史最高进度」。
-//   - 参照关 = WeeklybossData.mopupLevel 字段。**它不是发奖池来源**：该字段
-//     全仓唯一消费点是 UIWeekBossCtrl.lua:270-286 拼「下周首次进入会自动
-//     扫荡到 X」的**提示文案**（I18n WeeklyBoss_Sweep_tips，见
-//     I18nData_Xls_2.lua:5808），且客户端在该处有 nil 保护（-1→1001、
-//     13005→14001）。本函数**不读** mopupLevel，也不得改成读参照关的池 ——
-//     那会把「提示文案指向」当成「发奖来源」，是凭空发明奖励。
-//   - 实际奖励池 = WeeklybossData.mopupReward（本函数唯一奖池真源）。
-//     配表事实：只有 group1-10 末关（1005/2005/…/10005）配了池
-//     6881101..6881110；group11-15 的 50 个关卡 id 全没配。所以那 5 组本周
-//     打到任何进度都回 ErrWeeklyBossNoMopupPool —— 是「该组没配奖池」，
-//     不是「玩法不允许扫荡」，也不得为了「能扫荡」去借用别组的池。
-//
-// 返回 rewards/结构化掉落，调用方负责 GrantRewardsLocked 与落盘。
-// 已领过（MopupClaimed 命中）返回 ErrWeeklyBossMopupClaimed，绝不重复发奖。
-// **所有拒绝分支都在写 MopupClaimed / saveLocked 之前** ⇒ 拒绝不消耗状态、
-// 不标记已领、不落盘（可安全重试）。
+// 所有拒绝分支都在清除 PendingMopupLevel / 写 MopupClaimed / saveLocked 之前，拒绝不消耗状态。
 func (s *Store) BuildWeeklyBossMopupRewards(uid int32) ([]*pb.Reward, *SettleGrantDetail, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -865,70 +1009,125 @@ func (s *Store) BuildWeeklyBossMopupRewards(uid int32) ([]*pb.Reward, *SettleGra
 	if wb == nil {
 		return nil, nil, ErrWeeklyBossNoProgress
 	}
-	levels := cfg.WeeklyBossLevelsOfGroup(wb.GroupID)
-	maxHistory := weeklyBossMaxHistoryLevel(cfg, levels, wb.ClearLevels)
-	if maxHistory <= 0 {
+	targetMopup := wb.PendingMopupLevel
+	if targetMopup <= 0 {
+		if len(wb.MopupClaimed) > 0 {
+			return nil, nil, ErrWeeklyBossMopupClaimed
+		}
 		return nil, nil, ErrWeeklyBossNothingToMopup
 	}
 	for _, claimed := range wb.MopupClaimed {
-		if claimed == maxHistory {
+		if claimed == targetMopup {
+			wb.PendingMopupLevel = 0
 			return nil, nil, ErrWeeklyBossMopupClaimed
 		}
 	}
-	lv, ok := cfg.GetWeeklyBossLevel(maxHistory)
-	if !ok || lv == nil || len(lv.MopupReward) == 0 {
+	plan := weeklyBossSweepPlanForMopupLevel(cfg, targetMopup)
+	if plan.MopupLevel <= 0 || len(plan.SweptGroups) == 0 {
 		return nil, nil, ErrWeeklyBossNoMopupPool
 	}
 
 	rnd := newDropRand()
-	drops := settleDrops{}
-	appendMopupRow := func(row *config.RewardPoolConfig) {
-		if row == nil || row.RewardID <= 0 || row.RewardValue <= 0 {
+	order := make([]int32, 0, 12)
+	totals := make(map[int32]int32, 12)
+	addReward := func(itemID, count int32) {
+		if itemID <= 0 || count <= 0 {
 			return
 		}
-		if exists, loaded := cfg.HasItemShow(row.RewardID); loaded && !exists {
-			log.Printf("[WEEKLYBOSS] uid=%d mopup id=%d 无 Itemshow 行：客户端无法渲染，已跳过", uid, row.RewardID)
+		if exists, loaded := cfg.HasItemShow(itemID); loaded && !exists {
+			log.Printf("[WEEKLYBOSS] uid=%d mopup id=%d 无 Itemshow 行：客户端无法渲染，已跳过", uid, itemID)
 			return
+		}
+		if _, seen := totals[itemID]; !seen {
+			order = append(order, itemID)
+		}
+		totals[itemID] += count
+	}
+	collectPools := func(poolIDs []int32) {
+		for _, poolID := range poolIDs {
+			if poolID <= 0 {
+				continue
+			}
+			if fixedRows, isFixed := cfg.FixedRewardPoolRows(poolID); isFixed {
+				for _, row := range fixedRows {
+					if row != nil {
+						addReward(row.RewardID, row.RewardValue)
+					}
+				}
+				continue
+			}
+			row, rok := cfg.RollRewardPool(poolID, rnd)
+			if !rok || row == nil || row.RewardID <= 0 || row.RewardValue <= 0 {
+				log.Printf("[WEEKLYBOSS] uid=%d mopup 池 %d 空奖行/无权重：跳过", uid, poolID)
+				continue
+			}
+			addReward(row.RewardID, row.RewardValue)
+		}
+	}
+
+	// 1. 扫荡关卡基础奖励：1..10 组优先读 mopupReward 池（6881101..6881110），
+	//    11..13 组（mopupReward 列为空）按被扫荡关卡的 serverRewardid 逐关汇总。
+	if mLv, ok := cfg.GetWeeklyBossLevel(plan.MopupLevel); ok && mLv != nil && len(mLv.MopupReward) > 0 {
+		collectPools(mLv.MopupReward)
+	} else {
+		for _, levelID := range plan.SweptLevels {
+			if slv, sok := cfg.GetWeeklyBossLevel(levelID); sok && slv != nil {
+				collectPools(slv.ServerRewardID)
+			}
+		}
+	}
+
+	// 2. 扫荡跨越航点组的额外全通奖励（WeeklybossgroupData_Xls.pointRewardId），
+	//    与手动全通该航点时 settleWeeklyBossLocked 的发奖真源严格一致。
+	for _, gid := range plan.SweptGroups {
+		grp, gok := cfg.GetWeeklyBossGroup(gid)
+		if !gok || grp == nil {
+			continue
+		}
+		for _, ra := range grp.PointRewardID {
+			itemID64, err := strconv.ParseInt(strings.TrimSpace(ra.ItemID), 10, 32)
+			if err != nil || itemID64 <= 0 || ra.Num <= 0 {
+				continue
+			}
+			addReward(int32(itemID64), ra.Num)
+		}
+	}
+
+	if len(order) == 0 {
+		return nil, nil, ErrWeeklyBossNoMopupPool
+	}
+	drops := settleDrops{
+		rewards: make([]*pb.Reward, 0, len(order)),
+		itemIDs: make([]*pb.Reward, 0, len(order)),
+	}
+	for _, itemID := range order {
+		cnt := totals[itemID]
+		if cnt <= 0 {
+			continue
 		}
 		drops.rewards = append(drops.rewards, &pb.Reward{
-			DefId: proto.Int32(row.RewardID),
-			Count: proto.Int32(row.RewardValue),
-			Type:  proto.Int32(rewardTypeOf(row.RewardID)),
+			DefId: proto.Int32(itemID),
+			Count: proto.Int32(cnt),
+			Type:  proto.Int32(rewardTypeOf(itemID)),
 		})
 		drops.itemIDs = append(drops.itemIDs, &pb.Reward{
-			DefId: proto.Int32(row.RewardID),
-			Count: proto.Int32(row.RewardValue),
+			DefId: proto.Int32(itemID),
+			Count: proto.Int32(cnt),
 		})
-	}
-	for _, poolID := range lv.MopupReward {
-		if poolID <= 0 {
-			continue
-		}
-		if fixedRows, isFixed := cfg.FixedRewardPoolRows(poolID); isFixed {
-			for _, row := range fixedRows {
-				appendMopupRow(row)
-			}
-			continue
-		}
-		row, rok := cfg.RollRewardPool(poolID, rnd)
-		if !rok || row == nil || row.RewardID <= 0 || row.RewardValue <= 0 {
-			log.Printf("[WEEKLYBOSS] uid=%d mopup 池 %d 空奖行/无权重：跳过", uid, poolID)
-			continue
-		}
-		appendMopupRow(row)
 	}
 	if len(drops.itemIDs) == 0 {
 		return nil, nil, ErrWeeklyBossNoMopupPool
 	}
 
 	granted := &SettleGrantDetail{}
-	s.GrantDropsIntoDetailLocked(uid, granted, drops.itemIDs, newDropRand())
-	wb.MopupClaimed = appendUniqueInt32(wb.MopupClaimed, maxHistory)
+	s.GrantDropsIntoDetailLocked(uid, granted, drops.itemIDs, rnd)
+	wb.PendingMopupLevel = 0
+	wb.MopupClaimed = appendUniqueInt32(wb.MopupClaimed, targetMopup)
 	wb.UpdatedAt = now
 	s.savePlayerLocked(uid)
 
-	log.Printf("[WEEKLYBOSS] 16001 扫荡 uid=%d 关卡=%d（历史最高）池=%v 奖励=%d 条",
-		uid, maxHistory, lv.MopupReward, len(drops.rewards))
+	log.Printf("[WEEKLYBOSS] 16001 跨周自动扫荡领奖 uid=%d maxHistory=%d mopupLevel=%d 扫荡组=%v 奖励=%d 项",
+		uid, wb.MaxHistoryLevel, targetMopup, plan.SweptGroups, len(drops.rewards))
 	return drops.rewards, granted, nil
 }
 

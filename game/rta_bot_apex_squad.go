@@ -702,6 +702,13 @@ func botApexEquipRecipeFor(arch RTABotBuildArchetype, agCfg *config.ArmorGirlCon
 	if agCfg == nil {
 		return recipe
 	}
+	return applyBotApexRecipeHardGuards(recipe, agCfg)
+}
+
+func applyBotApexRecipeHardGuards(recipe rtaBotEquipRecipe, agCfg *config.ArmorGirlConfig) rtaBotEquipRecipe {
+	if agCfg == nil {
+		return recipe
+	}
 
 	if isRTABotApexNoCritHero(agCfg.ID) {
 		recipe.noCrit = true
@@ -1199,6 +1206,7 @@ func buildBotEquipsApex(
 		slot     int32
 		suitID   int32
 		tableID  int32
+		star     int32
 		eqCfg    *config.EquipConfig
 		mainEnum int32
 		mainVal  int32
@@ -1238,6 +1246,7 @@ func buildBotEquipsApex(
 			slot:     slot,
 			suitID:   suitID,
 			tableID:  tableID,
+			star:     star,
 			eqCfg:    eqCfg,
 			mainEnum: mainEnum,
 			mainVal:  mainVal,
@@ -1271,7 +1280,7 @@ func buildBotEquipsApex(
 			Enhanced:     rtaBotEquipEnhanced,
 			SuitID:       rs.suitID,
 			Quality:      quality,
-			ExtraQuality: quality,
+			ExtraQuality: rs.star,
 			Time:         1,
 			IsLock:       true,
 			MainAttrs: &model.EquipSubAttr{

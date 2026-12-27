@@ -402,6 +402,14 @@ func (s *TCPServer) handleSetOption(conn net.Conn, pkt *TCPPacket, state *tcpCon
 		s.sendTCPError(conn, state, 9998)
 		return
 	}
+	for _, opt := range optReq.Options {
+		if opt != nil && opt.GetKey() == 3008 && opt.GetValue() == "0" {
+			if mgr := s.OfflineMOHManager(); mgr != nil {
+				mgr.CancelAndWait(state.uid)
+			}
+			break
+		}
+	}
 	optRsp, err := s.playerHandler.HandleSetOptionForClient(state.uid, optReq, handler.SetOptionClientContext{
 		Transport:     storage.MOHStopTransportTCP,
 		PlaySessionID: state.playSessionID,

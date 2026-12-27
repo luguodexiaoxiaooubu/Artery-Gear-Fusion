@@ -63,7 +63,10 @@ type CombatBuff struct {
 	// 挑衅（bsInfluence=5107）的语义是「强制攻击该状态的添加者」，没有来源
 	// 坐标就挑不出目标；同名刷新时按最新施加者覆盖（见 applyBuffLocked）。
 	SourceSide UnitSide `json:"source_side,omitempty"`
-	SourcePos  int32    `json:"source_pos,omitempty"`
+	// Keep credit independent of later occupants of the same wave slot.
+	sourceID, sourceShowID int32
+	detachedSourcePos      int32 // retired slot for statistics only, never a live target
+	SourcePos              int32 `json:"source_pos,omitempty"`
 	// SkipFirstTick 首 tick 保护：仅当自身行动中由内部技能（不含 turn-start /
 	// battle-start / wave-start / turn-end 及外部通用入口）给自身施加正面 Buff 时为 true；
 	// 下一次 tickFighterBuffsLocked 跳过递减并消费标记。
@@ -676,4 +679,18 @@ func setSkillShieldRatioForTest(overviewID int32, ratio float64) {
 // SetSkillShieldRatioForTest 供测试登记/清除系数（生产代码不调用）。
 func SetSkillShieldRatioForTest(overviewID int32, ratio float64) {
 	setSkillShieldRatioForTest(overviewID, ratio)
+}
+
+// detachSimulationBuffs detaches a shallow fighter copy without applying buffs
+// again. The copied scalar shield and backing already describe these instances.
+func (f *CombatFighter) detachSimulationBuffs() {
+	src := f.Buffs
+	f.Buffs = nil
+	if len(src) == 0 {
+		return
+	}
+	f.Buffs = make([]*CombatBuff, len(src))
+	for i, b := range src {
+		f.Buffs[i] = cloneEncounterBuff(b)
+	}
 }

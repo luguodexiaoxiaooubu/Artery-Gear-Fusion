@@ -70,6 +70,44 @@ type SupplyPackRecord struct {
 	NoticeDay int32 `json:"notice_day,omitempty"`
 }
 
+// RandomStoreSlot 描述随机装备商店 63004001 货架上的单个持久化半公开盲盒槽位。
+type RandomStoreSlot struct {
+	Position       int32 `json:"position"`
+	GoodsID        int32 `json:"goods_id"`
+	SuitID         int32 `json:"suit_id"`
+	QualityLevel   int32 `json:"quality_level"`
+	EntryNum       int32 `json:"entry_num"`
+	GoldenEntryNum int32 `json:"golden_entry_num"`
+	Star           int32 `json:"star"`
+	Bought         bool  `json:"bought,omitempty"`
+}
+
+// RandomStoreShelfState 持久化保存单账号随机商店 63004001 的当前 8 格货架与保底进度。
+type RandomStoreShelfState struct {
+	DayKey        int32              `json:"day_key"`
+	BonusProgress int32              `json:"bonus_progress"` // 累计刷新次数 0..bonusMax(29)
+	BonusRate     int32              `json:"bonus_rate"`     // 特别采购进度百分比 0..100
+	IsSpecial     bool               `json:"is_special,omitempty"`
+	Slots         []*RandomStoreSlot `json:"slots,omitempty"`
+}
+
+func cloneRandomStoreShelf(src *RandomStoreShelfState) *RandomStoreShelfState {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if len(src.Slots) > 0 {
+		cp.Slots = make([]*RandomStoreSlot, len(src.Slots))
+		for i, sl := range src.Slots {
+			if sl != nil {
+				sc := *sl
+				cp.Slots[i] = &sc
+			}
+		}
+	}
+	return &cp
+}
+
 // MallExtState 是一个账号的商店族扩展状态（整体进快照 JSON）。
 type MallExtState struct {
 	Slots        map[int32]*SlotOverride     `json:"slots,omitempty"`
@@ -78,9 +116,14 @@ type MallExtState struct {
 	PushPacks    map[int32]*PushPackRecord   `json:"push_packs,omitempty"`
 	SupplyPacks  map[int32]*SupplyPackRecord `json:"supply_packs,omitempty"`
 	// PurchaseCycles 记录「限购累计次数所属的周期键」：storeID -> goodsID -> 周期键。
-	// 只有 refreshType ∈ {6,7,8}（每日/每周/每月限购）的商品才写这里；周期键变化
-	// 即表示进入新周期，累计次数必须先归零（见 store_purchase_cycle.go）。
+	// refreshType ∈ {1,6,7,8}（随机商店 05:00 重置 / 每日 / 每周 / 每月限购）的商品写这里；
+	// 周期键变化即表示进入新周期，累计次数必须先归零（见 store_purchase_cycle.go）。
 	PurchaseCycles map[int32]map[int32]int32 `json:"purchase_cycles,omitempty"`
+	// StoreRefreshCycles 记录可每日重置商店（如 63004001 随机商店）当前 storeRefreshes[uid][storeID]
+	// 所属的 05:00 CST 重置日键（StoreResetDayKey）。跨过 05:00 后 dbTimes 自动归零。
+	StoreRefreshCycles map[int32]int32 `json:"store_refresh_cycles,omitempty"`
+	// RandomStoreShelf 持久化随机装备商店 63004001 的当前货架与特别采购进度。
+	RandomStoreShelf *RandomStoreShelfState `json:"random_store_shelf,omitempty"`
 }
 
 // mallExtStateLocked 取（必要时创建）该账号的商店族扩展状态（调用方持锁）。
@@ -110,6 +153,9 @@ func (s *Store) mallExtStateLocked(uid int32) *MallExtState {
 	}
 	if st.PurchaseCycles == nil {
 		st.PurchaseCycles = map[int32]map[int32]int32{}
+	}
+	if st.StoreRefreshCycles == nil {
+		st.StoreRefreshCycles = map[int32]int32{}
 	}
 	return st
 }
@@ -282,12 +328,13 @@ func (s *Store) ClearPushPacks(uid int32, itemIDs []int32) []int32 {
 // cloneMallExtState returns a deep copy of MallExtState (never nil).
 func cloneMallExtState(st *MallExtState) *MallExtState {
 	out := &MallExtState{
-		Slots:          map[int32]*SlotOverride{},
-		ManyPackDays:   map[int32]int32{},
-		MonthCards:     map[int32]*MonthCardRecord{},
-		PushPacks:      map[int32]*PushPackRecord{},
-		SupplyPacks:    map[int32]*SupplyPackRecord{},
-		PurchaseCycles: map[int32]map[int32]int32{},
+		Slots:              map[int32]*SlotOverride{},
+		ManyPackDays:       map[int32]int32{},
+		MonthCards:         map[int32]*MonthCardRecord{},
+		PushPacks:          map[int32]*PushPackRecord{},
+		SupplyPacks:        map[int32]*SupplyPackRecord{},
+		PurchaseCycles:     map[int32]map[int32]int32{},
+		StoreRefreshCycles: map[int32]int32{},
 	}
 	if st == nil {
 		return out
@@ -326,7 +373,260 @@ func cloneMallExtState(st *MallExtState) *MallExtState {
 		}
 		out.PurchaseCycles[sID] = cp
 	}
+	for sID, dayKey := range st.StoreRefreshCycles {
+		out.StoreRefreshCycles[sID] = dayKey
+	}
+	out.RandomStoreShelf = cloneRandomStoreShelf(st.RandomStoreShelf)
 	return out
+}
+
+// EnsureRandomStoreShelf 读取（或在首次/跨 05:00 重置日时初始化并持久化）随机商店 63004001 货架。
+// buildFn 仅在需要生成新货架时被调用（此时仍持有 s.mu，buildFn 不得回调 Store 加锁方法）。
+func (s *Store) EnsureRandomStoreShelf(uid int32, buildFn func(isSpecial bool, prevGoodsIDs map[int32]bool) []*RandomStoreSlot) *RandomStoreShelfState {
+	if buildFn == nil {
+		return nil
+	}
+	today := StoreResetDayKeyNow()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.players[uid] == nil {
+		return nil
+	}
+	st := s.mallExtStateLocked(uid)
+	cur := st.RandomStoreShelf
+	if cur != nil && len(cur.Slots) > 0 && cur.DayKey == today {
+		return cloneRandomStoreShelf(cur)
+	}
+	var prevProgress, prevRate int32
+	if cur != nil {
+		// 特别采购保底进度（0..100%）跨日保留；仅每日 05:00 重置当日货架与已购态。
+		prevProgress = cur.BonusProgress
+		prevRate = cur.BonusRate
+	}
+	slots := buildFn(false, nil)
+	if len(slots) == 0 {
+		return nil
+	}
+	st.RandomStoreShelf = &RandomStoreShelfState{
+		DayKey:        today,
+		BonusProgress: prevProgress,
+		BonusRate:     prevRate,
+		IsSpecial:     false,
+		Slots:         slots,
+	}
+	// 跨日生成新货架时一并清掉 63004001 的旧购买计数桶。
+	if pByStore := s.playerPurchases[uid]; pByStore != nil {
+		delete(pByStore, 63004001)
+	}
+	if st.PurchaseCycles != nil {
+		delete(st.PurchaseCycles, 63004001)
+	}
+	s.savePlayerLocked(uid)
+	return cloneRandomStoreShelf(st.RandomStoreShelf)
+}
+
+// SetRandomStoreShelfDayKeyForTest 仅供单测修改 63004001 持久化货架的日键，以模拟跨 05:00 CST 重置。
+func (s *Store) SetRandomStoreShelfDayKeyForTest(uid, dayKey int32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st := s.mallExtStates[uid]; st != nil && st.RandomStoreShelf != nil {
+		st.RandomStoreShelf.DayKey = dayKey
+		s.savePlayerLocked(uid)
+	}
+}
+
+// RefreshRandomStoreShelfAtomic 在单一 s.mu 临界区内原子执行随机商店 63004001 的 3003 手动刷新：
+// 校验上限与货币 → 扣费 → dbTimes+1 → 清空 63004001 已购计数 → 推进特别采购进度（满 100% 时
+// 本次触发特别采购并归零）→ 生成并持久化全新 8 格货架。失败时零副作用。
+func (s *Store) RefreshRandomStoreShelfAtomic(
+	uid, storeID, refreshLimit, bonusThreshold int32,
+	currencyID int32,
+	priceFn func(used int32) int32,
+	buildFn func(isSpecial bool, prevGoodsIDs map[int32]bool) []*RandomStoreSlot,
+) (newCount, charged int32, shelf *RandomStoreShelfState, res StoreRefreshResult) {
+	if priceFn == nil || buildFn == nil {
+		return 0, 0, nil, StoreRefreshBadConfig
+	}
+	if bonusThreshold <= 0 {
+		bonusThreshold = 29
+	}
+	var spent int32
+	s.mu.Lock()
+	if s.players[uid] == nil {
+		s.mu.Unlock()
+		return 0, 0, nil, StoreRefreshNoPlayer
+	}
+	used, dayKey, _ := s.evalStoreRefreshCountLocked(uid, storeID, true)
+	if refreshLimit > 0 && used >= refreshLimit {
+		s.mu.Unlock()
+		return used, 0, nil, StoreRefreshLimit
+	}
+	price := priceFn(used)
+	if price < 0 {
+		s.mu.Unlock()
+		return used, 0, nil, StoreRefreshBadConfig
+	}
+	nowUnix := time.Now().Unix()
+	if price > 0 {
+		if currencyID <= 0 {
+			s.mu.Unlock()
+			return used, 0, nil, StoreRefreshBadConfig
+		}
+		if !s.hasCurrencyAtLocked(uid, currencyID, int64(price), nowUnix) {
+			s.mu.Unlock()
+			return used, 0, nil, StoreRefreshNoCurrency
+		}
+		s.deductCurrencyAtLocked(uid, currencyID, int64(price), nowUnix)
+		s.recordCurrencySpendTaskLocked(uid, currencyID, price)
+		s.recomputeTaskProgressLocked(uid)
+		spent = price
+	}
+	if s.storeRefreshes == nil {
+		s.storeRefreshes = make(map[int32]map[int32]int32)
+	}
+	byStore := s.storeRefreshes[uid]
+	if byStore == nil {
+		byStore = make(map[int32]int32)
+		s.storeRefreshes[uid] = byStore
+	}
+	byStore[storeID] = used + 1
+	if dayKey != 0 {
+		s.setStoreRefreshCycleLocked(uid, storeID, dayKey)
+	}
+	if pByStore := s.playerPurchases[uid]; pByStore != nil {
+		delete(pByStore, storeID)
+	}
+	st := s.mallExtStateLocked(uid)
+	if st.PurchaseCycles != nil {
+		delete(st.PurchaseCycles, storeID)
+	}
+
+	prevShelf := st.RandomStoreShelf
+	prevIDs := make(map[int32]bool)
+	var prevProgress, prevRate int32
+	if prevShelf != nil {
+		prevProgress = prevShelf.BonusProgress
+		prevRate = prevShelf.BonusRate
+		for _, sl := range prevShelf.Slots {
+			if sl != nil && sl.GoodsID > 0 {
+				prevIDs[sl.GoodsID] = true
+			}
+		}
+	}
+	triggerSpecial := prevRate >= 100
+	var nextProgress, nextRate int32
+	if triggerSpecial {
+		nextProgress = 0
+		nextRate = 0
+	} else {
+		nextProgress = prevProgress + 1
+		if nextProgress >= bonusThreshold {
+			nextProgress = bonusThreshold
+			nextRate = 100
+		} else {
+			nextRate = (nextProgress * 100) / bonusThreshold
+		}
+	}
+	newSlots := buildFn(triggerSpecial, prevIDs)
+	st.RandomStoreShelf = &RandomStoreShelfState{
+		DayKey:        dayKey,
+		BonusProgress: nextProgress,
+		BonusRate:     nextRate,
+		IsSpecial:     triggerSpecial,
+		Slots:         newSlots,
+	}
+	newCount = byStore[storeID]
+	shelf = cloneRandomStoreShelf(st.RandomStoreShelf)
+	s.savePlayerLocked(uid)
+	s.mu.Unlock()
+
+	if spent > 0 {
+		s.RecordCumConsume(int64(uid), currencyID, int64(spent), ActExtNow())
+	}
+	return newCount, spent, shelf, StoreRefreshOK
+}
+
+// BuyRandomStoreSlotAtomic 在单一 s.mu 临界区内原子购买随机商店 63004001 指定槽位：
+// 校验 (position, goodsID) 归属当前货架且未购买 → 校验并扣货币 → 标记槽位已购 →
+// 严格按槽位预存的 SuitID / EntryNum / GoldenEntryNum 铸造装备实例 → 持久化。
+func (s *Store) BuyRandomStoreSlotAtomic(
+	uid, storeID, position, goodsID, num int32,
+	currencyID, cost int32,
+	equipTableID int32,
+	cfg *config.ConfigManager,
+) (boughtSlot *RandomStoreSlot, shelf *RandomStoreShelfState, rewards []*pb.Reward, res StorePurchaseResult) {
+	if num != 1 || cost < 0 || goodsID <= 0 || equipTableID <= 0 || cfg == nil {
+		return nil, nil, nil, StorePurchaseInvalidParam
+	}
+	today := StoreResetDayKeyNow()
+	nowUnix := time.Now().Unix()
+
+	s.mu.Lock()
+	if s.players[uid] == nil {
+		s.mu.Unlock()
+		return nil, nil, nil, StorePurchaseNoPlayer
+	}
+	st := s.mallExtStateLocked(uid)
+	cur := st.RandomStoreShelf
+	if cur == nil || cur.DayKey != today || position < 0 || int(position) >= len(cur.Slots) {
+		s.mu.Unlock()
+		return nil, nil, nil, StorePurchaseInvalidParam
+	}
+	slot := cur.Slots[position]
+	if slot == nil || slot.GoodsID != goodsID {
+		s.mu.Unlock()
+		return nil, nil, nil, StorePurchaseInvalidParam
+	}
+	if slot.Bought {
+		s.mu.Unlock()
+		return nil, nil, nil, StorePurchaseLimit
+	}
+	if cost > 0 && !s.hasCurrencyAtLocked(uid, currencyID, int64(cost), nowUnix) {
+		s.mu.Unlock()
+		return nil, nil, nil, StorePurchaseNoCurrency
+	}
+
+	spec := EquipMintSpec{
+		SuitID:            slot.SuitID,
+		ExactSubAttrCount: int(slot.EntryNum),
+		MinGoldCount:      int(slot.GoldenEntryNum),
+		ForceRandom:       true,
+	}
+	eq := s.mintDropEquipWithSpecLocked(uid, cfg, equipTableID, spec, nil)
+	if eq == nil {
+		s.mu.Unlock()
+		return nil, nil, nil, StorePurchaseStorageErr
+	}
+
+	if cost > 0 {
+		s.deductCurrencyAtLocked(uid, currencyID, int64(cost), nowUnix)
+		s.recordCurrencySpendTaskLocked(uid, currencyID, cost)
+		s.recomputeTaskProgressLocked(uid)
+	}
+	slot.Bought = true
+	if s.playerPurchases == nil {
+		s.playerPurchases = make(map[int32]map[int32]map[int32]int32)
+	}
+	if s.playerPurchases[uid] == nil {
+		s.playerPurchases[uid] = make(map[int32]map[int32]int32)
+	}
+	if s.playerPurchases[uid][storeID] == nil {
+		s.playerPurchases[uid][storeID] = make(map[int32]int32)
+	}
+	s.playerPurchases[uid][storeID][goodsID]++
+	s.setPurchaseCycleLocked(uid, storeID, goodsID, today)
+
+	sc := *slot
+	boughtSlot = &sc
+	shelf = cloneRandomStoreShelf(cur)
+	rewards = []*pb.Reward{counterfeitEquipReward(equipTableID, eq)}
+	s.savePlayerLocked(uid)
+	s.mu.Unlock()
+
+	if cost > 0 {
+		s.RecordCumConsume(int64(uid), currencyID, int64(cost), ActExtNow())
+	}
+	return boughtSlot, shelf, rewards, StorePurchaseOK
 }
 
 // NextDailyResetUnix computes the next 05:00 CST (UTC+8) reset unix timestamp (matching 5 AM daily reset).

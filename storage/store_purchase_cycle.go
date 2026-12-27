@@ -34,6 +34,10 @@ import (
 const (
 	// PurchaseCycleNone 表示该商品不限周期重置（times 是终身总量）。
 	PurchaseCycleNone int32 = 0
+	// PurchaseCycleStoreRefreshDaily 对应 refreshType=1（随机装备商店 63004001 全部 180 件 91900xxx）：
+	// 每日 05:00 CST 随商店自动重置（与 handler/store.go storeResetAnchorHour 一致），
+	// 且在玩家手动触发 3003 StoreRefresh 时立刻清零。
+	PurchaseCycleStoreRefreshDaily int32 = 1
 	// PurchaseCycleDaily 每日重置（refreshType 6，客户端「每日限购」）。
 	PurchaseCycleDaily int32 = 6
 	// PurchaseCycleWeekly 每周重置（refreshType 7，客户端「每周限购」）。
@@ -42,17 +46,32 @@ const (
 	PurchaseCycleMonthly int32 = 8
 )
 
+// StoreResetAnchorHour 是商店每日刷新重置整点（北京时间 05:00 CST），
+// 与 handler/store.go 的 storeResetAnchorHour / NextDailyResetUnix 保持同一锚点。
+const StoreResetAnchorHour = 5
+
+// StoreResetDayKey 返回时刻 t 所属的「05:00 CST 商店重置日」日序号（05:00 前归属前一日）。
+func StoreResetDayKey(t time.Time) int32 {
+	shifted := t.In(config.CSTLocation()).Add(-time.Duration(StoreResetAnchorHour) * time.Hour)
+	y, m, d := shifted.Date()
+	return int32(time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Unix() / 86400)
+}
+
+// StoreResetDayKeyNow 返回当前北京时间所属的 05:00 商店重置日键。
+func StoreResetDayKeyNow() int32 { return StoreResetDayKey(config.NowCST()) }
+
 // PurchaseCycleOf 从 refreshType 列表里取出限购周期。
 //
 // 只看首元素：客户端 UIStoreCtrl.lua:5615 的文案判定就是 refreshType[1]，
-// 服务端必须与客户端显示口径一致，否则会出现「客户端说每日限购、服务端按
-// 终身累计」的口径漂移。其它取值（0/1/2/3/5/9）一律视为不按本模块重置。
+// 服务端必须与客户端显示口径一致；另外 refreshType[1]==1 全表仅用于随机商店
+// 63004001（91900001..91900180），按 05:00 CST 每日重置并在 3003 手动刷新时清零。
+// 其它取值（0/2/3/5/9）一律视为不按本模块自动重置。
 func PurchaseCycleOf(refreshType []int32) int32 {
 	if len(refreshType) == 0 {
 		return PurchaseCycleNone
 	}
 	switch refreshType[0] {
-	case PurchaseCycleDaily, PurchaseCycleWeekly, PurchaseCycleMonthly:
+	case PurchaseCycleStoreRefreshDaily, PurchaseCycleDaily, PurchaseCycleWeekly, PurchaseCycleMonthly:
 		return refreshType[0]
 	}
 	return PurchaseCycleNone
@@ -78,6 +97,8 @@ func PurchaseCycleKey(cycle int32, t time.Time) int32 {
 	loc := config.CSTLocation()
 	t = t.In(loc)
 	switch cycle {
+	case PurchaseCycleStoreRefreshDaily:
+		return StoreResetDayKey(t)
 	case PurchaseCycleDaily:
 		return localDayIndex(t)
 	case PurchaseCycleWeekly:

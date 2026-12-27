@@ -459,6 +459,7 @@ func (s *Store) StartMOHSessionForTransport(uid int32, req MOHSessionStartReques
 				moh.Settings = s.mohSettingsLocked(uid)
 			} else {
 				moh.Settings.AgainWhenFailed = mohIntOption(s.players[uid], optKeyAgainWhenFailed) == 1
+				moh.Settings.ContinueOffline = mohIntOption(s.players[uid], optKeyMultipleOffline) == 1
 			}
 			if moh.PlaySessionID == "" && playSessionID != "" {
 				moh.PlaySessionID = playSessionID
@@ -632,6 +633,7 @@ func (s *Store) CreateBattleSessionForChoice(
 		sess.MultipleReward = acceptedMultipleReward[0]
 	}
 	pve.ActiveSession = sess
+	s.ClearChatLoginPending(uid)
 	if final := pve.MOHFinalReport; final != nil && final.PlaySessionID != sess.SessionID {
 		log.Printf("[MOH] discard final report on 2002 new play uid=%d old_play_session=%s new_play_session=%s",
 			uid, final.PlaySessionID, sess.SessionID)
@@ -1479,9 +1481,18 @@ func (s *Store) captureMOHFinalReportLocked(uid int32, moh *model.MOHSession, st
 		moh.SealedAt == 0 ||
 		moh.ManualStoppedAt != 0 ||
 		moh.LegacyPendingStop ||
-		!mohAutomaticStopReason(stopped) ||
-		moh.PlaySessionID == "" {
+		!mohAutomaticStopReason(stopped) {
 		return nil, nil
+	}
+	playSessionID := moh.PlaySessionID
+	if playSessionID == "" {
+		if !moh.OfflineActive {
+			return nil, nil
+		}
+		if moh.InstanceID == "" {
+			moh.InstanceID = newMOHInstanceID(uid)
+		}
+		playSessionID = moh.InstanceID
 	}
 	if moh.InstanceID == "" {
 		moh.InstanceID = newMOHInstanceID(uid)
@@ -1493,19 +1504,20 @@ func (s *Store) captureMOHFinalReportLocked(uid int32, moh *model.MOHSession, st
 	}
 	repType1, repType2, repType3 := resolveMOHReportTypesLocked(s.playerPveStates[uid], moh.SectionID, moh.BattleType, moh.Type1, moh.Type2, moh.Type3)
 	return &model.MOHFinalReport{
-		InstanceID:    moh.InstanceID,
-		PlaySessionID: moh.PlaySessionID,
-		SectionID:     moh.SectionID,
-		SquadID:       moh.SquadID,
-		BattleType:    moh.BattleType,
-		Type1:         repType1,
-		Type2:         repType2,
-		Type3:         repType3,
-		SealedAt:      moh.SealedAt,
-		Stopped:       stopped,
-		OfflineNum:    int32(len(moh.Rounds) + 1),
-		UsePowerItem:  moh.UsePowerItem,
-		RspBytes:      append([]byte(nil), raw...),
+		InstanceID:       moh.InstanceID,
+		PlaySessionID:    playSessionID,
+		SectionID:        moh.SectionID,
+		SquadID:          moh.SquadID,
+		BattleType:       moh.BattleType,
+		Type1:            repType1,
+		Type2:            repType2,
+		Type3:            repType3,
+		SealedAt:         moh.SealedAt,
+		Stopped:          stopped,
+		OfflineNum:       int32(len(moh.Rounds) + 1),
+		UsePowerItem:     moh.UsePowerItem,
+		CompletedOffline: moh.OfflineActive,
+		RspBytes:         append([]byte(nil), raw...),
 	}, nil
 }
 
@@ -1851,4 +1863,367 @@ func mohDeltaToAgExp(deltas []model.MOHAgExpDelta) []*pb.AgExp {
 		out = append(out, &pb.AgExp{Id: proto.Int32(d.ID), Num: proto.Int32(d.Num), Now: proto.Int32(d.Now)})
 	}
 	return out
+}
+
+// ---------------------------------------------------------------------------
+// 离线代理作战托管（3011 IS_MULTIPLE_OFFLINE / 2002 multiple_offline）存储接口
+// ---------------------------------------------------------------------------
+
+// OfflineMOHJobSpec 描述一次可由服务端后台托管继续执行的离线代理作战快照。
+type OfflineMOHJobSpec struct {
+	UID           int32
+	InstanceID    string
+	PlaySessionID string
+	SectionID     int32
+	SquadID       int32
+	BattleType    int32
+	Type1         int32
+	Type2         int32
+	Type3         int32
+	AvgRoundSec   int32
+	InitialRounds int32
+	PlanCount     int32
+	OfflineActive bool
+}
+
+// SetMOHContinueOffline 将 2002 ChoiceSection.multiple_offline 同步写入当前活跃 MOH 会话，
+// 并一并同步到 player.Options[3011]，确保客户端与服务端口径完全一致。
+func (s *Store) SetMOHContinueOffline(uid int32, enabled bool) {
+	if s == nil || uid <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	changed := false
+	if p := s.players[uid]; p != nil {
+		if p.Options == nil {
+			p.Options = make(map[int32]string, 4)
+		}
+		val := "0"
+		if enabled {
+			val = "1"
+		}
+		if p.Options[optKeyMultipleOffline] != val {
+			p.Options[optKeyMultipleOffline] = val
+			changed = true
+		}
+	}
+	if pve := s.playerPveStates[uid]; pve != nil && pve.MOHSession != nil && pve.MOHSession.SealedAt == 0 && !pve.MOHSession.LegacyPendingStop {
+		if pve.MOHSession.Settings == nil {
+			pve.MOHSession.Settings = s.mohSettingsLocked(uid)
+		}
+		if pve.MOHSession.Settings.ContinueOffline != enabled {
+			pve.MOHSession.Settings.ContinueOffline = enabled
+			changed = true
+		}
+	}
+	if changed {
+		s.savePlayerLocked(uid)
+	}
+}
+
+// CanContinueMOHOffline 判断 uid 当前是否存在可转入服务端离线后台继续推进的代理作战会话。
+// 必须同时满足：未封存、未人工停单、非序章、玩法在可代理白名单内、且 ContinueOffline=true。
+func (s *Store) CanContinueMOHOffline(uid int32) (*OfflineMOHJobSpec, bool) {
+	if s == nil || uid <= 0 {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	pve := s.playerPveStates[uid]
+	if pve == nil || pve.MOHSession == nil {
+		return nil, false
+	}
+	moh := pve.MOHSession
+	if moh.SealedAt != 0 || moh.ManualStoppedAt != 0 || moh.LegacyPendingStop {
+		return nil, false
+	}
+	if moh.SectionID <= 0 || moh.SectionID == 16000000 || !isMOHEligibleBattleType(moh.BattleType) {
+		return nil, false
+	}
+	continueOffline := false
+	if moh.Settings != nil {
+		continueOffline = moh.Settings.ContinueOffline
+	} else {
+		continueOffline = mohIntOption(s.players[uid], optKeyMultipleOffline) == 1
+	}
+	if !continueOffline {
+		return nil, false
+	}
+	planCount := int32(mohMaxRounds)
+	if moh.Settings != nil && moh.Settings.Count > 0 && moh.Settings.Count <= mohMaxRounds {
+		planCount = moh.Settings.Count
+	}
+	squadID := moh.SquadID
+	if squadID <= 0 && pve.ActiveSession != nil && pve.ActiveSession.SectionID == moh.SectionID {
+		squadID = pve.ActiveSession.SquadID
+	}
+	if squadID <= 0 {
+		if p := s.players[uid]; p != nil && p.DefaultFormation > 0 {
+			squadID = p.DefaultFormation
+		} else {
+			squadID = 1
+		}
+	}
+	return &OfflineMOHJobSpec{
+		UID:           uid,
+		InstanceID:    moh.InstanceID,
+		PlaySessionID: moh.PlaySessionID,
+		SectionID:     moh.SectionID,
+		SquadID:       squadID,
+		BattleType:    moh.BattleType,
+		Type1:         moh.Type1,
+		Type2:         moh.Type2,
+		Type3:         moh.Type3,
+		AvgRoundSec:   moh.AvgRoundSec,
+		InitialRounds: int32(len(moh.Rounds)),
+		PlanCount:     planCount,
+		OfflineActive: moh.OfflineActive,
+	}, true
+}
+
+// MarkMOHOfflineActive 切换活跃 MOH 会话的离线托管标志并持久化。
+// 若 instanceID 非空则严格校对会话代际，防止旧后台 worker 覆写新会话。
+func (s *Store) MarkMOHOfflineActive(uid int32, instanceID string, active bool) bool {
+	if s == nil || uid <= 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	pve := s.playerPveStates[uid]
+	if pve == nil || pve.MOHSession == nil {
+		return false
+	}
+	moh := pve.MOHSession
+	if moh.SealedAt != 0 || moh.ManualStoppedAt != 0 || moh.LegacyPendingStop {
+		return false
+	}
+	if instanceID != "" && moh.InstanceID != instanceID {
+		return false
+	}
+	if moh.OfflineActive == active {
+		return true
+	}
+	moh.OfflineActive = active
+	s.savePlayerLocked(uid)
+	return true
+}
+
+// VerifyMOHOfflineInstanceActive 检查指定 instanceID 的离线代理会话是否依然未封存且处于离线托管状态。
+func (s *Store) VerifyMOHOfflineInstanceActive(uid int32, instanceID string) bool {
+	if s == nil || uid <= 0 || instanceID == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	pve := s.playerPveStates[uid]
+	if pve == nil || pve.MOHSession == nil {
+		return false
+	}
+	moh := pve.MOHSession
+	return moh.InstanceID == instanceID &&
+		moh.OfflineActive &&
+		moh.SealedAt == 0 &&
+		moh.ManualStoppedAt == 0 &&
+		!moh.LegacyPendingStop
+}
+
+// HasActiveOfflineMOHForLogin 判断玩家重登 10002 时是否仍有进行中的离线代理作战
+// （用于决定 PlayerInfo.isBattle=true 及 battle host/port 下发）。
+func (s *Store) HasActiveOfflineMOHForLogin(uid int32) (int32, bool) {
+	if s == nil || uid <= 0 {
+		return 0, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	pve := s.playerPveStates[uid]
+	if pve == nil || pve.MOHSession == nil {
+		return 0, false
+	}
+	moh := pve.MOHSession
+	if !moh.OfflineActive || moh.SealedAt != 0 || moh.ManualStoppedAt != 0 || moh.LegacyPendingStop {
+		return 0, false
+	}
+	if moh.SectionID <= 0 {
+		return 0, false
+	}
+	return moh.SectionID, true
+}
+
+// HasPendingCompletedOfflineMOHReport 判断是否存在离线期间自动封单、尚未向玩家投递的 6029 终战报告。
+func (s *Store) HasPendingCompletedOfflineMOHReport(uid int32) bool {
+	if s == nil || uid <= 0 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	pve := s.playerPveStates[uid]
+	if pve == nil || pve.MOHFinalReport == nil {
+		return false
+	}
+	final := pve.MOHFinalReport
+	return final.CompletedOffline && final.SealedAt > 0 && len(final.RspBytes) > 0
+}
+
+// PrepareOfflineMOHForegroundResume 在玩家重连 6001 接管离线托管中的代理作战前，
+// 原子清除 OfflineActive、复位可能已被离线胜利轮次置为 Settled 的 ActiveSession 为 InBattle、
+// 并清空旧轮次残余地图事件与续战血量快照，使前台 TCP 从最新轮次（len(Rounds)+1）无缝继续。
+func (s *Store) PrepareOfflineMOHForegroundResume(uid int32, requestedSection int32) (*model.BattleSession, bool) {
+	if s == nil || uid <= 0 {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	pve := s.playerPveStates[uid]
+	if pve == nil || pve.MOHSession == nil {
+		return nil, false
+	}
+	moh := pve.MOHSession
+	if !moh.OfflineActive || moh.SealedAt != 0 || moh.ManualStoppedAt != 0 || moh.LegacyPendingStop {
+		return nil, false
+	}
+	if requestedSection != 0 && moh.SectionID != 0 && requestedSection != moh.SectionID {
+		return nil, false
+	}
+	if moh.SectionID <= 0 {
+		return nil, false
+	}
+
+	moh.OfflineActive = false
+	// 确保 3008="1"，让客户端 MapHelper.OnSocketCompleted 维持挂机态
+	s.mohSetOnHookingOptionLocked(uid, "1")
+
+	sess := pve.ActiveSession
+	if sess == nil || sess.UID != uid || sess.SectionID != moh.SectionID {
+		playID := moh.PlaySessionID
+		if playID == "" {
+			playID = fmt.Sprintf("offline_moh_%d_%d", uid, time.Now().UnixNano())
+		}
+		now := time.Now().Unix()
+		sess = &model.BattleSession{
+			SessionID:    playID,
+			UID:          uid,
+			SectionID:    moh.SectionID,
+			SquadID:      moh.SquadID,
+			BattleType:   moh.BattleType,
+			Type1:        moh.Type1,
+			Type2:        moh.Type2,
+			Type3:        moh.Type3,
+			UsePowerItem: moh.UsePowerItem,
+			State:        model.BattleSessionInBattle,
+			CreateTime:   now,
+			EnterTime:    now,
+			ExpireTime:   now + 1800,
+		}
+		pve.ActiveSession = sess
+		if s.battleSessions == nil {
+			s.battleSessions = make(map[string]*model.BattleSession)
+		}
+		s.battleSessions[sess.SessionID] = sess
+	} else {
+		sess.State = model.BattleSessionInBattle
+		sess.MapCarryover = nil
+		if sess.SquadID <= 0 && moh.SquadID > 0 {
+			sess.SquadID = moh.SquadID
+		}
+		if sess.BattleType == 0 && moh.BattleType > 0 {
+			sess.BattleType = moh.BattleType
+		}
+		if sess.Type1 == 0 {
+			sess.Type1 = moh.Type1
+		}
+		if sess.Type2 == 0 {
+			sess.Type2 = moh.Type2
+		}
+		if sess.Type3 == 0 {
+			sess.Type3 = moh.Type3
+		}
+		sess.UsePowerItem = sess.UsePowerItem || moh.UsePowerItem
+	}
+	moh.PlaySessionID = sess.SessionID
+	if p := s.players[uid]; p != nil && len(p.SectionClearedEvents) > 0 {
+		delete(p.SectionClearedEvents, moh.SectionID)
+	}
+	s.savePlayerLocked(uid)
+	log.Printf("[MOH][OFFLINE] foreground resume prepared uid=%d section=%d rounds=%d session=%s",
+		uid, moh.SectionID, len(moh.Rounds), sess.SessionID)
+	return cloneBattleSession(sess), true
+}
+
+// SealAndConsumeOfflineMOHForQuit 用于 2009 QuitButtle（玩家在登录重连弹窗点「取消」）：
+// 若存在离线托管代理作战（进行中且已有已完成轮次，或离线已完成待领终战报告），
+// 原子封存并构造 6029 OfflineSettleAccounts_S2C，同时清理 MOH 状态供客户端直接弹结算面板。
+func (s *Store) SealAndConsumeOfflineMOHForQuit(uid int32) (*pb.OfflineSettleAccounts_S2C, bool) {
+	if s == nil || uid <= 0 {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	pve := s.playerPveStates[uid]
+	if pve == nil {
+		return nil, false
+	}
+
+	if final := pve.MOHFinalReport; final != nil && final.CompletedOffline && len(final.RspBytes) > 0 {
+		rsp := &pb.OfflineSettleAccounts_S2C{}
+		if err := proto.Unmarshal(final.RspBytes, rsp); err == nil && len(rsp.GetHistory()) > 0 {
+			pve.MOHFinalReport = nil
+			pve.MOHSession = nil
+			s.mohClearOnHookingOptionLocked(uid)
+			s.savePlayerLocked(uid)
+			return rsp, true
+		}
+	}
+
+	moh := pve.MOHSession
+	if moh == nil || (!moh.OfflineActive && moh.SealedAt == 0) {
+		return nil, false
+	}
+	if len(moh.Rounds) == 0 {
+		moh.OfflineActive = false
+		return nil, false
+	}
+
+	now := time.Now().Unix()
+	if moh.SealedAt == 0 {
+		moh.SealedAt = now
+		moh.ManualStoppedAt = now
+	}
+	moh.OfflineActive = false
+	rsp := s.buildMOHOfflineSettleReplyLocked(uid, moh)
+	pve.MOHSession = nil
+	pve.MOHFinalReport = nil
+	s.mohClearOnHookingOptionLocked(uid)
+	s.savePlayerLocked(uid)
+	return rsp, true
+}
+
+// ListPersistedOfflineMOHUIDs 返回所有磁盘上仍处于 OfflineActive && 未封存状态的玩家 UID 列表，
+// 供服务端重启后恢复离线代理托管或按超时规则封单。
+func (s *Store) ListPersistedOfflineMOHUIDs() []int32 {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var uids []int32
+	for uid, pve := range s.playerPveStates {
+		if pve == nil || pve.MOHSession == nil {
+			continue
+		}
+		moh := pve.MOHSession
+		if moh.OfflineActive && moh.SealedAt == 0 && moh.ManualStoppedAt == 0 && !moh.LegacyPendingStop {
+			uids = append(uids, uid)
+		}
+	}
+	return uids
 }

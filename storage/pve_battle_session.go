@@ -23,6 +23,7 @@ func (s *Store) CreateBattleSession(uid int32, sectionID, squadID, battleType in
 
 	sess := s.mintBattleSessionLocked(uid, sectionID, squadID, battleType, host, port)
 	pve.ActiveSession = sess
+	s.ClearChatLoginPending(uid)
 	return sess
 }
 
@@ -240,6 +241,7 @@ func (s *Store) ensurePlayInstanceLocked(uid int32, sectionID, battleType int32)
 	fresh.Type1, fresh.Type2, fresh.Type3 = type1, type2, type3
 	fresh.UsePowerItem = usePowerItem
 	pve.ActiveSession = fresh
+	s.ClearChatLoginPending(uid)
 	return fresh, true, nil
 }
 

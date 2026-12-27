@@ -154,7 +154,7 @@ func (e *CombatEngine) h05BetaSettleLocked(refund bool, res *SkillExecutionResul
 		}
 		residual := g.Buff.TickValue > 0 && g.Victim.Shield > 0 && !g.Victim.IsDead
 		shieldBefore := g.Victim.Shield
-		g.Victim.Buffs = append(g.Victim.Buffs[:idx:idx], g.Victim.Buffs[idx+1:]...)
+		e.forgetBuffLocked(g.Victim.detachBuffAt(idx))
 		e.syncShieldAfterBuffLossLocked(g.Victim)
 		e.logShieldEventLocked("beta_clear", g.Victim, shieldBefore, g.Victim.Shield, g.Buff.StateID, g.Buff.Label)
 		cleared++

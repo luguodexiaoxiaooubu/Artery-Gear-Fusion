@@ -478,7 +478,7 @@ func (e *CombatEngine) heroBatch06ShuraModeExitSweepLocked() int {
 // 若本次主技能本身正是进入修罗模式的 15004603/15004607，本回合内不立刻同包自退（兼容 BaseCP=0 夹具，
 // 也避免同包既播变身又播变回）。
 func (e *CombatEngine) heroBatch06ShuraModeExitStagesForPushLocked(res *SkillExecutionResult) []*pb.CombatStageDataBag {
-	if e == nil || len(e.extraTurnQueue) > 0 {
+	if e == nil || e.hasLiveExtraTurnLocked() {
 		return nil
 	}
 	justEntered := res != nil && (res.SkillOvID == b06ShuraS3 || res.SkillOvID == 15004607)

@@ -117,7 +117,7 @@ func (e *CombatEngine) enemyCagePuppeteerBossMarkFourTargetLocked(holder *Combat
 // BossMark==4 target. State id, probability and duration come from the
 // exact skill cell through ActiveBuffSpecsForSkill.
 func (e *CombatEngine) enemyCagePuppeteerRoundEndLocked(actor, holder *CombatFighter, sk *CombatSkill) {
-	if e == nil || actor == nil || holder == nil || sk == nil || holder.IsDead || !t225IsOwn(actor, holder) {
+	if e == nil || actor == nil || holder == nil || sk == nil || holder.IsDead || holder.SuppressPuppeteerRoundEndBuff || !t225IsOwn(actor, holder) {
 		return
 	}
 	target := e.enemyCagePuppeteerBossMarkFourTargetLocked(holder)

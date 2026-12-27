@@ -28,11 +28,12 @@ const (
 )
 
 var (
-	hex64Re        = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	blobNameRe     = regexp.MustCompile(`^([0-9a-f]{64})(\.gz)?$`)
-	cdnDataRelRe   = regexp.MustCompile(`^cdn/go\.OtakuGames\.ArteryGear\.bilibili/files/ag_game/Data/[0-9a-f]{32}$`)
-	cdnSharedRelRe = regexp.MustCompile(`^cdn/go\.OtakuGames\.ArteryGear\.bilibili/files/UnityCache/Shared/(?:__info|[A-Za-z0-9._-]+_\d+/[A-Za-z0-9._-]+/(?:__data|__info))$`)
-	configFileRe   = regexp.MustCompile(`^data/config/[A-Za-z0-9._-]+\.(?:json|lua)$`)
+	hex64Re           = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	blobNameRe        = regexp.MustCompile(`^([0-9a-f]{64})(\.gz)?$`)
+	cdnDataRelRe      = regexp.MustCompile(`^cdn/go\.OtakuGames\.ArteryGear\.bilibili/files/ag_game/Data/[0-9a-f]{32}$`)
+	cdnResourcesRelRe = regexp.MustCompile(`^cdn/go\.OtakuGames\.ArteryGear\.bilibili/files/ag_game/Resources/[A-Za-z0-9._-]+$`)
+	cdnSharedRelRe    = regexp.MustCompile(`^cdn/go\.OtakuGames\.ArteryGear\.bilibili/files/UnityCache/Shared/(?:__info|[A-Za-z0-9._-]+_\d+/[A-Za-z0-9._-]+/(?:__data|__info))$`)
+	configFileRe      = regexp.MustCompile(`^data/config/[A-Za-z0-9._-]+\.(?:json|lua)$`)
 )
 
 // SignedEnvelope is the atomic latest.json file published by the update server.
@@ -54,6 +55,16 @@ type ExeArtifact struct {
 	Encoding   string `json:"encoding"` // "gzip" or "raw"
 }
 
+// AndroidLibArtifact describes one signed Android JNI shared library (libagfserver.so) for an ABI.
+type AndroidLibArtifact struct {
+	Filename   string `json:"filename"`
+	RawSHA256  string `json:"raw_sha256"`
+	RawSize    int64  `json:"raw_size"`
+	BlobSHA256 string `json:"blob_sha256"`
+	BlobSize   int64  `json:"blob_size"`
+	Encoding   string `json:"encoding"` // "gzip" or "raw"
+}
+
 // FileArtifact describes one incremental asset file (config JSON/Lua, GM icons.zip, or CDN hotfix).
 type FileArtifact struct {
 	Path       string `json:"path"`
@@ -66,14 +77,17 @@ type FileArtifact struct {
 
 // UpdateManifest is the signed payload inside SignedEnvelope.PayloadB64.
 type UpdateManifest struct {
-	SchemaVersion int            `json:"schema_version"`
-	Version       string         `json:"version"`
-	CDNVersion    string         `json:"cdn_version,omitempty"`
-	BuildCommit   string         `json:"build_commit,omitempty"`
-	ReleasedAt    string         `json:"released_at,omitempty"`
-	Notes         string         `json:"notes,omitempty"`
-	DesktopExe    *ExeArtifact   `json:"desktop_exe,omitempty"`
-	Files         []FileArtifact `json:"files"`
+	SchemaVersion          int                           `json:"schema_version"`
+	Version                string                        `json:"version"`
+	CDNVersion             string                        `json:"cdn_version,omitempty"`
+	BuildCommit            string                        `json:"build_commit,omitempty"`
+	ReleasedAt             string                        `json:"released_at,omitempty"`
+	Notes                  string                        `json:"notes,omitempty"`
+	DesktopExe             *ExeArtifact                  `json:"desktop_exe,omitempty"`
+	AndroidLibs            map[string]AndroidLibArtifact `json:"android_libs,omitempty"`
+	MinAndroidShellVersion int                           `json:"min_android_shell_version,omitempty"`
+	AndroidShellNotice     string                        `json:"android_shell_notice,omitempty"`
+	Files                  []FileArtifact                `json:"files"`
 }
 
 // ValidateBlobName validates a content-addressed blob filename (<64-hex>[.gz]).
@@ -152,6 +166,9 @@ func ValidateTargetRelPath(rel string) error {
 	if cdnDataRelRe.MatchString(rel) || cdnSharedRelRe.MatchString(rel) {
 		return nil
 	}
+	if cdnResourcesRelRe.MatchString(rel) && !strings.Contains(path.Base(rel), "..") {
+		return nil
+	}
 	return fmt.Errorf("target path outside strict update allowlist: %q", rel)
 }
 
@@ -173,6 +190,22 @@ func ValidateManifest(m *UpdateManifest) error {
 		if m.DesktopExe.Filename != "" {
 			if strings.ContainsAny(m.DesktopExe.Filename, `/\:`+"\x00") || !strings.HasSuffix(strings.ToLower(m.DesktopExe.Filename), ".exe") {
 				return fmt.Errorf("invalid desktop_exe filename: %q", m.DesktopExe.Filename)
+			}
+		}
+	}
+	if m.MinAndroidShellVersion < 0 {
+		return fmt.Errorf("invalid min_android_shell_version: %d", m.MinAndroidShellVersion)
+	}
+	for abi, lib := range m.AndroidLibs {
+		if abi != "arm64-v8a" && abi != "armeabi-v7a" {
+			return fmt.Errorf("unsupported android_libs ABI: %q", abi)
+		}
+		if err := validateArtifactMeta("android_libs."+abi, lib.RawSHA256, lib.RawSize, lib.BlobSHA256, lib.BlobSize, lib.Encoding); err != nil {
+			return err
+		}
+		if lib.Filename != "" {
+			if strings.ContainsAny(lib.Filename, `/\:`+"\x00") || lib.Filename != "libagfserver.so" {
+				return fmt.Errorf("invalid android_libs.%s filename: %q", abi, lib.Filename)
 			}
 		}
 	}
@@ -301,6 +334,14 @@ func ResolveCDNBaseDir(workDir string) string {
 
 // ResolveTargetPath maps a validated manifest relative path to an absolute host path.
 func ResolveTargetPath(workDir, rel string) (string, error) {
+	return ResolveTargetPathWithCDN(workDir, "", rel)
+}
+
+// ResolveTargetPathWithCDN maps a validated manifest relative path to an absolute host path.
+// When cdnRootDir is non-empty (e.g. Android's "<serverRoot>/cdn_stub"), paths prefixed with
+// "cdn/" are mapped under cdnRootDir while preserving the strict ValidateTargetRelPath allowlist
+// and directory containment checks.
+func ResolveTargetPathWithCDN(workDir, cdnRootDir, rel string) (string, error) {
 	if err := ValidateTargetRelPath(rel); err != nil {
 		return "", err
 	}
@@ -308,10 +349,16 @@ func ResolveTargetPath(workDir, rel string) (string, error) {
 		return "", errors.New("empty workDir")
 	}
 	base := filepath.Clean(workDir)
+	mappedRel := rel
 	if strings.HasPrefix(rel, "cdn/") {
-		base = ResolveCDNBaseDir(base)
+		if strings.TrimSpace(cdnRootDir) != "" {
+			base = filepath.Clean(cdnRootDir)
+			mappedRel = strings.TrimPrefix(rel, "cdn/")
+		} else {
+			base = ResolveCDNBaseDir(base)
+		}
 	}
-	full := filepath.Join(base, filepath.FromSlash(rel))
+	full := filepath.Join(base, filepath.FromSlash(mappedRel))
 	// Containment check against base directory.
 	relBack, err := filepath.Rel(base, full)
 	if err != nil || strings.HasPrefix(relBack, "..") {

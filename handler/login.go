@@ -3,6 +3,8 @@ package handler
 import (
 	"fmt"
 	"log"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -200,6 +202,8 @@ func (h *LoginHandler) HandleCheckName(req *pb.CheckName) (*pb.CheckName_S2C, er
 
 // HandlePlayerRegist (MsgID: 10001)
 func (h *LoginHandler) HandlePlayerRegist(accountID string, req *pb.PlayerRegist) (*pb.PlayerRegist_S2C, error) {
+	// 统一剥离渠道前缀（与 HandlePlayerLoginWithHost 保持同源账号键）。
+	accountID = storage.CanonicalAccountID(accountID, req.GetChannelId())
 	// P0-1 幂等创角：账号已绑定角色时不再回 Err_PlayerExists。
 	// 客户端 UICreateRoleCtrl.OnCreateCallBack 只处理 Success/SdkTimeOut，
 	// 其它错误码仅打点无 UI 反馈，会导致界面静默卡死；因此这里复用既有
@@ -362,6 +366,17 @@ func (h *LoginHandler) HandlePlayerLoginGetInfo(uid int32, req *pb.PlayerLoginGe
 	if !hasLv {
 		lv, curExp, maxExp = player.Level, player.CurExp, player.MaxExp
 	}
+	isBattle := false
+	battleHost := ""
+	var battlePort int32
+	if _, activeOffline := h.store.HasActiveOfflineMOHForLogin(uid); activeOffline {
+		host, port := pvePublicBattleEndpointForUID(uid)
+		if host != "" && port > 0 {
+			isBattle = true
+			battleHost = host
+			battlePort = port
+		}
+	}
 	playerInfo := &pb.PlayerInfo{
 		Uid:   proto.Int32(player.UID),
 		UName: proto.String(player.Name),
@@ -396,7 +411,7 @@ func (h *LoginHandler) HandlePlayerLoginGetInfo(uid int32, req *pb.PlayerLoginGe
 			// 算 PAS/等级；不随登录下发则 PAS 恒 0/1000、计划升级与等级奖励全锁死。
 			{Id: proto.Int32(pb.CoinPassExp), Num: proto.Int32(h.store.CurrencyBalance(uid, pb.CoinPassExp)), UpdateTime: proto.String(nowMsStr)},
 		},
-		IsBattle: proto.Bool(false),
+		IsBattle: proto.Bool(isBattle),
 		Birthday: proto.Int32(player.Birthday),
 		RegTime:  proto.Int32(int32(player.CreatedAt)),
 		Content:  proto.String(player.Content),
@@ -423,6 +438,10 @@ func (h *LoginHandler) HandlePlayerLoginGetInfo(uid int32, req *pb.PlayerLoginGe
 		SkinBackGroundDIY:  proto.Int32(player.SkinBGDIY),
 		PvpSeasonRank:      proto.Int32(player.PVPSeasonRank),
 		EquipRemouldEnergy: proto.Int32(h.store.EquipRemouldEnergy(player.UID)),
+	}
+	if isBattle {
+		playerInfo.Host = proto.String(battleHost)
+		playerInfo.Port = proto.Int32(battlePort)
 	}
 	for _, cid := range pb.ExtraCurrencyIDs {
 		if bal := h.store.CurrencyBalance(uid, cid); bal > 0 {
@@ -587,12 +606,26 @@ func (h *LoginHandler) HandlePlayerLoginGetInfo(uid int32, req *pb.PlayerLoginGe
 	}
 
 	// 10023 FunctionPush 复用同一份 openIDs（已在上方计算，禁止二次计算）。
-	// 10118 RequestUrlPush 恒等占位（t104；真源 url/开关待配表，见 OPEN）。
+	// 10118 RequestUrlPush 下发离线代理开关（默认开启，可通过 AGF_OFFLINE_MOH_ENABLED=0 关闭）。
 	return &LoginGetInfoResult{
 		MainACK:           ack,
 		RedPointPush:      &pb.RedPoint_S2C_Push{FunctionType: []int32{}},
 		FunctionPush:      &pb.Function_S2C_Push{Id: openIDs},
 		ModuleRefreshPush: &pb.ModuleRefreshPush{RefreshInfo: homeRefreshInfo},
-		RequestUrlPushRaw: pb.MarshalRequestUrlPush(nil, "", false, 1),
+		RequestUrlPushRaw: pb.MarshalRequestUrlPush(nil, "", IsOfflineMOHEnabled(), 1),
 	}, nil
+}
+
+// IsOfflineMOHEnabled 报告服务端是否启用「离线代理作战（3011）」后台托管。
+// 默认开启；当显式配置环境变量 AGF_OFFLINE_MOH_ENABLED=0/false 时关闭。
+func IsOfflineMOHEnabled() bool {
+	raw := strings.TrimSpace(os.Getenv("AGF_OFFLINE_MOH_ENABLED"))
+	if raw == "" {
+		return true
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return true
+	}
+	return v
 }

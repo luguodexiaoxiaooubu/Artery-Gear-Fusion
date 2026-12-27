@@ -30,6 +30,8 @@ message GetRTAServerInfo_S2C {
     optional int32 rank = 5;
     optional int32 score = 6;
     optional bool isUnlock = 9;
+    optional int32 seasonStart = 10;
+    optional int32 seasonEnd = 11;
 }
 
 message RTALogin {
@@ -65,6 +67,8 @@ message RTAMain_S2C {
     optional int32 drawNum = 10;
     optional bool inRoom = 11;
     optional int32 lastBattleTime = 12;
+    optional int32 seasonStart = 13;
+    optional int32 seasonEnd = 14;
 }
 
 message RTAMatch {

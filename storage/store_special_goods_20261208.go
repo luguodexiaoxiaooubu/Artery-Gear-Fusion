@@ -100,10 +100,24 @@ func applySpecialGoodsRollToEquip(eq *model.PlayerEquip, quality, targetGoldCoun
 	if targetGoldCount > 4 {
 		targetGoldCount = 4
 	}
-	// 先清点现有金色（Intensify==5）副词条，不足则优先将既有非金词条升格到 5 档，
-	// 若总副词条数仍不足目标金条数，再从 5 档合法候选池补齐。
+	star := eq.ExtraQuality
+	if star <= 0 {
+		if def, ok := cfg.GetEquip(eq.TableID); ok && def != nil && def.Star > 0 {
+			star = def.Star
+		}
+	}
+	if star <= 0 {
+		star = config.StrictLegalMaxEquipStar
+	}
+	minStarPID, maxStarPID, hasStarRange := config.CanonicalSubAttrStarRange(star)
+
+	// 先清点现有金色（Intensify==5）副词条，不足则优先将既有非金词条升格到本星级 5 档，
+	// 若总副词条数仍不足目标金条数，再从本星级 5 档标准候选池补齐（排除主属性同枚举）。
 	goldNow := int32(0)
-	usedEnums := make(map[int32]bool, 4)
+	usedEnums := make(map[int32]bool, 5)
+	if eq.MainAttrs != nil && eq.MainAttrs.PropEnum > 0 {
+		usedEnums[eq.MainAttrs.PropEnum] = true
+	}
 	for i := range eq.ExtraAttrs {
 		usedEnums[eq.ExtraAttrs[i].PropEnum] = true
 		if eq.ExtraAttrs[i].Intensify >= specialGoodsGoldTier {
@@ -117,9 +131,16 @@ func applySpecialGoodsRollToEquip(eq *model.PlayerEquip, quality, targetGoldCoun
 		if eq.ExtraAttrs[i].Intensify >= specialGoodsGoldTier {
 			continue
 		}
-		if minV, maxV, ok := cfg.GetSubAttrRange(eq.ExtraAttrs[i].PropID, specialGoodsGoldTier); ok && maxV >= minV && maxV > 0 {
+		pid := eq.ExtraAttrs[i].PropID
+		if !hasStarRange || pid < minStarPID || pid > maxStarPID {
+			if starPID, ok := cfg.SubAttrPropIDForStarAndEnum(star, eq.ExtraAttrs[i].PropEnum); ok {
+				pid = starPID
+			}
+		}
+		if minV, maxV, ok := cfg.GetSubAttrRange(pid, specialGoodsGoldTier); ok && maxV >= minV && maxV > 0 {
 			val := rollRangeInt32(minV, maxV, rnd)
 			if val > 0 {
+				eq.ExtraAttrs[i].PropID = pid
 				eq.ExtraAttrs[i].Intensify = specialGoodsGoldTier
 				eq.ExtraAttrs[i].Value = val
 				goldNow++
@@ -127,7 +148,7 @@ func applySpecialGoodsRollToEquip(eq *model.PlayerEquip, quality, targetGoldCoun
 		}
 	}
 	if goldNow < targetGoldCount && len(eq.ExtraAttrs) < 4 {
-		cands := cfg.SubAttrCandidates(specialGoodsGoldTier)
+		cands := cfg.SubAttrCandidatesForStar(star, specialGoodsGoldTier)
 		for attempt := 0; goldNow < targetGoldCount && len(eq.ExtraAttrs) < 4 && attempt < len(cands)*2+16 && len(cands) > 0; attempt++ {
 			var pid int32
 			if rnd != nil {

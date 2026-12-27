@@ -290,6 +290,42 @@ var skillsFullModPart01Rules = map[int32]SkillFullModifierRule{
 	15004812: {CastDamageAmp: part01TargetGainAmp},
 	15004813: {CastDamageAmp: part01TargetGainAmp},
 	15004814: {CastDamageAmp: part01TargetGainAmp},
+	// 刀狩行光 S3（15005103）：攻击前有 75%/75%/80%/80%/90%/90%/100%/100% 概率对主目标外随机 1 名存活敌方
+	// 施加〈共感领域〉(50051310) 2 回合，使本次 S3 主击当场触发共感反噬；单敌时池为空直接跳过。
+	15005103: {
+		PreCast: func(e *CombatEngine, actor *CombatFighter, sk *CombatSkill, targets []*CombatFighter, _ *SkillExecutionResult) {
+			if e == nil || actor == nil || actor.IsDead || sk == nil {
+				return
+			}
+			var mainTarget *CombatFighter
+			if len(targets) > 0 {
+				mainTarget = targets[0]
+			}
+			var others []*CombatFighter
+			for _, foe := range e.t47LivingFoesLocked(actor) {
+				if foe != nil && !foe.IsDead && foe != mainTarget {
+					others = append(others, foe)
+				}
+			}
+			if len(others) == 0 {
+				return
+			}
+			picked := others[e.rollUniformIndexLocked(actor, int32(len(others)), SkillFWRollAxisTargetSelection, "part01:15005103:empathy-pick", "part01:15005103:empathy-pick", 0)]
+			probs := [8]int32{75, 75, 80, 80, 90, 90, 100, 100}
+			idx := int(sk.SkillLevel) - 1
+			if idx < 0 {
+				idx = 0
+			} else if idx >= len(probs) {
+				idx = len(probs) - 1
+			}
+			e.applyStateWithResistGateLocked(actor, picked, 50051310, probs[idx], 2, stateApplyOptions{
+				Cause:              "part01:15005103:empathy",
+				Label:              "part01:15005103:empathy",
+				LegacyHostile:      true,
+				IncludeAtkSnapshot: true,
+			})
+		},
+	},
 	// 15005314：实机受击减伤（12%/30%）由 attacked_reduction_t299.go 唯一路径按「取最大」结算，
 	// 仅在直接单测调用 skillFullIncomingDRLocked（castSk == nil）时返回对应减伤，绝不在真实命中双乘。
 	15005314: {

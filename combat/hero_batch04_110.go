@@ -117,10 +117,10 @@ func (e *CombatEngine) heroB04LowestHpAlly(actor *CombatFighter) *CombatFighter 
 //
 //	e.heroB04ApplyDamageShieldLocked(actor, sk, damageDealtTotal, res)
 //
-// damageDealtTotal = 本次施放实际 HP 损失合计（护盾吸收已剔除，与 t31 同基量，
+// damageDealtTotal = 本次施放破盾后扣血合计（护盾吸收已剔除、含致死前溢出，与 t31 同基量，
 // engine_skill.go:1098-1101）。载体 state/持续取 ActiveBuffSpecsForSkill 同级 spec
 // （50999701→真实 state，持续 2）；取不到载体或比例 ⇒ fail-closed。
-func (e *CombatEngine) heroB04ApplyDamageShieldLocked(actor *CombatFighter, sk *CombatSkill, damageDealtTotal int32, res *SkillExecutionResult) {
+func (e *CombatEngine) heroB04ApplyDamageShieldLocked(actor *CombatFighter, sk *CombatSkill, damageDealtTotal int64, res *SkillExecutionResult) {
 	if e == nil || actor == nil || actor.IsDead || sk == nil || res == nil {
 		return
 	}
@@ -150,7 +150,7 @@ func (e *CombatEngine) heroB04ApplyDamageShieldLocked(actor *CombatFighter, sk *
 	if target == nil {
 		return
 	}
-	amount := int32(float64(damageDealtTotal)*ratio + 0.5)
+	amount := boundedCombatInt32(float64(damageDealtTotal)*ratio + 0.5)
 	if amount < 1 {
 		return
 	}
@@ -172,7 +172,7 @@ func (e *CombatEngine) heroB04ApplyDamageShieldLocked(actor *CombatFighter, sk *
 //   - Duration<=0（永久）不转移：原文只写「状态」，没有剩余回合语义，沿用通用门，
 //     不在这里另造规则。
 func heroB04StealEligible(mgr *config.ConfigManager, b *CombatBuff) bool {
-	if b == nil || mgr == nil || b.Duration <= 0 || isUnchangingBuffState(b.StateID) {
+	if b == nil || mgr == nil || b.Duration <= 0 || isUnchangingBuffState(b.StateID) || !isDisplayableBuffState(b.StateID) {
 		return false
 	}
 	st, ok := mgr.GetBuffState(b.StateID)
@@ -222,16 +222,13 @@ func (e *CombatEngine) heroB04StealLocked(actor *CombatFighter, sk *CombatSkill,
 	}
 	const stealLimit = 2 // 原文「将目标附带的 2 个增益状态转移」
 	var got []*CombatBuff
-	kept := victim.Buffs[:0]
-	for _, b := range victim.Buffs {
+	e.discardBuffsLocked(victim, func(b *CombatBuff) bool {
 		if len(got) < stealLimit && heroB04StealEligible(mgr, b) {
 			got = append(got, b)
-			continue
+			return true
 		}
-		kept = append(kept, b)
-	}
-	// 原地收缩：只移除被转走条目，其余实例与顺序不变。
-	victim.Buffs = kept
+		return false
+	})
 	if len(got) == 0 {
 		if sk.OverviewID == heroB04RonnieS3Awake {
 			e.heroB04StealFallbackAtkUpLocked(actor)

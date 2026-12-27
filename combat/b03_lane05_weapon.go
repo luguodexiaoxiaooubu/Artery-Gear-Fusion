@@ -458,24 +458,22 @@ func (e *CombatEngine) b03W05ShortenTargetGainsLocked(sk *CombatSkill, targets [
 		if t == nil || t.IsDead {
 			continue
 		}
-		kept := t.Buffs[:0]
 		shortened := 0
-		for _, b := range t.Buffs {
+		e.discardBuffsLocked(t, func(b *CombatBuff) bool {
 			if b == nil {
-				continue
+				return true
 			}
-			if b.Duration > 0 {
+			if b.Duration > 0 && isDisplayableBuffState(b.StateID) {
 				if st, ok := mgr.GetBuffState(b.StateID); ok && st != nil && st.Type == 1 {
 					b.Duration -= int32(n)
 					shortened++
 					if b.Duration <= 0 {
-						continue
+						return true
 					}
 				}
 			}
-			kept = append(kept, b)
-		}
-		t.Buffs = kept
+			return false
+		})
 		if shortened > 0 {
 			e.syncShieldAfterBuffLossLocked(t)
 			log.Printf("[B03] 「缩短目标增益 N 回合」ov=%d target=%s 缩短=%d", sk.OverviewID, t.Name, shortened)

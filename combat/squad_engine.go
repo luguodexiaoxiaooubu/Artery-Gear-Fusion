@@ -444,14 +444,16 @@ func BuildTrialUnitSpec(customID, pos int32, rejectionEnabled bool) *TrialUnitSp
 		name = agCfg.Note
 	}
 
-	baseHP, baseAtk, baseDef, speed := int32(0), int32(0), int32(0), int32(100)
+	baseHP, baseAtk, baseDef, speed := int32(0), int32(0), int32(0), int32(102000)
 	baseCrit, baseCritMul := int32(120), int32(1500)
 	baseAcc, baseRes, baseAppend, baseCounter, baseRemould := int32(0), int32(0), int32(0), int32(0), int32(0)
 	if agCfg != nil {
 		baseHP = agCfg.BaseHP
 		baseAtk = agCfg.BaseAtk
 		baseDef = agCfg.BaseDef
-		speed = agCfg.Speed
+		if agCfg.Speed > 0 {
+			speed = agCfg.Speed
+		}
 		if agCfg.BaseCrit > 0 {
 			baseCrit = agCfg.BaseCrit
 		}
@@ -468,7 +470,9 @@ func BuildTrialUnitSpec(customID, pos int32, rejectionEnabled bool) *TrialUnitSp
 			baseHP = m.BaseHP
 			baseAtk = m.BaseAtk
 			baseDef = m.BaseDef
-			speed = m.Speed
+			if m.Speed > 0 {
+				speed = m.Speed
+			}
 			if m.BaseCrit > 0 {
 				baseCrit = m.BaseCrit
 			}

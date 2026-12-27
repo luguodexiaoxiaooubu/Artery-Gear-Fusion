@@ -108,6 +108,13 @@ type SignDebit struct {
 	Rewards []*pb.Reward
 	// ClaimDay 非空时把该签到组的「工作日」写进存档（12002 SignPush 展示用）。
 	ClaimDay string
+	// ClaimTimeMS 非 0 时显式指定落库毫秒时间戳（用于测试跨日界场景，避免改写全局时钟）；
+	// 0 表示默认取 config.NowCST().UnixMilli()。
+	ClaimTimeMS int64
+	// ResetGroup 为 true 时，在同一把写锁与同一次落盘事务内先清空该玩家
+	// 该 SignID 下的全部历史档位记录，再写入新周期的 Day 并发奖。
+	// 仅用于 28 日每日签到领满一轮后跨日刷新下一周期，不触碰其它 SignID。
+	ResetGroup bool
 }
 
 // SignCommitResult 是 CommitSign 的结果。
@@ -131,7 +138,7 @@ func (s *Store) CommitSign(uid int32, d SignDebit) (SignCommitResult, *model.Pla
 	defer s.mu.Unlock()
 
 	bucket := s.playerSigns[uid]
-	if bucket != nil {
+	if bucket != nil && !d.ResetGroup {
 		if _, dup := bucket[signRecordKey(d.SignID, d.Day)]; dup {
 			return SignCommitAlready, nil
 		}
@@ -150,6 +157,13 @@ func (s *Store) CommitSign(uid int32, d SignDebit) (SignCommitResult, *model.Pla
 		bucket = make(map[int32]*model.PlayerSignRecord)
 		s.playerSigns[uid] = bucket
 	}
+	if d.ResetGroup {
+		for k, existing := range bucket {
+			if existing != nil && existing.SignID == d.SignID {
+				delete(bucket, k)
+			}
+		}
+	}
 	// Time 必须是**真实墙钟毫秒**，与 handler 的 signClaimDay/signRecordClaimDay
 	// 共用 config.NowCST() 的 05:00 CST 日界。（20261202 B6A #28 BLOCKER-2）
 	//
@@ -159,10 +173,14 @@ func (s *Store) CommitSign(uid int32, d SignDebit) (SignCommitResult, *model.Pla
 	// 导致签到记录被算成「明天」，同日幂等失效并可能重复发奖；生产高吞吐同样中招。
 	// PlayerSignRecord.Time 只用于签到时间展示与 signRecordClaimDay 的日界还原，
 	// 不进 10011 updateTime 严格递增链，毫秒字符串格式与存量存档完全兼容。
+	claimMS := d.ClaimTimeMS
+	if claimMS <= 0 {
+		claimMS = config.NowCST().UnixMilli()
+	}
 	rec := &model.PlayerSignRecord{
 		SignID: d.SignID,
 		Day:    d.Day,
-		Time:   strconv.FormatInt(config.NowCST().UnixMilli(), 10),
+		Time:   strconv.FormatInt(claimMS, 10),
 	}
 	bucket[signRecordKey(d.SignID, d.Day)] = rec
 	// 发奖与记账同一次落盘（见 SignDebit.Rewards 注释）。guardOneRewardLocked

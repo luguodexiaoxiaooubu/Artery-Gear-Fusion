@@ -374,6 +374,10 @@ func (g *HTTPGateway) serveEquipCompose(call *httpCall) {
 	}
 	before := g.snapshotPlayerDelta(uid)
 	composeRsp, composeSync := g.equipExtHandler.HandleEquipComposeWithSync(uid, composeReq)
+	if composeRsp != nil && composeRsp.ErrorCode != int32(pb.Err_Success) {
+		log.Printf("[HTTP] EquipCompose(4023) rejected uid=%d master=%d slave=%d type=%d inherit=%v errCode=%d",
+			uid, composeReq.Master, composeReq.Slave, composeReq.Type, composeReq.Inherit, composeRsp.ErrorCode)
+	}
 	call.mainMsgBody, err = pb.MarshalEquipComposeRsp(composeRsp)
 	if err != nil {
 		log.Printf("[HTTP] Failed to marshal EquipCompose_S2C: %v", err)

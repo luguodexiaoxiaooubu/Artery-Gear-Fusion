@@ -638,6 +638,8 @@ type ConfigManager struct {
 	operationFleetPlanOverride   *FleetPlanOverride
 	operationFleetSupplyOverride *FleetSupplyOverride
 	operationFleetPlanRevision   uint64
+	operationRTAOverride         *RTAOperationOverride
+	operationRTARevision         uint64
 }
 
 // configData holds all reloadable configuration tables and derived indexes.

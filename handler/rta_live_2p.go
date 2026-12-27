@@ -93,6 +93,7 @@ type liveRTABattleState struct {
 	reconnectRoundSync [2]bool
 	botTurnCount       int32 // 本局 Bot 实际出招回合计数（供必败认输评估）
 	botEmoteCount      int   // 本局 Bot 已发送表情数（上限 2，避免刷屏）
+	botActInFlight     bool  // 当前正在锁外计算 Bot 战术决策，防止重复派发或并发误触超时
 }
 
 type liveRTARoom struct {
@@ -463,12 +464,15 @@ func (c *RTACoordinator) snapshotBotHistoryLocked(humanUID int32) rtaBotRecentHi
 		return rtaBotRecentHistory{}
 	}
 	return rtaBotRecentHistory{
-		Strategies:   append([]string(nil), h.Strategies...),
-		HeroTableIDs: append([]int32(nil), h.HeroTableIDs...),
+		Lineups:            h.Lineups,
+		Strategies:         append([]string(nil), h.Strategies...),
+		Names:              append([]string(nil), h.Names...),
+		HeroTableIDs:       append([]int32(nil), h.HeroTableIDs...),
+		HumanObservedPicks: append([]int32(nil), h.HumanObservedPicks...),
 	}
 }
 
-func (c *RTACoordinator) recordBotHistoryLocked(humanUID int32, strategy string, picks []model.RTAPick) {
+func (c *RTACoordinator) recordBotHistoryLocked(humanUID int32, strategy string, botName string, picks []model.RTAPick, humanPicks []model.RTAPick) {
 	if c == nil || humanUID <= 0 {
 		return
 	}
@@ -486,7 +490,18 @@ func (c *RTACoordinator) recordBotHistoryLocked(humanUID int32, strategy string,
 			h.Strategies = h.Strategies[:3]
 		}
 	}
+	if botName != "" {
+		nextNames := make([]string, 0, 4)
+		nextNames = append(nextNames, botName)
+		for _, old := range h.Names {
+			if old != "" && old != botName && len(nextNames) < 4 {
+				nextNames = append(nextNames, old)
+			}
+		}
+		h.Names = nextNames
+	}
 	if len(picks) > 0 {
+		h.Lineups.remember(picks)
 		next := make([]int32, 0, len(picks)+len(h.HeroTableIDs))
 		seen := make(map[int32]bool, 12)
 		for _, pk := range picks {
@@ -505,6 +520,26 @@ func (c *RTACoordinator) recordBotHistoryLocked(humanUID int32, strategy string,
 			next = next[:8]
 		}
 		h.HeroTableIDs = next
+	}
+	if len(humanPicks) > 0 {
+		nextH := make([]int32, 0, len(humanPicks)+len(h.HumanObservedPicks))
+		seenH := make(map[int32]bool, 12)
+		for _, pk := range humanPicks {
+			if pk.TableID > 0 && !seenH[pk.TableID] {
+				seenH[pk.TableID] = true
+				nextH = append(nextH, pk.TableID)
+			}
+		}
+		for _, old := range h.HumanObservedPicks {
+			if old > 0 && !seenH[old] {
+				seenH[old] = true
+				nextH = append(nextH, old)
+			}
+		}
+		if len(nextH) > 8 {
+			nextH = nextH[:8]
+		}
+		h.HumanObservedPicks = nextH
 	}
 }
 
@@ -846,6 +881,8 @@ func (h *RTAHandler) liveHandleRTALogin(uid int32, platform string) DomainReply 
 }
 
 func (h *RTAHandler) liveHandleRTAMain(uid int32) DomainReply {
+	now := time.Now().Unix()
+	res := h.resolveRTAState(now)
 	h.ensureInitializedRTA(uid)
 	rta, _ := h.rtaSnapshot(uid)
 	c := h.liveCoord()
@@ -854,33 +891,43 @@ func (h *RTAHandler) liveHandleRTAMain(uid int32) DomainReply {
 	room := c.rooms[rid]
 	inRoom := room != nil && room.status < rtaPhaseEnd
 	c.mu.Unlock()
+	banList := h.rtaEffectiveBanList(rta, res)
 	if rta == nil {
-		return DomainReply{Rsp: pb.BuildRTAMainS2C(int32(pb.Err_Success), 0, 0, 0, nil, 0,
-			rtaSettingInt("initPoint", rtaDefaultInitPoint), 0, rtaSettingInt("placementNum", rtaDefaultPlacementAll), 0, inRoom, 0)}
+		return DomainReply{Rsp: pb.BuildRTAMainS2CWithWindow(int32(pb.Err_Success), 0, 0, 0, banList, 0,
+			rtaSettingInt("initPoint", rtaDefaultInitPoint), 0, rtaSettingInt("placementNum", rtaDefaultPlacementAll), 0, inRoom, 0,
+			int32(res.EffectiveStart), int32(res.EffectiveEnd), h.cfg != nil)}
 	}
 	rank := rta.Rank
 	if r := h.rtaRankOfUID(uid); r > 0 {
 		rank = r
 	}
-	return DomainReply{Rsp: pb.BuildRTAMainS2C(int32(pb.Err_Success),
-		rta.RepeatedWinNum, rta.WinNum, rta.LoseNum, rta.BanList,
+	return DomainReply{Rsp: pb.BuildRTAMainS2CWithWindow(int32(pb.Err_Success),
+		rta.RepeatedWinNum, rta.WinNum, rta.LoseNum, banList,
 		rank, rta.Score, rta.PlacementNum, rta.PlacementAll, rta.DrawNum,
-		inRoom, rta.LastBattleTime)}
+		inRoom, rta.LastBattleTime,
+		int32(res.EffectiveStart), int32(res.EffectiveEnd), h.cfg != nil)}
 }
 
 func (h *RTAHandler) liveHandleRTAMatch(uid int32) DomainReply {
+	now := time.Now().Unix()
+	res := h.resolveRTAState(now)
 	h.ensureInitializedRTA(uid)
 	if !h.store.HasPlayer(uid) {
 		return DomainReply{Rsp: pb.BuildRTAMatchS2C(int32(pb.Err_ParamError), 0)}
 	}
-	if len(h.rtaShadowPool(uid)) < rtaPicksPerSide {
-		log.Printf("[RTA] 300002 uid=%d 机库战姬不足，无法加入匹配", uid)
+	if !res.Open {
+		errCode := rtaMatchClosedErrCode(res)
+		log.Printf("[RTA] 300002 uid=%d 匹配拒回：当前非开放窗 (source=%s err=%d)", uid, res.Source, errCode)
+		return DomainReply{Rsp: pb.BuildRTAMatchS2C(errCode, 0)}
+	}
+	if h.rtaAvailablePickCount(uid, res.BanList) < rtaPicksPerSide {
+		log.Printf("[RTA] 300002 uid=%d 机库可用战姬不足（排除全局禁用 %d 名），无法加入匹配", uid, len(res.BanList))
 		return DomainReply{Rsp: pb.BuildRTAMatchS2C(int32(pb.Err_ParamError), 0)}
 	}
 	rtaSnap, _ := h.rtaSnapshot(uid)
 	myScore := rtaSettingInt("initPoint", rtaDefaultInitPoint)
 	myPlat := "bilibili"
-	seasonID := int32(0)
+	seasonID := res.SeasonID
 	if rtaSnap != nil {
 		if rtaSnap.Score > 0 {
 			myScore = rtaSnap.Score
@@ -888,15 +935,15 @@ func (h *RTAHandler) liveHandleRTAMatch(uid int32) DomainReply {
 		if rtaSnap.Platform != "" {
 			myPlat = rtaSnap.Platform
 		}
-		seasonID = rtaSnap.SeasonID
+		if seasonID == 0 {
+			seasonID = rtaSnap.SeasonID
+		}
 	}
 	if seasonID == 0 && h.cfg != nil {
-		if active, ok := h.cfg.ActiveRTASeason(time.Now().Unix()); ok {
+		if active, ok := h.cfg.ActiveRTASeason(now); ok {
 			seasonID = active.ID
 		}
 	}
-
-	now := time.Now().Unix()
 	c := h.liveCoord()
 	var matchedPushes []rtaPendingPush
 	var replyPush []byte
@@ -974,6 +1021,7 @@ func (h *RTAHandler) liveHandleRTAMatch(uid int32) DomainReply {
 		battleID:      battleID,
 		status:        rtaPhaseEnter,
 		phaseDeadline: now + rtaEnterRoomTimeoutS,
+		systemBans:    append([]int32(nil), res.BanList...),
 		sides:         [2]*liveRTASide{firstSide, secondSide},
 	}
 	c.rooms[roomID] = room
@@ -1134,7 +1182,7 @@ func (h *RTAHandler) liveHandleRTAPreBan(uid int32, body []byte) DomainReply {
 		return DomainReply{Rsp: pb.BuildRTAErrorS2C(int32(pb.Err_ParamError))}
 	}
 	for _, id := range banIDs {
-		if id <= 0 || rtaIntsHas(room.systemBans, id) {
+		if id <= 0 || h.isTableSystemBanned(room.systemBans, id) {
 			c.mu.Unlock()
 			return DomainReply{Rsp: pb.BuildRTAErrorS2C(int32(pb.Err_ParamError))}
 		}
@@ -1461,7 +1509,7 @@ func (h *RTAHandler) liveHandleRTAChangePosition(uid int32, body []byte) DomainR
 				other.botSrc = rtaBotBuildSquadSource(other.botProfile, other.picks)
 			}
 			if other.botProfile != nil {
-				c.recordBotHistoryLocked(mine.uid, other.botProfile.Strategy, other.picks)
+				c.recordBotHistoryLocked(mine.uid, other.botProfile.Strategy, other.botProfile.Name, other.picks, mine.picks)
 			}
 		}
 		if !other.isBot {

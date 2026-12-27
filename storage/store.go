@@ -28,9 +28,10 @@ type Store struct {
 	accountTokens   map[string]string         // accountID -> token
 
 	// Login delivery is shared by the HTTP and TCP gateways for this store.
-	loginInfoMu     sync.RWMutex
-	loginInfoServed map[int32]struct{}
-	signPushDay     map[int32]string
+	loginInfoMu      sync.RWMutex
+	loginInfoServed  map[int32]struct{}
+	chatLoginPending map[int32]struct{}
+	signPushDay      map[int32]string
 
 	tempSessions          map[string]*model.TempSession // token -> TempSession
 	tempSessionsByAccount map[string]*model.TempSession // accountID -> TempSession
@@ -223,6 +224,8 @@ type Store struct {
 	// Wave 2C: 本进程内最新达成 TaskStateCanGet(1) 的任务 ID 队列（uid -> taskID -> struct{}），
 	// 受 s.mu 保护，供网络层 ConsumeNewlyFinishedTaskIDs 消费并推送 8006。
 	newlyFinishedTasks map[int32]map[int32]struct{}
+	// Partial progress awaiting 8003. Transient, guarded by mu, bounded by materialized tasks.
+	partialTaskIDs map[int32]map[int32]struct{}
 
 	// W4-3: 公会周常任务进度/状态变更待推队列（uid -> taskID -> 最新状态副本），
 	// 受 s.mu 保护，供 HTTP/TCP 网关 ConsumeChangedGuildTasks 消费并推 17028 → 17035；

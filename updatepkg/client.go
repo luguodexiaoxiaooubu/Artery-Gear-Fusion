@@ -129,7 +129,11 @@ func (c *Client) normalizedBaseURL() (string, error) {
 	return u, nil
 }
 
-// FetchManifest fetches <BaseURL>/latest.json and verifies its Ed25519 signature.
+// FetchManifest fetches the signed update manifest and verifies its Ed25519 signature.
+// Dual-track resolution: when BaseURL does not already end with "/v2", it tries
+// <BaseURL>/v2/latest.json first (supports Resources/* hotfix bundles) and falls back
+// to <BaseURL>/latest.json ONLY on HTTP 404 (legacy servers/mirrors without v2 track).
+// Non-404 errors, network errors, and invalid signatures never silently downgrade.
 func (c *Client) FetchManifest(ctx context.Context) (*UpdateManifest, error) {
 	baseURL, err := c.normalizedBaseURL()
 	if err != nil {
@@ -141,30 +145,44 @@ func (c *Client) FetchManifest(ctx context.Context) (*UpdateManifest, error) {
 		defer cancel()
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/latest.json", nil)
-	if err != nil {
-		return nil, err
+	var candidates []string
+	if strings.HasSuffix(baseURL, "/v2") {
+		candidates = []string{baseURL + "/latest.json"}
+	} else {
+		candidates = []string{baseURL + "/v2/latest.json", baseURL + "/latest.json"}
 	}
-	req.Header.Set("Cache-Control", "no-cache")
-	req.Header.Set("User-Agent", "AGFNEW-Desktop-Updater/1")
 
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
+	for idx, manifestURL := range candidates {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Cache-Control", "no-cache")
+		req.Header.Set("User-Agent", "AGFNEW-Desktop-Updater/1")
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("获取更新清单失败：HTTP %d", resp.StatusCode)
+		resp, err := c.httpClient().Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode == http.StatusNotFound && idx == 0 && len(candidates) > 1 {
+			_ = resp.Body.Close()
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("获取更新清单失败：HTTP %d", resp.StatusCode)
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, MaxManifestEnvelopeBytes+1))
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("读取更新清单失败: %w", err)
+		}
+		if len(body) > MaxManifestEnvelopeBytes {
+			return nil, errors.New("更新清单超过安全大小上限")
+		}
+		return VerifyEnvelope(body, c.PublicKey, c.ExpectedKeyID)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxManifestEnvelopeBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("读取更新清单失败: %w", err)
-	}
-	if len(body) > MaxManifestEnvelopeBytes {
-		return nil, errors.New("更新清单超过安全大小上限")
-	}
-	return VerifyEnvelope(body, c.PublicKey, c.ExpectedKeyID)
+	return nil, errors.New("获取更新清单失败：HTTP 404")
 }
 
 // BuildPlan inspects local files and returns the exact incremental download plan.

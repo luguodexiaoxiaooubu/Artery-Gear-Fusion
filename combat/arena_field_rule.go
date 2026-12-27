@@ -761,11 +761,9 @@ func (e *CombatEngine) applyFieldStrikeHitLocked(f *CombatFighter, dmg, effID in
 	hpBefore := f.HP
 	lifeBefore := f.Life
 	_, rem := e.absorbShieldLocked(f, dmg, source)
-	hpLoss := rem
-	if hpLoss > f.HP {
-		hpLoss = f.HP
-	}
-	f.HP -= hpLoss
+	loss := settleDamage(f.HP, rem)
+	hpLoss := loss.effective()
+	f.HP = loss.After
 	wireHP := f.HP
 	if f.HP <= 0 {
 		f.HP = 0
@@ -780,8 +778,8 @@ func (e *CombatEngine) applyFieldStrikeHitLocked(f *CombatFighter, dmg, effID in
 			wireHP = f.HP
 		}
 	}
+	e.ensureDamageTelLocked().RecordDamage(nil, f, creditedHit(dmg-rem, hpBefore, rem))
 	if hpLoss > 0 {
-		e.ensureDamageTelLocked().RecordDamage(nil, f, int64(hpLoss))
 		if !f.IsDead {
 			e.removeDowntimeOnDamageLocked(f)
 		}

@@ -820,7 +820,10 @@ func (e *CombatEngine) superCatOnTurnEndLocked(actor *CombatFighter) {
 			cSide, cPos := u.SuperCatBurnDetonateCaster, u.SuperCatBurnDetonatePos
 			u.SuperCatBurnDetonateProb = 0
 			caster := e.teamForSideLocked(cSide)[cPos]
-			skillFullDetonateDOTLocked(e, caster, u, func(stateID int32) bool {
+			// This detonation runs between skills, so there is no 6018
+			// TargetHit to carry its HP change. Publish it once in 6016.
+			beforeHP, beforeShield, life := u.HP, u.Shield, u.Life
+			dealt := skillFullDetonateDOTLocked(e, caster, u, func(stateID int32) bool {
 				mgr := config.GetConfigManager()
 				if mgr == nil {
 					return stateID == scStateBurn
@@ -830,6 +833,20 @@ func (e *CombatEngine) superCatOnTurnEndLocked(actor *CombatFighter) {
 				}
 				return stateID == scStateBurn
 			}, -1, 1.0, nil)
+			if dealt > 0 {
+				hp, shield, loss := postFatalHit(u, beforeHP, life)
+				if loss > 0 {
+					e.queueBuffEffectLocked(buffEffectWire{
+						Side: string(u.Side), Pos: u.Position, EffectID: automaticDOTEffectClean,
+						Param1: float32(loss), Param2: float32(hp), Param3: float32(shield),
+					})
+				} else if shield != beforeShield {
+					e.queueBuffEffectLocked(buffEffectWire{
+						Side: string(u.Side), Pos: u.Position, EffectID: PseudoBuffEffectShield, Param1: float32(shield),
+					})
+				}
+				e.recordBoundaryDeathLocked(u)
+			}
 			if caster != nil && !caster.IsDead && e.superCatRollPermilleLocked(u, prob, "supercat:51300042:spread:prob", 0) {
 				team := e.teamForSideLocked(u.Side)
 				var others []*CombatFighter
@@ -947,13 +964,13 @@ func (e *CombatEngine) superCatApplyOffenseBonus(actor, target *CombatFighter, s
 	if cid == 51300001 {
 		if effMax := target.EffectiveMaxHP(); effMax > 0 {
 			bonusRate := config.GetSuperCatManager().Get51300001Rate(actor.SuperCatSkillLv)
-			dmg += int32(float64(effMax) * bonusRate)
+			dmg = addHitBonus(dmg, boundedCombatInt32(float64(effMax)*bonusRate))
 		}
 	}
 	if cid == 51300002 {
 		if effMax := target.EffectiveMaxHP(); effMax > 0 && float64(target.HP)/float64(effMax) > 0.5 {
 			bonusRate := config.GetSuperCatManager().Get51300002Rate(actor.SuperCatSkillLv)
-			dmg = int32(float64(dmg) * (1.0 + bonusRate))
+			dmg = boundedCombatInt32(float64(dmg) * (1.0 + bonusRate))
 		}
 	}
 
@@ -961,39 +978,39 @@ func (e *CombatEngine) superCatApplyOffenseBonus(actor, target *CombatFighter, s
 	switch cid {
 	case 51300008:
 		if e != nil && e.CurrentActor != actor {
-			dmg = int32(math.Round(float64(dmg) * 1.20))
+			dmg = boundedCombatInt32(math.Round(float64(dmg) * 1.20))
 		}
 	case 51300009:
 		if superCatHasDebuff(target) {
-			dmg = int32(math.Round(float64(dmg) * (1.0 + sc51300009Amp[idx])))
+			dmg = boundedCombatInt32(math.Round(float64(dmg) * (1.0 + sc51300009Amp[idx])))
 		}
 	case 51300011:
 		if superCatHasDebuff(target) {
-			dmg = int32(math.Round(float64(dmg) * (1.0 + sc51300011Amp[idx])))
+			dmg = boundedCombatInt32(math.Round(float64(dmg) * (1.0 + sc51300011Amp[idx])))
 		}
 	case 51300027:
 		if !isGroup {
-			dmg = int32(math.Round(float64(dmg) * (1.0 + sc51300027Single[idx])))
+			dmg = boundedCombatInt32(math.Round(float64(dmg) * (1.0 + sc51300027Single[idx])))
 		}
 	case 51300032:
-		dmg = int32(math.Round(float64(dmg) * (1.0 + sc51300032Amp[idx])))
+		dmg = boundedCombatInt32(math.Round(float64(dmg) * (1.0 + sc51300032Amp[idx])))
 	case 51300046:
 		if st := actor.SuperCatReduceStacks; st > 0 {
 			if st > 3 {
 				st = 3
 			}
-			dmg = int32(math.Round(float64(dmg) * (1.0 + sc51300046DmgAmp[idx]*float64(st))))
+			dmg = boundedCombatInt32(math.Round(float64(dmg) * (1.0 + sc51300046DmgAmp[idx]*float64(st))))
 		}
 	case 51300049:
 		if mhp := actor.EffectiveMaxHP(); mhp > 0 {
-			dmg += int32(float64(mhp) * sc51300049HpBonus[idx])
+			dmg = addHitBonus(dmg, boundedCombatInt32(float64(mhp)*sc51300049HpBonus[idx]))
 			if actor.HP < mhp {
-				lostPct := float64(mhp-actor.HP) / float64(mhp) * 100.0
+				lostPct := float64(int64(mhp)-int64(actor.HP)) / float64(mhp) * 100.0
 				amp := lostPct * 0.004
 				if amp > 0.20 {
 					amp = 0.20
 				}
-				dmg = int32(math.Round(float64(dmg) * (1.0 + amp)))
+				dmg = boundedCombatInt32(math.Round(float64(dmg) * (1.0 + amp)))
 			}
 		}
 	case 51300058:
@@ -1001,12 +1018,12 @@ func (e *CombatEngine) superCatApplyOffenseBonus(actor, target *CombatFighter, s
 			if st > 3 {
 				st = 3
 			}
-			dmg = int32(math.Round(float64(dmg) * (1.0 + sc51300058AtkMul[idx]*float64(st))))
+			dmg = boundedCombatInt32(math.Round(float64(dmg) * (1.0 + sc51300058AtkMul[idx]*float64(st))))
 		}
 	}
 	// 51300013 / 51300034 蓄力"下1次自身攻击伤害提升"
 	if actor.SuperCatNextAtkAmp > 0 {
-		dmg = int32(math.Round(float64(dmg) * (1.0 + actor.SuperCatNextAtkAmp)))
+		dmg = boundedCombatInt32(math.Round(float64(dmg) * (1.0 + actor.SuperCatNextAtkAmp)))
 	}
 	_ = sk
 	return dmg
@@ -1341,6 +1358,7 @@ func (e *CombatEngine) superCatOnAttackedHitLocked(defender, attacker *CombatFig
 			}
 		case 51300033:
 			if wasDeflected && e.superCatRollPermilleLocked(defender, sc51300033CounterProb[idx], "supercat:51300033:counter", 0) {
+				e.observeRTASuperCatLocked(defender, 51300033)
 				e.superCatQueueCounterLocked(defender, attacker, sk, "51300033")
 			}
 		case 51300034:
@@ -1412,6 +1430,7 @@ func (e *CombatEngine) superCatOnAttackedHitLocked(defender, attacker *CombatFig
 				probBps = sc51300015GroupBps[idx]
 			}
 			if e.superCatRollPermyriadLocked(ally, probBps, "supercat:51300015:counter", 0) {
+				e.observeRTASuperCatLocked(ally, 51300015)
 				e.superCatQueueCounterLocked(ally, attacker, sk, "51300015")
 			}
 		}

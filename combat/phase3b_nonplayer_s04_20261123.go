@@ -174,13 +174,7 @@ var phase3bS04Modifiers = map[int32]SkillFullModifierRule{
 					for _, extra := range fresh[want:] {
 						drop[extra] = true
 					}
-					kept := tgt.Buffs[:0]
-					for _, b := range tgt.Buffs {
-						if !drop[b] {
-							kept = append(kept, b)
-						}
-					}
-					tgt.Buffs = kept
+					e.discardBuffsLocked(tgt, func(b *CombatBuff) bool { return drop[b] })
 				} else if len(fresh) < want {
 					sample := fresh[0]
 					e.ensureSameCastStateInstancesLocked(tgt, SameCastInstanceRequest{

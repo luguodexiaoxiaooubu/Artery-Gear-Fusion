@@ -55,11 +55,24 @@ const (
 	SkillTypeSummon int32 = 6
 )
 
+// Both compilation and execution use this family. Multi-stage forms
+// retain their original type and payload when the morph handler executes.
+func specialSkillFamily(t int32) int32 {
+	switch t {
+	case SkillTypeTransform, SkillTypeTransformMulti:
+		return SkillTypeTransform
+	case SkillTypeBossChase, SkillTypeHealRatio, SkillTypeSummon:
+		return t
+	default:
+		return 0
+	}
+}
+
 // IsSpecialSkillType 判断该 skillType 是否需要走 special_skills.go 的分支。
 // 0/1 返回 false（既有路径，零回归）；2..6 返回 true；未知值同样返回 false，
 // 让未知类型自然退回伤害路径而不是被静默吞掉。
 func IsSpecialSkillType(t int32) bool {
-	return t >= SkillTypeTransform && t <= SkillTypeSummon
+	return specialSkillFamily(t) != 0
 }
 
 // isMorphAttackCompositeSkill 判定「变身 + 攻击」复合技能（如修罗 S3 15004603 / 觉醒 15004607）：
@@ -69,7 +82,7 @@ func isMorphAttackCompositeSkill(sk *CombatSkill, boxType int32, rates []float64
 	if sk == nil || sk.IsPassive || boxType != 1 {
 		return false
 	}
-	if sk.SkillType != SkillTypeTransform && sk.SkillType != SkillTypeTransformMulti {
+	if specialSkillFamily(sk.SkillType) != SkillTypeTransform {
 		return false
 	}
 	return len(sk.EvolSkillIDs) > 0 && len(rates) > 0 && segSum > 0
@@ -87,8 +100,8 @@ func (e *CombatEngine) runSpecialSkillLocked(actor *CombatFighter, sk *CombatSki
 	if e.runT42ReviveSkillLocked(actor, sk, targetPos, res) {
 		return true
 	}
-	switch sk.SkillType {
-	case SkillTypeTransform, SkillTypeTransformMulti:
+	switch specialSkillFamily(sk.SkillType) {
+	case SkillTypeTransform:
 		return e.morphLocked(actor, sk, res)
 	case SkillTypeSummon:
 		return e.summonLocked(actor, sk, res)
@@ -780,6 +793,9 @@ func (e *CombatEngine) summonLocked(caster *CombatFighter, sk *CombatSkill, res 
 				"该召唤物不下发。请检查 EnemyData/ArmorgirlData 分片", sp.SummonID, sk.OverviewID, caster.Side, pos)
 			continue
 		}
+		if sk != nil && sk.OverviewID == rosePrincessS2P2 {
+			unit.SuppressPuppeteerRoundEndBuff = true
+		}
 		sideMap[pos] = unit
 		// B8：召唤物必须进本次 6018 的 alivelist —— 客户端只有
 		// ReviveSummonListener → DelayDisplayPatch → MapRoleControl.ChangeRole
@@ -979,7 +995,7 @@ func (e *CombatEngine) bossChaseLocked(actor *CombatFighter, sk *CombatSkill, re
 			reportedDmg = 1
 		}
 		hpBeforeSpecial := t.HP
-		t.HP -= hpDmg
+		t.HP = settleDamage(t.HP, hpDmg).After
 		if t.HP <= 0 {
 			// 追击本身不致死（钳 1），但若目标已带不屈/急救，死亡语义归
 			// resolveFatalOutcomeLocked 口径：HP=1 或 30% 复活，均视为存活。
@@ -1014,39 +1030,23 @@ func (e *CombatEngine) bossChaseLocked(actor *CombatFighter, sk *CombatSkill, re
 
 // randomTargetsLocked 从存活池里按键随机挑 n 个（不足则全给）。
 func (e *CombatEngine) randomTargetsLocked(pool map[int32]*CombatFighter, n int32, actorPos int32) []*CombatFighter {
-	alive := make([]*CombatFighter, 0, len(pool))
-	for _, pos := range SortedAlivePositions(pool) {
-		if f := pool[pos]; f != nil {
-			alive = append(alive, f)
-		}
-	}
-	if len(alive) == 0 {
-		return nil
-	}
 	if n <= 0 {
 		return nil
 	}
-	rt := e.SkillFWLiveLocked()
-	refs := make([]SkillFWActorRef, 0, len(alive))
-	byRef := make(map[SkillFWActorRef]*CombatFighter, len(alive))
-	for _, f := range alive {
-		ref := rt.ActorLocked(f)
-		refs = append(refs, ref)
-		byRef[ref] = f
-	}
-	key := rt.currentRollKeyLocked(nil, SkillFWRollAxisTargetSelection,
-		"legacy:random-targets:actor-pos:"+itoa32(actorPos), 0)
-	selected, issues := rt.RNG.SkillFWChooseTargets(key, refs, n, "legacy:random-targets")
-	if skillFWHasBlockingIssue(issues) {
+	positions := SortedAlivePositions(pool)
+	if len(positions) == 0 {
 		return nil
 	}
-	out := make([]*CombatFighter, 0, len(selected))
-	for _, ref := range selected {
-		if f := byRef[ref]; f != nil {
-			out = append(out, f)
-		}
+	rt := e.SkillFWLiveLocked()
+	var local [12]SkillFWActorRef
+	targets := skillFWTargetPool{local[:0], make(map[SkillFWActorRef]*CombatFighter, len(positions))}
+	for _, pos := range positions {
+		f := pool[pos]
+		targets.add(rt.ActorLocked(f), f)
 	}
-	return out
+	// Keep the per-wave/round identity even when selecting the entire pool.
+	refs := targets.drawLocked(rt, n, "legacy:random-targets:actor-pos:"+itoa32(actorPos), "legacy:random-targets", 0)
+	return targets.fighters(refs)
 }
 
 // singleHitOutcome 单段伤害结果：把伤害值与 DmgType（1=普通, 3=暴击）绑定在结构体中，
@@ -1104,7 +1104,7 @@ func (e *CombatEngine) singleHitDamageWithCritAndKindLocked(actor, target *Comba
 		mitigation *= 1.15
 	}
 	// Phase1B P1-8：单段伤害通道补属性克制增伤（×1.10），与主链路同源且不消耗额外 RNG。
-	if actor != nil && target != nil && !superCatIgnoresElementCounter(actor, target) && elementRelationFor(actor, target) == 1 {
+	if actor != nil && target != nil && e.resolveHitElementRelationLocked(&skillFWLiveCastContext{}, actor, target, sk) == 1 {
 		mitigation *= elementAdvantageMultiplier()
 	}
 	mitigation *= t61PeelMultiplier(actor, target)
@@ -1148,7 +1148,7 @@ func (e *CombatEngine) singleHitDamageWithCritAndKindLocked(actor, target *Comba
 	}
 	dmg := FinalizeMitigatedDamage(float64(atk)*rate*critMul*mitigation, RoundTrunc, true)
 	if rogueFlatBonus > 0 {
-		dmg += rogueFlatBonus
+		dmg = addHitBonus(dmg, rogueFlatBonus)
 	}
 	if e.rogueMod != nil {
 		if rdr := e.rogueIncomingDRLocked(target, actor); rdr > 0 {
@@ -1190,6 +1190,9 @@ func (e *CombatEngine) healRatioLocked(actor *CombatFighter, sk *CombatSkill, ta
 		// 禁疗时 hit 照发 0，非禁疗时 TargetHit 保持经受疗修正后的数值口径。
 		adjustedHeal := int32(0)
 		actual, banned := e.applyFighterHealLocked(actor, t, sk, heal, "heal")
+		if actual > 0 {
+			e.ensureDamageTelLocked().RecordHeal(actor, t, int64(actual))
+		}
 		if !banned {
 			adjustedHeal = e.applyHealReceivedModifiersLocked(t, heal)
 			if actual == 0 {
@@ -1223,6 +1226,9 @@ func (e *CombatEngine) selfHealLocked(actor *CombatFighter, ratio float64) int32
 	}
 	heal = applyHealDoneModifiers(actor, heal)
 	actual, _ := e.applyFighterHealLocked(actor, actor, nil, heal, "heal")
+	if actual > 0 {
+		e.ensureDamageTelLocked().RecordHeal(actor, actor, int64(actual))
+	}
 	return actual
 }
 

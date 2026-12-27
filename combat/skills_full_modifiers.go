@@ -234,19 +234,19 @@ func (e *CombatEngine) applyFighterHealLocked(actor, target *CombatFighter, sk *
 	if maxHP <= 0 {
 		maxHP = target.MaxHP
 	}
-	before := target.HP
-	target.HP += heal
-	if maxHP > 0 && target.HP > maxHP {
-		target.HP = maxHP
+	if maxHP <= 0 {
+		maxHP = math.MaxInt32
 	}
-	actual = target.HP - before
+	healing := settleHealing[int32](target.HP, heal, maxHP)
+	target.HP = healing.After
+	actual = healing.effective()
 	if actual > 0 {
 		if source == "" {
 			source = "heal"
 		}
 		damageTrace{
 			Engine: e, Source: source, Actor: actor, Target: target, Skill: sk, DmgType: 5,
-			Heal: true, HpBefore: before, HpAfter: target.HP,
+			Heal: true, HpBefore: healing.Before, HpAfter: target.HP,
 		}.emit()
 	}
 	return actual, false
@@ -312,9 +312,8 @@ func skillFullDealBonusDamageWithTypeLocked(e *CombatEngine, actor, target *Comb
 	shieldAbsorb, dmg := e.absorbShieldLocked(target, dmg, "bonus")
 	if dmg > 0 {
 		wasAlive := !target.IsDead
-		target.HP -= dmg
-		if target.HP <= 0 {
-			target.HP = 0
+		target.HP = settleDamage(target.HP, dmg).After
+		if target.HP == 0 {
 			target.IsDead = true
 			counted := e.registerKillLocked(target, wasAlive)
 			stillDead := e.finishDeathLocked(target, wasAlive, counted)
@@ -323,18 +322,8 @@ func skillFullDealBonusDamageWithTypeLocked(e *CombatEngine, actor, target *Comb
 			}
 		}
 	}
-	wireHP := target.HP
-	wireShield := target.Shield
-	hpLoss := beforeHP - target.HP
-	if !target.IsDead && target.Life != lifeBefore {
-		// B16: changeTarget 转阶段：旧血条归零，新形态满血由 Patchlist 承接，不泄露新血条 HP 到 TargetHit.FinalHp。
-		wireHP = 0
-		wireShield = 0
-		hpLoss = beforeHP
-	}
-	if hpLoss > 0 {
-		e.ensureDamageTelLocked().RecordDamage(actor, target, int64(hpLoss))
-	}
+	wireHP, wireShield, _ := postFatalHit(target, beforeHP, lifeBefore)
+	e.ensureDamageTelLocked().RecordDamage(actor, target, creditedHit(shieldAbsorb, beforeHP, dmg))
 	damageTrace{
 		Engine: e, Source: "bonus", Actor: actor, Target: target, DmgType: dmgType,
 		ShieldAbsorb: shieldAbsorb, HpBefore: beforeHP, HpAfter: wireHP,
@@ -400,10 +389,7 @@ func skillFullMitigatedRawDamage(raw float64, def int32, pierceFrac float64) int
 		pierceFrac = 1
 	}
 	effDef := float64(def) * (1.0 - pierceFrac)
-	if effDef < 0 {
-		effDef = 0
-	}
-	mitigation := 1.0 - effDef/(effDef+500.0)
+	mitigation := DefenseMitigation(effDef)
 	dmg := int32(raw * mitigation)
 	if dmg < 1 {
 		dmg = 1
@@ -772,6 +758,9 @@ func (e *CombatEngine) skillFullPostHitLocked(actor, target *CombatFighter, sk *
 func (e *CombatEngine) skillFullRunPostCastPreSnapshotLocked(actor *CombatFighter, sk *CombatSkill, targets []*CombatFighter, directKills int, isExtraAction bool, res *SkillExecutionResult) {
 	if e == nil || actor == nil || sk == nil {
 		return
+	}
+	if sk.OverviewID == 15901702 {
+		e.phase3bS03Apply15901702PostCastLocked(actor)
 	}
 	if sk.OverviewID == 15901703 {
 		e.phase3bS03Apply15901703PostCastLocked(actor)

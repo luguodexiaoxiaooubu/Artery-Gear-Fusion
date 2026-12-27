@@ -124,11 +124,7 @@ func t16H3ApplyMainLocked(actor, target *CombatFighter, sk *CombatSkill, res *Sk
 	if res.t16H3Mark == 2 {
 		r *= 2
 	}
-	amount := int32(float64(actor.MaxHP) * r / 100.0)
-	if amount < 0 {
-		amount = 0
-	}
-	return amount, true
+	return skillHealAmount(actor.MaxHP, r/100, 0), true
 }
 
 // t16H3AllAlliesLocked 收尾支：高于阈值时额外为全体己方（含主目标）恢复 Extra%×施放者 MaxHP。
@@ -145,7 +141,7 @@ func (e *CombatEngine) t16H3AllAlliesLocked(actor *CombatFighter, sk *CombatSkil
 	if !ok || sp.Extra <= 0 {
 		return 0
 	}
-	amount := int32(float64(actor.MaxHP) * sp.Extra / 100.0)
+	amount := skillHealAmount(actor.MaxHP, sp.Extra/100, 0)
 	if amount <= 0 {
 		return 0
 	}

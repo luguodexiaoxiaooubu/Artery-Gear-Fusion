@@ -82,7 +82,7 @@ func hpPercentOf(f *CombatFighter) int32 {
 	if f == nil || f.MaxHP <= 0 {
 		return 100
 	}
-	return f.HP * 100 / f.MaxHP
+	return int32(int64(f.HP) * 100 / int64(f.MaxHP))
 }
 
 // aliveAlliesOf 统计与 f 同侧的存活单位数（含 f 自身）。
@@ -385,25 +385,24 @@ func AutoConditionMetFor(f *CombatFighter, cond int32, players, enemies map[int3
 
 // ChooseSkillForWithPlan 按玩家自定义技能方案选招（1007）。
 //
-// 与 ChooseSkillFor 的关系：
-//   - plan 为空 = 玩家未保存方案（或本战姬非出战单位），逐字节沿用 ChooseSkillFor 的
-//     autoOrder 升序规则，行为与 t6 之前完全一致；
-//   - plan 非空 = 按方案 Index 升序尝试，命中第一个「非被动 + 冷却完毕 + 条件满足」的槽位；
-//     未出现在方案里的槽位即被玩家禁用，不会被选中；
-//   - 全部不可用时按客户端保底规则退回 1 技能（普攻），1 技能缺失再退回默认链。
-//
-// enemies 是可选第 4 参（变参只为兼容历史 3 参调用点）：敌方条件（2001xxxx/1008xxxx/
-// 1011xxxx 等）必须有它才能求值，生产路径（network.pickAutoSkill）必须传入 engine.Enemies。
+// An empty plan uses the current equipment. Saved plans can fall back only to a legal basic attack.
 func ChooseSkillForWithPlan(f *CombatFighter, plan []SkillPlanSlot, players map[int32]*CombatFighter, foes ...map[int32]*CombatFighter) *CombatSkill {
 	var enemies map[int32]*CombatFighter
 	if len(foes) > 0 {
 		enemies = foes[0]
 	}
+	return ChooseAutoSkill(f, plan, players, enemies, nil)
+}
+
+// AutoSkillTrace observes the same gate evaluation as the actual selection.
+type AutoSkillTrace func(slot SkillPlanSlot, reason string)
+
+func ChooseAutoSkill(f *CombatFighter, plan []SkillPlanSlot, players, enemies map[int32]*CombatFighter, trace AutoSkillTrace) *CombatSkill {
 	if f == nil || len(f.Skills) == 0 {
 		return nil
 	}
 	if len(plan) == 0 {
-		return ChooseSkillForWithAllies(f, players, 0)
+		plan = EquippedAutoPlan(f)
 	}
 	ordered := make([]SkillPlanSlot, len(plan))
 	copy(ordered, plan)
@@ -414,30 +413,47 @@ func ChooseSkillForWithPlan(f *CombatFighter, plan []SkillPlanSlot, players map[
 		return ordered[i].SkillPos < ordered[j].SkillPos
 	})
 	// t68：5103 技能干扰及 Rogue 106001 下方案里的主动技同样不可执行，只保留普攻槽位。
-	locked := fighterHasSkillLock(f) || (f != nil && f.RogueBasicOnly)
-	for _, slot := range ordered {
+	locked := fighterHasSkillLock(f) || f.RogueBasicOnly
+	try := func(slot SkillPlanSlot, fallback bool) *CombatSkill {
 		sk := resolveSkillSlotForPlan(f, slot.SkillPos)
-		if sk == nil || sk.IsPassive || sk.CurrentCD > 0 || isBattleStartOnlyPseudoActive(sk) {
-			continue
+		reason := ""
+		switch {
+		case sk == nil || sk.IsPassive || isBattleStartOnlyPseudoActive(sk) || (fallback && isNonBasicSkill(sk)):
+			reason = "unavailable"
+		case sk.CurrentCD > 0:
+			reason = "cooldown"
+		case locked && isNonBasicSkill(sk):
+			reason = "locked"
+		case players != nil && !autoAllyAvailable(f, sk, players, enemies):
+			reason = "no_ally"
+		case !skillAffordableForNormalCast(f, sk):
+			reason = "energy"
+		case !CanCastSpecialGate(f, sk):
+			reason = "special_gate"
+		case !AutoConditionMetFor(f, slot.Condition, players, enemies):
+			reason = "condition"
 		}
-		if locked && isNonBasicSkill(sk) {
-			continue
+		if reason != "" {
+			if trace != nil {
+				trace(slot, reason)
+			}
+			return nil
 		}
-		if players != nil && ExcludesSelfAllySkill(sk) && !hasOtherAliveAlly(f, players) {
-			continue
-		}
-		if !skillAffordableForNormalCast(f, sk) {
-			continue
-		}
-		if !AutoConditionMetFor(f, slot.Condition, players, enemies) {
-			continue
+		if trace != nil {
+			if fallback {
+				trace(slot, "basic_fallback")
+			} else {
+				trace(slot, "selected")
+			}
 		}
 		return sk
 	}
-	if basic := resolveSkillSlotForPlan(f, 1); basic != nil && !basic.IsPassive && !isBattleStartOnlyPseudoActive(basic) && skillAffordableForNormalCast(f, basic) {
-		return basic
+	for _, slot := range ordered {
+		if sk := try(slot, false); sk != nil {
+			return sk
+		}
 	}
-	return ChooseSkillForWithAllies(f, players, 0)
+	return try(SkillPlanSlot{SkillPos: 1}, true)
 }
 
 // resolveSkillSlotForPlan 按「技能槽位 SkillPos」解析方案要释放的技能。
@@ -682,6 +698,16 @@ func ChooseTargetsBySelectPriority(units map[int32]*CombatFighter, amount, prior
 		list = append(list, scored{u: u, score: score})
 	}
 	sort.SliceStable(list, func(i, j int) bool {
+		if priority == 1 || priority == 2 {
+			leftCross, rightCross := autoHPCross(list[i].u, list[j].u)
+			if leftCross != rightCross {
+				if priority == 1 {
+					return leftCross < rightCross
+				}
+				return leftCross > rightCross
+			}
+			return list[i].u.Position < list[j].u.Position
+		}
 		if list[i].score != list[j].score {
 			return list[i].score < list[j].score
 		}

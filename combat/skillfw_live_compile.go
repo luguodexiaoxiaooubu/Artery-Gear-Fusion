@@ -640,8 +640,9 @@ func SkillFWLiveCompileInputForSkill(key SkillFWSkillKey, sk *CombatSkill, maxLe
 		effects = append(effects, mkAdopted(SkillFWEffectShield, SkillFWPayload{Shield: &SkillFWAxisPayload{Value: val}}, "Shield", adopt, SkillFWTimingOnCast))
 	}
 	specs := skillFWLiveActiveSpecs(sk)
+	family := specialSkillFamily(sk.SkillType)
 	switch {
-	case (sk.SkillType == SkillTypeTransform || sk.SkillType == SkillTypeTransformMulti) && (len(sk.EvolSkillIDs) > 0 || len(sk.FormSkillIDs) > 0):
+	case family == SkillTypeTransform && (len(sk.EvolSkillIDs) > 0 || len(sk.FormSkillIDs) > 0):
 		// t31：原表 FormSkillIDs-only 形态（Skillsum stParam 三目标、evolSkill 为空）
 		// 与 Evol 形态同属「换 skilllist」，同一 Morph 机制，不新增第二套形态框架。
 		// 若同时挂载了敌方攻击段表（如修罗 S3 15004603 / 15004607），追加 Damage 效果以承载 9 段打击。
@@ -652,16 +653,16 @@ func SkillFWLiveCompileInputForSkill(key SkillFWSkillKey, sk *CombatSkill, maxLe
 		}
 		addStatusForSpecs(specs)
 		addShieldIfNeeded(specs)
-	case sk.SkillType == SkillTypeSummon && len(sk.SummonSpecs) > 0:
+	case family == SkillTypeSummon && len(sk.SummonSpecs) > 0:
 		effects = append(effects, mkVerified(SkillFWEffectSummon, SkillFWPayload{}, "Summon"))
 		addStatusForSpecs(specs)
 		addShieldIfNeeded(specs)
-	case sk.SkillType == SkillTypeHealRatio && sk.HasHealRatio:
+	case family == SkillTypeHealRatio && sk.HasHealRatio:
 		effects = append(effects, mkVerified(SkillFWEffectHeal,
 			SkillFWPayload{Heal: &SkillFWAxisPayload{Value: int64(sk.HealRatio * 1000)}}, "Heal"))
 		addStatusForSpecs(specs)
 		addShieldIfNeeded(specs)
-	case sk.SkillType == SkillTypeBossChase:
+	case family == SkillTypeBossChase:
 		effects = append(effects, mkVerified(SkillFWEffectDamage,
 			SkillFWPayload{Damage: &SkillFWAxisPayload{Value: int64(sk.TotalRate * 1000)}, RawTextNumbers: skillFWLiveRawRates(sk)}, "Damage"))
 		addStatusForSpecs(specs)

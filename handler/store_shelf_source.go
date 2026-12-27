@@ -70,6 +70,7 @@ const (
 	itemTypeRandomGift    = 77 // PROBABILITYBOX 概率箱 → ShowBoxTip
 	itemTypeSmallMoCard   = 78 // SMALLMOCARD 小月卡 → UIGIftPack
 	itemTypeSelfChoose    = 79 // SELFCHPOOSEBOX 自选礼包 → UISelfChoose
+	itemTypeSPFragment    = 83 // SP 战姬碎片货币（1501..1507，用于 63000018 SP 碎片商店）
 )
 
 const (
@@ -239,6 +240,19 @@ func storeUEClickKnown(ue int32) bool {
 func intersectsCurrency(a, b []int32) bool {
 	for _, x := range a {
 		if containsInt(b, x) {
+			return true
+		}
+	}
+	return false
+}
+
+// goodsPricedInSPFragment 判定商品是否以 SP 战姬碎片货币（ItemshowData.type == 83，1501..1507）定价。
+func (h *StoreHandler) goodsPricedInSPFragment(g *config.GoodsConfig) bool {
+	if h == nil || h.cfg == nil || g == nil || len(g.CostID) == 0 {
+		return false
+	}
+	for _, cid := range g.CostID {
+		if show, ok := h.cfg.GetItemShow(cid); ok && show != nil && show.Type == itemTypeSPFragment {
 			return true
 		}
 	}
@@ -466,13 +480,20 @@ func (h *StoreHandler) shelfItemBelongs(storeCfg *config.StoreConfig, kind shelf
 			return false
 		}
 		// 币种必须与本店 CostID 有交集，否则这件商品在本店无法定价或会触发错币种扣款：
-		// 例：63000018 的 CostID={1505,1506,1507} 排除旧版本 SP 币 1501..1504；
+		// 例：63000018（SP 碎片商店）客户端 UIStoreCtrl.SetCurrencyList 仅渲染 3 个顶栏货币格，
+		// 故 StoreData[63000018].costId 只列了最新 3 种碎片 {1505,1506,1507}，而原版 7 位 SP 战姬
+		// （91700001..91700007，对应 ArmorgirlData.spAG==1 与碎片 1501..1507，均具备完整阶梯价）
+		// 各自按商品自身的 costId/stagId 扣对应 SP 碎片（Itemshow.type==83），不应被顶栏 3 格截断；
 		// 63000021 限时补给按当前生效限时补给期（ResolveFleetSupplyAt：默认跟随当前舰队计划实际奖励货币，
 		// 或由 GM 独立指定 1703..1710）动态过滤，不再写死 StoreData 初版静态 CostID=[1703]；
 		// 63000022 常规补给继续使用 {1702}；
 		// 63000001 靠 {1001,1002} 排除 1020/1609/1611 换票项；
 		// 63000020 靠 {1601} 排除 91702001(cost=1002)；63000010 靠 {1002,1073} 排除 1001 项。
-		if storeCfg.ID == config.FleetPlanStoreIDLimited {
+		if storeCfg.ID == 63000018 {
+			if !h.goodsPricedInSPFragment(g) {
+				return false
+			}
+		} else if storeCfg.ID == config.FleetPlanStoreIDLimited {
 			if fleetSupplyCurrencyID > 0 {
 				if !containsInt(g.CostID, fleetSupplyCurrencyID) {
 					return false

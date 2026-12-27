@@ -74,9 +74,9 @@ func skillAllStatusClass(b *CombatBuff, kind string, stateID int32) bool {
 	case "any", "state":
 		return true
 	case "debuff":
-		return debuff
+		return debuff && (stateID > 0 || isDisplayableBuffState(b.StateID))
 	case "buff":
-		return beneficial
+		return beneficial && (stateID > 0 || isDisplayableBuffState(b.StateID))
 	}
 	return false
 }
@@ -100,10 +100,9 @@ func (rt *SkillFWLiveRuntime) skillAllRemoveStatus(owner, target *CombatFighter,
 	if res != nil {
 		cast = res.CastID
 	}
-	kept := target.Buffs[:0]
 	removed := 0
 	removedStates := make([]int32, 0, 2)
-	for _, b := range target.Buffs {
+	rt.State.discardBuffsIntoLocked(target, target.Buffs[:0], func(b *CombatBuff) bool {
 		match := b != nil && (tagged || b.StateID == e.StateID)
 		if match && tagged {
 			meta, known := rt.skillAllStatusMeta(b)
@@ -119,14 +118,12 @@ func (rt *SkillFWLiveRuntime) skillAllRemoveStatus(owner, target *CombatFighter,
 			}
 		}
 		if match && (e.Count < 0 || removed < e.Count) {
-			delete(rt.State.StatusMeta, b)
 			removedStates = append(removedStates, b.StateID)
 			removed++
-			continue
+			return true
 		}
-		kept = append(kept, b)
-	}
-	target.Buffs = kept
+		return false
+	})
 	if removed > 0 {
 		rt.Engine.syncShieldAfterBuffLossLocked(target)
 		// One wire per removed instance, in removal order, using the existing
@@ -162,34 +159,32 @@ func (rt *SkillFWLiveRuntime) skillAllAdjustStatusDuration(owner, target *Combat
 			return 0, issues
 		}
 	}
-	kept := target.Buffs[:0]
 	changed := 0
 	expired := 0
-	for _, b := range target.Buffs {
+	rt.State.discardBuffsIntoLocked(target, target.Buffs[:0], func(b *CombatBuff) bool {
 		if b == nil {
-			continue
+			return true
 		}
 		if b.Duration <= 0 || !skillAllStatusClass(b, e.StatusFilter, e.StateID) || (e.Count > 0 && changed >= e.Count) {
-			kept = append(kept, b)
-			continue
+			return false
 		}
 		changed++
 		if !shorten {
 			b.Duration += turns
-			kept = append(kept, b)
-			continue
+			if rt.State != nil {
+				if meta, ok := rt.State.StatusMeta[b]; ok {
+					rt.State.bindStatusMetaLocked(b, meta)
+				}
+			}
+			return false
 		}
 		b.Duration -= turns
 		if b.Duration <= 0 {
-			if rt.State != nil {
-				delete(rt.State.StatusMeta, b)
-			}
 			expired++
-			continue
+			return true
 		}
-		kept = append(kept, b)
-	}
-	target.Buffs = kept
+		return false
+	})
 	if expired > 0 && rt.Engine != nil {
 		rt.Engine.syncShieldAfterBuffLossLocked(target)
 	}
@@ -366,10 +361,19 @@ func (rt *SkillFWLiveRuntime) skillAllSummon(caster *CombatFighter, e SkillAllEf
 	}
 	rt.Engine.summonLocked(caster, sk, native)
 	created := int64(0)
+	castSkillID := int32(0)
+	if rt.currentResult != nil {
+		castSkillID = rt.currentResult.Plan.Definition.Key.ID
+	} else if native != nil {
+		castSkillID = native.SkillOvID
+	}
 	for pos, old := range before {
 		unit := team[pos]
 		if unit == nil || unit == old {
 			continue
+		}
+		if castSkillID == rosePrincessS2P2 {
+			unit.SuppressPuppeteerRoundEndBuff = true
 		}
 		rt.ActorLocked(unit)
 		if e.SummonCooldown == "ready" {
@@ -454,7 +458,7 @@ func (rt *SkillFWLiveRuntime) skillAllTransferStatus(owner, target *CombatFighte
 		detached := false
 		for i, cur := range holder.Buffs {
 			if cur == b {
-				holder.Buffs = append(holder.Buffs[:i], holder.Buffs[i+1:]...)
+				holder.detachBuffAt(i)
 				detached = true
 				break
 			}
@@ -465,34 +469,12 @@ func (rt *SkillFWLiveRuntime) skillAllTransferStatus(owner, target *CombatFighte
 		// The receiver keeps the existing "same state does not stack" invariant: when
 		// it already holds this StateID the moved instance merges with it by exactly
 		// the refresh rule the normal application path uses (longer Duration wins,
-		// Uses resets to the incoming count, shield takes max, everything else takes
+		// positive Uses replaces the old count, shield takes max, the rest takes
 		// the incoming value), and the provenance entry moves onto the surviving
 		// pointer instead of leaving a stale key behind.
-		if old := skillAllSameState(target, b.StateID); old != nil {
-			if old.Duration > 0 && b.Duration > 0 {
-				if b.Duration > old.Duration {
-					old.Duration = b.Duration
-				}
-			} else {
-				old.Duration = b.Duration
-			}
-			old.IsNew = true
-			old.Mods = b.Mods
-			old.EffectID = b.EffectID
+		if old := transferRefreshTarget(target, b); old != nil {
+			old.refreshPayload(b)
 			shield := isShieldBuffState(b.StateID)
-			if shield {
-				if b.TickValue > old.TickValue {
-					old.TickValue = b.TickValue
-				}
-			} else {
-				old.TickValue = b.TickValue
-			}
-			old.SourceAtkSnapshot = b.SourceAtkSnapshot
-			if b.Uses > 0 {
-				old.Uses = b.Uses
-			}
-			old.SourceSide, old.SourcePos = b.SourceSide, b.SourcePos
-			old.SkipFirstTick = b.SkipFirstTick
 			shieldBefore := target.Shield
 			if shield {
 				// Same acquisition rule as ApplyStatus: the receiver really gains the
@@ -509,7 +491,7 @@ func (rt *SkillFWLiveRuntime) skillAllTransferStatus(owner, target *CombatFighte
 			}
 			if meta, ok := rt.State.StatusMeta[b]; ok {
 				delete(rt.State.StatusMeta, b)
-				rt.State.StatusMeta[old] = meta
+				rt.State.bindStatusMetaLocked(old, meta)
 			}
 		} else {
 			// Presentation: the instance really appears on the receiver, so the
@@ -517,7 +499,7 @@ func (rt *SkillFWLiveRuntime) skillAllTransferStatus(owner, target *CombatFighte
 			// about the instance is rewritten.
 			b.IsNew = true
 			shieldBefore := target.Shield
-			target.Buffs = append(target.Buffs, b)
+			target.attachBuffInstance(b)
 			shield := isShieldBuffState(b.StateID)
 			if shield {
 				// Same gain rule the normal application path uses: the receiver really
@@ -565,12 +547,26 @@ func (rt *SkillFWLiveRuntime) skillAllStampStatusTag(target *CombatFighter, e Sk
 		meta := rt.State.StatusMeta[b]
 		meta.Tag = e.ApplyTag
 		meta.CreatedCast = res.CastID
-		rt.State.StatusMeta[b] = meta
+		rt.State.bindStatusMetaLocked(b, meta)
 	}
 }
 
 // skillAllSameState returns the receiver's instance of one StateID, so a transfer
 // can merge by the existing refresh rule instead of creating a second instance.
+func transferRefreshTarget(f *CombatFighter, incoming *CombatBuff) *CombatBuff {
+	if !isShieldBuffState(incoming.StateID) {
+		return skillAllSameState(f, incoming.StateID)
+	}
+	if !incoming.IndependentInstance {
+		for _, b := range f.Buffs {
+			if b.refreshTarget(incoming) {
+				return b
+			}
+		}
+	}
+	return nil
+}
+
 func skillAllSameState(f *CombatFighter, stateID int32) *CombatBuff {
 	for _, b := range f.Buffs {
 		if b != nil && b.StateID == stateID {

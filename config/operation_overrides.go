@@ -50,6 +50,7 @@ type operationOverridesEnvelope struct {
 	LegacyModes json.RawMessage `json:"legacyModes,omitempty"`
 	FleetPlan   json.RawMessage `json:"fleetPlan,omitempty"`
 	FleetSupply json.RawMessage `json:"fleetSupply,omitempty"`
+	RTA         json.RawMessage `json:"rta,omitempty"`
 }
 
 type operationOverridesDocument struct {
@@ -60,6 +61,7 @@ type operationOverridesDocument struct {
 	LegacyModes *operationLegacyModesDocument `json:"legacyModes,omitempty"`
 	FleetPlan   *FleetPlanOverride            `json:"fleetPlan,omitempty"`
 	FleetSupply *FleetSupplyOverride          `json:"fleetSupply,omitempty"`
+	RTA         *RTAOperationOverride         `json:"rta,omitempty"`
 }
 
 type operationLegacyModesDocument struct {
@@ -73,6 +75,7 @@ type operationLoadState struct {
 	modes       map[operationOverrideKey]string
 	fleetPlan   *FleetPlanOverride
 	fleetSupply *FleetSupplyOverride
+	rta         *RTAOperationOverride
 	needsWrite  bool
 }
 
@@ -99,7 +102,7 @@ func (m *ConfigManager) LoadOperationOverrides(path string) error {
 		return err
 	}
 	if state.needsWrite {
-		if err := persistOperationOverrides(cleanPath, state.modes, state.schedules, state.fleetPlan, state.fleetSupply); err != nil {
+		if err := persistOperationOverrides(cleanPath, state.modes, state.schedules, state.fleetPlan, state.fleetSupply, state.rta); err != nil {
 			return err
 		}
 	}
@@ -110,8 +113,12 @@ func (m *ConfigManager) LoadOperationOverrides(path string) error {
 	m.operationSchedules = state.schedules
 	m.operationFleetPlanOverride = cloneFleetPlanOverride(state.fleetPlan)
 	m.operationFleetSupplyOverride = cloneFleetSupplyOverride(state.fleetSupply)
+	m.operationRTAOverride = cloneRTAOperationOverride(state.rta)
 	if state.fleetPlan == nil && state.fleetSupply == nil {
 		m.operationFleetPlanRevision = 0
+	}
+	if state.rta == nil {
+		m.operationRTARevision = 0
 	}
 	m.operationRevision++
 	return nil
@@ -179,7 +186,7 @@ func (m *ConfigManager) SetOperationSchedule(kind string, id int32, schedule Ope
 	}
 	nextSchedules := cloneOperationSchedules(m.operationSchedules)
 	nextSchedules[key] = schedule
-	if err := persistOperationOverrides(m.operationPath, nextModes, nextSchedules, m.operationFleetPlanOverride, m.operationFleetSupplyOverride); err != nil {
+	if err := persistOperationOverrides(m.operationPath, nextModes, nextSchedules, m.operationFleetPlanOverride, m.operationFleetSupplyOverride, m.operationRTAOverride); err != nil {
 		return err
 	}
 
@@ -261,7 +268,7 @@ func (m *ConfigManager) disableAllSchedules(kind string, ids []int32) (int, int,
 	if changed == 0 {
 		return 0, len(ids), nil
 	}
-	if err := persistOperationOverrides(m.operationPath, nextModes, nextSchedules, m.operationFleetPlanOverride, m.operationFleetSupplyOverride); err != nil {
+	if err := persistOperationOverrides(m.operationPath, nextModes, nextSchedules, m.operationFleetPlanOverride, m.operationFleetSupplyOverride, m.operationRTAOverride); err != nil {
 		return 0, len(ids), err
 	}
 	m.operationModes = nextModes
@@ -294,7 +301,7 @@ func (m *ConfigManager) openAllSchedules(kind string, ids []int32) (int, int, er
 	if changed == 0 {
 		return 0, len(ids), nil
 	}
-	if err := persistOperationOverrides(m.operationPath, nextModes, nextSchedules, m.operationFleetPlanOverride, m.operationFleetSupplyOverride); err != nil {
+	if err := persistOperationOverrides(m.operationPath, nextModes, nextSchedules, m.operationFleetPlanOverride, m.operationFleetSupplyOverride, m.operationRTAOverride); err != nil {
 		return 0, len(ids), err
 	}
 	m.operationModes = nextModes
@@ -390,7 +397,7 @@ func (m *ConfigManager) SetOperationMode(kind string, id int32, mode string) err
 	}
 	nextSchedules := cloneOperationSchedules(m.operationSchedules)
 	nextSchedules[key] = nextSchedule
-	if err := persistOperationOverrides(m.operationPath, nextModes, nextSchedules, m.operationFleetPlanOverride, m.operationFleetSupplyOverride); err != nil {
+	if err := persistOperationOverrides(m.operationPath, nextModes, nextSchedules, m.operationFleetPlanOverride, m.operationFleetSupplyOverride, m.operationRTAOverride); err != nil {
 		return err
 	}
 
@@ -532,6 +539,10 @@ func (m *ConfigManager) readCurrentOperationOverrides(
 	if err != nil {
 		return operationLoadState{}, fmt.Errorf("parse v2 fleetSupply: %w", err)
 	}
+	rtaOverride, err := m.decodeRTAOperationOverride(envelope.RTA)
+	if err != nil {
+		return operationLoadState{}, fmt.Errorf("parse v2 rta: %w", err)
+	}
 
 	needsWrite := !scheduleMapsComplete(defaults, poolSchedules, activitySchedules, worldBossSchedules)
 	return operationLoadState{
@@ -539,6 +550,7 @@ func (m *ConfigManager) readCurrentOperationOverrides(
 		modes:       modes,
 		fleetPlan:   fleetPlan,
 		fleetSupply: fleetSupply,
+		rta:         rtaOverride,
 		needsWrite:  needsWrite,
 	}, nil
 }
@@ -1056,11 +1068,12 @@ func persistOperationOverrides(
 	schedules map[operationOverrideKey]OperationSchedule,
 	fleetPlan *FleetPlanOverride,
 	fleetSupply *FleetSupplyOverride,
+	rta *RTAOperationOverride,
 ) error {
-	if fleetPlan == nil && fleetSupply == nil {
+	if fleetPlan == nil && fleetSupply == nil && rta == nil {
 		return writeOperationOverrides(path, modes, schedules)
 	}
-	return writeOperationOverridesDocumentAtomic(path, modes, schedules, fleetPlan, fleetSupply)
+	return writeOperationOverridesDocumentAtomic(path, modes, schedules, fleetPlan, fleetSupply, rta)
 }
 
 func writeOperationOverridesAtomic(
@@ -1068,7 +1081,7 @@ func writeOperationOverridesAtomic(
 	modes map[operationOverrideKey]string,
 	schedules map[operationOverrideKey]OperationSchedule,
 ) error {
-	return writeOperationOverridesDocumentAtomic(path, modes, schedules, nil, nil)
+	return writeOperationOverridesDocumentAtomic(path, modes, schedules, nil, nil, nil)
 }
 
 func writeOperationOverridesDocumentAtomic(
@@ -1077,6 +1090,7 @@ func writeOperationOverridesDocumentAtomic(
 	schedules map[operationOverrideKey]OperationSchedule,
 	fleetPlan *FleetPlanOverride,
 	fleetSupply *FleetSupplyOverride,
+	rta *RTAOperationOverride,
 ) error {
 	document := operationOverridesDocument{
 		Version:     operationOverridesVersion,
@@ -1085,6 +1099,7 @@ func writeOperationOverridesDocumentAtomic(
 		WorldBosses: make(map[int32]OperationSchedule),
 		FleetPlan:   cloneFleetPlanOverride(fleetPlan),
 		FleetSupply: cloneFleetSupplyOverride(fleetSupply),
+		RTA:         cloneRTAOperationOverride(rta),
 	}
 	for key, schedule := range schedules {
 		switch key.kind {
@@ -1184,6 +1199,8 @@ type OperationOverridesSnapshot struct {
 	fleetPlan         *FleetPlanOverride
 	fleetSupply       *FleetSupplyOverride
 	fleetPlanRevision uint64
+	rta               *RTAOperationOverride
+	rtaRevision       uint64
 }
 
 // SnapshotOperationOverridesForTest returns a defensive copy of the current GM override state.
@@ -1202,6 +1219,8 @@ func (m *ConfigManager) SnapshotOperationOverridesForTest() OperationOverridesSn
 		fleetPlan:         cloneFleetPlanOverride(m.operationFleetPlanOverride),
 		fleetSupply:       cloneFleetSupplyOverride(m.operationFleetSupplyOverride),
 		fleetPlanRevision: m.operationFleetPlanRevision,
+		rta:               cloneRTAOperationOverride(m.operationRTAOverride),
+		rtaRevision:       m.operationRTARevision,
 	}
 }
 
@@ -1220,6 +1239,8 @@ func (m *ConfigManager) RestoreOperationOverridesForTest(snap OperationOverrides
 	m.operationFleetPlanOverride = cloneFleetPlanOverride(snap.fleetPlan)
 	m.operationFleetSupplyOverride = cloneFleetSupplyOverride(snap.fleetSupply)
 	m.operationFleetPlanRevision = snap.fleetPlanRevision
+	m.operationRTAOverride = cloneRTAOperationOverride(snap.rta)
+	m.operationRTARevision = snap.rtaRevision
 }
 
 // ClearOperationOverridesForTest resets GM schedule overrides back to the unloaded config-default state.
@@ -1235,6 +1256,8 @@ func (m *ConfigManager) ClearOperationOverridesForTest() {
 	m.operationModes = nil
 	m.operationFleetPlanOverride = nil
 	m.operationFleetSupplyOverride = nil
+	m.operationRTAOverride = nil
 	m.operationRevision++
 	m.operationFleetPlanRevision = 0
+	m.operationRTARevision = 0
 }

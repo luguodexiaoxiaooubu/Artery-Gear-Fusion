@@ -127,18 +127,10 @@ func (e *CombatEngine) applyActionSelfBuffLocked(side UnitSide, pos int32, spec 
 }
 
 func (e *CombatEngine) newBuffApplicationLocked(side UnitSide, pos int32, stateID int32, sourceSide UnitSide, sourcePos int32) BuffApplicationKey {
-	e.buffApplySeq++
-	application := BuffApplicationKey{
-		SessionID:  e.SessionID,
-		Round:      e.Round,
-		Action:     e.currentActionIdentityLocked(),
-		TargetSide: side,
-		TargetPos:  pos,
-		BuffID:     stateID,
-		SourceSide: sourceSide,
-		SourcePos:  sourcePos,
-		Seq:        e.buffApplySeq,
-	}
+	seq := e.nextBuffSequenceLocked()
+	application := e.buffCastKeyLocked(side, pos, stateID)
+	application.SourceSide, application.SourcePos = sourceSide, sourcePos
+	application.Seq = seq
 	if e.CurrentActor != nil {
 		application.CasterSide = e.CurrentActor.Side
 		application.CasterPos = e.CurrentActor.Position
@@ -168,6 +160,7 @@ func (e *CombatEngine) removeFighterBuffsLocked(f *CombatFighter, reason string,
 			}
 			if e != nil {
 				e.logBuffEventLocked("remove", f, b, reason)
+				e.forgetBuffLocked(b)
 			}
 			continue
 		}
@@ -179,6 +172,7 @@ func (e *CombatEngine) removeFighterBuffsLocked(f *CombatFighter, reason string,
 		return 0
 	}
 	f.Buffs = kept
+	t85SyncFrozenStacks(f)
 	if removedShield {
 		if e != nil {
 			e.syncShieldAfterBuffLossLocked(f)
@@ -192,12 +186,7 @@ func (e *CombatEngine) removeFighterBuffsLocked(f *CombatFighter, reason string,
 			if sourceBest := f.supportRogueShieldBest(); sourceBest > best {
 				best = sourceBest
 			}
-			nonBuff := f.Shield - f.ShieldBuffBacked
-			if nonBuff < 0 {
-				nonBuff = 0
-			}
-			f.Shield = nonBuff + best
-			f.ShieldBuffBacked = best
+			f.replaceShieldBacking(best)
 		}
 	}
 	return removed
@@ -240,6 +229,11 @@ func (e *CombatEngine) applyBuffInternal(side UnitSide, pos int32, spec *BuffSpe
 		SkipFirstTick:       skipFirst,
 		IndependentInstance: spec.IndependentInstance,
 		Application:         application,
+	}
+	if spec.SourceSide != "" && spec.SourcePos > 0 {
+		if src := e.fighterLocked(spec.SourceSide, spec.SourcePos); src != nil {
+			buff.sourceID, buff.sourceShowID = src.ID, src.ShowID
+		}
 	}
 	// t30 B3 / t13 B4：护盾 buff 的唯一生产者。
 	// 护盾类 state（bsInfluence==5099，配表 205 行全 buff_shield 族）走伪效果
@@ -303,52 +297,14 @@ func (e *CombatEngine) applyBuffInternal(side UnitSide, pos int32, spec *BuffSpe
 	// 永久语义（Duration<=0）分支保持原覆盖行为不变，只收敛双正数场景。
 	// 生命周期域隔离：Duration>0（回合制）与 Duration<=0（永久/事件型）绝不互相合并覆写，
 	// IndependentInstance 独立实例绝不与已有同 StateID 实例合并或被外部刷新覆盖。
+	if t85IsFrozenState(spec.StateID) && !t85HasFrozenBuff(f) {
+		f.FrozenStacks = 0
+	}
 	refreshSameState := !isDOTBuffState(spec.StateID) && !spec.IndependentInstance
 	for _, old := range f.Buffs {
-		sameKey := false
-		if old != nil && !old.IndependentInstance {
-			sameLifetime := (old.Duration > 0) == (spec.Duration > 0)
-			if sameLifetime {
-				if spec.StateID != 0 {
-					sameKey = old.StateID == spec.StateID
-				} else {
-					sameKey = old.StateID == 0 && old.Label == spec.Label
-				}
-			}
-		}
-		if refreshSameState && sameKey {
-			if old.Duration > 0 && spec.Duration > 0 {
-				if spec.Duration > old.Duration {
-					old.Duration = spec.Duration
-				}
-			} else {
-				old.Duration = spec.Duration
-			}
-			old.IsNew = true
-			old.Mods = buff.Mods
-			// 刷新时同步结算参数：非 DOT 的同名 buff 重挂必须带着新数值，
-			// 不能只刷新 Duration 而保留旧 TickValue。
-			old.EffectID = spec.EffectID
-			// t13/B4：护盾同名刷新取 max —— 弱盾不得顶掉强盾，也不叠乘
-			//（与 51300004/51300006 的「取 max 不叠乘」同口径）。
-			if isShieldBuffState(spec.StateID) {
-				if spec.TickValue > old.TickValue {
-					old.TickValue = spec.TickValue
-				}
-			} else {
-				old.TickValue = spec.TickValue
-			}
-			old.SourceAtkSnapshot = spec.SourceAtkSnapshot
-			// t29：次数型状态同名刷新 = 次数重置为本次原文给的次数（不叠加、不累加）。
-			if spec.Uses > 0 {
-				old.Uses = spec.Uses
-			}
-			// t250：挑衅刷新时追最新施加者（「攻击添加者」以最后一次施加为准）。
-			old.SourceSide = spec.SourceSide
-			old.SourcePos = spec.SourcePos
+		if refreshSameState && old.refreshTarget(buff) {
+			old.refreshPayload(buff)
 			old.Application = application
-			// 同名刷新与新施加同口径：走 shouldSkipFirstTickLocked 统一裁决。
-			old.SkipFirstTick = skipFirst
 			shieldBefore := f.Shield
 			p1 := e.noteShieldGainLocked(f, spec, old)
 			// t14：支援光环（support-aura）属于常驻属性场，已存在时幂等静默维持，不重复排入飘字特效避免视觉重复施加
@@ -367,7 +323,7 @@ func (e *CombatEngine) applyBuffInternal(side UnitSide, pos int32, spec *BuffSpe
 		}
 	}
 	shieldBefore := f.Shield
-	f.Buffs = append(f.Buffs, buff)
+	f.attachBuffInstance(buff)
 	e.queueBuffEffectLocked(buffEffectWire{
 		Side: string(f.Side), Pos: f.Position, EffectID: spec.EffectID,
 		Param1: e.noteShieldGainLocked(f, spec, buff), Param2: spec.Param2, Param3: spec.Param3,
@@ -380,8 +336,32 @@ func (e *CombatEngine) applyBuffInternal(side UnitSide, pos int32, spec *BuffSpe
 	return true
 }
 
+// Restore already-applied statuses without refresh, resistance rolls, on-gain
+// events or a new shield grant. Split the remaining direct and backed amounts
+// before aging the imported clocks so expiration cannot eat a direct shield.
+func (e *CombatEngine) prepareEncounterBuffsLocked(f *CombatFighter, total, backed int32) {
+	e.removeFighterBuffsLocked(f, "encounter_restore", func(b *CombatBuff) bool { return b.StateID != RejectionBuffStateID })
+	total = max(0, total)
+	backed = min(total, max(0, backed))
+	f.Shield = total - backed
+	f.ShieldBuffBacked = 0
+	f.replaceShieldBacking(backed)
+}
+
+func (e *CombatEngine) admitEncounterBuffLocked(f *CombatFighter, b *CombatBuff) {
+	b.Application = BuffApplicationKey{SessionID: e.SessionID, Seq: e.nextBuffSequenceLocked(), TargetSide: f.Side, TargetPos: f.Position, BuffID: b.StateID, SourceSide: b.SourceSide, SourcePos: b.SourcePos}
+	f.Buffs = append(f.Buffs, b)
+}
+
+// Live statuses compete for the largest backing. Direct grants survive replacement.
+func (f *CombatFighter) replaceShieldBacking(backed int32) {
+	direct := max(0, f.Shield-f.ShieldBuffBacked)
+	f.Shield = boundedHP(int64(direct) + int64(max(0, backed)))
+	f.ShieldBuffBacked = f.Shield - direct
+}
+
 // noteShieldGainLocked 把一次护盾施加落到 CombatFighter.Shield，并返回应下发的
-// parameter1（客户端 CombatActorBase.lua:1365 用它直接覆盖盾量条）。
+// parameter1（客户端 CombatActorBase.lua:1375 用它直接覆盖盾量条）。
 //
 // 语义（t13/B4）：
 //   - 只有护盾族（bsInfluence==5099）走这里，其它 buff 原样返回 spec.Param1；
@@ -400,17 +380,10 @@ func (e *CombatEngine) noteShieldGainLocked(f *CombatFighter, spec *BuffSpec, bu
 	amount := buff.TickValue
 	// 统一保留非 buff 背书护盾（nonBuff，如超猫球直接盾/支援变体盾），
 	// 避免后续施加任意护盾 buff 时覆盖或污染 ShieldBuffBacked。
-	nonBuff := f.Shield - f.ShieldBuffBacked
-	if nonBuff < 0 {
-		nonBuff = 0
-	}
-	if amount > f.ShieldBuffBacked {
-		f.ShieldBuffBacked = amount
-	}
-	f.Shield = nonBuff + f.ShieldBuffBacked
+	f.replaceShieldBacking(max(f.ShieldBuffBacked, amount))
 	// buff 上记录「授予时可见的盾量上限」，受击吸收时由 clipShieldBuffsLocked
 	// 压到真实剩余值；到期重算（buff_tick.go）以它和 ShieldBuffBacked 为准。
-	buff.TickValue = amount
+	buff.TickValue = min(amount, f.ShieldBuffBacked)
 	return float32(f.Shield)
 }
 
@@ -468,4 +441,51 @@ func (e *CombatEngine) fighterLocked(side UnitSide, pos int32) *CombatFighter {
 		return e.Enemies[pos]
 	}
 	return nil
+}
+
+// These operations only manage ownership. Callers keep their own immunity,
+// shield, event and reaction order. A transfer detaches without retiring.
+func (f *CombatFighter) attachBuffInstance(b *CombatBuff) {
+	f.Buffs = append(f.Buffs, b)
+}
+
+func (f *CombatFighter) detachBuffAt(i int) *CombatBuff {
+	b := f.Buffs[i]
+	// A caller may be traversing a pre-transfer snapshot of the holder.
+	f.Buffs = append(f.Buffs[:i:i], f.Buffs[i+1:]...)
+	t85SyncFrozenStacks(f)
+	return b
+}
+
+// Do not create a runtime just to release a legacy status.
+func (e *CombatEngine) existingBuffStateLocked() *SkillFWLiveState {
+	if e == nil || e.skillFWLive == nil {
+		return nil
+	}
+	return e.skillFWLive.State
+}
+
+func (e *CombatEngine) forgetBuffLocked(b *CombatBuff) {
+	if s := e.existingBuffStateLocked(); s != nil {
+		delete(s.StatusMeta, b)
+	}
+}
+
+func (e *CombatEngine) discardBuffsLocked(f *CombatFighter, discard func(*CombatBuff) bool) {
+	e.existingBuffStateLocked().discardBuffsIntoLocked(f, f.Buffs[:0], discard)
+}
+
+// Stable compaction. Use a fresh destination if an outer loop needs the
+// original slice. Legacy callers without a live ledger pass a nil receiver.
+// The predicate decides whether to keep nil slots and which instances expire.
+func (s *SkillFWLiveState) discardBuffsIntoLocked(f *CombatFighter, kept []*CombatBuff, discard func(*CombatBuff) bool) {
+	for _, b := range f.Buffs {
+		if !discard(b) {
+			kept = append(kept, b)
+		} else if s != nil && b != nil {
+			delete(s.StatusMeta, b)
+		}
+	}
+	f.Buffs = kept
+	t85SyncFrozenStacks(f)
 }

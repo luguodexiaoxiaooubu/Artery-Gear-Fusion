@@ -490,8 +490,26 @@ func isBossForWave(bossMark int32, bossMarkKnown bool, pos, isElite int32) bool 
 //     否则新一场首回合可能全员"已行动"而卡死）；
 //   - BattleType **保留**（否则客户端 BattleBorn 的 type 门控会再次跳过出生逻辑）；
 //   - 清空的 StoryTriggered 等半血剧情状态同理复位。
-func (e *CombatEngine) LoadBattle(battleID int32) {
+func (e *CombatEngine) LoadBattle(battleID int32) { e.loadBattle(battleID, false) }
+
+// ContinueMapEncounter is only for a confirmed next battle in the same play.
+// A fresh load, including a retry of a cleared stage, keeps the old reset behavior.
+func (e *CombatEngine) ContinueMapEncounter(battleID int32) {
+	if battleID <= 0 {
+		return
+	}
+	e.loadBattle(battleID, true)
+}
+func (e *CombatEngine) loadBattle(battleID int32, continuing bool) {
 	e.mu.Lock()
+	var previous *EncounterSnapshot
+	if continuing {
+		if e.BattleID == battleID {
+			e.mu.Unlock()
+			return
+		}
+		previous = e.captureEncounterLocked()
+	}
 	e.BattleID = battleID
 	e.Wave = 1
 	// 波次编号从 1 重新开始，保留随编队延续的关卡级标记。
@@ -508,6 +526,7 @@ func (e *CombatEngine) LoadBattle(battleID int32) {
 	e.actedThisRound = make(map[string]bool)
 	e.currentActorGaugeConsumed = false
 	e.extraTurnQueue = nil
+	e.traceResetTurns()
 	e.currentTurnIsExtra = false
 	e.chaseKillCounts = nil
 	// #20：新战局重建 Enemies，历史死亡登记（上一局的 pos 会被新敌人复用）随之失效。
@@ -542,7 +561,10 @@ func (e *CombatEngine) LoadBattle(battleID int32) {
 	e.mu.Lock()
 	// 新敌人入场后先装配本场规则，再派发开局被动。
 	e.SkillFWInstallLiveBattleLocked()
-	e.applyBattleStartPassivesCore()
+	if !e.resumeEncounterStatusesLocked(previous) {
+		e.applyBattleStartPassivesCore()
+	}
+	e.restoreEncounterSupportLocked(previous)
 	e.mu.Unlock()
 }
 

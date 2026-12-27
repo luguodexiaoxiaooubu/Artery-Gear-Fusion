@@ -191,6 +191,12 @@ type GoodsConfig struct {
 	RedPoint      int32        `json:"redPoint"`
 	Gifticon      string       `json:"gifticon"`
 	GiftIconHide  int32        `json:"GiftIconHide"`
+	// GoldNumberMin / RandomPoolLimit / RandomBonusLvl：
+	// 直接由 BYOD 提取出的 GoodsData_Xls.json 读取；若旧版 JSON 缺少这三列，
+	// 加载期由 enrichGoodsStagFromLua 从 GoodsData_Xls.lua 自动补齐。
+	GoldNumberMin   int32        `json:"goldNumberMin"`
+	RandomPoolLimit LooseIntList `json:"randomPoolLimit"`
+	RandomBonusLvl  int32        `json:"randomBonusLvl"`
 }
 
 // spStoreStagCostTable 作为极简测试环境缺失 GoodsData_Xls.lua 时的运行时兜底表
@@ -234,6 +240,30 @@ func enrichGoodsStagFromLua(dir string, goods map[int32]*GoodsConfig) (int, stri
 				g.StagIDs = LooseIntList(ids)
 				g.StagID = ids[0]
 				rowFilled = true
+			}
+		}
+		if g.GoldNumberMin == 0 {
+			if rawMin, has := kv["goldNumberMin"]; has {
+				if vals := looseIntsIn(rawMin); len(vals) > 0 && vals[0] > 0 {
+					g.GoldNumberMin = vals[0]
+					rowFilled = true
+				}
+			}
+		}
+		if len(g.RandomPoolLimit) == 0 {
+			if rawPool, has := kv["randomPoolLimit"]; has {
+				if pools := looseIntsIn(rawPool); len(pools) > 0 {
+					g.RandomPoolLimit = LooseIntList(pools)
+					rowFilled = true
+				}
+			}
+		}
+		if g.RandomBonusLvl == 0 {
+			if rawLvl, has := kv["randomBonusLvl"]; has {
+				if vals := looseIntsIn(rawLvl); len(vals) > 0 && vals[0] > 0 {
+					g.RandomBonusLvl = vals[0]
+					rowFilled = true
+				}
 			}
 		}
 		if rowFilled {
@@ -804,7 +834,7 @@ func (m *ConfigManager) loadP0TablesLockedWithCache(dir string, skipGoods, skipI
 		return fmt.Errorf("GoodsData_Xls is empty: 3002 BuyGoods has no pricing source")
 	}
 	if filled, src := enrichGoodsStagFromLua(dir, goods); filled > 0 {
-		log.Printf("[CONFIG] GoodsData stagId/stagcostAmount 已从 Lua 补齐 %d 行（源 %s）", filled, src)
+		log.Printf("[CONFIG] GoodsData stagId/stagcostAmount/randomMeta 已从 Lua 补齐 %d 行（源 %s）", filled, src)
 	}
 	var stores map[int32]*StoreConfig
 	if err := loadJSONMap(filepath.Join(dir, "StoreData_Xls.json"), &stores); err != nil {

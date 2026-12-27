@@ -41,32 +41,38 @@ func WebFS() fs.FS {
 }
 
 type Options struct {
-	ListenAddr                  string
-	AllowLAN                    bool
-	AllowPortFallback           *bool
-	Token                       string
-	CredentialPath              string
-	BackupDir                   string
-	AuditPath                   string
-	IconDir                     string
-	OnlineCount                 func() int
-	ActiveBattleCount           func() int
-	RuntimeStats                func() RuntimeStatsSnapshot
-	ServerEndpoints             func() RuntimeEndpoints
-	OnlinePlayers               func() []OnlinePlayerSession
-	KickPlayer                  func(uid int32, reason string) bool
-	ListCategoryLogs            func() []CategoryLogEntry
-	ReadCategoryLogTail         func(category string, maxLines int, keyword string) ([]string, error)
-	ListUserLogs                func() []UserLogEntry
-	ReadUserLogTail             func(uid int32, maxLines int, keyword string) ([]string, error)
-	ListBroadcastMailCampaigns  func() []BroadcastMailCampaignView
-	RevokeBroadcastMailCampaign func(campaignID string) error
-	SendBroadcastMail           func(params BroadcastMailSendParams, beforeCommit func() (string, error)) (BroadcastMailSendOutcome, bool, error)
-	NotifyRewards               func(context.Context, int32) DeliveryResult
-	NotifyMail                  func(context.Context, int32)
-	NotifyMailResult            func(context.Context, int32) DeliveryResult
-	NotifyOperations            func(context.Context) DeliveryResult
-	NotifyFleetPlan             func(context.Context) DeliveryResult
+	ListenAddr                   string
+	AllowLAN                     bool
+	LoopbackNoAuth               bool
+	AllowPortFallback            *bool
+	Token                        string
+	CredentialPath               string
+	BackupDir                    string
+	AuditPath                    string
+	IconDir                      string
+	OnlineCount                  func() int
+	ActiveBattleCount            func() int
+	RuntimeStats                 func() RuntimeStatsSnapshot
+	ServerEndpoints              func() RuntimeEndpoints
+	OnlinePlayers                func() []OnlinePlayerSession
+	KickPlayer                   func(uid int32, reason string) bool
+	ListCategoryLogs             func() []CategoryLogEntry
+	ReadCategoryLogTail          func(category string, maxLines int, keyword string) ([]string, error)
+	ListUserLogs                 func() []UserLogEntry
+	ReadUserLogTail              func(uid int32, maxLines int, keyword string) ([]string, error)
+	ListBroadcastMailCampaigns   func() []BroadcastMailCampaignView
+	RevokeBroadcastMailCampaign  func(campaignID string) error
+	SendBroadcastMail            func(params BroadcastMailSendParams, beforeCommit func() (string, error)) (BroadcastMailSendOutcome, bool, error)
+	NotifyRewards                func(context.Context, int32) DeliveryResult
+	NotifyMail                   func(context.Context, int32)
+	NotifyMailResult             func(context.Context, int32) DeliveryResult
+	NotifyOperations             func(context.Context) DeliveryResult
+	NotifyFleetPlan              func(context.Context) DeliveryResult
+	GetLoginAllowlist            func() LoginAllowlistSnapshot
+	UpdateLoginAllowlistSettings func(req LoginAllowlistSettingsRequest) (LoginAllowlistSnapshot, error)
+	UpsertLoginAllowlistAccount  func(req LoginAllowlistAccountRequest) (LoginAllowlistSnapshot, error)
+	DeleteLoginAllowlistAccount  func(account string, clearBindings bool) (LoginAllowlistSnapshot, error)
+	ClearLoginAllowlistDevices   func(account, deviceID string) (LoginAllowlistSnapshot, error)
 }
 
 // DeliverySession describes one authenticated TCP session considered by a GM
@@ -163,6 +169,7 @@ func NewServer(store *storage.Store, cfg *config.ConfigManager, opts Options) (*
 	mux.HandleFunc("/", s.handleStatic)
 	mux.HandleFunc("/styles.css", s.handleStatic)
 	mux.HandleFunc("/app.js", s.handleStatic)
+	mux.HandleFunc("/fonts/Saira-var.woff2", s.handleStatic)
 	s.registerIcons(mux)
 	s.registerPlayers(mux)
 	s.registerOnlinePlayers(mux)
@@ -172,6 +179,7 @@ func NewServer(store *storage.Store, cfg *config.ConfigManager, opts Options) (*
 	s.registerEquip(mux)
 	s.registerOperations(mux)
 	s.registerRuntimeMetrics(mux)
+	s.registerAllowlist(mux)
 	s.mux = mux
 	s.handler = s.protect(mux)
 	return s, nil
@@ -464,6 +472,16 @@ func (s *Server) LocalDesktopHandler() http.Handler {
 	})
 }
 
+// isLoopbackNoAuthRequest reports whether r is eligible for passwordless local access.
+// It is strictly restricted to servers that explicitly opt into LoopbackNoAuth with
+// AllowLAN disabled, and where both Host and the TCP peer RemoteAddr are loopback.
+func (s *Server) isLoopbackNoAuthRequest(r *http.Request) bool {
+	if s == nil || !s.options.LoopbackNoAuth || s.options.AllowLAN || r == nil {
+		return false
+	}
+	return isLoopbackHost(r.Host) && isLoopbackRemoteAddr(r.RemoteAddr)
+}
+
 func (s *Server) protect(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.inflightMu.RLock()
@@ -489,9 +507,15 @@ func (s *Server) protect(next http.Handler) http.Handler {
 			writeError(w, http.StatusForbidden, "origin validation failed")
 			return
 		}
-		if isAPIRequest(r.URL.Path) && !isAuthenticationEndpoint(r.URL.Path) && !s.hasSession(r) {
+		loopbackNoAuth := s.isLoopbackNoAuthRequest(r)
+		if isAPIRequest(r.URL.Path) && !isAuthenticationEndpoint(r.URL.Path) && !loopbackNoAuth && !s.hasSession(r) {
 			writeError(w, http.StatusUnauthorized, "authentication required")
 			return
+		}
+		if loopbackNoAuth && isAPIRequest(r.URL.Path) && r.URL.Path != "/api/session" && !s.hasSession(r) {
+			// Keep a live session cookie in Android WebView CookieManager even after
+			// server restarts or 30m idle so native save export (GmSaveFiles.kt) works.
+			_ = s.createSessionCookie(w, r)
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -515,6 +539,8 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		name = "web/styles.css"
 	case "/app.js":
 		name = "web/app.js"
+	case "/fonts/Saira-var.woff2":
+		name = "web/fonts/Saira-var.woff2"
 	default:
 		writeError(w, http.StatusNotFound, "not found")
 		return
@@ -530,6 +556,8 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	case "web/app.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	case "web/fonts/Saira-var.woff2":
+		w.Header().Set("Content-Type", "font/woff2")
 	default:
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	}

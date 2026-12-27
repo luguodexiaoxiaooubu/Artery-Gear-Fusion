@@ -189,6 +189,9 @@ func skillsFullPart01Rules(key SkillFWSkillKey, sk CombatSkill) (SkillAllRule, b
 	if skillAllPriorPartitionClaims(key, sk) {
 		return SkillAllRule{}, false
 	}
+	if key.ID == lobeliaStoryS3ID {
+		merged = lobeliaStoryRewriteS3Effects(merged)
+	}
 	return SkillAllRule{Effects: merged}, true
 }
 

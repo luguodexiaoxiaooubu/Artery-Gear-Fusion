@@ -125,6 +125,10 @@ func (e *CombatEngine) t114Append22Locked(actor *CombatFighter, sk *CombatSkill,
 	if !attack {
 		return
 	}
+	// 敌方已全灭（如单敌击杀）时不再触发无意义的「灼心复燃」追击。
+	if len(e.t47LivingFoesLocked(actor)) == 0 {
+		return
+	}
 	holder := t12SkillByOverview(actor, t114Append22)
 	if holder == nil {
 		return
@@ -139,7 +143,8 @@ func (e *CombatEngine) t114Append22Locked(actor *CombatFighter, sk *CombatSkill,
 			shieldPct = v
 		}
 	}
-	shieldVal := actor.EffectiveAtk() * shieldPct / 100
+	sourceAtk := actor.EffectiveAtk()
+	shieldVal := boundedHP(int64(sourceAtk) * int64(shieldPct) / 100)
 	if shieldVal > 0 {
 		e.applyBuffLocked(actor.Side, actor.Position, ShieldBuffSpec(buffStateShield, 2, shieldVal, "t114:append22:shield"))
 	}
@@ -151,7 +156,7 @@ func (e *CombatEngine) t114Append22Locked(actor *CombatFighter, sk *CombatSkill,
 			pool = e.Enemies
 		}
 		if foe := pool[pos]; foe != nil && !foe.IsDead {
-			spec := BuffSpecFromConfig(t114BurnStateID, 1)
+			spec := BuffSpecFromConfig(t114BurnStateID, 1).WithSourceAtkSnapshot(sourceAtk)
 			if spec != nil {
 				spec.Label = "t114:append22:burn"
 				spec.SourceSide = actor.Side

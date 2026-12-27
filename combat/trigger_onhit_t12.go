@@ -1,5 +1,12 @@
 package combat
 
+import (
+	"maps"
+	"slices"
+)
+
+var t12ProceedOrder = slices.Sorted(maps.Keys(t12OnHitProceedSkills))
+
 // t12：受击 / 暴击 / 击杀三类「当场触发」族。
 // 族编号与 trigger_death_t12.go 文件头一致（D/E/F/G）。
 //
@@ -86,7 +93,7 @@ func (e *CombatEngine) t12OnHitProceedLocked(victim *CombatFighter) {
 	if victim == nil || victim.IsDead {
 		return
 	}
-	for ovID := range t12OnHitProceedSkills {
+	for _, ovID := range t12ProceedOrder {
 		sk := t12SkillByOverview(victim, ovID)
 		if sk == nil {
 			continue
@@ -172,39 +179,53 @@ func (e *CombatEngine) t12OnHitCounterWithPolicyLocked(victim, attacker *CombatF
 	t12ReduceAllCooldownsLocked(victim, 1)
 }
 
-// t12OnCritTriggerLocked 族 F：攻击触发暴击时推进自身行动条 N%（一次施放一次）。
-func (e *CombatEngine) t12OnCritTriggerLocked(actor *CombatFighter, castCritOccurred bool) {
+// t12OnCritProceedDeltaLocked 族 F：计算攻击触发暴击时应推进自身行动条的比例（供归零后补回，避免被清零吞掉）。
+func (e *CombatEngine) t12OnCritProceedDeltaLocked(actor *CombatFighter, castCritOccurred bool) float32 {
 	if e == nil || actor == nil || actor.IsDead || !castCritOccurred {
-		return
+		return 0
 	}
 	if e.skillFWLive != nil && e.skillFWLive.currentResult != nil &&
 		e.skillFWLive.SkillAllHasActorEventRuleLocked(actor, "after-cast", SkillFWOpGauge) {
-		return
+		return 0
 	}
 	sk := t12SkillByOverview(actor, T12OnCritProceedSkill)
 	if sk == nil {
-		return
+		return 0
 	}
 	pct, ok := t12MatchInt(T12OnCritProceedSkill, sk.SkillLevel, reT12OnCritProceed)
-	if !ok || pct > 100 {
-		return
+	if !ok || pct <= 0 || pct > 100 {
+		return 0
 	}
-	e.addProceedingLocked(actor, float32(pct)/100.0)
+	return float32(pct) / 100.0
 }
 
-// t12KillProceedLocked 族 G：该技能本次施放击杀过目标 → 推进自身行动条 N%。
+// t12OnCritTriggerLocked 族 F：攻击触发暴击时立即推进自身行动条 N%（直接单测及非归零上下文使用）。
+func (e *CombatEngine) t12OnCritTriggerLocked(actor *CombatFighter, castCritOccurred bool) {
+	if delta := e.t12OnCritProceedDeltaLocked(actor, castCritOccurred); delta > 0 {
+		e.addProceedingLocked(actor, delta)
+	}
+}
+
+// t12KillProceedDeltaLocked 族 G：计算该技能本次施放击杀过目标时应推进自身行动条的比例（供归零后补回）。
 // kills 是**本技能本次施放**的击杀数（directKills），因此「若「双刃回旋斩」击杀了目标」
 // 的技能自指条件天然成立，不需要额外的技能归属推导。
-func (e *CombatEngine) t12KillProceedLocked(actor *CombatFighter, sk *CombatSkill, kills int) {
+func (e *CombatEngine) t12KillProceedDeltaLocked(actor *CombatFighter, sk *CombatSkill, kills int) float32 {
 	if e == nil || actor == nil || actor.IsDead || sk == nil || kills <= 0 {
-		return
+		return 0
 	}
 	if sk.OverviewID != T12KillProceedSkill {
-		return
+		return 0
 	}
 	pct, ok := t12MatchInt(T12KillProceedSkill, sk.SkillLevel, reT12KillProceed)
-	if !ok || pct > 100 {
-		return
+	if !ok || pct <= 0 || pct > 100 {
+		return 0
 	}
-	e.addProceedingLocked(actor, float32(pct)/100.0)
+	return float32(pct) / 100.0
+}
+
+// t12KillProceedLocked 族 G：该技能本次施放击杀过目标 → 立即推进自身行动条 N%（直接单测及非归零上下文使用）。
+func (e *CombatEngine) t12KillProceedLocked(actor *CombatFighter, sk *CombatSkill, kills int) {
+	if delta := e.t12KillProceedDeltaLocked(actor, sk, kills); delta > 0 {
+		e.addProceedingLocked(actor, delta)
+	}
 }

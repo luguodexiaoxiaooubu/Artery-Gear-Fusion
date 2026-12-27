@@ -148,32 +148,29 @@ func (e *CombatEngine) t216BattleStartActorLocked(f *CombatFighter) {
 		// 故此处补足至目标值（f.CP < v 时置 v），不无脑 += 导致 009/185 开局翻倍；② 每场战斗开始额外能量仍保持 += v。
 		// A-P0-02：若 SkillAll 已在同一入口先行发过同事件 Resource，则 t216 让位（与 skillall_events.go t216BSDone 双向互斥）。
 		if v, ok := e.t216IntOfLocked(sk.OverviewID, sk.SkillLevel, reT216BSEnergyLevel); ok && f.BaseCP > 0 &&
-			(e.skillFWLive == nil || !e.skillFWLive.SkillAllHasEmittedStartActionLocked(f, sk, "battle-start", 0, SkillFWOpResource)) &&
+			!e.skillFWLive.ownsStartResourceLocked(f, sk, e.Wave, false) &&
 			e.t216BattleStartStampOnce(f, sk.OverviewID, 'b') {
 			f.CP = min(max(f.CP, v), f.BaseCP)
 		}
 		// ② 每场战斗开始额外能量（每波一次）
 		if v, ok := e.t216IntOfLocked(sk.OverviewID, sk.SkillLevel, reT216BSEnergyWave); ok && f.BaseCP > 0 &&
-			(e.skillFWLive == nil || (!e.skillFWLive.SkillAllHasEmittedStartActionLocked(f, sk, "wave-start", e.Wave, SkillFWOpResource) &&
-				!(e.Wave <= 1 && e.skillFWLive.SkillAllHasEmittedStartActionLocked(f, sk, "battle-start", 0, SkillFWOpResource)))) &&
+			!e.skillFWLive.ownsStartResourceLocked(f, sk, e.Wave, true) &&
 			e.t216BattleStartStampOnce(f, sk.OverviewID, 'w') {
 			f.CP = min(f.CP+v, f.BaseCP)
 		}
 		// ③ 战斗开始时推进自身行动条（若已被 t311 Boss 战初句式接管则不再双推）
 		if _, dup := e.t12MatchLocked(sk.OverviewID, sk.SkillLevel, reT311BossPush); !dup {
-			if pct, ok := e.t216FltOfLocked(sk.OverviewID, sk.SkillLevel, reT216BSSelfPush); ok {
-				if e.t216BattleStartStampOnce(f, sk.OverviewID, 'w') {
-					e.addProceedingLocked(f, float32(pct)/100.0)
-				}
-			} else if pct, ok := e.t216FltOfLocked(sk.OverviewID, sk.SkillLevel, reT216BSSelfPushB); ok {
-				if e.t216BattleStartStampOnce(f, sk.OverviewID, 'w') {
-					e.addProceedingLocked(f, float32(pct)/100.0)
-				}
+			pct, ok := e.t216FltOfLocked(sk.OverviewID, sk.SkillLevel, reT216BSSelfPush)
+			if !ok {
+				pct, ok = e.t216FltOfLocked(sk.OverviewID, sk.SkillLevel, reT216BSSelfPushB)
+			}
+			if ok && e.t216BattleStartStampOnce(f, sk.OverviewID, 'w') {
+				e.addProceedingLocked(f, float32(pct)/100.0)
 			}
 		}
 		// ④ 战斗开始时技能冷却减少（若已被 t311 战初减少句式或 SkillAll battle-start CD 接管则不再双减）
 		if _, dup := e.t12MatchLocked(sk.OverviewID, sk.SkillLevel, reT311CDReduce); !dup &&
-			(e.skillFWLive == nil || !e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(f, sk, "battle-start", SkillFWOpCD)) {
+			!e.skillFWLive.SkillAllOwnsInstalledEventActionLocked(f, sk, "battle-start", SkillFWOpCD) {
 			if v, ok := e.t216IntOfLocked(sk.OverviewID, sk.SkillLevel, reT216BSCDReduce); ok {
 				if e.t216BattleStartStampOnce(f, sk.OverviewID, 'w') {
 					for _, slot2 := range t114SortedSlots(f) {
@@ -211,8 +208,7 @@ func (e *CombatEngine) t216AttackedLocked(victim, attacker *CombatFighter, lande
 		// 旧 t216 消费者让位；旧消费无回合上限，二者同发会把 +100 翻倍。只读冻结定义，
 		// 不按技能 ID 硬编码，也不影响未 author 该子句的技能。
 		if pct, ok := e.t216FltOfLocked(sk.OverviewID, sk.SkillLevel, reT216HitAllyPush); ok {
-			owned := e.skillFWLive != nil && e.skillFWLive.SkillAllOwnsT216HitAllyPushLocked(SkillFWLiveSkillKey(victim.usesEnemySkillDefinitions(), sk.OverviewID, sk.SkillLevel), pct)
-			if !owned {
+			if !e.skillFWLive.SkillAllOwnsT216HitAllyPushLocked(SkillFWLiveSkillKey(victim.usesEnemySkillDefinitions(), sk.OverviewID, sk.SkillLevel), pct) {
 				team := e.teamForSideLocked(victim.Side)
 				for _, pos := range combatPositions() {
 					if ally := team[pos]; ally != nil && !ally.IsDead {

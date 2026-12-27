@@ -5,6 +5,7 @@ import (
 	"math"
 	"reflect"
 	"strings"
+	"sync"
 )
 
 var (
@@ -39,25 +40,51 @@ func isCustomWrapperOverT52(fn func(int32) bool) bool {
 	return fn != nil && reflect.ValueOf(fn).Pointer() != defaultT52WrapperPtr
 }
 
-// skillFWBattleSeedOverrideForTest 仅供测试固定某场/全部场战斗 RNG 种子；
-// 生产恒为 nil（#21 的独立每场种子派生语义丝毫不动）。
-var skillFWBattleSeedOverrideForTest func(*CombatEngine) (uint64, bool)
+// Hooks are process-wide test overrides. Keep each registration distinct,
+// including nil (temporarily opt back into normal seed derivation).
+type battleSeedHook struct {
+	fn   func(*CombatEngine) (uint64, bool)
+	prev *battleSeedHook
+}
 
-// SetBattleSeedForTest 仅供 server/tests 使用：注入固定 RNG 种子钩子，返回恢复闭包
-// （t.Cleanup/defer 调用还原）。nil 钩子 / 钩子返回 ok=false 时完全走原
-// skillFWBattleSeed 派生（SessionID+BattleID+UID+playerSide，Batch 5 #21 语义不变）。
+var battleSeedHooks struct {
+	sync.Mutex
+	head *battleSeedHook
+}
+
+func currentBattleSeedHook() *battleSeedHook {
+	battleSeedHooks.Lock()
+	defer battleSeedHooks.Unlock()
+	return battleSeedHooks.head
+}
+
+// SetBattleSeedForTest returns an idempotent cleanup. Removing a registration
+// out of order must not remove or resurrect any other registration.
 func SetBattleSeedForTest(fn func(*CombatEngine) (uint64, bool)) func() {
-	prev := skillFWBattleSeedOverrideForTest
-	skillFWBattleSeedOverrideForTest = fn
-	return func() { skillFWBattleSeedOverrideForTest = prev }
+	battleSeedHooks.Lock()
+	hook := &battleSeedHook{fn: fn, prev: battleSeedHooks.head}
+	battleSeedHooks.head = hook
+	battleSeedHooks.Unlock()
+	return func() {
+		battleSeedHooks.Lock()
+		defer battleSeedHooks.Unlock()
+		for link := &battleSeedHooks.head; *link != nil; link = &(*link).prev {
+			if *link == hook {
+				*link = hook.prev
+				hook.prev = nil
+				return
+			}
+		}
+	}
 }
 
 // skillFWBattleSeed binds a battle RNG to the real battle identity. SessionID is
 // the opaque battle/session identity supplied by the entry point. BattleID and
 // UID keep simultaneous battles from sharing a seed.
 func skillFWBattleSeed(e *CombatEngine) uint64 {
-	if fn := skillFWBattleSeedOverrideForTest; fn != nil {
-		if seed, ok := fn(e); ok {
+	// Snapshot under the mutex, but never invoke a callback under it.
+	if h := currentBattleSeedHook(); h != nil && h.fn != nil {
+		if seed, ok := h.fn(e); ok {
 			return seed
 		}
 	}
@@ -86,7 +113,7 @@ func (rt *SkillFWLiveRuntime) currentRollKeyLocked(target *CombatFighter, axis, 
 		Cause:    cause,
 	}
 	if frame := rt.currentResult; frame != nil && len(frame.Operations) > 0 {
-		operation := frame.Operations[len(frame.Operations)-1]
+		operation := rt.operationLocked(frame)
 		key.Effect = operation.Effect
 		key.InvocationID = operation.InvocationID
 		key.CastOrSettlementID = frame.CastID
@@ -248,6 +275,43 @@ func (e *CombatEngine) rollUniformIndexLocked(target *CombatFighter, population 
 	return idx
 }
 
+// A selection pool preserves input order and the original actor identity.
+// Each caller decides whether duplicates are weighted or suppressed.
+type skillFWTargetPool struct {
+	refs  []SkillFWActorRef
+	byRef map[SkillFWActorRef]*CombatFighter
+}
+
+func (p *skillFWTargetPool) add(ref SkillFWActorRef, f *CombatFighter) {
+	p.refs = append(p.refs, ref)
+	p.byRef[ref] = f
+}
+
+func (p *skillFWTargetPool) drawLocked(rt *SkillFWLiveRuntime, count int32, cause, source string, ordinal uint16) []SkillFWActorRef {
+	if len(p.refs) == 0 {
+		return nil
+	}
+	key := rt.currentRollKeyLocked(nil, SkillFWRollAxisTargetSelection, cause, ordinal)
+	selected, issues := rt.RNG.SkillFWChooseTargets(key, p.refs, count, source)
+	if skillFWHasBlockingIssue(issues) {
+		return nil
+	}
+	return selected
+}
+
+func (p *skillFWTargetPool) fighters(refs []SkillFWActorRef) []*CombatFighter {
+	if refs == nil {
+		return nil
+	}
+	out := make([]*CombatFighter, 0, len(refs))
+	for _, ref := range refs {
+		if f := p.byRef[ref]; f != nil {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 func (e *CombatEngine) chooseRandomFightersLocked(pool []*CombatFighter, count int32, cause, source string) []*CombatFighter {
 	if e == nil || len(pool) == 0 || count <= 0 {
 		return nil
@@ -258,34 +322,18 @@ func (e *CombatEngine) chooseRandomFightersLocked(pool []*CombatFighter, count i
 		return out
 	}
 	rt := e.SkillFWLiveLocked()
-	refs := make([]SkillFWActorRef, 0, len(pool))
-	byRef := make(map[SkillFWActorRef]*CombatFighter, len(pool))
+	var local [12]SkillFWActorRef
+	targets := skillFWTargetPool{local[:0], make(map[SkillFWActorRef]*CombatFighter, len(pool))}
 	for _, f := range pool {
 		if f == nil {
 			continue
 		}
 		ref := rt.ActorLocked(f)
-		if _, exists := byRef[ref]; exists {
-			continue
-		}
-		refs = append(refs, ref)
-		byRef[ref] = f
-	}
-	if len(refs) == 0 {
-		return nil
-	}
-	key := rt.currentRollKeyLocked(nil, SkillFWRollAxisTargetSelection, cause, 0)
-	selected, issues := rt.RNG.SkillFWChooseTargets(key, refs, count, source)
-	if skillFWHasBlockingIssue(issues) {
-		return nil
-	}
-	out := make([]*CombatFighter, 0, len(selected))
-	for _, ref := range selected {
-		if f := byRef[ref]; f != nil {
-			out = append(out, f)
+		if _, exists := targets.byRef[ref]; !exists {
+			targets.add(ref, f)
 		}
 	}
-	return out
+	return targets.fighters(targets.drawLocked(rt, count, cause, source, 0))
 }
 
 func (e *CombatEngine) rollPermIndicesLocked(target *CombatFighter, population, count int, axis, cause, source string) []int {

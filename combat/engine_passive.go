@@ -263,9 +263,13 @@ func (e *CombatEngine) applyBattleStartPassivesCore() {
 	e.b03L04OnBattleStartLocked()
 	// t114 G3：15007711~15007714 战斗开始获得〈过载充能++〉（幂等重挂，见实现注释）。
 	e.t114BattleStartLocked()
+	// t299：纱卡布拉开战时按初始能量刷新攻击力，使开战护盾与攻击加成同步生效。
+	e.t299RefreshCPAtkLocked()
 	// t216 L-BATTLE：关卡开始基础能量 / 每场战斗开始额外能量 / 战斗开始推条 / 战斗开始减 CD。
 	// 自带 (施放者|技能|作用域|波次) 幂等门，ctor/LoadBattle/AdvanceWave 三处重放不会双发。
 	e.t216BattleStartLocked()
+	// 若 t216 战初充能改变了能量，补刷一次使开战首回合前攻击力已与当前 CP 对齐。
+	e.t299RefreshCPAtkLocked()
 	// t103 / 15007904 觉醒首句：每场战斗开始时，使自身受到的下次攻击发生偏斜（每波幂等一次，双侧对称）。
 	e.t103ApplyBattleStartDeflectLocked()
 	// SkillAll battle-start / wave-start typed passive rules (emits only if already installed).

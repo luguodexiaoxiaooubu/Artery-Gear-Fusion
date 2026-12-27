@@ -445,7 +445,7 @@ func (e *CombatEngine) calibSyncAllyMaxHPAurasLocked() {
 	}
 }
 
-// calibApplyBattleStartShieldsLocked grants 115000002 holders a 2-turn Shield = 20% self EffectiveMaxHP once per wave.
+// calibApplyBattleStartShieldsLocked grants 115000002 holders a 2-turn Shield = 20% self EffectiveMaxHP on entry.
 func (e *CombatEngine) calibApplyBattleStartShieldsLocked() {
 	if e == nil || e.passivesDisabled {
 		return
@@ -456,7 +456,7 @@ func (e *CombatEngine) calibApplyBattleStartShieldsLocked() {
 			if f == nil || f.IsDead {
 				continue
 			}
-			if skillFullFighterHoldsSkillLocked(f, 115000002) == nil {
+			if e.retainedWaveAlly(f) || skillFullFighterHoldsSkillLocked(f, 115000002) == nil {
 				continue
 			}
 			if !e.t216BattleStartStampOnce(f, 115000002, 'w') {

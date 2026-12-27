@@ -656,6 +656,8 @@ func (s *Store) Load() error {
 	}
 	sources = append(sources, shardSnaps...)
 	watermarksChanged := s.normalizeIDWatermarksLocked(sources...)
+	// 账号去渠道前缀幂等迁移（如 4_SakuraNight -> SakuraNight），在 token 清理前执行以保留在线会话。
+	s.migrateStripAccountChannelPrefixLocked()
 	// ST-08：清洗悬空（无活玩家）及已被当前 accountTokens 取代的历史 token_to_uid 条目。
 	s.pruneStaleTokensLocked()
 	// t80：分片里的旧 stones 必须在合并后再迁移一次（SQLite 路径的玩家账本来自 shard）。

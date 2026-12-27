@@ -4,24 +4,10 @@ import "sort"
 
 // TargetPriority 自动战斗「目标优先级策略」（t5）。
 //
-// 字段来源（t2 取证 docs/agent_cache/module_notes/autobattle_persistence_strategy_forensics.md）：
-//   - 客户端 AutoConf.bossFilter（client_dump/protos/Msg.proto:700 "optional int32 bossFilter = 2"；
-//     战斗内由 6032 SetAutoConfBoss 的 AutoConf.bossFilter 下发，PlayerAndMall.proto:603）；
-//   - 取值：0/缺省 = 不介入；1 = 优先头目（Boss/精英）；2 = 优先傀儡群（非 Boss 小兵）。
-//
-// 「头目」的服务端既有判定只有 CombatFighter.IsBoss（types.go:225 "BOSS 单位（EnemyData.isElite == 2）"，
-// 由 engine.go:360 isBoss := eCfg.IsElite == 2 填充），本文件不引入新的 boss 判定来源。
-//
-// 优先级次序（同一 rank 内仍以位置升序为唯一确定性次序，与客户端 marklist 同序）：
-//   - 头目优先：rank0 = IsBoss 的存活单位（位置升序） → rank1 = 其余存活单位（位置升序）
-//   - 傀儡优先：rank0 = 非 IsBoss 的存活单位（位置升序） → rank1 = IsBoss 的存活单位（位置升序）
-//   - 不介入：全部 rank0，即既有 ChooseTargets 的位置升序（行为完全不变）。
-//
-// 明确**不**实现的客户端规则（避免臆造行为）：
-//   - 客户端 CombatMainController.lua:2456-2557 的 HP%/最大生命排序（selectAutoPriority 1~4）
-//     服务端历来未实现，本策略只在同 rank 内保留位置升序，不引入生命值排序；
-//   - bossOnly（必杀仅在 Boss 战释放）属于技能门控而非目标选择，不在本策略范围（归技能策略任务）；
-//   - 玩家手选集火目标（6017 selectIndex 路径）不受本策略影响，仍由客户端 targetPos 决定。
+// 6032 AutoConf.bossFilter 对应 6001 AutoConfig.bossFilter。正常关卡由
+// EnemywaveData.bossMark 标识头目，旧数据兜底见 isBossForWave。
+// 自动单体敌技优先尊重有效手选，其次筛类别，最后在合法候选内按技能策略排序。
+// ChooseTargetsByPriority 单独使用时，同一类别内仍按站位升序。
 type TargetPriority int32
 
 const (

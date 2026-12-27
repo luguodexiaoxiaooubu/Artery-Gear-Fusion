@@ -234,10 +234,33 @@ func (h *TaskHandler) BuildTaskListPushWithNewly(uid int32) ([]byte, []int32) {
 		log.Printf("[TASK] uid=%d 8003 marshal 失败: %v", uid, err)
 		return nil, nil
 	}
-	newlyIDs := h.filterVisibleTaskIDs(h.store.ConsumeNewlyFinishedTaskIDs(uid))
+	finished, _ := h.store.ConsumeTaskChanges(uid, true)
+	newlyIDs := h.filterVisibleTaskIDs(finished)
 	log.Printf("[TASK] uid=%d 8003 TaskListPush tasks=%d renown=%d newly=%d bytes=%d",
 		uid, len(infos), len(renown), len(newlyIDs), len(body))
 	return body, newlyIDs
+}
+
+// PendingTaskProgress returns a mergeable 8003 for partial progress only.
+// A completion needs the existing full refresh, including chain and renown data.
+func (h *TaskHandler) PendingTaskProgress(uid int32) ([]byte, []int32) {
+	newly, rows := h.store.ConsumeTaskChanges(uid, false)
+	if len(newly) > 0 {
+		return nil, newly
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	infos := h.buildTaskInfos(h.visibleTaskProgress(uid, rows))
+	if len(infos) == 0 {
+		return nil, nil
+	}
+	body, err := pb.MarshalTaskListPush(infos, nil)
+	if err != nil {
+		log.Printf("[TASK] uid=%d 8003 partial marshal: %v", uid, err)
+		return nil, nil
+	}
+	return body, nil
 }
 
 func (h *TaskHandler) isTaskVisible(taskID int32) bool {
@@ -430,7 +453,7 @@ func (h *TaskHandler) HandleGetTaskReward(uid int32, req *pb.GetTaskReward) ([]b
 	// 8002 已在回包 task[] 中携带全部最新任务进度，消费掉本轮产生的 newlyFinishedTasks，
 	// 防止网关（HTTP appendTaskProgressPush / TCP 收尾）在 8002 或下一条请求上夹带 8003/8006
 	// 触发 UIMissionPush 阻塞任务页签点击。
-	_ = h.store.ConsumeNewlyFinishedTaskIDs(uid)
+	_, _ = h.store.ConsumeTaskChanges(uid, true)
 	infos := h.buildTaskInfos(visible)
 	renown, _ := h.store.RenownSnapshot(uid)
 	if len(renown) == 0 {

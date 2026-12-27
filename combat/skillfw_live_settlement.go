@@ -15,7 +15,7 @@ package combat
 // DOT/HOT 数值仍由既有单目标结算基元写入（t46 宕机解除、t71 支援免伤、t80 无敌、
 // t10 禁疗、护盾族排除、wire 参数、t225 damage trace 全部保持），没有另写第二套
 // DOT 规则，也没有把旧整请求执行器搬进来当 fallback；DOT/HOT 的身份、费用边界、
-// 幂等与“只发生一次”由本结算请求承担。
+// 结算与回合末请求分离。只有已经获得结算机会的周期状态才消耗本次寿命。
 
 import "fmt"
 
@@ -67,8 +67,63 @@ func (rt *SkillFWLiveRuntime) RoundEndKeyLocked(actor *CombatFighter) string {
 	return fmt.Sprintf("roundend:b%d:w%d:r%d:t%d:%s%d", e.BattleID, e.Wave, e.Round, e.roundStartTurnID, actor.Side, actor.Position)
 }
 
-// RunActorRoundEndLocked 是 6019 的唯一生命周期入口：冷却 → DOT/HOT 独立结算 →
-// 状态寿命/到期 → 支援能量/挂起/立场/浮游维护，全部按序作为同一 Settlement 的操作执行。
+// emitTurnEndOnceLocked emits SkillAll "turn-end" at most once per (roundStartTurnID, actor)
+// across the 6019 RunActorRoundEndLocked bus and the selectActorWithExtraLocked fallback bus.
+// Explicit fresh-key RunActorRoundEndLocked calls when roundStartTurnID == 0 (unit tests
+// without selectActorLocked) remain allowed while still stamping (0, ref) so an immediate
+// selectActorWithExtraLocked fallback does not double-emit.
+func (rt *SkillFWLiveRuntime) emitTurnEndOnceLocked(actor *CombatFighter, fromFallback bool) []SkillFWIssue {
+	if rt == nil || rt.Engine == nil || actor == nil {
+		return nil
+	}
+	e := rt.Engine
+	ref := rt.ActorLocked(actor)
+	if rt.lastTurnEndEmitActor == ref && rt.lastTurnEndEmitTurnID == e.roundStartTurnID {
+		if fromFallback || e.roundStartTurnID > 0 {
+			return nil
+		}
+	}
+	rt.lastTurnEndEmitTurnID = e.roundStartTurnID
+	rt.lastTurnEndEmitActor = ref
+	return rt.SkillAllEmitLocked(SkillAllEvent{Name: "turn-end", Causal: "turn-end", Actor: actor, Target: actor}, nil)
+}
+
+// runActorTurnEndFallbackLocked runs SkillAll "turn-end" when a turn advances via
+// selectActorWithExtraLocked without a preceding 6019 RunActorRoundEndLocked settlement.
+// When 6019 has already settled this (roundStartTurnID, actor), or when no installed
+// SkillAll "turn-end" subscriber exists, this is a zero-allocation no-op.
+func (rt *SkillFWLiveRuntime) runActorTurnEndFallbackLocked(actor *CombatFighter) {
+	if rt == nil || rt.Engine == nil || actor == nil || rt.Definitions == nil || rt.Engine.passivesDisabled {
+		return
+	}
+	// roundStartTurnID == 0 means no turn has started through selectActorWithExtraLocked yet
+	// (e.g. a test fixture pre-populated e.CurrentActor before the first selectActorLocked).
+	if rt.Engine.roundStartTurnID == 0 {
+		return
+	}
+	ref := rt.ActorLocked(actor)
+	if rt.lastTurnEndEmitActor == ref && rt.lastTurnEndEmitTurnID == rt.Engine.roundStartTurnID {
+		return
+	}
+	if !rt.hasInstalledEventLocked("turn-end") {
+		return
+	}
+	if rt.currentResult != nil {
+		issues := rt.emitTurnEndOnceLocked(actor, true)
+		rt.currentResult.Issues = append(rt.currentResult.Issues, issues...)
+		return
+	}
+	req := rt.RequestLocked(fmt.Sprintf("skillall:turn-end:%s:%d", actorKey(actor), rt.Engine.roundStartTurnID), SkillFWBoundaryRoundAdvance, actor)
+	req.Targets = []SkillFWActorRef{ref}
+	rt.SkillFWRunSettlementLocked(req, func(*SkillFWLiveRuntime, SkillFWLiveRequest) (SkillFWLivePlan, []SkillFWIssue) {
+		return SkillFWLivePlan{Operations: []SkillFWLiveOperation{{Kind: SkillFWOpTurnEnd, Effect: SkillFWEffectKey{Slot: 1}, Data: SkillFWLiveCooldownStep{}}}}, nil
+	}, func(rt *SkillFWLiveRuntime, _ SkillFWLiveOperation, _ *SkillFWLiveResult) []SkillFWIssue {
+		return rt.emitTurnEndOnceLocked(actor, true)
+	}, func(*SkillFWLiveRuntime, *SkillFWLiveResult) []SkillFWIssue { return nil })
+}
+
+// RunActorRoundEndLocked 只执行回合末事件、状态寿命与支援维护。
+// 冷却与周期数值由 selectActorWithExtraLocked 在持有者回合开始结算。
 func (rt *SkillFWLiveRuntime) RunActorRoundEndLocked(key string, actor *CombatFighter) SkillFWLiveRoundEnd {
 	// The stored request is authoritative for a late duplicate after the engine
 	// has advanced. Do not rebuild it from the next Round/Wave/TurnID.
@@ -113,7 +168,7 @@ func (rt *SkillFWLiveRuntime) RunActorRoundEndLocked(key string, actor *CombatFi
 			switch step := op.Data.(type) {
 			case SkillFWLiveCooldownStep:
 				turnEndSeqBefore = e.buffApplySeq
-				issues := rt.SkillAllEmitLocked(SkillAllEvent{Name: "turn-end", Causal: "turn-end", Actor: actor, Target: actor}, nil)
+				issues := rt.emitTurnEndOnceLocked(actor, false)
 				e.wbEnrageOnFieldTurnEndLocked(actor)
 				e.rogueOnEnemyTurnEndLocked(actor)
 				turnEndSeqAfter = e.buffApplySeq
@@ -140,6 +195,11 @@ func (rt *SkillFWLiveRuntime) RunActorRoundEndLocked(key string, actor *CombatFi
 				pt, gained := rt.AdvanceSupportEnergyLocked()
 				out.Support.Pt, out.Support.EnergyGained = pt, gained
 			case SkillFWLiveSupportPending:
+				// 退场通知只在能携带它的行动包中消费。敌方连动或眩晕空包
+				// 都不能证明客户端收到 24/33。换波、换局另行清理。
+				if e.pendingSupport.automaticExit() {
+					return nil
+				}
 				e.clearPendingSupportLocked()
 			case SkillFWLiveSupportGuard:
 				out.Support.GuardExpired = rt.TickSupportGuardLocked()
@@ -165,8 +225,14 @@ func (rt *SkillFWLiveRuntime) RunActorRoundEndLocked(key string, actor *CombatFi
 // 业务基元），保留自动状态 DOT 通道与表现 wire 入队。
 func (rt *SkillFWLiveRuntime) SettleActorStatusesLocked(actor *CombatFighter) []buffEffectWire {
 	e := rt.Engine
+	if actor == nil {
+		return nil
+	}
+	life := actor.reviveSeq
 	out := e.tickFighterSettlementLocked(actor)
-	out = append(out, e.tickAutomaticStatusDOTLocked(actor)...)
+	if actor.reviveSeq == life {
+		out = append(out, e.tickAutomaticStatusDOTLocked(actor)...)
+	}
 	for _, w := range out {
 		e.queueBuffEffectLocked(w)
 	}

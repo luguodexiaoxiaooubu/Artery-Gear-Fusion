@@ -38,6 +38,7 @@ const (
 	rtaBotProfileDefaultIcon     = int32(4001)
 	rtaBotProfileDefaultLevel    = int32(60)
 	rtaBotProfileGUIDStart       = int32(900001)
+	rtaBotGrandmasterGuildName   = "奥托露娜骑士团"
 
 	rtaBotCarolineTableID = int32(10000023) // 卡罗琳（#114 §2.4：避免放 1 号位防回退路径自指）
 
@@ -59,37 +60,43 @@ type rtaHumanPowerSummary struct {
 	PlacementAll      int32
 }
 
-// rtaBotRecentHistory 记录最近几场单人 RTA 对手用过的策略与战姬表 ID，用于跨局防重复。
+// rtaBotRecentHistory 记录最近几场单人 RTA 对手用过的策略、展示名、己方战姬与人类公开亮牌，用于跨局防重复与公平记忆。
 type rtaBotRecentHistory struct {
-	Strategies   []string
-	HeroTableIDs []int32
+	Lineups            rtaLineupHistory
+	Strategies         []string
+	Names              []string
+	HeroTableIDs       []int32
+	HumanObservedPicks []int32
 }
 
 // rtaBotProfile 保存单场单人 RTA AI 影子对手的只读展示档案与选人构筑状态。
 type rtaBotProfile struct {
-	UID                 int32  // 负数虚拟 UID（由 RTACoordinator 分配，如 -100001）
-	Platform            string // 对齐人类平台（默认 "bilibili"）
-	Name                string // 展示名（如 "拟态演习·终焉矩阵"）
-	GuildName           string
-	Head                int32 // 合法头像框（兜底 2000）
-	Icon                int32 // 合法头像（兜底 4001）
-	Level               int32 // 60
-	Score               int32 // 贴合人类分数展示
-	Rank                int32 // 0（搭配 PlacementNum=0, PlacementAll=10 避免伪造排名/0名）
-	PlacementNum        int32
-	PlacementAll        int32
-	RecentBan           []int32
-	Tier                rtaBotTier                          // 难度档位：0=宗师(Grandmaster/Lv0), 1=巅峰(Apex/Lv5), 2=神域(Mythic/Lv10), 3=新锐(Rookie), 4=精锐(Veteran)
-	Strategy            string                              // 主轴体系标识（8 套协同蓝图、open_meta_wildcard 或 6 套 Apex 蓝图）
-	MatchSeed           int64                               // 局内确定性随机种子（0 表示测试手构无抖动兼容模式）
-	NextGUID            int32                               // 虚拟战姬 GUID 计数器（900001 起）
-	BuildByGUID         map[int32]game.RTABotBuildArchetype // 已选战姬 GUID -> 套装模板
-	SpeedPriorityByGUID map[int32]int                       // 已选战姬 GUID -> 队内配速梯度（1=1速..4=尾速）
-	SlowBuildByGUID     map[int32]bool                      // 已选战姬 GUID -> 是否慢速沉底反击/自拉条构筑
-	MaxSpeedByGUID      map[int32]int32                     // 已选战姬 GUID -> 可选速度上限
-	AdaptiveMaxSpeed    int32                               // 自适应对局速度上限（应用于非慢核单位；0 表示不额外封顶）
-	RecentHeroIDs       []int32                             // 最近对局出现过的战姬表 ID（供跨局选人降权去重）
-	AdaptiveWildcard    bool                                // Apex/Mythic 高段位 ~25% 百搭变阵开关
+	recentLineups         rtaLineupHistory
+	draftSwitched         bool   // one transition per live draft
+	UID                   int32  // 负数虚拟 UID（由 RTACoordinator 分配，如 -100001）
+	Platform              string // 对齐人类平台（默认 "bilibili"）
+	Name                  string // 展示名（如 "白银骑士团参谋"，严格 <= 8 字）
+	GuildName             string
+	Head                  int32 // 合法头像框（兜底 2000）
+	Icon                  int32 // 合法头像（兜底 4001）
+	Level                 int32 // 60
+	Score                 int32 // 贴合人类分数展示
+	Rank                  int32 // 0（搭配 PlacementNum=0, PlacementAll=10 避免伪造排名/0名）
+	PlacementNum          int32
+	PlacementAll          int32
+	RecentBan             []int32
+	Tier                  rtaBotTier                          // 难度档位：0=宗师(Grandmaster/Lv0), 1=巅峰(Apex/Lv5), 2=神域(Mythic/Lv10), 3=新锐(Rookie), 4=精锐(Veteran)
+	Strategy              string                              // 当前战术蓝图或自由选人策略
+	MatchSeed             int64                               // 局内确定性随机种子（0 表示测试手构无抖动兼容模式）
+	NextGUID              int32                               // 虚拟战姬 GUID 计数器（900001 起）
+	BuildByGUID           map[int32]game.RTABotBuildArchetype // 已选战姬 GUID -> 套装模板
+	SpeedPriorityByGUID   map[int32]int                       // 已选战姬 GUID -> 队内配速梯度（1=1速..4=尾速）
+	SlowBuildByGUID       map[int32]bool                      // 已选战姬 GUID -> 是否慢速沉底反击/自拉条构筑
+	MaxSpeedByGUID        map[int32]int32                     // 已选战姬 GUID -> 可选速度上限
+	AdaptiveMaxSpeed      int32                               // 自适应对局速度上限（应用于非慢核单位；0 表示不额外封顶）
+	RecentHeroIDs         []int32                             // 最近对局出现过的战姬表 ID（供跨局选人降权去重）
+	AdaptiveWildcard      bool                                // Apex/Mythic 高段位 ~25% 百搭变阵开关
+	BuildVariantByTableID map[int32]int32                     // 战前由 MatchSeed 锁定的热门战姬合法出装变体（整局只读）
 }
 
 // PlayerCard 把 Bot 档案投影为客户端 RTAPLAYER 卡片结构。
@@ -422,12 +429,14 @@ var rtaBotMetaByID = func() map[int32]rtaBotMetaEntry {
 }()
 
 var rtaBotDisplayNames = []string{
-	"拟态演习·终焉矩阵",
-	"拟态演习·零式协议",
-	"拟态演习·深红回路",
-	"拟态演习·苍穹统御",
-	"拟态演习·星蚀智核",
-	"拟态演习·幻影序列",
+	"白银骑士团参谋",
+	"七武士剑道教官",
+	"净化者特勤队长",
+	"天之刃强袭指挥",
+	"阵线王牌飞行员",
+	"纳诺克斯锻银卫",
+	"锻米尔才思导师",
+	"卫戍特派战术官",
 }
 
 // rtaBotStrategies 包含全部 8 套协同体系蓝图 + 第 9 套全 172 池自由百搭强阵策略。
@@ -549,8 +558,6 @@ func buildRTABotProfileCore(
 	rng := rand.New(rand.NewSource(matchSeed))
 
 	var score int32
-	var name string
-	var guildName string
 	var strategy string
 	var banPool []int32
 
@@ -561,9 +568,7 @@ func buildRTABotProfileCore(
 		if score < rtaDefaultInitPoint {
 			score = rtaDefaultInitPoint
 		}
-		name = rtaBotMythicDisplayNames[rng.Intn(len(rtaBotMythicDisplayNames))]
-		guildName = rtaBotMythicGuildName
-		strategy = pickRTABotStrategyWithAntiRepeat(rng, rtaBotApexStrategies, hist.Strategies)
+		strategy = rtaPickDiversePlan(rng, tier, hist)
 		banPool = append([]int32(nil), rtaBotApexRecentBanPool...)
 	case rtaBotTierApex:
 		delta := int32(rng.Intn(81) + 15) // [+15, +95] 巅峰对手压迫感展示分
@@ -571,9 +576,7 @@ func buildRTABotProfileCore(
 		if score < rtaDefaultInitPoint {
 			score = rtaDefaultInitPoint
 		}
-		name = rtaBotApexDisplayNames[rng.Intn(len(rtaBotApexDisplayNames))]
-		guildName = rtaBotApexGuildName
-		strategy = pickRTABotStrategyWithAntiRepeat(rng, rtaBotApexStrategies, hist.Strategies)
+		strategy = rtaPickDiversePlan(rng, tier, hist)
 		banPool = append([]int32(nil), rtaBotApexRecentBanPool...)
 	case rtaBotTierRookie:
 		delta := int32(rng.Intn(81) - 60) // [-60, +20] 新锐渐进分段展示
@@ -581,9 +584,7 @@ func buildRTABotProfileCore(
 		if score < rtaDefaultInitPoint {
 			score = rtaDefaultInitPoint
 		}
-		name = rtaBotRookieDisplayNames[rng.Intn(len(rtaBotRookieDisplayNames))]
-		guildName = rtaBotRookieGuildName
-		strategy = pickRTABotStrategyWithAntiRepeat(rng, rtaBotStrategies, hist.Strategies)
+		strategy = rtaPickDiversePlan(rng, tier, hist)
 		banPool = append([]int32(nil), rtaBotRecentBanPool...)
 	case rtaBotTierVeteran:
 		delta := int32(rng.Intn(91) - 45) // [-45, +45] 精锐渐进分段展示
@@ -591,9 +592,7 @@ func buildRTABotProfileCore(
 		if score < rtaDefaultInitPoint {
 			score = rtaDefaultInitPoint
 		}
-		name = rtaBotVeteranDisplayNames[rng.Intn(len(rtaBotVeteranDisplayNames))]
-		guildName = rtaBotVeteranGuildName
-		strategy = pickRTABotStrategyWithAntiRepeat(rng, rtaBotStrategies, hist.Strategies)
+		strategy = rtaPickDiversePlan(rng, tier, hist)
 		banPool = append([]int32(nil), rtaBotRecentBanPool...)
 	default: // rtaBotTierGrandmaster
 		delta := int32(rng.Intn(111) - 45) // [-45, +65] 贴合人类当前分段
@@ -601,11 +600,11 @@ func buildRTABotProfileCore(
 		if score < rtaDefaultInitPoint {
 			score = rtaDefaultInitPoint
 		}
-		name = rtaBotDisplayNames[rng.Intn(len(rtaBotDisplayNames))]
-		guildName = "拟态联合战线"
-		strategy = pickRTABotStrategyWithAntiRepeat(rng, rtaBotStrategies, hist.Strategies)
+		strategy = rtaPickDiversePlan(rng, tier, hist)
 		banPool = append([]int32(nil), rtaBotRecentBanPool...)
 	}
+
+	name, guildName, head, icon := pickRTABotIdentity(rng, tier, rtaParentStrategy(strategy), hist.Names)
 
 	rng.Shuffle(len(banPool), func(i, j int) {
 		banPool[i], banPool[j] = banPool[j], banPool[i]
@@ -627,45 +626,52 @@ func buildRTABotProfileCore(
 		}
 	}
 
+	var buildVariants map[int32]int32
+	if tier.isApexOrHigher() && matchSeed != 0 {
+		buildVariants = game.RollRTABotBuildVariantsPreBP(matchSeed)
+	}
 	return &rtaBotProfile{
-		UID:                 botUID,
-		Platform:            platform,
-		Name:                name,
-		GuildName:           guildName,
-		Head:                rtaBotProfileDefaultHead,
-		Icon:                rtaBotProfileDefaultIcon,
-		Level:               rtaBotProfileDefaultLevel,
-		Score:               score,
-		Rank:                0,
-		PlacementNum:        0,
-		PlacementAll:        rtaSettingInt("placementNum", rtaDefaultPlacementAll),
-		RecentBan:           recentBan,
-		Tier:                tier,
-		Strategy:            strategy,
-		MatchSeed:           matchSeed,
-		NextGUID:            rtaBotProfileGUIDStart,
-		BuildByGUID:         make(map[int32]game.RTABotBuildArchetype, 8),
-		SpeedPriorityByGUID: make(map[int32]int, 8),
-		SlowBuildByGUID:     make(map[int32]bool, 8),
-		MaxSpeedByGUID:      make(map[int32]int32, 8),
-		AdaptiveMaxSpeed:    adaptiveMaxSpd,
-		RecentHeroIDs:       recentHeroIDs,
-		AdaptiveWildcard:    adaptiveWildcard,
+		recentLineups:         hist.Lineups,
+		UID:                   botUID,
+		Platform:              platform,
+		Name:                  name,
+		GuildName:             guildName,
+		Head:                  head,
+		Icon:                  icon,
+		Level:                 rtaBotProfileDefaultLevel,
+		Score:                 score,
+		Rank:                  0,
+		PlacementNum:          0,
+		PlacementAll:          rtaSettingInt("placementNum", rtaDefaultPlacementAll),
+		RecentBan:             recentBan,
+		Tier:                  tier,
+		Strategy:              strategy,
+		MatchSeed:             matchSeed,
+		NextGUID:              rtaBotProfileGUIDStart,
+		BuildByGUID:           make(map[int32]game.RTABotBuildArchetype, 8),
+		SpeedPriorityByGUID:   make(map[int32]int, 8),
+		SlowBuildByGUID:       make(map[int32]bool, 8),
+		MaxSpeedByGUID:        make(map[int32]int32, 8),
+		AdaptiveMaxSpeed:      adaptiveMaxSpd,
+		RecentHeroIDs:         recentHeroIDs,
+		AdaptiveWildcard:      adaptiveWildcard,
+		BuildVariantByTableID: buildVariants,
 	}
 }
 
 // rtaBotBPContext 为 BP 各阶段决策的只读输入上下文（不包含任何 store 引用）。
 type rtaBotBPContext struct {
-	Cfg            *config.ConfigManager
-	SystemBans     []int32
-	BotPreBans     []int32
-	HumanPreBans   []int32
-	BotPicks       []model.RTAPick
-	HumanPicks     []model.RTAPick
-	HumanRecentBan []int32         // 建房时只读快照，避免持 c.mu 锁读 store
-	HumanRoster    []model.RTAPick // 建房时只读快照
-	PreBanNum      int
-	BotIsFirstPick bool
+	Cfg                *config.ConfigManager
+	SystemBans         []int32
+	BotPreBans         []int32
+	HumanPreBans       []int32
+	BotPicks           []model.RTAPick
+	HumanPicks         []model.RTAPick
+	HumanRecentBan     []int32         // 建房时只读快照，避免持 c.mu 锁读 store
+	HumanObservedPicks []int32         // 历史交手中人类公开亮过的常用战姬（公平信息，不偷看未公开机库）
+	HumanRoster        []model.RTAPick // 仅保留向后兼容字段；线上房间建房时置 nil 严禁透视私密仓库
+	PreBanNum          int
+	BotIsFirstPick     bool
 }
 
 // rtaBotDecidePreBan 阶段 1（BAN_1）：结合人类机库高练度核心、历史常 Ban 与当前体系天敌，返回合法预禁战姬表 ID。
@@ -697,8 +703,23 @@ func rtaBotDecidePreBan(profile *rtaBotProfile, ctx rtaBotBPContext) []int32 {
 		}
 	}
 
-	candSeen := make(map[int32]bool, len(rosterByTable)+len(rtaBotCuratedPool))
-	cands := make([]int32, 0, len(rosterByTable)+len(rtaBotCuratedPool))
+	observedRank := make(map[int32]int, len(ctx.HumanObservedPicks))
+	for idx, id := range ctx.HumanObservedPicks {
+		if id > 0 {
+			if _, exists := observedRank[id]; !exists {
+				observedRank[id] = idx + 1
+			}
+		}
+	}
+
+	candSeen := make(map[int32]bool, len(rosterByTable)+len(observedRank)+len(rtaBotCuratedPool))
+	cands := make([]int32, 0, len(rosterByTable)+len(observedRank)+len(rtaBotCuratedPool))
+	for id := range observedRank {
+		if !candSeen[id] {
+			candSeen[id] = true
+			cands = append(cands, id)
+		}
+	}
 	for id := range rosterByTable {
 		if !candSeen[id] {
 			candSeen[id] = true
@@ -714,7 +735,7 @@ func rtaBotDecidePreBan(profile *rtaBotProfile, ctx rtaBotBPContext) []int32 {
 
 	matchSeed := rtaBotMatchSeedOf(profile)
 	var bpPtr *rtaBotBlueprint
-	if bp, hasBP := rtaBotBlueprintByID[strategy]; hasBP {
+	if bp, hasBP := lookupRTABotBlueprint(strategy); hasBP {
 		bpCopy := bp
 		bpPtr = &bpCopy
 	}
@@ -731,6 +752,13 @@ func rtaBotDecidePreBan(profile *rtaBotProfile, ctx rtaBotBPContext) []int32 {
 			continue
 		}
 		sc := rtaBotMetaThreatScore(cfg, id)
+		if rank := observedRank[id]; rank > 0 {
+			bonus := int32(52 - (rank-1)*4)
+			if bonus < 24 {
+				bonus = 24
+			}
+			sc += bonus
+		}
 		if rp, owned := rosterByTable[id]; owned {
 			sc += 42 + rtaBotBuildPowerScore(rp)
 		}
@@ -843,6 +871,7 @@ func rtaBotChooseCounterStrategy(cfg *config.ConfigManager, baseStrategy string,
 
 // rtaBotDecidePick 阶段 2（PICK_1..10）：按 8 套体系蓝图、全 172 角色池、五人抗 Ban 结构与针对性克制选出下一名战姬。
 func rtaBotDecidePick(profile *rtaBotProfile, ctx rtaBotBPContext) (model.RTAPick, bool) {
+	maybePivotRTADraft(profile, ctx)
 	if isRTABotApexBP(profile) {
 		return rtaBotApexDecidePick(profile, ctx)
 	}
@@ -850,7 +879,7 @@ func rtaBotDecidePick(profile *rtaBotProfile, ctx rtaBotBPContext) (model.RTAPic
 	strategy := rtaBotStrategyOf(profile)
 
 	// 若尚未落子且人类已先手亮牌，按人类首手动态切换克制体系（不破坏测试中显式指定但无先手限制的场景）。
-	if len(ctx.BotPicks) == 0 && len(ctx.HumanPicks) > 0 && !ctx.BotIsFirstPick {
+	if _, expanded := rtaPoolIndex.designs[strategy]; !expanded && (profile == nil || !profile.draftSwitched) && len(ctx.BotPicks) == 0 && len(ctx.HumanPicks) > 0 && !ctx.BotIsFirstPick {
 		countered := rtaBotChooseCounterStrategy(cfg, strategy, ctx.HumanPicks)
 		strategy = countered
 		if profile != nil {
@@ -858,7 +887,7 @@ func rtaBotDecidePick(profile *rtaBotProfile, ctx rtaBotBPContext) (model.RTAPic
 		}
 	}
 
-	bp, hasBP := rtaBotBlueprintByID[strategy]
+	bp, hasBP := lookupRTABotBlueprint(strategy)
 	isWildcard := strategy == rtaBotStrategyOpenMetaWildcard
 	matchSeed := rtaBotMatchSeedOf(profile)
 	recentHeroSet := rtaBotRecentHeroSet(profile)
@@ -920,6 +949,7 @@ func rtaBotDecidePick(profile *rtaBotProfile, ctx rtaBotBPContext) (model.RTAPic
 
 	pickNum := len(ctx.BotPicks) // 0..4
 
+	fit := rtaDraftFitFor(strategy, ctx)
 	scoreCandidate := func(tableID int32) (score int32, arch game.RTABotBuildArchetype, spdPrio int) {
 		ag, _ := rtaBotGetAG(cfg, tableID)
 		role := rtaBotRoleOf(cfg, tableID)
@@ -1108,6 +1138,7 @@ func rtaBotDecidePick(profile *rtaBotProfile, ctx rtaBotBPContext) (model.RTAPic
 		if isWildcard {
 			jitterSpan = 34
 		}
+		sc += fit.score(tableID) - profile.lineupPenalty(ctx.BotPicks, tableID)
 		sc += rtaBotSeedJitter(matchSeed, rtaBotJitterPhasePick, tableID, jitterSpan)
 		return sc, arch, spdPrio
 	}
@@ -1194,6 +1225,7 @@ func rtaBotDecideBan2(profile *rtaBotProfile, ctx rtaBotBPContext) int32 {
 	}
 
 	matchSeed := rtaBotMatchSeedOf(profile)
+	minimaxBonuses := rtaBotBan2Minimax4v4Bonuses(cfg, ctx.BotPicks, ctx.HumanPicks, strategy)
 	var bestGUID int32
 	var bestTableID int32
 	bestScore := int32(-1 << 30)
@@ -1207,6 +1239,7 @@ func rtaBotDecideBan2(profile *rtaBotProfile, ctx rtaBotBPContext) int32 {
 		sc += rtaBotCounterStrategyThreat(cfg, hp.TableID, strategy)
 		sc += rtaBotStandardNemesisBonus(cfg, hp.TableID, ctx.BotPicks)
 		sc += rtaBotBan2TacticalBonus(cfg, hp, ctx, strategy)
+		sc += minimaxBonuses[hp.ID]
 
 		switch role {
 		case rtaRoleOpener:
@@ -1663,18 +1696,9 @@ func rtaBotDecideTrim(profile *rtaBotProfile, ctx rtaBotBPContext) []int32 {
 		}
 		slotRank := rtaBotTrimSlotRank(arch)
 		var protRank int32 = 2
-		if pk.TableID == rtaBotUrsulaTableID {
-			// 乌苏拉（10000144）置于 1 号位，配合 4 号位主 C 触发被动 15014402 分摊。
-			slotRank = 0
-			protRank = 0
-		} else if pk.TableID == rtaBotRyzaTableID {
-			// 莱莎（10040001）被动 15400102 将自身 30% 伤害分摊给 1 号位友军（if pos1==defender return dmg），
-			// 严禁放 1 号位，固定放 2~4 号位站在前排坦/战士身后。
-			slotRank = 3
-		} else if pk.TableID == 10000068 || pk.TableID == 10040016 {
-			// 专武杰西 / 佐仓杏子作为专属前排保护坦，优先占据 1 号位。
-			slotRank = 1
-			protRank = 0
+		if rule, hasRule := rtaBotTrimRuleFor(pk.TableID); hasRule {
+			slotRank = rule.slotRank
+			protRank = rule.protRank
 		} else if arch == game.RTABotArchetypeDefTank {
 			slotRank = 1
 			protRank = 1
@@ -1714,10 +1738,14 @@ func rtaBotDecideTrim(profile *rtaBotProfile, ctx rtaBotBPContext) []int32 {
 		limit = 4
 	}
 
-	// 1 号位禁用守卫：卡罗琳（10000023）与莱莎（10040001）绝不可落入 1 号位。
-	if limit >= 2 && (cands[0].pick.TableID == rtaBotCarolineTableID || cands[0].pick.TableID == rtaBotRyzaTableID) {
+	// 1 号位禁用守卫：由数据驱动表 rtaBotTrimPositionRules 统一守卫（卡罗琳/莱莎等绝不落入 1 号位）。
+	isForbidSlot1 := func(tid int32) bool {
+		r, ok := rtaBotTrimRuleFor(tid)
+		return ok && r.forbidSlot1
+	}
+	if limit >= 2 && isForbidSlot1(cands[0].pick.TableID) {
 		for i := 1; i < limit; i++ {
-			if cands[i].pick.TableID != rtaBotCarolineTableID && cands[i].pick.TableID != rtaBotRyzaTableID {
+			if !isForbidSlot1(cands[i].pick.TableID) {
 				cands[0], cands[i] = cands[i], cands[0]
 				break
 			}
@@ -1774,6 +1802,7 @@ func rtaBotBuildSquadSource(profile *rtaBotProfile, picks []model.RTAPick) game.
 	var prioByGUID map[int32]int
 	var slowByGUID map[int32]bool
 	var maxSpdByGUID map[int32]int32
+	var variantByTableID map[int32]int32
 	var adaptiveMaxSpd int32
 	isApex := isRTABotApexBP(profile)
 	buildTier := rtaBotBuildTierForProfile(profile)
@@ -1786,6 +1815,7 @@ func rtaBotBuildSquadSource(profile *rtaBotProfile, picks []model.RTAPick) game.
 		prioByGUID = profile.SpeedPriorityByGUID
 		slowByGUID = profile.SlowBuildByGUID
 		maxSpdByGUID = profile.MaxSpeedByGUID
+		variantByTableID = profile.BuildVariantByTableID
 		adaptiveMaxSpd = profile.AdaptiveMaxSpeed
 		if isApex {
 			if bp, ok := lookupRTABotBlueprint(profile.Strategy); ok {
@@ -1797,13 +1827,14 @@ func rtaBotBuildSquadSource(profile *rtaBotProfile, picks []model.RTAPick) game.
 	}
 
 	type activeEntry struct {
-		pick      model.RTAPick
-		arch      game.RTABotBuildArchetype
-		rawPrio   int
-		baseSpeed int32
-		origIdx   int
-		slowBuild bool
-		maxSpeed  int32
+		pick         model.RTAPick
+		arch         game.RTABotBuildArchetype
+		rawPrio      int
+		baseSpeed    int32
+		origIdx      int
+		slowBuild    bool
+		maxSpeed     int32
+		buildVariant int32
 	}
 	active := make([]activeEntry, 0, len(picks))
 	banned := make([]model.RTAPick, 0, 2)
@@ -1842,8 +1873,12 @@ func rtaBotBuildSquadSource(profile *rtaBotProfile, picks []model.RTAPick) game.
 		}
 		var slowBuild bool
 		var maxSpd int32
+		var buildVariant int32
 		if maxSpdByGUID != nil {
 			maxSpd = maxSpdByGUID[pk.ID]
+		}
+		if variantByTableID != nil {
+			buildVariant = variantByTableID[pk.TableID]
 		}
 		if isApex {
 			if slowByGUID != nil {
@@ -1855,18 +1890,22 @@ func rtaBotBuildSquadSource(profile *rtaBotProfile, picks []model.RTAPick) game.
 			} else {
 				slowBuild = rtaBotApexSlowBuildOf(apexBP, pk.TableID)
 			}
+			if vSlow, hasOverride := game.RTABotBuildVariantSlowBuild(pk.TableID, buildVariant); hasOverride {
+				slowBuild = vSlow
+			}
 		}
 		if !slowBuild && adaptiveMaxSpd > 0 && (maxSpd == 0 || adaptiveMaxSpd < maxSpd) {
 			maxSpd = adaptiveMaxSpd
 		}
 		active = append(active, activeEntry{
-			pick:      pk,
-			arch:      arch,
-			rawPrio:   rawPrio,
-			baseSpeed: spd,
-			origIdx:   idx,
-			slowBuild: slowBuild,
-			maxSpeed:  maxSpd,
+			pick:         pk,
+			arch:         arch,
+			rawPrio:      rawPrio,
+			baseSpeed:    spd,
+			origIdx:      idx,
+			slowBuild:    slowBuild,
+			maxSpeed:     maxSpd,
+			buildVariant: buildVariant,
 		})
 	}
 
@@ -1930,6 +1969,7 @@ func rtaBotBuildSquadSource(profile *rtaBotProfile, picks []model.RTAPick) game.
 				SpeedGap:      speedGap,
 				MaxSpeed:      ae.maxSpeed,
 				SlowBuild:     false,
+				BuildVariant:  ae.buildVariant,
 			})
 		}
 		for _, ae := range slowActive {
@@ -1942,6 +1982,7 @@ func rtaBotBuildSquadSource(profile *rtaBotProfile, picks []model.RTAPick) game.
 				SpeedGap:      speedGap,
 				MaxSpeed:      ae.maxSpeed,
 				SlowBuild:     true,
+				BuildVariant:  ae.buildVariant,
 			})
 		}
 	}

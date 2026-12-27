@@ -101,10 +101,10 @@ func t11314OwnsActivePierceModule(actor *CombatFighter) bool {
 }
 
 // t11303OwnsCritDmgItem 报告 15011303 族（15011303/11..14）是否由本文件接管
-// Desc2 的 50999004（〈暴击伤害上升〉）。通用 active_buffs 落子必须跳过该条目，
-// 避免 T11302Stacks < 3 时提前挂上，或在 ≥3 层时与 t11303ApplyBeforeAttackLocked 双挂。
+// Desc2 的 50999004（〈暴击伤害上升〉，需 ≥3 层）与 50999509（〈贯穿模块〉，需 ≥6 层）。
+// 通用 active_buffs 落子必须跳过这两条，避免未达层数门槛时提前挂上，或在达标时双挂。
 func t11303OwnsCritDmgItem(ovID, itemShowID int32) bool {
-	if itemShowID != 50999004 {
+	if itemShowID != 50999004 && itemShowID != 50999509 {
 		return false
 	}
 	return ovID == 15011303 || (ovID >= 15011311 && ovID <= 15011314)

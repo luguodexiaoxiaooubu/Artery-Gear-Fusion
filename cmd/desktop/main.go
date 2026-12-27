@@ -205,7 +205,7 @@ func (a *desktopApp) setupTray() {
 	}
 	gmItem := &mygo.MenuItem{
 		ID:       "gm",
-		Label:    "进入 GM 总览与运维",
+		Label:    "进入 GM 功能",
 		Disabled: true,
 		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 			go a.focusGMOverview()
@@ -355,7 +355,7 @@ func (a *desktopApp) focusGMOverview() {
 	win := a.mainWin
 	a.mu.Unlock()
 	if win != nil && win.Page() != nil {
-		_, _ = win.Page().Eval("window.__agfSelectGM && window.__agfSelectGM('overview')")
+		_, _ = win.Page().Eval("window.__agfSelectGM && window.__agfSelectGM()")
 	}
 }
 
@@ -412,6 +412,7 @@ func (a *desktopApp) buildRouter(gmFS, desktopFS fs.FS) http.Handler {
 	}
 	gmStyles, _ := fs.ReadFile(gmFS, "styles.css")
 	gmAppJS, _ := fs.ReadFile(gmFS, "app.js")
+	gmFontSaira, _ := fs.ReadFile(gmFS, "fonts/Saira-var.woff2")
 	desktopFileSrv := http.StripPrefix("/_desktop/", mygo.FileServer(desktopFS))
 
 	// Direct in-process GM API & icon dispatch (zero network hop, zero password gate)
@@ -452,6 +453,15 @@ func (a *desktopApp) buildRouter(gmFS, desktopFS fs.FS) http.Handler {
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(gmAppJS)
+		case "/fonts/Saira-var.woff2":
+			if len(gmFontSaira) == 0 {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "font/woff2")
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(gmFontSaira)
 		default:
 			if bytes.HasPrefix([]byte(r.URL.Path), []byte("/_desktop/")) {
 				desktopFileSrv.ServeHTTP(w, r)

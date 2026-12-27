@@ -49,7 +49,14 @@ func buildAutoConfig(uid int32, prefer map[int32]int32) *pb.AutoConfig {
 // 内容取自 handler.DefaultAutoSkillSlots（与 1006 面板同源），因此战斗内面板显示的
 // 默认顺序/条件/优先级与编队面板「恢复默认设置」完全一致。
 func buildAutoConfigFor(squad *pb.BattleSquad, uid int32, prefer map[int32]int32) *pb.AutoConfig {
-	plans := fillAutoSkillIndexGaps(storage.GetAutoSkillPlansForSend(uid, prefer))
+	return buildStoreAutoConfig(storage.GetStore(), squad, uid, prefer)
+}
+
+func buildStoreAutoConfig(store *storage.Store, squad *pb.BattleSquad, uid int32, prefer map[int32]int32) *pb.AutoConfig {
+	if store == nil {
+		store = storage.GetStore()
+	}
+	plans := fillAutoSkillIndexGaps(store.GetAutoSkillPlansForSend(uid, prefer))
 	saved := make(map[int32]bool, len(plans))
 	for _, plan := range plans {
 		// 只要该战姬**已有任何**方案（change==0 基础形态，或 change!=0 变身形态），
@@ -58,11 +65,11 @@ func buildAutoConfigFor(squad *pb.BattleSquad, uid int32, prefer map[int32]int32
 		saved[plan.TableID] = true
 	}
 	cfg := &pb.AutoConfig{
-		BossFilter: proto.Int32(storage.GetAutoBattleBossFilter(uid)),
+		BossFilter: proto.Int32(store.GetAutoBattleBossFilter(uid)),
 		// BossOnly 回填 6032 落库值（2026-11-03 实机修正）：此前恒发 0，
 		// 客户端 UIAutoCombatCtrl.lua:430 用 AllSkillData.bossOnly 回填开关，
 		// 于是「必杀只对 BOSS」每次进图都被重置成「直接释放」。
-		BossOnly:  proto.Int32(storage.GetAutoBattleBossOnly(uid)),
+		BossOnly:  proto.Int32(store.GetAutoBattleBossOnly(uid)),
 		AutoSkill: make([]*pb.AutoSkill, 0, len(plans)),
 	}
 	for _, plan := range plans {
@@ -211,7 +218,7 @@ func fillAutoSkillIndexGaps(plans []combat.AutoSkillPlan) []combat.AutoSkillPlan
 // 均不应读取普通编队槽位选择：返回 nil 让 storage.effectivePlanLocked 走 Use==1 兜底
 // （1007 handler 已按 autoSkillIndex 回填 use=1）。
 func autoSkillPreferForBattle(store *storage.Store, uid, battleType, squadID int32) map[int32]int32 {
-	if store == nil || battleType == battleTypeWorldBoss || battleType == battleTypeCatball || squadID <= 0 {
+	if store == nil || autoPlanSquadID(battleType, squadID) == 0 {
 		return nil
 	}
 	return store.SelectedAutoSkillPlanIDs(uid, squadID)

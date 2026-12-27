@@ -571,6 +571,9 @@ func (e *CombatEngine) t125QueueAssistLocked(actor *CombatFighter, sk *CombatSki
 			heal = 1
 		}
 		actual, banned := e.applyFighterHealLocked(actor, helper, sk, heal, "t125_assist_heal")
+		if actual > 0 {
+			e.ensureDamageTelLocked().RecordHeal(actor, helper, int64(actual))
+		}
 		if banned {
 			heal = 0
 		}

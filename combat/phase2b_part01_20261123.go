@@ -471,7 +471,7 @@ func p2bPart01PostCast15006214(e *CombatEngine, actor *CombatFighter, sk *Combat
 				for _, sb := range savedList {
 					for _, b := range sb.entries {
 						cl := p2bPart01CloneBuff(b)
-						t.Buffs = append(t.Buffs, cl)
+						t.attachBuffInstance(cl)
 						e.logBuffEventLocked("restore", t, cl, "p2b_15006214")
 					}
 				}

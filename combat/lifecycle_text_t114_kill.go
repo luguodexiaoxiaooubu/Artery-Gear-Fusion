@@ -115,9 +115,7 @@ func (e *CombatEngine) t114LethalReturnLocked(f *CombatFighter) bool {
 	if hp < 1 {
 		hp = 1
 	}
-	f.HP = hp
-	f.IsDead = false
-	markUnitRevivedLocked(f)
+	e.resetRevivedFighterLocked(f, hp)
 	e.wbFieldRuleOnReviveLocked(f)
 	if pct, ok := h2MatchIntExact(holder.OverviewID, holder.SkillLevel, reT114ReturnPush); ok && pct > 0 && pct <= 100 {
 		e.addProceedingLocked(f, float32(pct)/100.0)
@@ -255,6 +253,10 @@ func (e *CombatEngine) t114OnAnyUnitDownLocked(dying *CombatFighter) {
 	if e == nil || dying == nil || !dying.IsDead {
 		return
 	}
+	var curRes *SkillFWLiveResult
+	if e.skillFWLive != nil {
+		curRes = e.skillFWLive.currentResult
+	}
 	e.eachFighterLocked(func(f *CombatFighter) {
 		if f == nil || f.IsDead || f.Side == dying.Side {
 			return
@@ -262,7 +264,18 @@ func (e *CombatEngine) t114OnAnyUnitDownLocked(dying *CombatFighter) {
 		for _, ov := range t114SoulPushIDs {
 			if sk := t12SkillByOverview(f, ov); sk != nil {
 				if pct, ok := t12MatchInt(ov, sk.SkillLevel, reT114SoulPush); ok && pct > 0 && pct <= 100 {
-					e.addProceedingLocked(f, float32(pct)/100.0)
+					// 自身常规回合击杀目标时，t114OnAnyUnitDownLocked 运行于行动条清零（Proceeding=0）之前；
+					// 若直接写 Proceeding 会被清零吞掉，改暂存至 PendingSelfGauge 在清零后补回。
+					// 队友击杀、额外行动或额外回合不执行清零，仍立即写入。
+					if curRes != nil && !curRes.SelfGaugeResetDone &&
+						!curRes.Request.CastInput.isExtraCast() &&
+						curRes.Request.Actor == e.SkillFWLiveLocked().ActorLocked(f) &&
+						!e.isCurrentExtraTurnActorLocked(f) {
+						curRes.PendingSelfGauge += int64(pct) * 10
+						curRes.PendingSelfGaugeActor = curRes.Request.Actor
+					} else {
+						e.addProceedingLocked(f, float32(pct)/100.0)
+					}
 				}
 			}
 		}

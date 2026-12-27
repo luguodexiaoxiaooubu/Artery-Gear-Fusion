@@ -51,19 +51,15 @@ func (b *SkillFWBattleState) skillFWSettleLocked(scope []SkillFWActorRef, out *S
 			}
 			out.Settled++
 			if s.Applied.Value > 0 {
-				u.HP -= int32(s.Applied.Value)
-				if u.HP <= 0 {
-					u.HP = 0
+				u.HP = settleDamage(u.HP, int32(s.Applied.Value)).After
+				if u.HP == 0 {
 					b.skillFWKillLocked(u, false, true, SkillFWEffectKey{})
 				}
 				continue
 			}
 			heal := int32(-s.Applied.Value)
 			if u.HP < u.MaxHP {
-				u.HP += heal
-				if u.HP > u.MaxHP {
-					u.HP = u.MaxHP
-				}
+				u.HP = settleHealing[int32](u.HP, heal, u.MaxHP).After
 			}
 		}
 	}
@@ -95,24 +91,12 @@ func (b *SkillFWBattleState) skillFWTickClockLocked(scope []SkillFWActorRef, out
 			if s == nil {
 				continue
 			}
-			if s.SkipFirstTick {
-				s.SkipFirstTick = false
-				kept = append(kept, s)
-				continue
-			}
-			if s.Uses > 0 || s.Remaining.Total <= 0 {
-				kept = append(kept, s)
-				continue
-			}
-			if s.Remaining.Remaining > 0 {
-				s.Remaining.Remaining--
-				out.Ticked++
-			}
-			if s.Remaining.Remaining <= 0 {
-				if s.EffectRef.Space == SkillFWSpaceBuffEffect && s.EffectRef.ID == -1 && s.Applied.Value > 0 {
-					u.Shield -= int32(s.Applied.Value)
-				}
-				out.Expired++
+			step := stepStatusClock(s.Remaining.Remaining, s.SkipFirstTick, s.Uses > 0, s.Remaining.Total > 0)
+			s.SkipFirstTick = false
+			s.Remaining.Remaining = step.remaining
+			step.record(out)
+			if step.expired {
+				u.Shield -= int32(statusShieldAmount(s))
 				continue
 			}
 			kept = append(kept, s)

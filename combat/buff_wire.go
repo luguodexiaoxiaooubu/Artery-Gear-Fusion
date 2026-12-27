@@ -222,12 +222,29 @@ func newBuffStateItem(stateID, duration int32, isNew bool) *pb.BuffStateDataBag 
 // buffStateBagFor 按承载包的语义构造状态列表。suppressNew 只清除「同一施加事件
 // 已由本包 postbs 首播」的 buffisnew，状态本身仍随包下发用于刷新图标与回合数。
 func (f *CombatFighter) buffStateBagFor(includeNew bool, suppressNew map[BuffApplicationKey]struct{}) *pb.UnitBuffStateDataBag {
-	if f == nil || len(f.Buffs) == 0 {
+	if f == nil {
 		return nil
 	}
-	items := make([]*pb.BuffStateDataBag, 0, len(f.Buffs))
+	buffs := f.Buffs
+	// The support ledger owns the lifetime and the amount. Include its
+	// display in the normal per-state projection without granting a buff.
+	if len(f.supportRogueShields) > 0 {
+		buffs = buffs[:len(buffs):len(buffs)]
+		for _, s := range f.supportRogueShields {
+			if supportRogueShieldOwned(s) && s.Turns > 0 && s.Remaining > 0 {
+				buffs = append(buffs, &CombatBuff{StateID: buffStateShield, Duration: s.Turns, TickValue: s.Remaining})
+			}
+		}
+	}
+	if len(buffs) == 0 {
+		return nil
+	}
+	items := make([]*pb.BuffStateDataBag, 0, len(buffs))
 	nonDotIdx := make(map[int32]int, len(f.Buffs))
-	for _, b := range f.Buffs {
+	// One icon per state. Report the active amount's lifetime rather than
+	// borrowing a longer clock from a weaker grant.
+	var strongest map[int32]int32
+	for _, b := range buffs {
 		if b == nil {
 			continue
 		}
@@ -252,7 +269,12 @@ func (f *CombatFighter) buffStateBagFor(includeNew bool, suppressNew map[BuffApp
 		if !isDOTBuffState(b.StateID) {
 			if prevIdx, exists := nonDotIdx[b.StateID]; exists {
 				prev := items[prevIdx]
-				if duration > 0 && (prev.GetVal() <= 0 || duration > prev.GetVal()) {
+				if amount, shield := strongest[b.StateID]; shield && amount != b.TickValue {
+					if b.TickValue > amount {
+						prev.Val = proto.Int32(duration)
+						strongest[b.StateID] = b.TickValue
+					}
+				} else if duration > 0 && (prev.GetVal() <= 0 || duration > prev.GetVal()) {
 					prev.Val = proto.Int32(duration)
 				}
 				if isNew {
@@ -261,6 +283,12 @@ func (f *CombatFighter) buffStateBagFor(includeNew bool, suppressNew map[BuffApp
 				continue
 			}
 			nonDotIdx[b.StateID] = len(items)
+			if isShieldBuffState(b.StateID) {
+				if strongest == nil {
+					strongest = make(map[int32]int32)
+				}
+				strongest[b.StateID] = b.TickValue
+			}
 		}
 		items = append(items, newBuffStateItem(b.StateID, duration, isNew))
 	}

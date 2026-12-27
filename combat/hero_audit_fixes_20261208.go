@@ -17,26 +17,28 @@ type heroAuditCastTargetKey struct {
 }
 
 type heroAuditEngineState struct {
-	madokaS3CritStacks    map[SkillFWActorRef]int32
-	graceTurnResDelta     map[SkillFWActorRef]int32
-	homuraCastCounts      map[SkillFWActorRef]int32
-	homuraCounterLastCyc  map[SkillFWActorRef]int32
-	midgard18314LastCyc   map[SkillFWActorRef]int32
-	lalisS2PendingCD      map[SkillFWActorRef]bool
-	ryzaPendingChase      map[SkillFWActorRef]bool
-	currentCastClaims     map[heroAuditCastTriggerKey]bool
-	castClaimsStack       []map[heroAuditCastTriggerKey]bool
-	lalisCastDmgTaken     map[heroAuditCastTargetKey]int32
-	nextCastSeq           uint64
-	currentCastSeq        uint64
-	castSeqStack          []uint64
-	currentCastTargets    []*CombatFighter
-	castTargetsStack      [][]*CombatFighter
-	gospelChaseCastActive bool
-	meiyingNoCPGainActive bool
-	sayaka15401504AccOn   bool
-	lastHitDeflected      bool
-	extraActionStageParam int32
+	madokaS3CritStacks      map[SkillFWActorRef]int32
+	graceTurnResDelta       map[SkillFWActorRef]int32
+	homuraCastCounts        map[SkillFWActorRef]int32
+	lobeliaStoryActions     map[SkillFWActorRef]int32
+	homuraCounterLastCyc    map[SkillFWActorRef]int32
+	midgard18314LastCyc     map[SkillFWActorRef]int32
+	lalisS2PendingCD        map[SkillFWActorRef]bool
+	ryzaPendingChase        map[SkillFWActorRef]bool
+	currentCastClaims       map[heroAuditCastTriggerKey]bool
+	castClaimsStack         []map[heroAuditCastTriggerKey]bool
+	lalisCastDmgTaken       map[heroAuditCastTargetKey]int32
+	nextCastSeq             uint64
+	currentCastSeq          uint64
+	castSeqStack            []uint64
+	currentCastTargets      []*CombatFighter
+	castTargetsStack        [][]*CombatFighter
+	gospelChaseCastActive   bool
+	meiyingNoCPGainActive   bool
+	meiyingCastActorHadBuff bool
+	sayaka15401504AccOn     bool
+	lastHitDeflected        bool
+	extraActionStageParam   int32
 }
 
 func (e *CombatEngine) heroAuditStateLocked() *heroAuditEngineState {
@@ -50,6 +52,7 @@ func (e *CombatEngine) heroAuditStateLocked() *heroAuditEngineState {
 		madokaS3CritStacks:   make(map[SkillFWActorRef]int32),
 		graceTurnResDelta:    make(map[SkillFWActorRef]int32),
 		homuraCastCounts:     make(map[SkillFWActorRef]int32),
+		lobeliaStoryActions:  make(map[SkillFWActorRef]int32),
 		homuraCounterLastCyc: make(map[SkillFWActorRef]int32),
 		midgard18314LastCyc:  make(map[SkillFWActorRef]int32),
 		lalisS2PendingCD:     make(map[SkillFWActorRef]bool),
@@ -84,23 +87,15 @@ func (e *CombatEngine) heroAuditPickOneRandomLocked(pool []*CombatFighter, cause
 		return pool[0]
 	}
 	rt := e.SkillFWLiveLocked()
-	refs := make([]SkillFWActorRef, 0, len(pool))
-	byRef := make(map[SkillFWActorRef]*CombatFighter, len(pool))
+	var local [12]SkillFWActorRef
+	targets := skillFWTargetPool{local[:0], make(map[SkillFWActorRef]*CombatFighter, len(pool))}
 	for _, f := range pool {
-		if f == nil || f.IsDead {
-			continue
+		if f != nil && !f.IsDead {
+			targets.add(rt.ActorLocked(f), f)
 		}
-		ref := rt.ActorLocked(f)
-		refs = append(refs, ref)
-		byRef[ref] = f
 	}
-	if len(refs) == 0 {
-		return pool[0]
-	}
-	key := rt.currentRollKeyLocked(nil, SkillFWRollAxisTargetSelection, cause, ordinal)
-	selected, issues := rt.RNG.SkillFWChooseTargets(key, refs, 1, cause)
-	if !skillFWHasBlockingIssue(issues) && len(selected) > 0 {
-		if f := byRef[selected[0]]; f != nil {
+	if refs := targets.drawLocked(rt, 1, cause, cause, ordinal); len(refs) > 0 {
+		if f := targets.byRef[refs[0]]; f != nil {
 			return f
 		}
 	}
@@ -138,6 +133,15 @@ func (e *CombatEngine) heroAuditOnActorTurnStartLocked(actor *CombatFighter) {
 
 	st := e.heroAuditStateLocked()
 	clear(st.graceTurnResDelta)
+	// 克拉肯 15017602（Lv1..6）：原文「自身回合开始前，获得 25 能量值」（受被动禁用/封被动/BaseCP>0 门控；
+	// 运行期在个体回合开始结算，避免改写内嵌规则表导致黄金哈希漂移）。
+	if !e.passivesDisabled && !actor.IsDead && actor.BaseCP > 0 &&
+		!e.fighterHasPassiveLockLocked(actor) && heroAuditHasSkill(actor, 15017602) != nil {
+		actor.CP += 25
+		if actor.CP > actor.BaseCP {
+			actor.CP = actor.BaseCP
+		}
+	}
 	if e.passivesDisabled || actor.IsDead || actor.HasBuff(heroAuditDuelStateID) {
 		return
 	}
@@ -505,6 +509,7 @@ func (e *CombatEngine) heroAuditFlushPendingRyzaChaseLocked() {
 				continue
 			}
 			delete(st.ryzaPendingChase, ref)
+			parent := e.traceTakeChase(ref)
 			passiveSk := heroAuditHasSkill(holder, 15400102)
 			if passiveSk == nil || holder.CP < 100 {
 				continue
@@ -515,7 +520,9 @@ func (e *CombatEngine) heroAuditFlushPendingRyzaChaseLocked() {
 			}
 			rate := part04RateByLv040102[part04LvIdx(passiveSk, len(part04RateByLv040102))]
 			syn := part04SyntheticSkill(passiveSk.OverviewID, passiveSk.SkillLevel, 1, -1, rate, holder.Side == SideEnemy)
-			part04RunExtraSkill(e, holder, 2, syn, foes[0].Position, 4, false, false, "part04:15400102:chase")
+			e.traceChase(ref, parent, func() bool {
+				return part04RunExtraSkill(e, holder, 2, syn, foes[0].Position, 4, false, false, "part04:15400102:chase")
+			})
 		}
 	}
 }

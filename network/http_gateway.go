@@ -67,6 +67,53 @@ type HTTPGateway struct {
 	inflightWrapped bool
 
 	updateFeed updateFeedState
+	selfMail   selfMailState
+
+	offlineMOHMu sync.RWMutex
+	offlineMOH   *OfflineMOHManager
+}
+
+// OfflineMOHManager 返回当前 HTTPGateway 绑定的离线代理作战托管器。
+func (g *HTTPGateway) OfflineMOHManager() *OfflineMOHManager {
+	if g == nil {
+		return nil
+	}
+	g.offlineMOHMu.RLock()
+	defer g.offlineMOHMu.RUnlock()
+	return g.offlineMOH
+}
+
+// SetOfflineMOHManager 绑定与 TCPServer 共享的离线代理作战托管器。
+func (g *HTTPGateway) SetOfflineMOHManager(mgr *OfflineMOHManager) {
+	if g == nil {
+		return
+	}
+	g.offlineMOHMu.Lock()
+	g.offlineMOH = mgr
+	g.offlineMOHMu.Unlock()
+}
+
+func (g *HTTPGateway) shouldCancelOfflineMOHBeforeLock(req *HTTPRequestBody) bool {
+	if req == nil {
+		return false
+	}
+	switch pb.CmdEnum(req.MsgID) {
+	case pb.Cmd_ChoiceSection, // 2002
+		pb.CmdEnum_CmdEnum_QuitButtle,            // 2009
+		pb.CmdEnum_CmdEnum_OfflineSettleAccounts: // 6029
+		return true
+	case pb.CmdEnum_CmdEnum_SetOption: // 10019：仅当停单 3008="0" 时中止后台 worker
+		if optReq, err := pb.UnmarshalSetOptionReq(req.BodyBytes); err == nil && optReq != nil {
+			for _, opt := range optReq.Options {
+				if opt != nil && opt.GetKey() == 3008 && opt.GetValue() == "0" {
+					return true
+				}
+			}
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 type inflightTrackedKey struct{}
@@ -135,9 +182,9 @@ func (g *HTTPGateway) withHTTPRateLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r != nil && r.URL != nil {
 			p := r.URL.Path
-			// Never throttle static CDN asset mirror downloads (hot-update pulls thousands of files)
-			// or content-addressed desktop update blobs (which enforce their own concurrency + bandwidth cap).
-			if !strings.HasPrefix(p, "/files/") && !strings.HasPrefix(p, "/cache/") && !strings.HasPrefix(p, "/__agf_update/blobs/") {
+			// Never throttle static CDN asset mirror downloads (hot-update pulls thousands of files),
+			// content-addressed desktop update blobs, or immutable self-mail item icons.
+			if !strings.HasPrefix(p, "/files/") && !strings.HasPrefix(p, "/cache/") && !strings.HasPrefix(p, "/__agf_update/blobs/") && !strings.HasPrefix(p, "/mail/icons/") {
 				if !g.rateLimiter.Allow(r.RemoteAddr, time.Now()) {
 					g.metricsOrDefault().RecordHTTPRateLimited()
 					log.Printf("[WARN][HTTP] rate_limited ip=%s path=%s", clientIPFromRemoteAddr(r.RemoteAddr), p)
@@ -276,6 +323,8 @@ func NewHTTPGateway(addr string, store *storage.Store) *HTTPGateway {
 	mux.HandleFunc("/__agf_cdn_parts", gw.handleCDNPartsList)
 	mux.HandleFunc("/__agf_cdn_part/", gw.handleCDNPartDownload)
 	mux.HandleFunc("/__agf_update/", gw.handleDesktopUpdate)
+	mux.HandleFunc("/mail", gw.handleSelfMail)
+	mux.HandleFunc("/mail/", gw.handleSelfMail)
 
 	// Fallback to handleAppInterface, known routes, or static file lookup under cdnRoot
 	mux.HandleFunc("/", gw.handleFallback)
@@ -765,6 +814,12 @@ func (g *HTTPGateway) handleAppInterface(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			recordCallEndpoint(puid, call)
+			// 锁序铁律：CancelAndWait 必须在 lockUID 之前执行（避免与后台 worker 获取 LockUID 死锁）。
+			if g.shouldCancelOfflineMOHBeforeLock(req) {
+				if mgr := g.OfflineMOHManager(); mgr != nil {
+					mgr.CancelAndWait(puid)
+				}
+			}
 			defer g.lockUID(call, puid)()
 			g.armFunctionOpenSnapshot(call, puid)
 		}
@@ -1645,6 +1700,7 @@ func (g *HTTPGateway) finish(call *httpCall) {
 	fpDelivery := g.appendGMFleetPlanPush(call)
 	g.appendGMRewardsPush(call)
 	g.appendFunctionOpenPush(call)
+	g.appendTrainingProgress(call)
 	g.appendTaskProgressPush(call)
 	g.appendGuildTaskProgressPush(call)
 
@@ -1673,6 +1729,7 @@ func (g *HTTPGateway) finish(call *httpCall) {
 	// 一条客户端消息时即可补推 19002（覆盖直接进主城、不发 EnterSection 的路径）。
 	if call.getInfoServedUID != 0 {
 		g.store.MarkLoginInfoServed(call.getInfoServedUID)
+		g.store.ArmChatLoginPending(call.getInfoServedUID)
 		log.Printf("[HTTP] PlayerLoginGetInfo served uid=%d -> 19002 PromotionInfoPush armed for TCP", call.getInfoServedUID)
 	}
 }
@@ -1745,6 +1802,7 @@ func (g *HTTPGateway) armFunctionOpenSnapshot(call *httpCall, uid int32) {
 		return
 	}
 	call.funcOpenUID = uid
+	call.trainingBefore = g.experienceHandler.WatchTraining(uid, trainingScopeForCommand(call.mainMsgID))
 	call.beforeFuncIDs = handler.SnapshotFunctionOpenIDs(g.store, uid)
 }
 
@@ -1771,6 +1829,15 @@ func (g *HTTPGateway) appendFunctionOpenPush(call *httpCall) {
 	log.Printf("[HTTP] Pushed 10023 FunctionPush uid=%d msgId=%d added=%v", call.funcOpenUID, call.mainMsgID, added)
 }
 
+func pendingTaskPush(h *handler.TaskHandler, uid int32) ([]byte, []int32) {
+	partial, newly := h.PendingTaskProgress(uid)
+	if len(newly) == 0 {
+		return partial, nil
+	}
+	body, extra := h.BuildTaskListPushWithNewly(uid)
+	return body, mergeUniqueTaskIDs(newly, extra)
+}
+
 func (g *HTTPGateway) appendTaskProgressPush(call *httpCall) {
 	if g == nil || g.store == nil || g.taskHandler == nil || call == nil || call.funcOpenUID <= 0 {
 		return
@@ -1781,12 +1848,10 @@ func (g *HTTPGateway) appendTaskProgressPush(call *httpCall) {
 		call.mainMsgID == int32(pb.CmdEnum_CmdEnum_GetTaskReward) {
 		return
 	}
-	newly := g.store.ConsumeNewlyFinishedTaskIDs(call.funcOpenUID)
-	if len(newly) == 0 {
+	tlBytes, newly := pendingTaskPush(g.taskHandler, call.funcOpenUID)
+	if len(tlBytes) == 0 && len(newly) == 0 {
 		return
 	}
-	tlBytes, extra := g.taskHandler.BuildTaskListPushWithNewly(call.funcOpenUID)
-	newly = mergeUniqueTaskIDs(newly, extra)
 	if call.trailingPushes == nil {
 		call.trailingPushes = &pb.PushMsg2Client{PushBodys: []*pb.PushBody{}}
 	}
@@ -1802,7 +1867,7 @@ func (g *HTTPGateway) appendTaskProgressPush(call *httpCall) {
 			BodyBytes: push8006,
 		})
 	}
-	log.Printf("[HTTP] Pushed 8003/8006 TaskPush uid=%d msgId=%d newly=%v", call.funcOpenUID, call.mainMsgID, newly)
+	log.Printf("[HTTP] TaskPush uid=%d msgId=%d newly=%v", call.funcOpenUID, call.mainMsgID, newly)
 }
 
 // appendGuildTaskProgressPush 在公会周常任务进度/状态变化时追加 17028 → 17035 尾推（W4-3）。

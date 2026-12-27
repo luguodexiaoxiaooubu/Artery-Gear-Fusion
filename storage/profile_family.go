@@ -856,7 +856,12 @@ func (s *Store) ClaimExpTask(uid int32, taskIDs []int32) ([]*pb.Reward, []int32,
 		return nil, nil, err
 	}
 	claimed := s.claimedExpTasks[uid]
+	seen := make(map[int32]bool, len(taskIDs))
 	for _, id := range taskIDs {
+		if seen[id] {
+			return nil, nil, ErrProfileDuplicate
+		}
+		seen[id] = true
 		list, ok := ExperiencetaskRewards[id]
 		if !ok || len(list) == 0 {
 			return nil, nil, ErrProfileNoTable

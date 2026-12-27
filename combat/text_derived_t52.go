@@ -120,30 +120,30 @@ func (e *CombatEngine) t52ShortenBuffsLocked(target *CombatFighter, n int) int {
 		return 0
 	}
 	mgr := config.GetConfigManager()
-	kept := target.Buffs[:0]
 	changed := 0
-	for _, b := range target.Buffs {
+	e.discardBuffsLocked(target, func(b *CombatBuff) bool {
 		if b == nil {
-			continue
+			return true
 		}
 		eligible := false
 		if b.Duration > 0 && !isUnchangingBuffState(b.StateID) {
 			if mgr == nil {
 				eligible = true
-			} else if cfg, ok := cachedBuffStateConfig(mgr, b.StateID); ok && cfg != nil {
-				eligible = (cfg.Type == 1 || isShieldBuffState(b.StateID)) && cfg.Type != 3
+			} else if isDisplayableBuffState(b.StateID) {
+				if cfg, ok := cachedBuffStateConfig(mgr, b.StateID); ok && cfg != nil {
+					eligible = (cfg.Type == 1 || isShieldBuffState(b.StateID)) && cfg.Type != 3
+				}
 			}
 		}
 		if eligible {
 			b.Duration -= int32(n)
 			changed++
 			if b.Duration <= 0 {
-				continue
+				return true
 			}
 		}
-		kept = append(kept, b)
-	}
-	target.Buffs = kept
+		return false
+	})
 	if changed > 0 {
 		e.syncShieldAfterBuffLossLocked(target)
 	}
@@ -210,6 +210,7 @@ func (e *CombatEngine) t52PostHitWithCastLocked(actor, target *CombatFighter, su
 			gain := float32(steps) * float32(sets) * T52ReactionEngineGain
 			target.T52ReactionStep += steps
 			e.addProceedingLocked(target, gain)
+			e.observeRTAReactionPushLocked(target, sets)
 		}
 	}
 }

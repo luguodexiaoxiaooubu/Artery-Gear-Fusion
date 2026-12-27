@@ -23,9 +23,9 @@ import (
 // 查条目后渲染 entry.skillConfig（读 skillId/index/skillPos）；Utility.AutoSkillSet :16721
 // 在 change!=0 时读 skillConfig[1].index，故「change!=0 且无槽位」的方案不下发，
 // 避免客户端索引空表。
-func buildAutoSkillEntries(uid, agTableID int32, indices []int32, names map[int32]string) []*pb.AutoSkillEntry {
+func buildAutoSkillEntries(store *storage.Store, uid, agTableID int32, indices []int32, names map[int32]string) []*pb.AutoSkillEntry {
 	return mergeAutoSkillEntries(agTableID, indices, names,
-		storage.GetAutoSkillPlansOfTable(uid, agTableID), DefaultAutoSkillSlots(agTableID))
+		store.GetAutoSkillPlansOfTable(uid, agTableID), DefaultAutoSkillSlots(agTableID))
 }
 
 // DefaultAutoSkillSlots 生成默认档的 skillConfig：该战姬 skillInfo 全部技能，
@@ -281,9 +281,7 @@ func (h *PlayerHandler) HandleSetAgAutoSkill(uid int32, req *combat.SetAgAutoSki
 		formationErrLog("SetAgAutoSkill bad args uid=%d agUniqId=%d plans=%d", uid, req.AgUniqID, len(req.Plans))
 		return combat.MarshalSetAgAutoSkillRsp(int32(pb.ErrorEnum_ErrorEnum_FAIL)), nil
 	}
-	if err := storage.SaveAutoSkillPlans(uid, plans); err != nil {
-		return nil, err
-	}
+	h.store.SaveAutoSkillPlans(uid, plans)
 	// 1007 附带的选择号（squadId + autoSkillIndex）落编队槽位：与 1004 同源，
 	// 冷加载后编队回读的槽位选择与玩家最后一次选择一致。找不到队/槽位不 fail
 	// 整包（主业存方案已成功）。

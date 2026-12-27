@@ -539,6 +539,10 @@ func (s *Store) BattleDamageRecords(uid, sectionID int32) []model.BattleDamageRe
 func (s *Store) ConsumeBattleDamageRecords(uid, sectionID int32) []model.BattleDamageRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.consumeBattleDamageRecordsLocked(uid, sectionID)
+}
+
+func (s *Store) consumeBattleDamageRecordsLocked(uid, sectionID int32) []model.BattleDamageRecord {
 
 	tel := s.battleTelemetry[uid]
 	if tel == nil || tel.DamageEpoch == 0 {
@@ -552,7 +556,7 @@ func (s *Store) ConsumeBattleDamageRecords(uid, sectionID int32) []model.BattleD
 	if tel.DamageEpoch > tel.SettledEpoch {
 		tel.SettledEpoch = tel.DamageEpoch
 		records := append([]model.BattleDamageRecord(nil), tel.DamageRecords...)
-		tel.SettledRecords = records
+		tel.SettledRecords = append([]model.BattleDamageRecord(nil), records...)
 		tel.DamageRecords = nil
 		return records
 	}

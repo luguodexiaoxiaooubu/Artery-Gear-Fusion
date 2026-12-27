@@ -167,10 +167,11 @@ type RTABotUnitSpec struct {
 	SpeedGap      int32                // 可选队内相邻速度梯度间隔（如 6000..8000）；0 使用默认 rtaBotSpeedGap(10000)
 	MaxSpeed      int32                // 可选万分位速度上限；0=不封顶
 	SlowBuild     bool                 // true=不强制速度鞋与配速梯队，保留非速度 4 号位主词条与战斗副词条
+	BuildVariant  int32                // 战前 MatchSeed 锁定的合法出装变体号（0=主流构筑, 1+=合法副流派）
 }
 
 const (
-	rtaBotDefaultName        = "拟态演习·终焉矩阵"
+	rtaBotDefaultName        = "奥特兰德演习官"
 	rtaBotDefaultHeadFrame   = int32(2000)
 	rtaBotDefaultAvatarIcon  = int32(4001)
 	rtaBotMaxLevel           = int32(60)
@@ -644,7 +645,7 @@ func NewRTABotSquadSource(botUID int32, botName string, units []RTABotUnitSpec) 
 		var recipe rtaBotEquipRecipe
 		if spec.Tier.isApexLike() {
 			arch = normalizeBotApexArchetype(spec.Archetype, meta.agCfg)
-			recipe = botApexEquipRecipeFor(arch, meta.agCfg)
+			recipe = botApexEquipRecipeForVariant(arch, meta.agCfg, spec.BuildVariant)
 		} else {
 			arch = normalizeBotArchetype(spec.Archetype, meta.agCfg)
 			recipe = botEquipRecipeFor(arch, meta.agCfg)
@@ -1679,7 +1680,7 @@ func buildBotEquipsForParams(
 			Enhanced:     equipEnhanced,
 			SuitID:       suitID,
 			Quality:      quality,
-			ExtraQuality: quality,
+			ExtraQuality: star,
 			Time:         1,
 			IsLock:       true,
 			MainAttrs: &model.EquipSubAttr{

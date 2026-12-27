@@ -632,19 +632,18 @@ func (e *CombatEngine) t35RemoveOwnDesc2StatesLocked(holder *CombatFighter, sk *
 	}
 	kept := make([]*CombatBuff, 0, len(holder.Buffs))
 	shieldRemoved := false
-	for _, b := range holder.Buffs {
+	e.existingBuffStateLocked().discardBuffsIntoLocked(holder, kept, func(b *CombatBuff) bool {
 		if b == nil {
-			continue
+			return true
 		}
 		if !want[b.StateID] || b.Duration <= 0 || isUnchangingBuffState(b.StateID) {
-			kept = append(kept, b)
-			continue
+			return false
 		}
 		if isShieldBuffState(b.StateID) {
 			shieldRemoved = true
 		}
-	}
-	holder.Buffs = kept
+		return true
+	})
 	if shieldRemoved && e != nil {
 		e.syncShieldAfterBuffLossLocked(holder)
 	}

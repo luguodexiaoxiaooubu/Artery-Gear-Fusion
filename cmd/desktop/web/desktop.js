@@ -3,9 +3,12 @@
 
   const API_BASE = "/_desktop/api";
   const GM_PAGES = new Set(["overview", "players", "equip-grant", "mail", "operations", "events"]);
+  const OPS_MODE_KEY = "agf_desktop_ops_mode";
 
   const state = {
     app: null,
+    opsMode: false,
+    consoleExpanded: false,
     activeDesktopPage: "launch", // "launch" | "settings" | null (when viewing a GM page)
     pendingGMPage: null,         // GM page user clicked while server was stopped/starting
     gmSessionSynced: false,
@@ -81,8 +84,99 @@
 
   function modeName(mode) {
     if (mode === "lan") return "无线手机联机";
-    if (mode === "frp") return "RTA 穿透联机";
+    if (mode === "frp") return "远程联机";
     return "单机 / 模拟器";
+  }
+
+  function readStoredOpsMode() {
+    try {
+      return window.localStorage.getItem(OPS_MODE_KEY) === "1";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function applyDesktopMode(isOps, options = {}) {
+    state.opsMode = Boolean(isOps);
+    if (state.opsMode) {
+      delete document.documentElement.dataset.playerMode;
+    } else {
+      document.documentElement.dataset.playerMode = "1";
+    }
+    if (options.persist !== false) {
+      try {
+        window.localStorage.setItem(OPS_MODE_KEY, state.opsMode ? "1" : "0");
+      } catch (_) {}
+    }
+
+    const opsChk = $("d-pref-ops");
+    if (opsChk) opsChk.checked = state.opsMode;
+
+    const settingsLabel = document.querySelector('.nav-button[data-desktop-page="settings"] .nav-label');
+    if (settingsLabel) settingsLabel.textContent = state.opsMode ? "环境与设置" : "更新与设置";
+
+    const gmGroupLabel = $("desk-gm-group-label");
+    if (gmGroupLabel) gmGroupLabel.textContent = state.opsMode ? "GM 管理" : "GM 功能";
+
+    const gmLabelMap = state.opsMode
+      ? {
+          overview: "总览与运维",
+          players: "玩家",
+          "equip-grant": "装备发放",
+          mail: "邮件与补偿",
+          operations: "卡池与活动",
+          events: "日志与审计",
+        }
+      : {
+          overview: "总览与运维",
+          players: "角色与资源",
+          "equip-grant": "装备定制",
+          mail: "邮件补给",
+          operations: "卡池与活动",
+          events: "日志与审计",
+        };
+    Object.entries(gmLabelMap).forEach(([page, label]) => {
+      const span = document.querySelector(`.page-nav .nav-button[data-page="${page}"] .nav-label`);
+      if (span) span.textContent = label;
+    });
+
+    const quickGmBtn = $("d-quick-gm");
+    if (quickGmBtn) quickGmBtn.textContent = state.opsMode ? "GM 总览" : "角色与资源";
+
+    const localFold = $("desk-local-advanced");
+    if (localFold) {
+      localFold.open = state.opsMode;
+    }
+
+    setConsoleExpanded(state.opsMode ? true : state.consoleExpanded);
+
+    if (state.activeDesktopPage === "settings") {
+      const titleEl = $("page-title");
+      if (titleEl) titleEl.textContent = state.opsMode ? "环境与设置" : "更新与设置";
+    } else if (!state.opsMode && state.activeDesktopPage === null) {
+      const h = location.hash.replace(/^#/, "");
+      if (h === "overview" || h === "events") {
+        showGMPage("players");
+      }
+    }
+
+    window.dispatchEvent(new CustomEvent("agf:player-mode-change", { detail: { playerMode: !state.opsMode } }));
+  }
+
+  function setConsoleExpanded(expanded) {
+    state.consoleExpanded = Boolean(expanded);
+    const card = $("desk-console-card");
+    const toggleBtn = $("d-log-toggle");
+    if (card) {
+      card.classList.toggle("is-collapsed", !state.consoleExpanded);
+    }
+    if (toggleBtn) {
+      toggleBtn.textContent = state.consoleExpanded ? "收起" : "展开";
+      toggleBtn.setAttribute("aria-expanded", String(state.consoleExpanded));
+    }
+    if (state.consoleExpanded) {
+      renderLogs(true);
+    }
   }
 
   // =========================================================================
@@ -103,7 +197,7 @@
 
     // Update brand subtitle
     const brandSub = sidebar.querySelector(".sidebar-brand > div > span");
-    if (brandSub) brandSub.textContent = "一体化桌面控制台";
+    if (brandSub) brandSub.textContent = "桌面控制台";
 
     // 1.1 Live status card right below brand
     const statusCard = document.createElement("div");
@@ -114,7 +208,7 @@
         <span class="desk-status-dot" aria-hidden="true"></span>
         <strong id="desk-status-label">已停止</strong>
       </div>
-      <div id="desk-status-sub" class="desk-status-sub">点击右上角「启动服务端」</div>
+      <div id="desk-status-sub" class="desk-status-sub">待启动</div>
     `;
     const brand = sidebar.querySelector(".sidebar-brand");
     brand.insertAdjacentElement("afterend", statusCard);
@@ -145,13 +239,13 @@
         <circle cx="12" cy="12" r="3"></circle>
         <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
       </svg>
-      <span class="nav-label">环境与设置</span>
+      <span class="nav-label">更新与设置</span>
       <span id="desk-check-badge" class="desk-nav-badge" hidden>!</span>
     `;
 
     const gmGroupHead = document.createElement("div");
     gmGroupHead.className = "desk-nav-group";
-    gmGroupHead.innerHTML = `<span>GM 管理</span><span id="desk-gm-state-tag" class="desk-gm-state-tag">未启动</span>`;
+    gmGroupHead.innerHTML = `<span id="desk-gm-group-label">GM 功能</span><span id="desk-gm-state-tag" class="desk-gm-state-tag">未启动</span>`;
 
     const firstGMNav = pageNav.firstChild;
     pageNav.insertBefore(serverGroupHead, firstGMNav);
@@ -208,9 +302,9 @@
       <div id="desk-update-banner" class="desk-update-banner" hidden>
         <div class="desk-update-banner-main">
           <div class="desk-update-banner-head">
-            <span class="desk-pill is-brand">在线增量更新</span>
+            <span id="d-upd-banner-badge" class="desk-pill is-brand">在线更新</span>
             <strong id="d-upd-banner-title">发现新版本</strong>
-            <span id="d-upd-banner-sig" class="desk-pill is-ok" hidden>Ed25519 已验签</span>
+            <span id="d-upd-banner-sig" class="desk-pill is-ok desk-ops-only" hidden>Ed25519 已验签</span>
           </div>
           <p id="d-upd-banner-desc" class="desk-hint"></p>
           <p id="d-upd-banner-notes" class="desk-update-notes" hidden></p>
@@ -220,105 +314,121 @@
           </div>
         </div>
         <div class="desk-inline">
-          <button id="d-upd-banner-apply" class="button button-primary button-small" type="button">一键增量更新</button>
+          <button id="d-upd-banner-apply" class="button button-primary button-small" type="button">一键更新</button>
           <button id="d-upd-banner-cancel" class="button button-quiet button-small" type="button" hidden>取消</button>
         </div>
       </div>
 
       <div class="desk-mode-grid" role="radiogroup" aria-label="选择启动模式">
-        <button class="desk-mode-card is-selected" type="button" data-mode="local">
+        <button class="desk-mode-card lg-glint is-selected" type="button" data-mode="local">
           <div class="desk-mode-top">
-            <span class="desk-mode-icon">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="17" x2="12" y2="21"></line></svg>
-            </span>
+            <span class="t-kicker">01 LOCAL</span>
             <span class="desk-mode-badge">默认</span>
           </div>
           <strong>单机 / 模拟器</strong>
-          <p>MuMu / 雷电等安卓模拟器开箱即用，默认通告 10.0.2.2。</p>
+          <p>本机游玩，开箱即用</p>
         </button>
 
-        <button class="desk-mode-card" type="button" data-mode="lan">
+        <button class="desk-mode-card lg-glint" type="button" data-mode="lan">
           <div class="desk-mode-top">
-            <span class="desk-mode-icon">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"></path><path d="M1.42 9a16 16 0 0 1 21.16 0"></path><path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path><line x1="12" y1="20" x2="12.01" y2="20"></line></svg>
-            </span>
+            <span class="t-kicker">02 LAN</span>
             <span class="desk-mode-badge">同 Wi-Fi</span>
           </div>
           <strong>无线手机联机</strong>
-          <p>自动识别本机真实局域网 IP，支持一键放行 Windows 防火墙。</p>
+          <p>局域网手机直连</p>
         </button>
 
-        <button class="desk-mode-card" type="button" data-mode="frp">
+        <button class="desk-mode-card lg-glint" type="button" data-mode="frp">
           <div class="desk-mode-top">
-            <span class="desk-mode-icon">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
-            </span>
+            <span class="t-kicker">03 TUNNEL</span>
             <span class="desk-mode-badge">远程联机</span>
           </div>
-          <strong>RTA 穿透联机</strong>
-          <p>适配 SakuraFrp 双 TCP 隧道，自动绕过代理 Fake-IP 并记忆参数。</p>
+          <strong>远程联机</strong>
+          <p>穿透地址，自动记忆</p>
         </button>
       </div>
 
       <div class="desk-two-col">
-        <div class="desk-card">
+        <div class="desk-card lg-glint">
           <div class="desk-card-head">
-            <h2 id="desk-cfg-title">单机 / 模拟器配置</h2>
-            <span id="desk-dirty-hint" class="desk-pill is-warn" hidden>参数已变更，点「应用并重启」生效</span>
+            <div>
+              <span class="t-kicker">PLAY MODE</span>
+              <h2 id="desk-cfg-title">单机 / 模拟器</h2>
+            </div>
+            <span id="desk-dirty-hint" class="desk-pill is-warn" hidden>参数已变更，重启生效</span>
           </div>
 
           <div id="desk-mode-local" class="desk-field">
-            <label for="d-local-pubhost">对外通告地址（留空默认 10.0.2.2:HTTP端口）</label>
-            <input id="d-local-pubhost" class="mono" type="text" placeholder="10.0.2.2:40080" spellcheck="false">
-            <p class="desk-hint">单机 + 模拟器无需填写，保持默认即可自动适配。</p>
-            <div class="desk-kv-grid" style="margin-top:6px">
-              <div class="desk-kv-box"><span>HTTP / 热更</span><strong id="d-local-http" class="mono">:40080</strong></div>
-              <div class="desk-kv-box"><span>TCP 战斗 / 聊天</span><strong id="d-local-tcp" class="mono">:40007</strong></div>
-              <div class="desk-kv-box"><span>GM 管理</span><strong id="d-local-gm" class="mono">内置免密</strong></div>
+            <div class="desk-local-ready-box">
+              <p class="desk-local-ready-copy">无需额外配置。点击右上角「启动服务端」后，直接打开模拟器或客户端即可进入游戏。</p>
+              <div class="desk-quick-row">
+                <button id="d-local-check-upd" class="button button-quiet button-small" type="button">检查更新</button>
+              </div>
             </div>
+            <details id="desk-local-advanced" class="desk-advanced-fold">
+              <summary>自定义地址与端口</summary>
+              <div class="desk-advanced-body">
+                <label for="d-local-pubhost">对外通告地址</label>
+                <input id="d-local-pubhost" class="mono" type="text" placeholder="10.0.2.2:40080" spellcheck="false">
+                <p class="desk-hint">留空自动适配模拟器</p>
+                <div class="desk-kv-grid desk-mt-sm">
+                  <div class="desk-kv-box"><span>HTTP / 热更</span><strong id="d-local-http" class="mono">:40080</strong></div>
+                  <div class="desk-kv-box"><span>TCP 战斗 / 聊天</span><strong id="d-local-tcp" class="mono">:40007</strong></div>
+                  <div class="desk-kv-box"><span>GM 管理</span><strong id="d-local-gm" class="mono">内置免密</strong></div>
+                </div>
+              </div>
+            </details>
           </div>
 
           <div id="desk-mode-lan" class="desk-field" hidden>
             <div class="desk-label-row">
-              <label for="d-lan-select">选择本机局域网 IPv4（物理 Wi-Fi / 有线优先）</label>
-              <button id="d-refresh-lan" class="button button-quiet button-small" type="button">刷新网卡</button>
+              <label for="d-lan-select">本机局域网 IP</label>
+              <button id="d-refresh-lan" class="button button-quiet button-small" type="button">刷新</button>
             </div>
             <select id="d-lan-select" class="mono"></select>
-            <label for="d-lan-custom" style="margin-top:4px">或手动指定局域网 IP（可选）</label>
-            <input id="d-lan-custom" class="mono" type="text" placeholder="例如 192.168.1.50" spellcheck="false">
-            <div class="desk-fw-box" style="margin-top:4px">
+            <div class="desk-fw-box desk-mt-xs">
               <div class="desk-fw-left">
                 <span id="d-fw-dot" class="desk-mini-dot"></span>
                 <div>
-                  <strong>Windows 防火墙入站放行</strong>
-                  <p id="d-fw-desc" class="desk-hint">正在检测...</p>
+                  <strong>Windows 防火墙</strong>
+                  <p id="d-fw-desc" class="desk-hint">检测中...</p>
                 </div>
               </div>
-              <button id="d-allow-fw" class="button button-quiet button-small" type="button">一键放行 (UAC)</button>
+              <button id="d-allow-fw" class="button button-quiet button-small" type="button">一键放行</button>
             </div>
+            <details class="desk-advanced-fold">
+              <summary>手动指定 IP（可选）</summary>
+              <div class="desk-advanced-body">
+                <label for="d-lan-custom" class="sr-only">手动 IP</label>
+                <input id="d-lan-custom" class="mono" type="text" placeholder="如 192.168.1.50" spellcheck="false">
+              </div>
+            </details>
           </div>
 
           <div id="desk-mode-frp" class="desk-field" hidden>
-            <label for="d-frp-http">1) 40080 隧道地址（节点 IP 或域名 : 远程端口）</label>
+            <label for="d-frp-http">40080 隧道地址</label>
             <div class="desk-inline">
-              <input id="d-frp-http" class="mono" type="text" placeholder="例如 114.x.x.x:31720 或 cn-xx.sakurafrp.com:31720" spellcheck="false">
-              <button id="d-resolve-frp" class="button button-quiet button-small" type="button">解析校验</button>
+              <input id="d-frp-http" class="mono" type="text" placeholder="如 cn-xx.sakurafrp.com:31720" spellcheck="false">
+              <button id="d-resolve-frp" class="button button-quiet button-small" type="button">解析</button>
             </div>
-            <p id="d-frp-msg" class="desk-hint">需在 SakuraFrp 开启两条同节点 TCP 隧道：40080 与 40007。</p>
-            <label for="d-frp-tcp" style="margin-top:4px">2) 40007 (RTA / 战斗) 隧道远程端口</label>
+            <p id="d-frp-msg" class="desk-hint">同节点双 TCP 隧道（40080 / 40007）</p>
+            <label for="d-frp-tcp" class="desk-mt-xs">40007 远程端口</label>
             <input id="d-frp-tcp" class="mono" type="number" min="1" max="65535" value="51264">
-            <p class="desk-hint">启动后自动保存到 <code class="mono">rta_frp.env</code>，下次打开自动填充。</p>
+            <p class="desk-hint desk-ops-only">保存至 <code class="mono">rta_frp.env</code></p>
           </div>
         </div>
 
-        <div id="desk-connect-card" class="desk-card desk-connect-card">
+        <div id="desk-connect-card" class="desk-card desk-connect-card lg-card-accent lg-glint">
           <div class="desk-card-head">
-            <h2>客户端连接信息</h2>
-            <span id="d-connect-badge" class="desk-pill">待启动预览</span>
+            <div>
+              <span class="t-kicker">ENDPOINT</span>
+              <h2>连接地址</h2>
+            </div>
+            <span id="d-connect-badge" class="desk-pill">待启动</span>
           </div>
 
           <div class="desk-connect-hero">
-            <span class="desk-connect-label">客户端 / 手机端弹窗填写地址</span>
+            <span class="desk-connect-label">客户端地址</span>
             <div class="desk-connect-row">
               <code id="d-connect-addr" class="desk-connect-addr mono">10.0.2.2:40080</code>
               <button id="d-copy-addr" class="button button-primary button-small" type="button">复制地址</button>
@@ -326,71 +436,81 @@
           </div>
 
           <div class="desk-ep-list">
-            <div class="desk-ep-row"><span class="muted-text">HTTP / 热更通告</span><span id="d-ep-http" class="mono">http://10.0.2.2:40080</span></div>
-            <div class="desk-ep-row"><span class="muted-text">TCP 战斗与聊天</span><span id="d-ep-tcp" class="mono">:40007</span></div>
-            <div class="desk-ep-row"><span class="muted-text">GM 管理模块</span><span id="d-ep-gm" class="mono">已内置于左侧栏（免密）</span></div>
+            <div class="desk-ep-row"><span class="muted-text">HTTP / 热更</span><span id="d-ep-http" class="mono">http://10.0.2.2:40080</span></div>
+            <div class="desk-ep-row"><span class="muted-text">TCP 战斗 / 聊天</span><span id="d-ep-tcp" class="mono">:40007</span></div>
+            <div class="desk-ep-row"><span class="muted-text">GM 管理</span><span id="d-ep-gm" class="mono">内置免密</span></div>
           </div>
 
           <div class="desk-quick-row">
-            <button id="d-quick-gm" class="button button-primary button-small" type="button">进入 GM 总览</button>
-            <button id="d-open-data" class="button button-quiet button-small" type="button">打开存档目录</button>
-            <button id="d-open-logs" class="button button-quiet button-small" type="button">打开日志目录</button>
+            <button id="d-quick-gm" class="button button-quiet button-small" type="button">角色与资源</button>
+            <button id="d-open-data" class="button button-quiet button-small" type="button">存档目录</button>
+            <button id="d-open-logs" class="button button-quiet button-small desk-ops-only" type="button">日志目录</button>
           </div>
         </div>
       </div>
 
-      <div class="desk-card">
+      <div id="desk-console-card" class="desk-card lg-glint is-collapsed">
         <div class="desk-card-head">
-          <h2>实时运行日志</h2>
+          <div class="desk-console-title-row">
+            <div>
+              <span class="t-kicker desk-ops-only">LIVE CONSOLE</span>
+              <h2>运行日志</h2>
+            </div>
+            <span id="desk-console-collapsed-hint" class="desk-hint">异常时可展开查看</span>
+          </div>
           <div class="desk-inline">
-            <button id="d-log-pause" class="button button-quiet button-small" type="button">暂停滚动</button>
-            <button id="d-log-copy" class="button button-quiet button-small" type="button">复制日志</button>
-            <button id="d-log-clear" class="button button-quiet button-small" type="button">清空视图</button>
+            <button id="d-log-pause" class="button button-quiet button-small desk-console-body-ctrl" type="button">暂停</button>
+            <button id="d-log-copy" class="button button-quiet button-small desk-console-body-ctrl" type="button">复制</button>
+            <button id="d-log-clear" class="button button-quiet button-small desk-console-body-ctrl" type="button">清空</button>
+            <button id="d-log-toggle" class="button button-quiet button-small" type="button" aria-expanded="false">展开</button>
           </div>
         </div>
-        <div class="desk-log-toolbar">
-          <input id="d-log-search" type="search" placeholder="搜索日志关键词（例如 [HTTP]、[TCP]、[STORE]、错误）...">
-          <div class="desk-filter-group">
-            <button class="desk-filter-btn is-active" type="button" data-lv="all">全部</button>
-            <button class="desk-filter-btn" type="button" data-lv="error">错误</button>
-            <button class="desk-filter-btn" type="button" data-lv="warn">警告</button>
-            <button class="desk-filter-btn" type="button" data-lv="http">HTTP</button>
-            <button class="desk-filter-btn" type="button" data-lv="tcp">TCP</button>
-            <button class="desk-filter-btn" type="button" data-lv="gm">GM</button>
-            <button class="desk-filter-btn" type="button" data-lv="store">存档</button>
+        <div class="desk-console-body">
+          <div class="desk-log-toolbar">
+            <input id="d-log-search" type="search" placeholder="过滤日志关键词…">
+            <div class="desk-filter-group">
+              <button class="desk-filter-btn is-active" type="button" data-lv="all">全部</button>
+              <button class="desk-filter-btn" type="button" data-lv="error">错误</button>
+              <button class="desk-filter-btn" type="button" data-lv="warn">警告</button>
+              <button class="desk-filter-btn" type="button" data-lv="http">HTTP</button>
+              <button class="desk-filter-btn" type="button" data-lv="tcp">TCP</button>
+              <button class="desk-filter-btn" type="button" data-lv="gm">GM</button>
+              <button class="desk-filter-btn" type="button" data-lv="store">存档</button>
+            </div>
           </div>
+          <div id="d-log-terminal" class="desk-terminal"></div>
         </div>
-        <div id="d-log-terminal" class="desk-terminal"></div>
       </div>
     `;
 
-    // 1.6 Desktop Panel 2: Environment Checks + Settings
+    // 1.6 Desktop Panel 2: Updates + Preferences (+ Ops Diagnostics & server.env)
     const settingsPanel = document.createElement("section");
     settingsPanel.id = "desk-panel-settings";
     settingsPanel.className = "desk-panel";
     settingsPanel.hidden = true;
     settingsPanel.innerHTML = `
-      <div class="desk-card">
+      <div class="desk-card lg-glint">
         <div class="desk-card-head">
           <div>
-            <h2>在线增量更新</h2>
-            <p class="desk-hint">仅下载有变动的配表、图标、热更与程序本体；全程 Ed25519 签名 + SHA256 双重校验，绝不改动玩家存档。</p>
+            <span class="t-kicker">UPDATES</span>
+            <h2>检查更新</h2>
+            <p class="desk-hint desk-ops-only">Ed25519 + SHA256 校验，不改存档</p>
           </div>
           <div class="desk-inline">
-            <span id="d-upd-sig-pill" class="desk-pill is-ok">Ed25519 公钥已锁定</span>
-            <button id="d-upd-check-btn" class="button button-quiet button-small" type="button">立即检查更新</button>
-            <button id="d-upd-apply-btn" class="button button-primary button-small" type="button" hidden>一键增量更新</button>
-            <button id="d-upd-cancel-btn" class="button button-danger button-small" type="button" hidden>取消下载</button>
+            <span id="d-upd-sig-pill" class="desk-pill is-ok desk-ops-only">Ed25519 已验签</span>
+            <button id="d-upd-check-btn" class="button button-quiet button-small" type="button">检查更新</button>
+            <button id="d-upd-apply-btn" class="button button-primary button-small" type="button" hidden>一键更新</button>
+            <button id="d-upd-cancel-btn" class="button button-danger button-small" type="button" hidden>取消</button>
           </div>
         </div>
 
-        <div class="desk-kv-grid">
+        <div class="desk-kv-grid desk-upd-kv-grid">
           <div class="desk-kv-box"><span>当前版本</span><strong id="d-upd-cur-ver" class="mono">dev</strong></div>
-          <div class="desk-kv-box"><span>本地 CDN 版本</span><strong id="d-upd-cur-cdn" class="mono">-</strong></div>
+          <div class="desk-kv-box desk-ops-only"><span>本地 CDN</span><strong id="d-upd-cur-cdn" class="mono">-</strong></div>
           <div class="desk-kv-box"><span>更新状态</span><strong id="d-upd-status-text">尚未检查</strong></div>
         </div>
 
-        <p id="d-upd-detail" class="desk-hint">点击「立即检查更新」查询云端最新版本；离线或未配置更新源不影响单机游玩。</p>
+        <p id="d-upd-detail" class="desk-hint">离线可单机</p>
         <p id="d-upd-notes" class="desk-update-notes" hidden></p>
 
         <div id="d-upd-prog-wrap" class="desk-progress-wrap" hidden>
@@ -398,68 +518,81 @@
           <span id="d-upd-prog-text" class="desk-hint mono"></span>
         </div>
 
-        <div class="desk-field">
-          <label for="d-upd-url">更新源地址（默认指向 AGFNEW 云端只读限速更新源）</label>
+        <div class="desk-field desk-ops-only">
+          <label for="d-upd-url">更新源地址</label>
           <div class="desk-inline">
             <input id="d-upd-url" class="mono" type="text" placeholder="https://your-update-host/__agf_update" spellcheck="false">
-            <button id="d-upd-save-url" class="button button-quiet button-small" type="button">保存源地址</button>
+            <button id="d-upd-save-url" class="button button-quiet button-small" type="button">保存</button>
           </div>
         </div>
 
         <label class="desk-switch-row">
           <div>
-            <strong>启动控制台时后台自动检查增量更新</strong>
-            <p class="desk-hint">超时 4 秒自动跳过，断网环境下完全不影响离线启动与游玩。</p>
+            <strong>启动自动检查更新</strong>
+            <p class="desk-hint">离线自动跳过，不影响单机游玩</p>
           </div>
           <input id="d-upd-autocheck" type="checkbox" checked>
         </label>
       </div>
 
-      <div class="desk-card">
+      <div class="desk-card lg-glint">
         <div class="desk-card-head">
-          <h2>启动环境体检</h2>
-          <div class="desk-inline">
-            <button id="d-recheck" class="button button-quiet button-small" type="button">重新检测</button>
+          <div>
+            <span class="t-kicker">PREFERENCES</span>
+            <h2>常用设置</h2>
           </div>
-        </div>
-        <div id="d-checks-grid" class="desk-checks-grid"></div>
-        <div class="desk-quick-row">
-          <button class="button button-quiet button-small" type="button" data-open-folder="root">打开服务端根目录</button>
-          <button class="button button-quiet button-small" type="button" data-open-folder="data">打开 data（存档/配表）</button>
-          <button class="button button-quiet button-small" type="button" data-open-folder="logs">打开 logs（日志）</button>
-          <button class="button button-quiet button-small" type="button" data-open-folder="cdn">打开 cdn（底包）</button>
-        </div>
-      </div>
-
-      <div class="desk-card">
-        <div class="desk-card-head">
-          <h2>桌面端行为</h2>
         </div>
         <div class="desk-switch-list">
           <label class="desk-switch-row">
             <div>
-              <strong>运行中点窗口关闭（×）时最小化到系统托盘</strong>
-              <p class="desk-hint">推荐开启，防止误关打断游戏；真正退出请点左下角「安全保存并退出」或右键托盘。</p>
+              <strong>关闭窗口时最小化到托盘</strong>
+              <p class="desk-hint">彻底退出请点左下角或托盘图标</p>
             </div>
             <input id="d-pref-tray" type="checkbox" checked>
           </label>
           <label class="desk-switch-row">
             <div>
-              <strong>同时开启独立网页版 GM 端口（默认关闭）</strong>
-              <p class="desk-hint">桌面版已原生整合全部 GM 功能且免密直连，不占用 40090 端口；网页版留给命令行/服务器部署使用。如需同时用外部浏览器访问可开启（重启服务端生效）。</p>
+              <strong>允许浏览器 / 手机访问 GM（:40090）</strong>
+              <p class="desk-hint">需要用外部浏览器开 GM 时打开，重启生效</p>
             </div>
             <input id="d-pref-webgm" type="checkbox">
           </label>
+          <label class="desk-switch-row">
+            <div>
+              <strong>运维 / 高级模式</strong>
+              <p class="desk-hint">显示运行日志、环境体检、端口配置与 GM 监控</p>
+            </div>
+            <input id="d-pref-ops" type="checkbox">
+          </label>
+        </div>
+        <div class="desk-quick-row">
+          <button class="button button-quiet button-small" type="button" data-open-folder="data">打开存档目录</button>
+          <button class="button button-quiet button-small desk-ops-only" type="button" data-open-folder="root">根目录</button>
+          <button class="button button-quiet button-small desk-ops-only" type="button" data-open-folder="logs">日志目录</button>
+          <button class="button button-quiet button-small desk-ops-only" type="button" data-open-folder="cdn">cdn 底包</button>
         </div>
       </div>
 
-      <form id="d-env-form" class="desk-card">
+      <div id="desk-diagnostics-card" class="desk-card lg-glint desk-ops-only">
         <div class="desk-card-head">
           <div>
-            <h2>服务端环境配置（server.env）</h2>
+            <span class="t-kicker">DIAGNOSTICS</span>
+            <h2>环境体检</h2>
+          </div>
+          <div class="desk-inline">
+            <button id="d-recheck" class="button button-quiet button-small" type="button">重新检测</button>
+          </div>
+        </div>
+        <div id="d-checks-grid" class="desk-checks-grid"></div>
+      </div>
+
+      <form id="d-env-form" class="desk-card lg-glint desk-ops-only">
+        <div class="desk-card-head">
+          <div>
+            <h2>服务端配置（server.env）</h2>
             <p id="d-env-path" class="desk-hint mono"></p>
           </div>
-          <button class="button button-primary button-small" type="submit">保存 server.env</button>
+          <button class="button button-primary button-small" type="submit">保存</button>
         </div>
         <div class="desk-grid-3">
           <div class="desk-field">
@@ -471,47 +604,47 @@
             <input id="d-env-tcp" class="mono" type="number" min="1" max="65535" value="40007">
           </div>
           <div class="desk-field">
-            <label for="d-env-gm">可选网页 GM 端口</label>
+            <label for="d-env-gm">外部网页 GM 端口</label>
             <input id="d-env-gm" class="mono" type="number" min="1" max="65535" value="40090">
           </div>
         </div>
         <div class="desk-grid-2">
           <div class="desk-field">
-            <label for="d-env-mock-pay">10116 模拟充值发货开关</label>
+            <label for="d-env-mock-pay">10116 模拟充值</label>
             <select id="d-env-mock-pay">
-              <option value="">默认（本地允许 / 严苛模式关闭）</option>
-              <option value="1">强制允许（1）</option>
-              <option value="0">强制关闭（0）</option>
+              <option value="">默认（随严苛模式）</option>
+              <option value="1">允许（1）</option>
+              <option value="0">关闭（0）</option>
             </select>
           </div>
           <div class="desk-field">
-            <label for="d-env-mock-sdk">/api/* 模拟 SDK 接口开关</label>
+            <label for="d-env-mock-sdk">/api/* 模拟 SDK</label>
             <select id="d-env-mock-sdk">
-              <option value="">默认（本地允许 / 严苛模式关闭）</option>
-              <option value="1">强制允许（1）</option>
-              <option value="0">强制关闭（0）</option>
+              <option value="">默认（随严苛模式）</option>
+              <option value="1">允许（1）</option>
+              <option value="0">关闭（0）</option>
             </select>
           </div>
         </div>
         <div class="desk-switch-list">
           <label class="desk-switch-row">
             <div>
-              <strong>公网联机严苛模式（AGF_ONLINE_STRICT）</strong>
-              <p class="desk-hint">单机建议关闭；公网联机开启后会强制校验白名单并关闭模拟充值/SDK。</p>
+              <strong>公网严苛模式（AGF_ONLINE_STRICT）</strong>
+              <p class="desk-hint">强制白名单并禁模拟充值/SDK</p>
             </div>
             <input id="d-env-strict" type="checkbox">
           </label>
           <label class="desk-switch-row">
             <div>
-              <strong>严格合法装备校准（AGF_STRICT_LEGAL_EQUIP）</strong>
-              <p class="desk-hint">启动时自动将超模装备校准回合法上限并重算战力。</p>
+              <strong>合法装备校准（AGF_STRICT_LEGAL_EQUIP）</strong>
+              <p class="desk-hint">启动时校准超模装备</p>
             </div>
             <input id="d-env-equip" type="checkbox">
           </label>
           <label class="desk-switch-row">
             <div>
-              <strong>开发者 ADB 客户端日志桥（AGF_ENABLE_ADB_BRIDGE）</strong>
-              <p class="desk-hint">普通玩家保持关闭，仅开发联调模拟器时开启。</p>
+              <strong>ADB 日志桥（AGF_ENABLE_ADB_BRIDGE）</strong>
+              <p class="desk-hint">仅开发联调</p>
             </div>
             <input id="d-env-adb" type="checkbox">
           </label>
@@ -527,12 +660,12 @@
     gmOffline.innerHTML = `
       <div class="desk-gm-offline-wrap">
         <div class="desk-gm-offline-card">
-          <span class="brand-mark" style="width:46px;height:46px;font-size:15px" aria-hidden="true">GM</span>
+          <span class="brand-mark desk-offline-mark" aria-hidden="true">GM</span>
           <h2>请先启动服务端</h2>
-          <p>服务端启动完成后，所有 GM 功能（总览、玩家管理、装备发放、邮件补偿、卡池活动、日志审计）会直接在此窗口内免密启用。</p>
+          <p>启动后自动免密开启内置 GM</p>
           <div class="desk-inline">
-            <button id="d-offline-start" class="button button-primary" type="button">立即启动服务端</button>
-            <button id="d-offline-back" class="button button-quiet" type="button">返回启动配置</button>
+            <button id="d-offline-start" class="button button-primary" type="button">启动服务端</button>
+            <button id="d-offline-back" class="button button-quiet" type="button">返回配置</button>
           </div>
         </div>
       </div>
@@ -559,7 +692,7 @@
 
     const titleMap = {
       launch: "启动与联机",
-      settings: "环境与设置",
+      settings: state.opsMode ? "环境与设置" : "更新与设置",
     };
     const titleEl = $("page-title");
     if (titleEl) titleEl.textContent = titleMap[page] || "启动与联机";
@@ -577,7 +710,11 @@
   }
 
   function showGMPage(gmPage) {
-    if (!GM_PAGES.has(gmPage)) gmPage = "overview";
+    const defaultPage = state.opsMode ? "overview" : "players";
+    if (!GM_PAGES.has(gmPage)) gmPage = defaultPage;
+    if (!state.opsMode && (gmPage === "overview" || gmPage === "events")) {
+      gmPage = "players";
+    }
     state.activeDesktopPage = null;
 
     document.body.classList.remove("desk-mode");
@@ -625,7 +762,7 @@
     }
   }
 
-  window.__agfSelectGM = (gmPage) => showGMPage(gmPage || "overview");
+  window.__agfSelectGM = (gmPage) => showGMPage(gmPage || (state.opsMode ? "overview" : "players"));
 
   // =========================================================================
   // 3. Seamless In-Process GM Session Activation (no password prompt ever)
@@ -686,6 +823,8 @@
   // =========================================================================
   function selectMode(mode) {
     state.selectedMode = mode;
+    const launchPanel = $("desk-panel-launch");
+    if (launchPanel) launchPanel.dataset.selectedMode = mode;
     document.querySelectorAll(".desk-mode-card").forEach((c) => {
       c.classList.toggle("is-selected", c.dataset.mode === mode);
     });
@@ -693,9 +832,9 @@
     $("desk-mode-lan").hidden = mode !== "lan";
     $("desk-mode-frp").hidden = mode !== "frp";
     const titles = {
-      local: "单机 / 模拟器配置",
-      lan: "无线手机联机配置（同 Wi-Fi）",
-      frp: "RTA 双端穿透联机配置（SakuraFrp）",
+      local: "单机 / 模拟器",
+      lan: "无线手机联机（同 Wi-Fi）",
+      frp: "远程联机（穿透地址）",
     };
     $("desk-cfg-title").textContent = titles[mode] || titles.local;
     updateConnectPreview();
@@ -750,33 +889,33 @@
       $("d-connect-addr").textContent = app.clientConnect || `10.0.2.2:${p.httpPort}`;
       $("d-ep-http").textContent = app.httpDisplay || `http://10.0.2.2:${p.httpPort}`;
       $("d-ep-tcp").textContent = app.tcpDisplay || `:${p.tcpPort}`;
-      $("d-ep-gm").textContent = app.gmUrl ? `已内置 + ${app.gmUrl}` : "已内置于左侧栏（免密）";
+      $("d-ep-gm").textContent = app.gmUrl ? `内置 + ${app.gmUrl}` : "内置免密";
       return;
     }
 
     card.classList.remove("is-live");
     badge.className = isRunning ? "desk-pill is-warn" : "desk-pill";
-    badge.textContent = isRunning ? "切换后地址预览" : "待启动预览";
+    badge.textContent = isRunning ? "切换预览" : "待启动";
 
     if (state.selectedMode === "local") {
       const pub = $("d-local-pubhost").value.trim() || `10.0.2.2:${p.httpPort}`;
       $("d-connect-addr").textContent = pub;
-      $("d-ep-http").textContent = `http://${pub}（本机 :${p.httpPort}）`;
-      $("d-ep-tcp").textContent = `:${p.tcpPort}（跟随 HTTP 主机）`;
+      $("d-ep-http").textContent = `http://${pub}（:${p.httpPort}）`;
+      $("d-ep-tcp").textContent = `:${p.tcpPort}`;
     } else if (state.selectedMode === "lan") {
-      const ip = getSelectedLANIP() || "<待选择局域网IP>";
+      const ip = getSelectedLANIP() || "<待选局域网 IP>";
       $("d-connect-addr").textContent = `${ip}:${p.httpPort}`;
       $("d-ep-http").textContent = `http://${ip}:${p.httpPort}`;
       $("d-ep-tcp").textContent = `${ip}:${p.tcpPort}`;
     } else {
-      const raw = $("d-frp-http").value.trim() || "<请填写 40080 穿透地址>";
+      const raw = $("d-frp-http").value.trim() || "<填写 40080 地址>";
       const tcpP = $("d-frp-tcp").value.trim() || "51264";
       const hostOnly = raw.includes(":") ? raw.slice(0, raw.lastIndexOf(":")) : raw;
       $("d-connect-addr").textContent = raw;
-      $("d-ep-http").textContent = `http://${raw} → 本机 :${p.httpPort}`;
-      $("d-ep-tcp").textContent = `${hostOnly}:${tcpP} → 本机 :${p.tcpPort}`;
+      $("d-ep-http").textContent = `http://${raw} → :${p.httpPort}`;
+      $("d-ep-tcp").textContent = `${hostOnly}:${tcpP} → :${p.tcpPort}`;
     }
-    $("d-ep-gm").textContent = app?.enableWebGm ? `内置 + http://127.0.0.1:${p.gmPort}` : "已内置于左侧栏（免密）";
+    $("d-ep-gm").textContent = app?.enableWebGm ? `内置 + http://127.0.0.1:${p.gmPort}` : "内置免密";
   }
 
   function renderState(app) {
@@ -826,18 +965,18 @@
     const sc = $("desk-status-card");
     sc.className = `desk-status-card is-${app.status}`;
     const map = {
-      stopped: ["已停止", "点击右上角「启动服务端」"],
-      starting: ["启动中...", "正在加载配表与存档..."],
+      stopped: ["已停止", "待启动"],
+      starting: ["启动中...", "加载配表与存档"],
       running: ["运行中", `${formatUptime(app.uptimeSeconds)} · ${modeName(app.mode)}`],
-      stopping: ["保存存档中...", "正在安全写入 SQLite..."],
-      error: ["启动失败", app.lastError || "请查看下方实时日志"],
+      stopping: ["保存中...", "写入 SQLite 存档"],
+      error: ["启动失败", app.lastError || "请查看日志"],
     };
     const [lbl, sub] = map[app.status] || map.stopped;
     $("desk-status-label").textContent = lbl;
     $("desk-status-sub").textContent = sub;
 
     const gmTag = $("desk-gm-state-tag");
-    gmTag.textContent = isRunning && app.gmReady ? "免密已就绪" : "未启动";
+    gmTag.textContent = isRunning && app.gmReady ? (state.opsMode ? "免密已就绪" : "已就绪") : "未启动";
     gmTag.classList.toggle("is-live", isRunning && app.gmReady);
 
     const powerBtn = $("desk-power-btn");
@@ -941,18 +1080,27 @@
       badge.hidden = true;
     }
 
+    const updStatus = state.update?.status || "";
+    const coldInitBannerActive =
+      errs.length === 1 &&
+      errs[0].id === "config" &&
+      ((updStatus === "available" && !!state.update?.needsUpdate) ||
+        updStatus === "downloading" ||
+        updStatus === "applying" ||
+        updStatus === "restarting");
+
     const banner = $("desk-alert-banner");
     if (status === "error" && lastError) {
       banner.hidden = false;
       banner.className = "desk-alert is-error";
       $("desk-alert-title").textContent = "启动失败";
       $("desk-alert-desc").textContent = lastError;
-    } else if (errs.length > 0) {
+    } else if (errs.length > 0 && !coldInitBannerActive) {
       banner.hidden = false;
       banner.className = "desk-alert is-error";
       $("desk-alert-title").textContent = `检测到 ${errs.length} 项环境阻断问题`;
       $("desk-alert-desc").textContent = errs.map((c) => c.detail).join("；");
-    } else if (warns.length > 0) {
+    } else if (warns.length > 0 && !coldInitBannerActive) {
       banner.hidden = false;
       banner.className = "desk-alert";
       $("desk-alert-title").textContent = "环境提示";
@@ -961,6 +1109,10 @@
       banner.hidden = true;
     }
 
+    const diagCard = $("desk-diagnostics-card");
+    if (diagCard) {
+      diagCard.dataset.hasIssue = errs.length > 0 || warns.length > 0 ? "1" : "0";
+    }
     const grid = $("d-checks-grid");
     grid.innerHTML = "";
     const statusText = { ok: "正常", warn: "提示", error: "阻断", info: "待配置" };
@@ -995,7 +1147,7 @@
     const filtered = getFilteredLogs();
     box.innerHTML = "";
     if (!filtered.length) {
-      box.innerHTML = `<div class="desk-log-empty">暂无日志，点击右上角「启动服务端」即可查看实时输出。</div>`;
+      box.innerHTML = `<div class="desk-log-empty">暂无日志</div>`;
       return;
     }
     const frag = document.createDocumentFragment();
@@ -1034,7 +1186,9 @@
 
   function renderUpdateStatus(upd) {
     if (!upd) return;
+    const prevStatus = state.update?.status || "";
     state.update = upd;
+    const isColdInit = !!(state.app && !state.app.workDirOk);
 
     if (!state.updateUrlLoadedOnce && upd.updateUrl) {
       state.updateUrlLoadedOnce = true;
@@ -1060,13 +1214,13 @@
 
     const sigPill = $("d-upd-sig-pill");
     if (upd.signatureVerified) {
-      sigPill.className = "desk-pill is-ok";
+      sigPill.className = "desk-pill is-ok desk-ops-only";
       sigPill.textContent = "Ed25519 验签通过";
     } else if (upd.signaturePinned) {
-      sigPill.className = "desk-pill";
+      sigPill.className = "desk-pill desk-ops-only";
       sigPill.textContent = "Ed25519 公钥已锁定";
     } else {
-      sigPill.className = "desk-pill is-warn";
+      sigPill.className = "desk-pill is-warn desk-ops-only";
       sigPill.textContent = "未配置签名公钥";
     }
 
@@ -1077,6 +1231,7 @@
     $("d-upd-check-btn").disabled = isBusy;
     $("d-upd-apply-btn").hidden = !canApply;
     $("d-upd-apply-btn").disabled = isBusy;
+    $("d-upd-apply-btn").textContent = isColdInit ? "一键初始化并下载" : "一键增量更新";
     $("d-upd-cancel-btn").hidden = upd.status !== "downloading";
 
     const detail = upd.message || "";
@@ -1106,20 +1261,33 @@
     const showBanner = canApply || activeTransfer || upd.status === "updated";
     banner.hidden = !showBanner;
     if (showBanner) {
+      const badgeEl = $("d-upd-banner-badge");
+      if (badgeEl) {
+        badgeEl.textContent = isColdInit ? "首次初始化" : "在线增量更新";
+      }
       $("d-upd-banner-sig").hidden = !upd.signatureVerified;
       if (canApply) {
-        const exeTag = upd.needsExeUpdate ? "（含新版桌面端程序，完成后自动重启）" : "（仅热更配表/资源，无需重启窗口）";
-        $("d-upd-banner-title").textContent = `发现新版本 ${upd.latestVersion || ""}`;
-        $("d-upd-banner-desc").textContent = `本次增量仅需下载 ${upd.pendingFiles} 项（约 ${formatBytes(upd.downloadBytes)}），已跳过 ${upd.skippedFiles} 项未变动文件${exeTag}`;
+        if (isColdInit) {
+          $("d-upd-banner-title").textContent = `首次运行 · 下载运行数据 (${upd.latestVersion || ""})`;
+          $("d-upd-banner-desc").textContent = `需下载 ${upd.pendingFiles} 项（约 ${formatBytes(upd.downloadBytes)}），完成后即可启动。`;
+        } else {
+          const exeTag = upd.needsExeUpdate ? " · 含客户端（自动重启）" : " · 仅资源热更";
+          $("d-upd-banner-title").textContent = `发现新版本 ${upd.latestVersion || ""}`;
+          $("d-upd-banner-desc").textContent = `需下载 ${upd.pendingFiles} 项（约 ${formatBytes(upd.downloadBytes)}，跳过 ${upd.skippedFiles} 项）${exeTag}`;
+        }
       } else if (activeTransfer) {
-        $("d-upd-banner-title").textContent = upd.status === "restarting" ? "更新完成，正在自动重启..." : `正在更新至 ${upd.latestVersion || ""}...`;
+        if (isColdInit) {
+          $("d-upd-banner-title").textContent = upd.status === "restarting" ? "初始化完成，正在自动重启..." : "正在初始化运行数据...";
+        } else {
+          $("d-upd-banner-title").textContent = upd.status === "restarting" ? "更新完成，正在自动重启..." : `正在更新至 ${upd.latestVersion || ""}...`;
+        }
         $("d-upd-banner-desc").textContent = upd.message || "";
       } else if (upd.status === "updated") {
-        $("d-upd-banner-title").textContent = `已更新至 ${upd.latestVersion || upd.currentVersion}`;
+        $("d-upd-banner-title").textContent = `已就绪 · ${upd.latestVersion || upd.currentVersion}`;
         $("d-upd-banner-desc").textContent = upd.message || "增量更新已完成";
       }
       const bNotes = $("d-upd-banner-notes");
-      if (upd.notes && canApply) {
+      if (upd.notes && canApply && !isColdInit) {
         bNotes.hidden = false;
         bNotes.textContent = upd.notes;
       } else {
@@ -1130,7 +1298,15 @@
       $("d-upd-banner-prog-text").textContent = progText;
       $("d-upd-banner-apply").hidden = !canApply;
       $("d-upd-banner-apply").disabled = isBusy;
+      $("d-upd-banner-apply").textContent = isColdInit ? "一键初始化并下载" : "一键增量更新";
       $("d-upd-banner-cancel").hidden = upd.status !== "downloading";
+    }
+
+    if (state.app?.preflight) {
+      renderPreflight(state.app.preflight, state.app.lastError, state.app.status);
+    }
+    if ((upd.status === "updated" || upd.status === "up_to_date") && prevStatus !== upd.status && state.app && !state.app.workDirOk) {
+      pollState(false);
     }
   }
 
@@ -1295,8 +1471,17 @@
 
     $("d-offline-start").addEventListener("click", () => triggerStartServer());
     $("d-offline-back").addEventListener("click", () => showDesktopPage("launch"));
-    $("d-quick-gm").addEventListener("click", () => showGMPage("overview"));
+    $("d-quick-gm").addEventListener("click", () => showGMPage());
+    $("d-local-check-upd").addEventListener("click", () => {
+      showDesktopPage("settings");
+      triggerCheckUpdate();
+    });
     $("desk-alert-jump").addEventListener("click", () => showDesktopPage("settings"));
+    $("d-log-toggle").addEventListener("click", () => setConsoleExpanded(!state.consoleExpanded));
+    $("d-pref-ops").addEventListener("change", (e) => {
+      applyDesktopMode(e.target.checked);
+      showToast(e.target.checked ? "已开启运维 / 高级模式" : "已切回玩家简洁模式", "ok");
+    });
 
     $("d-copy-addr").addEventListener("click", async () => {
       const text = $("d-connect-addr").textContent.trim();
@@ -1384,7 +1569,7 @@
     });
     $("d-log-pause").addEventListener("click", () => {
       state.logPaused = !state.logPaused;
-      $("d-log-pause").textContent = state.logPaused ? "恢复滚动" : "暂停滚动";
+      $("d-log-pause").textContent = state.logPaused ? "继续" : "暂停";
     });
     $("d-log-copy").addEventListener("click", async () => {
       const text = getFilteredLogs().map((e) => `${e.time} ${e.text}`).join("\n");
@@ -1494,6 +1679,7 @@
   function initDesktop() {
     mountUnifiedShell();
     bindEvents();
+    applyDesktopMode(readStoredOpsMode(), { persist: false });
     selectMode("local");
     showDesktopPage("launch");
     pollState(true);

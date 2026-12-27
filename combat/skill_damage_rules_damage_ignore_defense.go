@@ -73,7 +73,7 @@ func (s DamageIgnoreDefenseSnapshot) Apply(eDef int32) int32 {
 	if !s.Active {
 		return eDef
 	}
-	return eDef * DamageIgnoreDefenseKeepPermille / 1000
+	return int32(int64(eDef) * int64(DamageIgnoreDefenseKeepPermille) / 1000)
 }
 
 // ApplyDamageIgnoreDefense 单调用段初消费：快照+作用一次完成。

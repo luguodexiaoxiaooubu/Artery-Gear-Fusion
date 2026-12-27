@@ -376,7 +376,7 @@ func t115PerLossMultiplierFromSpec(spec t115PerLossSpec, target *CombatFighter) 
 	if !spec.ok || target == nil || target.MaxHP <= 0 {
 		return 1
 	}
-	missingPct := float64(target.MaxHP-target.HP) / float64(target.MaxHP) * 100
+	missingPct := float64(int64(target.MaxHP)-int64(target.HP)) / float64(target.MaxHP) * 100
 	if missingPct <= 0 {
 		return 1
 	}

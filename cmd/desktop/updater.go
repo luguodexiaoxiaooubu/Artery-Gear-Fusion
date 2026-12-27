@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -77,6 +78,10 @@ type DesktopUpdater struct {
 	message           string
 	busy              bool
 	cancelOp          context.CancelFunc
+
+	// Optional test-only overrides (zero values always use pinned production key/ID).
+	publicKeyOverride     ed25519.PublicKey
+	expectedKeyIDOverride string
 }
 
 func NewDesktopUpdater(ctrl *ServerController) *DesktopUpdater {
@@ -265,11 +270,61 @@ func (u *DesktopUpdater) StatusSnapshot() UpdateStatusSnapshot {
 }
 
 func (u *DesktopUpdater) clientLocked() *updatepkg.Client {
+	pub := defaultUpdatePublicKey()
+	keyID := defaultUpdateKeyID
+	if len(u.publicKeyOverride) > 0 {
+		pub = u.publicKeyOverride
+	}
+	if strings.TrimSpace(u.expectedKeyIDOverride) != "" {
+		keyID = u.expectedKeyIDOverride
+	}
 	return &updatepkg.Client{
 		BaseURL:       u.updateURL,
-		PublicKey:     defaultUpdatePublicKey(),
-		ExpectedKeyID: defaultUpdateKeyID,
+		PublicKey:     pub,
+		ExpectedKeyID: keyID,
 	}
+}
+
+// validateBootstrapWorkDir ensures a cold-start directory (without data/config yet) is a safe,
+// writable user folder rather than a drive root or OS system directory.
+func validateBootstrapWorkDir(workDir string) error {
+	wd := strings.TrimSpace(workDir)
+	if wd == "" {
+		return errors.New("未检测到控制台所在目录，请将 AGFNEW控制台.exe 放到新建文件夹（如 D:\\AGFServer）后再试")
+	}
+	abs, err := filepath.Abs(wd)
+	if err != nil {
+		return fmt.Errorf("解析工作目录失败：%w", err)
+	}
+	abs = filepath.Clean(abs)
+	info, err := os.Stat(abs)
+	if err != nil || !info.IsDir() {
+		return fmt.Errorf("目标目录不存在或不可访问：%s", abs)
+	}
+	if filepath.Dir(abs) == abs {
+		return fmt.Errorf("不能直接在磁盘根目录（%s）初始化，请先新建一个子文件夹（如 D:\\AGFServer）并把控制台放进去", abs)
+	}
+	lowAbs := strings.ToLower(abs)
+	for _, envKey := range []string{"WINDIR", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"} {
+		sysDir := strings.TrimSpace(os.Getenv(envKey))
+		if sysDir == "" {
+			continue
+		}
+		if sysAbs, err := filepath.Abs(sysDir); err == nil {
+			lowSys := strings.ToLower(filepath.Clean(sysAbs))
+			if lowAbs == lowSys || strings.HasPrefix(lowAbs, lowSys+string(os.PathSeparator)) {
+				return fmt.Errorf("不能在系统目录（%s）初始化，请先在普通盘新建文件夹（如 D:\\AGFServer）并把控制台放进去", abs)
+			}
+		}
+	}
+	probe, err := os.CreateTemp(abs, ".agfnew_write_probe_*")
+	if err != nil {
+		return fmt.Errorf("当前目录（%s）没有写入权限，请将控制台移到普通文件夹（如 D:\\AGFServer）后再试：%v", abs, err)
+	}
+	probeName := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(probeName)
+	return nil
 }
 
 // CheckNow queries <updateURL>/latest.json, verifies Ed25519 signature, and computes incremental plan.
@@ -283,9 +338,21 @@ func (u *DesktopUpdater) CheckNow(ctx context.Context, silent bool) (UpdateStatu
 	u.busy = true
 	u.status = "checking"
 	u.lastError = ""
-	u.message = "正在检查云端增量更新..."
+	u.message = "正在检查增量更新..."
 	client := u.clientLocked()
 	u.mu.Unlock()
+
+	if strings.TrimSpace(client.BaseURL) == "" {
+		err := errors.New("尚未配置更新源地址")
+		u.mu.Lock()
+		u.busy = false
+		u.status = "idle"
+		u.lastError = ""
+		u.message = "尚未配置更新源"
+		snap := u.statusSnapshotUnlocked()
+		u.mu.Unlock()
+		return snap, err
+	}
 
 	defer func() {
 		u.mu.Lock()
@@ -343,9 +410,15 @@ func (u *DesktopUpdater) CheckNow(ctx context.Context, silent bool) (UpdateStatu
 	u.lastError = ""
 	if plan.NeedsUpdate() {
 		u.status = "available"
-		u.message = fmt.Sprintf("发现新版本 %s：需增量下载 %d 项（%.2f MB），已跳过 %d 项未变动文件",
-			manifest.Version, plan.TotalPendingItems(), float64(plan.DownloadBytes)/(1024*1024), plan.SkippedFiles)
+		if !u.ctrl.WorkDirOK() {
+			u.message = fmt.Sprintf("首次初始化 %s：需在线下载运行数据 %d 项（%.2f MB），完成后即可直接启动服务端",
+				manifest.Version, plan.TotalPendingItems(), float64(plan.DownloadBytes)/(1024*1024))
+		} else {
+			u.message = fmt.Sprintf("发现新版本 %s：需增量下载 %d 项（%.2f MB），已跳过 %d 项未变动文件",
+				manifest.Version, plan.TotalPendingItems(), float64(plan.DownloadBytes)/(1024*1024), plan.SkippedFiles)
+		}
 	} else {
+		u.ctrl.RefreshWorkDir()
 		u.status = "up_to_date"
 		u.message = fmt.Sprintf("当前已是最新版本 %s（Ed25519 签名已校验）", manifest.Version)
 	}
@@ -407,8 +480,10 @@ func (u *DesktopUpdater) StartApplyAsync(onRelaunchQuit func()) error {
 		return errors.New("已有更新任务正在进行中")
 	}
 	if !u.ctrl.WorkDirOK() {
-		u.mu.Unlock()
-		return errors.New("尚未定位到有效服务端目录（缺少 data/config），无法应用更新")
+		if err := validateBootstrapWorkDir(u.ctrl.WorkDir()); err != nil {
+			u.mu.Unlock()
+			return err
+		}
 	}
 	u.busy = true
 	u.status = "downloading"
@@ -454,6 +529,13 @@ func (u *DesktopUpdater) runApply(ctx context.Context, client *updatepkg.Client,
 	}
 
 	workDir := u.ctrl.WorkDir()
+	wasColdInit := !u.ctrl.WorkDirOK()
+	if wasColdInit {
+		if err := validateBootstrapWorkDir(workDir); err != nil {
+			fail(err.Error())
+			return
+		}
+	}
 	exePath, err := os.Executable()
 	if err != nil {
 		fail("无法获取当前程序路径：" + err.Error())
@@ -477,6 +559,7 @@ func (u *DesktopUpdater) runApply(ctx context.Context, client *updatepkg.Client,
 	u.mu.Unlock()
 
 	if !plan.NeedsUpdate() {
+		u.ctrl.RefreshWorkDir()
 		u.writeInstalledVersion(manifest.Version, manifest.CDNVersion)
 		u.mu.Lock()
 		u.status = "up_to_date"
@@ -534,6 +617,7 @@ func (u *DesktopUpdater) runApply(ctx context.Context, client *updatepkg.Client,
 		return
 	}
 	u.ctrl.logs.AppendSystem("info", fmt.Sprintf("[UPDATE] 已原子更新 %d 项配表/图标/热更文件", appliedCount))
+	u.ctrl.RefreshWorkDir()
 
 	// Replace desktop executable if changed.
 	if staged.StagedExePath != "" && manifest.DesktopExe != nil {
@@ -587,7 +671,11 @@ func (u *DesktopUpdater) runApply(ctx context.Context, client *updatepkg.Client,
 		WorkDir:      workDir,
 		SkippedFiles: len(manifest.Files),
 	}
-	u.message = fmt.Sprintf("增量更新完成（%s，共更新 %d 项，存档安全无损）", manifest.Version, appliedCount)
+	if wasColdInit {
+		u.message = fmt.Sprintf("首次初始化完成（%s，已下载 %d 项运行数据），现在可以点击右上角「启动服务端」", manifest.Version, appliedCount)
+	} else {
+		u.message = fmt.Sprintf("增量更新完成（%s，共更新 %d 项，存档安全无损）", manifest.Version, appliedCount)
+	}
 	u.mu.Unlock()
 	u.ctrl.logs.AppendSystem("info", "[UPDATE] "+u.message)
 }

@@ -3,7 +3,6 @@ package combat
 import (
 	"fmt"
 	"log"
-	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -141,6 +140,7 @@ type rtaSimSlot struct {
 	proceeding     float32
 	actedThisRound bool
 	frozen         bool
+	naturalStop    bool // 5112 blocks passive progression only
 	dead           bool
 	chainLocked    bool
 	forbidsExtra   bool
@@ -222,9 +222,12 @@ const (
 
 // RTABotAIOptions 控制单人 RTA Bot 战中战术 AI 模式（向后兼容零值默认 Wave 6 标准档）。
 type RTABotAIOptions struct {
+	Style            RTABotStyle
 	ApexMode         bool
 	TacticalLevel    uint8 // 0=Basic/Rookie, 1=Veteran, 2=Grandmaster, 3=Apex, 4=Mythic
 	UseTacticalLevel bool
+	FairBeliefMode   bool // true=公平信息模式：不透视敌方未暴露的暗装/誓约/超猫球，按实战观测动态更新信念
+	EnableShadowSim  bool // true=在 Apex/Mythic 关键回合对 Top-K 候选启用轻量沙盒真引擎推演
 }
 
 // RTABotActLocked 在 SkillFWLive 写锁下使用最强战术 AI 为当前行动者出招。
@@ -235,6 +238,109 @@ type RTABotAIOptions struct {
 //     保证对局永不因 AI 异常而卡死。
 func (e *CombatEngine) RTABotActLocked(rt *SkillFWLiveRuntime, key string) (res *SkillExecutionResult) {
 	return e.RTABotActWithOptionsLocked(rt, key, RTABotAIOptions{})
+}
+
+// RTABotTurnDecision 封装一次纯只读的 RTA Bot 回合评估结果（可在释放协调器全局锁后独立计算）。
+type RTABotTurnDecision struct {
+	ShouldSurrender bool
+	SkillPos        int32
+	TargetPos       int32
+	Chosen          bool
+	Err             error
+}
+
+// DecideRTABotTurn 在仅持有引擎读锁（e.mu.RLock）的前提下完成认输判定与战术 AI 决策（含可选沙盒推演），
+// 绝不修改真实战斗引擎任何状态，供 RTACoordinator 在释放全局锁 c.mu 后并发执行。
+func (e *CombatEngine) DecideRTABotTurn(
+	botUnitSide UnitSide,
+	round int32,
+	nextBotTurns int32,
+	checkSurrender bool,
+	opts RTABotAIOptions,
+) (dec RTABotTurnDecision) {
+	if e == nil {
+		return dec
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	if checkSurrender && e.ShouldRTABotSurrenderLocked(botUnitSide, round, nextBotTurns) {
+		dec.ShouldSurrender = true
+		return dec
+	}
+	actor := e.CurrentActor
+	if actor == nil || actor.IsDead {
+		return dec
+	}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				dec.Err = fmt.Errorf("rta bot ai panic: %v", r)
+				dec.Chosen = false
+			}
+		}()
+		rtaBotAIFaultMu.RLock()
+		hook := rtaBotAIFaultHook
+		rtaBotAIFaultMu.RUnlock()
+		if hook != nil {
+			if err := hook(e, actor); err != nil {
+				dec.Err = err
+				dec.Chosen = false
+				return
+			}
+		}
+		if opts.UseTacticalLevel {
+			dec.SkillPos, dec.TargetPos, dec.Chosen = e.ChooseRTAActionWithOptionsLocked(actor, opts)
+		} else if opts.ApexMode {
+			dec.SkillPos, dec.TargetPos, dec.Chosen = e.ChooseApexRTAActionLocked(actor)
+		} else {
+			dec.SkillPos, dec.TargetPos, dec.Chosen = e.ChooseStrongestRTAActionLocked(actor)
+		}
+	}()
+	return dec
+}
+
+// ExecuteRTABotChosenActionLocked 在已持有 SkillFWLive 写锁下提交预先计算好的战术动作；
+// 若决策异常、未选中或执行报错则安全回落 RTAAutoActLocked，确保对局永不卡死。
+func (e *CombatEngine) ExecuteRTABotChosenActionLocked(
+	rt *SkillFWLiveRuntime,
+	key string,
+	dec RTABotTurnDecision,
+	opts RTABotAIOptions,
+) *SkillExecutionResult {
+	if e == nil || rt == nil {
+		return nil
+	}
+	actor := e.CurrentActor
+	if actor == nil || actor.IsDead {
+		return &SkillExecutionResult{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_SysError)}
+	}
+	actorRef, ok := rt.LiveActorRefLocked(actor)
+	if !ok {
+		return &SkillExecutionResult{ErrorCode: int32(pb.ErrorEnum_ErrorEnum_SysError)}
+	}
+	if key == "" {
+		key = fmt.Sprintf("rta-bot:%s:r%d", rt.ActionCastKeyForActorLocked(actorRef), e.Round)
+	}
+	if dec.Err != nil || !dec.Chosen || dec.SkillPos <= 0 {
+		if dec.Err != nil {
+			log.Printf("[RTA-AI] 战术决策异常，回落 RTAAutoActLocked actor=%s(%d) apex=%v useLvl=%v lvl=%d err=%v",
+				actor.Name, actor.ID, opts.ApexMode, opts.UseTacticalLevel, opts.TacticalLevel, dec.Err)
+		}
+		return e.RTAAutoActLocked(rt, key)
+	}
+	res := e.SkillFWExecuteCastForActorLocked(key, actor.ID, actorRef, dec.SkillPos, dec.TargetPos, nil, false, false, nil)
+	if res == nil || res.ErrorCode != 0 {
+		log.Printf("[RTA-AI] 战术动作执行失败(skillPos=%d targetPos=%d apex=%v useLvl=%v lvl=%d errCode=%v)，回落 RTAAutoActLocked",
+			dec.SkillPos, dec.TargetPos, opts.ApexMode, opts.UseTacticalLevel, opts.TacticalLevel, func() int32 {
+				if res == nil {
+					return -1
+				}
+				return res.ErrorCode
+			}())
+		return e.RTAAutoActLocked(rt, key+":fallback")
+	}
+	return res
 }
 
 // RTABotActWithOptionsLocked 在 SkillFWLive 写锁下按 opts（标准宗师档 / Apex 巅峰档）为当前行动者出招。
@@ -277,7 +383,7 @@ func (e *CombatEngine) RTABotActWithOptionsLocked(rt *SkillFWLiveRuntime, key st
 			}
 		}
 		if opts.UseTacticalLevel {
-			skillPos, targetPos, chosen = e.ChooseRTAActionWithLevelLocked(actor, opts.TacticalLevel)
+			skillPos, targetPos, chosen = e.ChooseRTAActionWithOptionsLocked(actor, opts)
 		} else if opts.ApexMode {
 			skillPos, targetPos, chosen = e.ChooseApexRTAActionLocked(actor)
 		} else {
@@ -342,18 +448,47 @@ func (e *CombatEngine) ShouldRTABotSurrenderLocked(botSide UnitSide, round int32
 		if hpPercentOf(lone) <= 35 &&
 			!rtaFighterHasReadyReviveSkill(lone) &&
 			humanTotalHPPct >= int32(humanAlive)*60 &&
-			!e.rtaLoneSurvivorHasReadyLethalLocked(lone, humanTeam) {
+			!e.rtaLoneSurvivorHasReadyLethalLocked(lone) {
 			return true
 		}
 	}
 
-	// 条件 B：长局僵持（round >= 40）
+	// A late headcount deficit is not terminal if the current turn can
+	// remove an opponent or legally restore a teammate.
 	if round >= 40 {
+		if a := e.CurrentActor; a != nil && a.Side == botSide && !a.IsDead && !IsFighterStunned(a) {
+			if e.rtaLoneSurvivorHasReadyLethalLocked(a) ||
+				(e.tauntSourceLocked(a) == nil && rtaFighterHasReadyReviveSkill(a) && len(e.t42RevivableDeadAlliesLocked(a)) > 0) {
+				return false
+			}
+		}
 		if botAlive < humanAlive {
 			return true
 		}
 		if botAlive == humanAlive && int64(botTotalHPPct)*100 < int64(humanTotalHPPct)*55 {
 			return true
+		}
+	}
+
+	// 条件 C：高狂暴（危险度 >= 6 阶段，伤害 +60%~+200% / 治疗 -30%~-100%）下的绝望人数与血量差，
+	// 避免治疗全面失效的 1v3/1v4/2v4 必败残局机械拖到第 40 回合。
+	if round >= 24 && botTurns >= 10 && humanAlive-botAlive >= 2 {
+		if frenzyStage := e.rtaActiveFrenzyStageLocked(); frenzyStage >= 6 &&
+			int64(botTotalHPPct)*100 < int64(humanTotalHPPct)*45 {
+			hasReviveOrLethal := false
+			for pos := int32(1); pos <= 15; pos++ {
+				f := botTeam[pos]
+				if f == nil || f.IsDead {
+					continue
+				}
+				if rtaFighterHasReadyReviveSkill(f) || e.rtaLoneSurvivorHasReadyLethalLocked(f) {
+					hasReviveOrLethal = true
+					break
+				}
+			}
+			if !hasReviveOrLethal {
+				return true
+			}
 		}
 	}
 	return false
@@ -385,60 +520,25 @@ func rtaFighterHasReadyReviveSkill(f *CombatFighter) bool {
 	return false
 }
 
-func (e *CombatEngine) rtaLoneSurvivorHasReadyLethalLocked(actor *CombatFighter, enemies map[int32]*CombatFighter) bool {
+func (e *CombatEngine) rtaLoneSurvivorHasReadyLethalLocked(actor *CombatFighter) bool {
 	if e == nil || actor == nil || actor.IsDead || IsFighterStunned(actor) {
 		return false
 	}
-	var legalBuf [8]*CombatSkill
-	nSkills := rtaApexLegalSkills(actor, &legalBuf)
-	if nSkills == 0 {
-		return false
-	}
-	taunter := e.tauntSourceLocked(actor)
-	if taunter != nil && (taunter.Side == actor.Side || taunter.IsDead) {
-		taunter = nil
-	}
-	// 检查是否全员隐匿
-	anyVisible := false
-	for pos := int32(1); pos <= 15; pos++ {
-		if f := enemies[pos]; f != nil && !f.IsDead && !t261IsHidden(f) {
-			anyVisible = true
-			break
-		}
-	}
-	for si := 0; si < nSkills; si++ {
-		sk := legalBuf[si]
-		if sk == nil || sk.BoxType != 1 {
+	tc := rtaTurnCache{fairBelief: true}
+	e.rtaBuildTurnCacheLocked(actor, &tc)
+	var skills [8]*CombatSkill
+	var targets [8]rtaTargetAnchor
+	taunt := e.tauntSourceLocked(actor)
+	n := rtaApexLegalSkills(actor, &skills)
+	for _, sk := range skills[:n] {
+		if sk.BoxType != 1 || (taunt != nil && taunt.Side != actor.Side && !taunt.IsDead && sk.SkillPos != 1) {
 			continue
 		}
-		if taunter != nil && sk.SkillPos != 1 {
-			continue
-		}
-		prof := analyzeRTASkillProfile(sk)
-		for pos := int32(1); pos <= 15; pos++ {
-			foe := enemies[pos]
-			if foe == nil || foe.IsDead {
-				continue
-			}
-			if taunter != nil && foe != taunter {
-				continue
-			}
-			if !prof.isAOE && anyVisible && t261IsHidden(foe) {
-				continue
-			}
-			if rtaTargetBlocksDamage(foe) || rtaTargetHasImmortal(foe) {
-				continue
-			}
-			estDmg := estimateRTASkillDamageCore(e, actor, foe, sk, prof, rtaPly2Overlay{}, nil)
-			estDmg += rtaEstimateDetonateDamage(actor, foe, sk, prof)
-			share := e.rtaTargetShareInfoLocked(actor, foe, sk, prof)
-			netDmg := estDmg * (1.0 - share.shareRate)
-			if capVal := e.rtaSingleHitDamageCapLocked(foe); capVal > 0 && netDmg > capVal {
-				netDmg = capVal
-			}
-			effHP := float64(foe.HP + foe.Shield)
-			effHP += e.rtaNightPrishiaPreHitBetaShieldLocked(foe, prof.isAOE)
-			if netDmg >= effHP {
+		p := analyzeRTASkillProfile(sk)
+		count := e.rtaApexLegalAnchorsLocked(actor, sk, p, &tc, &targets)
+		for _, target := range targets[:count] {
+			_, d, _, _, _ := e.scoreApexActionLocked(actor, sk, p, target, 0, &tc, rtaApexBoardDelta{}, 1, rtaConfigForLevel(RTATacticalLevelApex))
+			if d.killedMask != 0 {
 				return true
 			}
 		}
@@ -484,170 +584,10 @@ type rtaDecisionCache struct {
 	sc51300015 []*CombatFighter // living non-CC enemies holding 51300015
 }
 
-func (e *CombatEngine) buildRTADecisionCacheLocked(enemiesAlive []*CombatFighter) rtaDecisionCache {
-	var c rtaDecisionCache
-	c.ready = true
-	c.foeAllies = enemiesAlive
-	for _, foe := range enemiesAlive {
-		if foe == nil || foe.IsDead {
-			continue
-		}
-		if !rtaFighterIsHardCCd(foe) && superCatCanonicalID(foe.SuperCatBallID) == 51300015 {
-			c.sc51300015 = append(c.sc51300015, foe)
-		}
-	}
-	for _, foe := range enemiesAlive {
-		if foe == nil || foe.IsDead || foe.Position < 0 || foe.Position >= 16 {
-			continue
-		}
-		var pierceDR float64
-		for _, holder := range enemiesAlive {
-			if holder != nil && !holder.IsDead && superCatCanonicalID(holder.SuperCatBallID) == 51300036 {
-				pierceDR = sc51300036PierceDR[superCatLvIdx(holder.SuperCatSkillLv)]
-				break
-			}
-		}
-		hasRev, hasHeal := rtaFighterHasReviveOrHealSkill(foe)
-		c.foes[foe.Position] = rtaFoeEvalCache{
-			valid:          true,
-			shareBase:      e.rtaTargetShareInfoLocked(nil, foe, nil, rtaSkillProfile{}),
-			ignoresElem:    t320IgnoresElementCounter(foe) || fighterIgnoresElementBeats(foe),
-			t114DRMul:      t114OverchargeDRMul(foe),
-			namedCounter:   b26NamedCounterSkill(foe) != nil,
-			blocksDamage:   rtaTargetBlocksDamage(foe),
-			immortal:       rtaTargetHasImmortal(foe),
-			hasReflect:     e.targetHasReflectionBuff(foe),
-			hasCounter13:   fighterHasStateInfluence(foe, 13),
-			hasImmunity:    rtaTargetHasImmunity(foe),
-			isHidden:       t261IsHidden(foe),
-			isHardCC:       rtaFighterIsHardCCd(foe),
-			immuneStun:     namedSkillImmunityBlocksForState(foe, BuffInfluenceStun, 0),
-			immuneDowntime: namedSkillImmunityBlocksForState(foe, BuffInfluenceDowntime, 0),
-			hasRevive:      hasRev,
-			hasHeal:        hasHeal,
-			threatWeight:   rtaEnemyThreatWeight(foe),
-			pierceDR513036: pierceDR,
-		}
-	}
-	return c
-}
-
 func (e *CombatEngine) ChooseStrongestRTAActionLocked(actor *CombatFighter) (skillPos int32, targetPos int32, ok bool) {
-	if e == nil || actor == nil || actor.IsDead || IsFighterStunned(actor) {
-		return 0, 0, false
-	}
-
-	// 挑衅硬门控（taunt.go:8）：强制使用基本技能攻击挑衅添加者。
-	if taunter := e.tauntSourceLocked(actor); taunter != nil && taunter.Side != actor.Side && !taunter.IsDead {
-		if basic := chooseBasicAttack(actor); basic != nil {
-			return basic.SkillPos, taunter.Position, true
-		}
-		if fb := ChooseSkillFor(actor); fb != nil {
-			return fb.SkillPos, taunter.Position, true
-		}
-	}
-
-	cands := rtaLegalActiveSkills(actor)
-	if len(cands) == 0 {
-		return 0, 0, false
-	}
-
-	alliesMap, enemiesMap := e.rtaSideMapsLocked(actor.Side)
-	alliesAlive := aliveSortedByPosition(alliesMap)
-	enemiesAlive := aliveSortedByPosition(enemiesMap)
-	if len(enemiesAlive) == 0 {
-		return 0, 0, false
-	}
-	deadAllies := rtaDeadAlliesSorted(alliesMap)
-	decCache := e.buildRTADecisionCacheLocked(enemiesAlive)
-
-	// 栈上构建纯只读行动条快照并预推演未来 2-4 步（零引擎写、零 RNG）。
-	tlSnap := e.rtaCaptureTimelineSnapshotLocked(actor)
-	basePlan := rtaSimulateTimelinePlan(tlSnap, rtaTimelineDelta{}, rtaLookaheadHorizon)
-
-	// 预先判断普攻是否已经能稳杀某目标（计入真实分摊、偏斜/暴击下限、单次锁血、夜烬普莉西亚 β 盾与 DoT 引爆），防止对残血白交高 CD 单体大招。
-	var basicKillMask uint16
-	if basic := chooseBasicAttack(actor); basic != nil && basic.BoxType == 1 && !basic.IsPassive {
-		bProf := analyzeRTASkillProfile(basic)
-		for _, foe := range enemiesAlive {
-			if foe == nil || foe.IsDead {
-				continue
-			}
-			fc := decCache.foeCache(foe)
-			if (fc != nil && (fc.blocksDamage || fc.immortal)) || (fc == nil && (rtaTargetBlocksDamage(foe) || rtaTargetHasImmortal(foe))) {
-				continue
-			}
-			ignoresElem := false
-			if fc != nil {
-				ignoresElem = fc.ignoresElem
-			} else {
-				ignoresElem = t320IgnoresElementCounter(foe) || fighterIgnoresElementBeats(foe)
-			}
-			if e.rtaEstimateDeflectProbLocked(actor, foe, basic, bProf, ignoresElem) > 0.05 {
-				continue // 存在明显偏斜风险时，普攻不算“稳杀”
-			}
-			estDmg := e.rtaReliableBasicDamageLocked(actor, foe, basic, bProf, &decCache)
-			estDmg += rtaEstimateDetonateDamage(actor, foe, basic, bProf)
-			share := e.rtaTargetShareInfoCachedLocked(actor, foe, basic, bProf, &decCache)
-			netDmg := estDmg * (1.0 - share.shareRate)
-			if capVal := e.rtaSingleHitDamageCapLocked(foe); capVal > 0 && netDmg > capVal {
-				netDmg = capVal
-			}
-			effHP := float64(foe.HP+foe.Shield) + e.rtaNightPrishiaPreHitBetaShieldLocked(foe, bProf.isAOE)
-			if netDmg >= effHP && foe.Position >= 0 && foe.Position < 16 {
-				basicKillMask |= 1 << uint(foe.Position)
-			}
-		}
-	}
-
-	actorForbidsExtra := e.FighterForbidsExtraTurnLocked(actor)
-	teamHasDebuff := rtaTeamHasDebuff(alliesAlive)
-
-	var bestScore float64 = -1e18
-	var bestSkill *CombatSkill
-	var bestTargetPos int32
-
-	for _, sk := range cands {
-		prof := analyzeRTASkillProfile(sk)
-		anchors := e.rtaLegalTargetAnchorsLocked(actor, sk, prof, alliesMap, deadAllies)
-		if len(anchors) == 0 {
-			continue
-		}
-		for _, anchor := range anchors {
-			score, estKills, killedMask := e.scoreRTAActionDetailedCachedLocked(
-				actor, sk, prof, anchor,
-				alliesMap, alliesAlive, enemiesAlive, deadAllies,
-				tlSnap, basePlan, basicKillMask, rtaPly2Overlay{}, 1, &decCache,
-			)
-			// 自身追加回合 2-ply 联合评估（严格受 5115/5116 FighterForbidsExtraTurn 门控）。
-			if !actorForbidsExtra && rtaActionGrantsSelfExtraTurn(actor, sk, prof, enemiesAlive, estKills, teamHasDebuff) {
-				overlay := buildRTAPly2Overlay(actor, sk, prof, anchor, enemiesAlive, killedMask, estKills)
-				ply2Best := e.bestSelfPly2ScoreCachedLocked(
-					actor, sk, overlay,
-					alliesMap, alliesAlive, enemiesAlive, deadAllies,
-					tlSnap, basePlan, &decCache,
-				)
-				if ply2Best > 0 {
-					score += 0.90 * ply2Best
-				} else {
-					// 即使第 2 手无更高分爆发，额外回合自身仍有基础节奏价值。
-					score += 35.0
-				}
-			}
-
-			if bestSkill == nil || score > bestScore+1e-6 ||
-				(math.Abs(score-bestScore) <= 1e-6 && rtaActionTieBreakBetter(sk, anchor.pos, bestSkill, bestTargetPos)) {
-				bestScore = score
-				bestSkill = sk
-				bestTargetPos = anchor.pos
-			}
-		}
-	}
-
-	if bestSkill == nil || bestTargetPos <= 0 {
-		return 0, 0, false
-	}
-	return bestSkill.SkillPos, bestTargetPos, true
+	// 收敛历史独立评估路径至统一 5 档战术引擎（Grandmaster 档，含狂暴/暴击校准/完整合法门控），
+	// 消除两套并行打分器的规则漂移。
+	return e.ChooseRTAActionWithLevelLocked(actor, RTATacticalLevelGrandmaster)
 }
 
 func (c *rtaDecisionCache) foeCache(foe *CombatFighter) *rtaFoeEvalCache {
@@ -697,9 +637,11 @@ func (e *CombatEngine) rtaCaptureTimelineSnapshotLocked(currentActor *CombatFigh
 			acted := hasActed && e.actedThisRound[k]
 			proc := u.Proceeding
 			// 推演的是 currentActor 本次出手完成后的后续顺位，按 engine_timeline.go:63-74 归零其已行动饱和条。
-			if currentActor != nil && u == currentActor {
+			if currentActor != nil && u == currentActor && !e.isCurrentExtraTurnActorLocked(u) {
 				acted = true
-				proc = 0
+				if e.CurrentActor != u || !e.currentActorGaugeConsumed {
+					proc = 0
+				}
 			}
 			snap.slots[snap.nSlots] = rtaSimSlot{
 				key:            k,
@@ -709,7 +651,8 @@ func (e *CombatEngine) rtaCaptureTimelineSnapshotLocked(currentActor *CombatFigh
 				spd:            u.EffectiveSpd(),
 				proceeding:     proc,
 				actedThisRound: acted,
-				frozen:         fighterHasActionBarFreeze(u) || e.wave2NpBHasFrozenGauge(u),
+				frozen:         e.wave2NpBHasFrozenGauge(u),
+				naturalStop:    fighterHasActionBarFreeze(u),
 				chainLocked:    fighterHasChainLock(u),
 				forbidsExtra:   e.FighterForbidsExtraTurnLocked(u),
 				fighter:        u,
@@ -722,7 +665,11 @@ func (e *CombatEngine) rtaCaptureTimelineSnapshotLocked(currentActor *CombatFigh
 	appendSide(e.Enemies, 1)
 
 	for i := 0; i < len(e.extraTurnQueue) && snap.nExtra < len(snap.extraQ); i++ {
-		snap.extraQ[snap.nExtra] = e.extraTurnQueue[i]
+		q := e.extraTurnQueue[i]
+		if !q.live(e) {
+			continue
+		}
+		snap.extraQ[snap.nExtra] = q.key
 		snap.nExtra++
 	}
 	return snap
@@ -848,7 +795,7 @@ func rtaSimulateTimelinePlan(snap rtaTimelineSnapshot, delta rtaTimelineDelta, m
 				reached := false
 				for i := 0; i < nSlots; i++ {
 					s := &slots[i]
-					if s.dead || s.frozen || s.spd <= 0 {
+					if s.dead || s.frozen || s.naturalStop || s.spd <= 0 {
 						continue
 					}
 					s.proceeding += float32(s.spd) / 100000.0 * proceedingPerStep
@@ -863,19 +810,16 @@ func rtaSimulateTimelinePlan(snap rtaTimelineSnapshot, delta rtaTimelineDelta, m
 			}
 		}
 		if chosen < 0 {
-			// 5. fastestPending 兜底（engine_timeline.go:188-207：优先未行动者，再按速度高者）
-			bestSpd := int32(-1)
-			bestPending := false
+			// Match fastestPending even when all remaining units have 5112.
+			var rank fallbackPriority
 			for i := 0; i < nSlots; i++ {
 				s := &slots[i]
 				if s.dead || s.frozen {
 					continue
 				}
-				pending := !s.actedThisRound
-				if chosen < 0 || (pending && !bestPending) || (pending == bestPending && s.spd > bestSpd) {
-					chosen = i
-					bestSpd = s.spd
-					bestPending = pending
+				next := fallbackPriority{stopped: s.naturalStop, acted: s.actedThisRound, speed: s.spd}
+				if chosen < 0 || next.ahead(rank) {
+					chosen, rank = i, next
 				}
 			}
 		}
@@ -947,7 +891,8 @@ func rtaLegalActiveSkills(actor *CombatFighter) []*CombatSkill {
 	}
 	if fighterHasSkillLock(actor) {
 		var basics []*CombatSkill
-		for _, s := range actor.Skills {
+		for _, slot := range skillFWLiveFighterSlots(actor) {
+			s := actor.Skills[slot]
 			if s != nil && !s.IsPassive && s.SkillPos == 1 {
 				basics = append(basics, s)
 			}
@@ -955,7 +900,8 @@ func rtaLegalActiveSkills(actor *CombatFighter) []*CombatSkill {
 		return basics
 	}
 	ready := make([]*CombatSkill, 0, len(actor.Skills))
-	for _, s := range actor.Skills {
+	for _, slot := range skillFWLiveFighterSlots(actor) {
+		s := actor.Skills[slot]
 		if s == nil || s.IsPassive || isBattleStartOnlyPseudoActive(s) {
 			continue
 		}
@@ -1132,6 +1078,11 @@ func analyzeRTASkillProfile(sk *CombatSkill) rtaSkillProfile {
 
 	// 已知实装 Apex 英雄精确技能画像（配表核验，零正则误伤）。
 	exactRegistered := applyApexHeroSkillProfile(sk, lv, &p)
+
+	// 引擎权威 skillall_* 结构化规则表画像（长尾战姬免正则解析，先于中文文案兜底）。
+	if !exactRegistered {
+		applySkillAllStructuredProfile(sk, lv, mgr, &p)
+	}
 
 	// 已知实装英雄核心机制精确识别（兼顾合成/真实技能）
 	switch sk.OverviewID {
@@ -1585,18 +1536,19 @@ func rtaBuffIsActiveForCombat(b *CombatBuff, meta buffStateMeta, hasMeta bool) b
 	return b.Duration > 0 || rtaIsPermanentCombatBuff(b, meta, hasMeta)
 }
 
-// rtaBuffIsDispellable 严格对齐 control_dispel.go:272,299：仅 Duration>0 且非固定不可解除态（!isUnchanging）可被驱散。
+// rtaBuffIsDispellable 严格对齐 control_dispel.go:dispellableBuffConfig：
+// 仅 Duration>0、玩家可见且非固定不可解除态（!isUnchanging）可被驱散。
 func rtaBuffIsDispellable(b *CombatBuff, meta buffStateMeta, hasMeta bool) bool {
 	if b == nil || b.Duration <= 0 {
 		return false
 	}
 	if hasMeta {
-		if meta.isUnchanging {
+		if meta.isUnchanging || !meta.isDisplayable {
 			return false
 		}
 		return (meta.typ == 1 || meta.isShield) && meta.typ != 3
 	}
-	return !isUnchangingBuffState(b.StateID)
+	return isDisplayableBuffState(b.StateID) && !isUnchangingBuffState(b.StateID)
 }
 
 func rtaTargetHasMark(target *CombatFighter) bool {
@@ -2116,7 +2068,8 @@ func (e *CombatEngine) rtaRyzaOrUrsulaShareForLocked(foe *CombatFighter) (float6
 	}
 	// 2. 乌苏拉 10000144 (15014402)：同侧任一存活乌苏拉存在时，1 号位替 4 号位分担 20%~35%（兜底合成测试夹具）
 	if foe.Position == 4 && pos1 != nil && pos1 != foe && !pos1.IsDead {
-		for _, ally := range team {
+		for pos := int32(1); pos <= 12; pos++ {
+			ally := team[pos]
 			if ally == nil || ally.IsDead {
 				continue
 			}
@@ -2270,7 +2223,7 @@ func rtaCountExtendableBuffs(f *CombatFighter) (count int, valueScore float64) {
 	}
 	mgr := config.GetConfigManager()
 	for _, b := range f.Buffs {
-		if b == nil || b.Duration <= 0 {
+		if b == nil || b.Duration <= 0 || !isDisplayableBuffState(b.StateID) {
 			continue
 		}
 		if mgr != nil {
@@ -2818,1298 +2771,4 @@ func estimateRTASkillDamageCore(
 		}
 	}
 	return atk * prof.damageMult * defFactor * hitOutcomeFactor * extraMul
-}
-
-// rtaReliableBasicDamageLocked 计算保守普攻保底伤害（有效暴击率 < 90% 时按不暴击下限估算，避免误判残血普攻稳杀）。
-func (e *CombatEngine) rtaReliableBasicDamageLocked(
-	actor, target *CombatFighter,
-	basic *CombatSkill,
-	bProf rtaSkillProfile,
-	cache *rtaDecisionCache,
-) float64 {
-	dmg := estimateRTASkillDamageCore(e, actor, target, basic, bProf, rtaPly2Overlay{}, cache)
-	if actor == nil || target == nil || bProf.alwaysCrit || bProf.cannotCrit || actor.CritForbidden {
-		return dmg
-	}
-	critBps := actor.Crit
-	if len(target.OathRippleIDs) > 0 {
-		critBps -= oathCritResPermyriad(target)
-	}
-	if critBps >= 9000 {
-		return dmg
-	}
-	critProb := float64(critBps) / 10000.0
-	if critProb < 0 {
-		critProb = 0
-	}
-	critMulRaw := actor.CritMul
-	if len(target.OathRippleIDs) > 0 {
-		critMulRaw -= oathCritMitPermille(target)
-		if critMulRaw < 1100 {
-			critMulRaw = 1100
-		}
-	}
-	critMul := float64(critMulRaw) / 1000.0
-	if critMul < 1.5 && len(target.OathRippleIDs) == 0 {
-		critMul = 1.5
-	} else if critMul < 1.1 {
-		critMul = 1.1
-	}
-	expCritFactor := 1.0 + critProb*(critMul-1.0)
-	if expCritFactor > 1.0 {
-		dmg /= expCritFactor
-	}
-	return dmg
-}
-
-// ---- 4. 友方单点辅助与主 C 价值评估 ----
-
-// rtaAllyCarryValue 评估友方单位作为主 C / 核心输出（或关键救援位）的战术权重。
-func rtaAllyCarryValue(ally *CombatFighter, enemiesAlive []*CombatFighter) float64 {
-	if ally == nil || ally.IsDead {
-		return 0
-	}
-	atk := float64(ally.EffectiveAtk())
-	bestScale := atk
-	bestReadyMult := 0.85
-	hasReadyBig := false
-	for _, slot := range skillFWLiveFighterSlots(ally) {
-		s := ally.Skills[slot]
-		if s == nil || s.IsPassive || s.BoxType != 1 {
-			continue
-		}
-		sc := atk
-		if s.ScaleByMaxHP {
-			if hpS := atk*0.5 + float64(ally.MaxHP)*0.12; hpS > sc {
-				sc = hpS
-			}
-		}
-		if s.ScaleByDef {
-			if defS := atk*0.5 + float64(ally.EffectiveDef())*0.85; defS > sc {
-				sc = defS
-			}
-		}
-		if sc > bestScale {
-			bestScale = sc
-		}
-		if s.CurrentCD <= 0 && skillAffordableForNormalCast(ally, s) && CanCastSpecialGate(ally, s) {
-			m := rtaSkillDamageMult(s)
-			if (s.TargetAmount == -1 || s.TargetAmount > 1 || s.IsAOE) && len(enemiesAlive) >= 2 {
-				m *= 1.35
-			}
-			if m > bestReadyMult {
-				bestReadyMult = m
-			}
-			if s.Cooldown >= 2 || s.SkillPos >= 3 {
-				hasReadyBig = true
-			}
-		}
-	}
-	critProb := float64(ally.Crit) / 10000.0
-	if critProb < 0 || ally.CritForbidden {
-		critProb = 0
-	} else if critProb > 1 {
-		critProb = 1
-	}
-	critMul := float64(ally.CritMul) / 1000.0
-	if critMul < 1.5 {
-		critMul = 1.5
-	}
-	power := bestScale * bestReadyMult * (1.0 + critProb*(critMul-1.0))
-	val := math.Min(power/75.0, 220.0)
-	if hasReadyBig {
-		val += 55.0
-	}
-	return val
-}
-
-// bestAllyImmediateActionScoreLocked 只读预览若此刻赋予 ally 一个追加回合，其下一手的最优战场收益（仅 1-ply，零修改）。
-func (e *CombatEngine) bestAllyImmediateActionScoreLocked(
-	ally *CombatFighter,
-	alliesMap map[int32]*CombatFighter,
-	alliesAlive []*CombatFighter,
-	enemiesAlive []*CombatFighter,
-	deadAllies []*CombatFighter,
-	tlSnap rtaTimelineSnapshot,
-	basePlan rtaTimelinePlan,
-) float64 {
-	return e.bestAllyImmediateActionScoreCachedLocked(ally, alliesMap, alliesAlive, enemiesAlive, deadAllies, tlSnap, basePlan, nil)
-}
-
-func (e *CombatEngine) bestAllyImmediateActionScoreCachedLocked(
-	ally *CombatFighter,
-	alliesMap map[int32]*CombatFighter,
-	alliesAlive []*CombatFighter,
-	enemiesAlive []*CombatFighter,
-	deadAllies []*CombatFighter,
-	tlSnap rtaTimelineSnapshot,
-	basePlan rtaTimelinePlan,
-	cache *rtaDecisionCache,
-) float64 {
-	if ally == nil || ally.IsDead || IsFighterStunned(ally) {
-		return 0
-	}
-	cands := rtaLegalActiveSkills(ally)
-	if len(cands) == 0 {
-		return 0
-	}
-	best := 0.0
-	for _, sk := range cands {
-		prof := analyzeRTASkillProfile(sk)
-		anchors := e.rtaLegalTargetAnchorsLocked(ally, sk, prof, alliesMap, deadAllies)
-		for _, anc := range anchors {
-			sc, _, _ := e.scoreRTAActionDetailedCachedLocked(
-				ally, sk, prof, anc,
-				alliesMap, alliesAlive, enemiesAlive, deadAllies,
-				tlSnap, basePlan, 0, rtaPly2Overlay{}, 2, cache,
-			)
-			if sc > best {
-				best = sc
-			}
-		}
-	}
-	return best
-}
-
-// ---- 5. 2-ply 自身追加回合连招评估（严格 5115/5116 门控） ----
-
-func rtaActionGrantsSelfExtraTurn(
-	actor *CombatFighter,
-	sk *CombatSkill,
-	prof rtaSkillProfile,
-	enemiesAlive []*CombatFighter,
-	estKills int,
-	teamHasDebuff bool,
-) bool {
-	if actor == nil || sk == nil || FighterForbidsExtraTurn(actor) {
-		return false
-	}
-	switch prof.selfExtraTurnMode {
-	case rtaSelfExtraAlways:
-		return true
-	case rtaSelfExtraOnKill:
-		return estKills > 0
-	case rtaSelfExtraOnCrit:
-		return !actor.CritForbidden && actor.Crit >= 8000
-	case rtaSelfExtraOnMultiCrit:
-		return !actor.CritForbidden && actor.Crit >= 8000 && prof.isAOE && len(enemiesAlive) >= 2
-	case rtaSelfExtraOnTeamDebuf:
-		return teamHasDebuff
-	default:
-		return false
-	}
-}
-
-func buildRTAPly2Overlay(
-	actor *CombatFighter,
-	sk *CombatSkill,
-	prof rtaSkillProfile,
-	anchor rtaTargetAnchor,
-	enemiesAlive []*CombatFighter,
-	killedMask uint16,
-	estKills int,
-) rtaPly2Overlay {
-	ov := rtaPly2Overlay{
-		active:         true,
-		usedSkillPos:   sk.SkillPos,
-		usedSkillReset: prof.killResetsSelfCD && estKills > 0,
-		actorAtkMul:    1.0,
-		killedMask:     killedMask,
-	}
-	if !prof.isEnemyPool {
-		if (prof.grantsAtkUp || (prof.grantsAtkSpdBuff && (prof.isAOE || anchor.fighter == actor))) && !rtaFighterHasAtkUp(actor) {
-			ov.actorAtkMul = 1.50
-		}
-		if prof.grantsCritUp {
-			ov.actorCritBonus = 3000
-			ov.actorCritDmgAdd = 300
-		}
-	} else {
-		affected := []*CombatFighter{anchor.fighter}
-		if prof.isAOE {
-			affected = enemiesAlive
-		}
-		for _, foe := range affected {
-			if foe == nil || foe.IsDead || foe.Position < 0 || foe.Position >= 16 {
-				continue
-			}
-			bit := uint16(1 << uint(foe.Position))
-			if prof.dispelsEnemy {
-				ov.dispelledMask |= bit
-			}
-			if prof.grantsDefDown {
-				if !fighterHasStateInfluence(foe, BuffInfluenceImmunity) || prof.dispelsEnemy {
-					ov.defDownMask |= bit
-				}
-			}
-		}
-	}
-	return ov
-}
-
-// bestSelfPly2ScoreLocked 只读评估 actor 在自身追加回合内的最优第 2 手出招（仅 2-ply，零引擎修改）。
-func (e *CombatEngine) bestSelfPly2ScoreLocked(
-	actor *CombatFighter,
-	firstSk *CombatSkill,
-	overlay rtaPly2Overlay,
-	alliesMap map[int32]*CombatFighter,
-	alliesAlive []*CombatFighter,
-	enemiesAlive []*CombatFighter,
-	deadAllies []*CombatFighter,
-	tlSnap rtaTimelineSnapshot,
-	basePlan rtaTimelinePlan,
-) float64 {
-	return e.bestSelfPly2ScoreCachedLocked(actor, firstSk, overlay, alliesMap, alliesAlive, enemiesAlive, deadAllies, tlSnap, basePlan, nil)
-}
-
-func (e *CombatEngine) bestSelfPly2ScoreCachedLocked(
-	actor *CombatFighter,
-	firstSk *CombatSkill,
-	overlay rtaPly2Overlay,
-	alliesMap map[int32]*CombatFighter,
-	alliesAlive []*CombatFighter,
-	enemiesAlive []*CombatFighter,
-	deadAllies []*CombatFighter,
-	tlSnap rtaTimelineSnapshot,
-	basePlan rtaTimelinePlan,
-	cache *rtaDecisionCache,
-) float64 {
-	if actor == nil || actor.IsDead || len(actor.Skills) == 0 {
-		return 0
-	}
-	skillLocked := fighterHasSkillLock(actor)
-	best := -1e18
-	found := false
-
-	for _, slot := range skillFWLiveFighterSlots(actor) {
-		sk2 := actor.Skills[slot]
-		if sk2 == nil || sk2.IsPassive || isBattleStartOnlyPseudoActive(sk2) {
-			continue
-		}
-		if skillLocked && sk2.SkillPos != 1 {
-			continue
-		}
-		// 第 1 手刚放完的技能进入冷却（除非无 CD 或击杀重置；SP 苏利尔 S2 消耗唯一使用次数不可连放）
-		if sk2.SkillPos == overlay.usedSkillPos && ((firstSk.Cooldown > 0 && !overlay.usedSkillReset) || IsSPSurielPassiveGatedS2(sk2.OverviewID)) {
-			continue
-		}
-		// 追加回合开始会执行 TickActorCooldownsLocked（engine_timeline.go:262），因此 CurrentCD<=1 的技能在第 2 手可就绪。
-		if sk2.SkillPos != overlay.usedSkillPos && sk2.CurrentCD > 1 {
-			continue
-		}
-		if !skillAffordableForNormalCast(actor, sk2) || !CanCastSpecialGate(actor, sk2) {
-			continue
-		}
-		prof2 := analyzeRTASkillProfile(sk2)
-		anchors2 := e.rtaLegalTargetAnchorsLocked(actor, sk2, prof2, alliesMap, deadAllies)
-		for _, anc2 := range anchors2 {
-			// 跳过在第 1 手已被预计击杀的敌方目标
-			if prof2.isEnemyPool && !prof2.isAOE && anc2.fighter != nil &&
-				anc2.pos >= 0 && anc2.pos < 16 && (overlay.killedMask&(1<<uint(anc2.pos))) != 0 {
-				continue
-			}
-			sc2, _, _ := e.scoreRTAActionDetailedCachedLocked(
-				actor, sk2, prof2, anc2,
-				alliesMap, alliesAlive, enemiesAlive, deadAllies,
-				tlSnap, basePlan, 0, overlay, 2, cache,
-			)
-			if !found || sc2 > best {
-				best = sc2
-				found = true
-			}
-		}
-	}
-	if !found {
-		return 0
-	}
-	return best
-}
-
-// ---- 6. 联合效用主评分函数 ----
-
-func (e *CombatEngine) scoreRTAActionDetailedLocked(
-	actor *CombatFighter,
-	sk *CombatSkill,
-	prof rtaSkillProfile,
-	anchor rtaTargetAnchor,
-	alliesMap map[int32]*CombatFighter,
-	alliesAlive []*CombatFighter,
-	enemiesAlive []*CombatFighter,
-	deadAllies []*CombatFighter,
-	tlSnap rtaTimelineSnapshot,
-	basePlan rtaTimelinePlan,
-	basicKillMask uint16,
-	overlay rtaPly2Overlay,
-	ply int,
-) (score float64, killCount int, killedMask uint16) {
-	return e.scoreRTAActionDetailedCachedLocked(actor, sk, prof, anchor, alliesMap, alliesAlive, enemiesAlive, deadAllies, tlSnap, basePlan, basicKillMask, overlay, ply, nil)
-}
-
-func (e *CombatEngine) scoreRTAActionDetailedCachedLocked(
-	actor *CombatFighter,
-	sk *CombatSkill,
-	prof rtaSkillProfile,
-	anchor rtaTargetAnchor,
-	alliesMap map[int32]*CombatFighter,
-	alliesAlive []*CombatFighter,
-	enemiesAlive []*CombatFighter,
-	deadAllies []*CombatFighter,
-	tlSnap rtaTimelineSnapshot,
-	basePlan rtaTimelinePlan,
-	basicKillMask uint16,
-	overlay rtaPly2Overlay,
-	ply int,
-	cache *rtaDecisionCache,
-) (score float64, killCount int, killedMask uint16) {
-	// 1. 己方池（复活 / 净化 / 友方单点辅助 / 治疗 / 护盾 / 拉条 / 强化 / 变身）
-	if !prof.isEnemyPool {
-		score = e.scoreRTAAllyActionCachedLocked(
-			actor, sk, prof, anchor,
-			alliesMap, alliesAlive, enemiesAlive, deadAllies,
-			tlSnap, basePlan, ply, cache,
-		)
-		return score, 0, 0
-	}
-
-	// 2. 敌方池攻击 / 驱散 / 控场 / DoT 引爆 / 反击规避 / 分摊评估
-	affected := []*CombatFighter{anchor.fighter}
-	if prof.isAOE {
-		affected = enemiesAlive
-	}
-
-	// 判断我方核心是否紧随本回合之后（slot 1）抢在敌方之前出手，若是则破防/驱散/标靶具备极高连招铺垫收益。
-	allyCarryNext := basePlan.count > 0 && basePlan.steps[0].side == actor.Side &&
-		basePlan.steps[0].fighter != nil && basePlan.steps[0].fighter != actor &&
-		rtaAllyCarryValue(basePlan.steps[0].fighter, enemiesAlive) >= 95.0
-
-	var enemyHasAnyMatchingDOT bool
-	if prof.detonatesBurn || prof.detonatesShock || prof.detonatesAllDOT {
-		for _, foe := range enemiesAlive {
-			if rtaEstimateDetonateDamage(actor, foe, sk, prof) > 0 {
-				enemyHasAnyMatchingDOT = true
-				break
-			}
-		}
-	}
-
-	var totalCounterPenalty float64
-	var anyNoCounterBonus float64
-	var enemySide UnitSide
-	if len(enemiesAlive) > 0 && enemiesAlive[0] != nil {
-		enemySide = enemiesAlive[0].Side
-	}
-	uniformAOE := prof.isAOE && !sk.RateSplit && sk.TargetAmount == -1
-	var unblockedFoes int
-	var singleUnblockedBasicKill bool
-
-	for _, foe := range affected {
-		if foe == nil || foe.IsDead {
-			continue
-		}
-		if overlay.active && foe.Position >= 0 && foe.Position < 16 && (overlay.killedMask&(1<<uint(foe.Position))) != 0 {
-			continue
-		}
-		isMain := anchor.fighter != nil && foe.Position == anchor.fighter.Position
-		foePosBit := uint16(0)
-		if foe.Position >= 0 && foe.Position < 16 {
-			foePosBit = 1 << uint(foe.Position)
-		}
-		preDispelled := overlay.active && (overlay.dispelledMask&foePosBit) != 0
-
-		baseEstDmg := e.estimateRTASkillDamageCachedLocked(actor, foe, sk, prof, overlay, cache)
-		detDmg := rtaEstimateDetonateDamage(actor, foe, sk, prof)
-		estTotalDmg := baseEstDmg + detDmg
-
-		share := e.rtaTargetShareInfoCachedLocked(actor, foe, sk, prof, cache)
-		netDmg := estTotalDmg * (1.0 - share.shareRate)
-		// 单次锁血上限（修罗/出云/SP蕾拉/拉莉斯/樱良）：防虚构一击必杀
-		if capVal := e.rtaSingleHitDamageCapLocked(foe); capVal > 0 && netDmg > capVal {
-			netDmg = capVal
-		}
-
-		effHP := float64(foe.HP + foe.Shield)
-		// 夜烬骑士普莉西亚 10000219 受击前 β 盾
-		effHP += e.rtaNightPrishiaPreHitBetaShieldLocked(foe, prof.isAOE)
-		if effHP < 1 {
-			effHP = 1
-		}
-		dmgRatio := netDmg / effHP
-		if dmgRatio > 1.35 {
-			dmgRatio = 1.35
-		}
-
-		fc := cache.foeCache(foe)
-		blocked := false
-		immortal := false
-		hasReflect := false
-		hasCounter13 := false
-		if !preDispelled {
-			if fc != nil {
-				blocked = fc.blocksDamage
-				immortal = fc.immortal
-				hasReflect = fc.hasReflect
-				hasCounter13 = fc.hasCounter13
-			} else {
-				blocked = rtaTargetBlocksDamage(foe)
-				immortal = rtaTargetHasImmortal(foe)
-				hasReflect = e.targetHasReflectionBuff(foe)
-				hasCounter13 = fighterHasStateInfluence(foe, 13)
-			}
-		}
-		guaranteedDodge := !preDispelled && rtaTargetHasActiveDodge(foe)
-
-		// 2a. 无敌 / 限次无敌 / 必闪 / 不屈 / 强力强化 vs 驱散处理（仅对 Duration>0 且 !isUnchanging 的可驱散态计分！）
-		dmgWeight := 1.0
-		if blocked {
-			if prof.dispelsEnemy && rtaTargetHasDispellableBlock(foe) {
-				score += 260.0 // 驱散拆无敌/限次无敌/必闪，极高战术价值
-				if allyCarryNext {
-					score += 55.0
-				}
-				dmgWeight = 0.65
-			} else {
-				dmgWeight = 0.05
-				if !prof.isAOE && !anchor.forced {
-					score -= 220.0
-					if sk.Cooldown > 0 {
-						score -= 120.0 // 严防对不可驱散无敌单位白交大招
-					}
-				}
-			}
-		} else if immortal {
-			if prof.dispelsEnemy && rtaTargetHasDispellableInfluence(foe, BuffInfluenceImmortal) {
-				score += 210.0
-				if hpPercentOf(foe) <= 20 {
-					score += 80.0 // 残血不屈目标被驱散即可立刻收割
-				}
-				dmgWeight = 0.70
-			} else {
-				dmgWeight = 0.10
-				if !prof.isAOE && !anchor.forced {
-					if hpPercentOf(foe) <= 20 {
-						score -= 150.0 // 1血不屈无法被非驱散技能击杀，严禁空耗输出
-					}
-					if sk.Cooldown > 0 {
-						score -= 130.0
-					}
-				}
-			}
-		} else if prof.dispelsEnemy {
-			// 驱散可驱散护盾 / 免疫 / 反伤 / 反击态(13) 等高价值强化
-			dispImm := rtaTargetHasDispellableInfluence(foe, BuffInfluenceImmunity)
-			dispRef := hasReflect && (rtaTargetHasDispellableInfluence(foe, 28) || rtaTargetHasDispellableInfluence(foe, 1028))
-			dispC13 := hasCounter13 && rtaTargetHasDispellableInfluence(foe, 13)
-			dispSh := rtaTargetHasDispellableShield(foe)
-			if dispSh || dispImm || dispRef || dispC13 {
-				score += 135.0
-				if dispC13 {
-					score += 45.0
-				}
-				if allyCarryNext && dispImm {
-					score += 45.0
-				}
-			}
-		}
-
-		// 2b. 反伤规避（未驱散反伤且自身偏脆/大招高伤）
-		if hasReflect && !prof.dispelsEnemy && !rtaTargetBlocksDamage(actor) {
-			if hpPercentOf(actor) < 60 || actor.MaxHP < foe.MaxHP {
-				if !prof.isAOE && !anchor.forced {
-					if sk.Cooldown > 0 {
-						score -= 125.0
-					} else {
-						score -= 65.0
-					}
-				} else {
-					score -= 35.0
-				}
-			}
-		}
-
-		// 2c. 真实净伤害与斩杀判定（已扣除分摊、单次锁血与夜烬 β 盾，已计入 DoT 引爆）
-		if !blocked && !immortal {
-			unblockedFoes++
-			if (basicKillMask & foePosBit) != 0 {
-				singleUnblockedBasicKill = true
-			}
-		}
-		willKill := !blocked && !immortal && netDmg >= effHP
-		dmgScore := dmgRatio * 150.0 * dmgWeight
-		if willKill {
-			killCount++
-			killedMask |= foePosBit
-			dmgScore += 320.0
-			// 击杀行动条紧迫目标（将在下 1-2 步出手的敌人）额外高加权
-			foeRank := basePlan.rankOf(foe.Side, foe.Position)
-			if foeRank == 1 {
-				dmgScore += 85.0
-			} else if foeRank == 2 {
-				dmgScore += 45.0
-			}
-			// 击杀联动（重置 CD / 击杀追击 / 击杀追加回合 / 猫球 51300031/32/52）
-			if prof.killTriggerValue > 0 {
-				dmgScore += prof.killTriggerValue
-			}
-			switch superCatCanonicalID(actor.SuperCatBallID) {
-			case 51300031, 51300032:
-				dmgScore += 75.0
-			case 51300052:
-				dmgScore += 45.0
-			}
-			// 若普攻就能稳杀该目标，避免浪费高 CD 无高功能收益的单体大招
-			basicCanKill := ply == 1 && (basicKillMask&foePosBit) != 0
-			highUtilExempt := prof.killResetsSelfCD || prof.selfExtraTurnMode != rtaSelfExtraNone ||
-				prof.inflictsCoreBroken || prof.dispelsAllEnemies || prof.isAttackRevive ||
-				prof.grantsTeamImmortal || prof.cleansesAllies || prof.pushesAllyGauge
-			if !prof.isAOE && sk.Cooldown >= 2 && basicCanKill && len(enemiesAlive) > 1 && !highUtilExempt {
-				score -= 115.0
-			}
-		}
-
-		// 2c-2. DoT 引爆 / 延长 / 叠层专项加权
-		if detDmg > 0 && !blocked {
-			detRatio := detDmg / effHP
-			if detRatio > 1.5 {
-				detRatio = 1.5
-			}
-			score += detRatio*150.0 + 45.0
-		} else if !prof.isAOE && (prof.detonatesBurn || prof.detonatesShock || prof.detonatesAllDOT) && enemyHasAnyMatchingDOT && sk.Cooldown > 0 {
-			// 有其他挂满 DoT 的目标时，不要把引爆大招浪费在 0 DoT 目标上
-			score -= 85.0
-		}
-		if prof.extendsEnemyDebuffs && (!fighterHasStateInfluence(foe, BuffInfluenceImmunity) || prof.dispelsEnemy) {
-			dot := rtaTargetDOTSnapshot(foe)
-			debuffs := t239DebuffCount(foe)
-			if dot.totalCount() > 0 {
-				score += float64(dot.totalCount()) * 65.0
-			} else if debuffs > 0 {
-				score += float64(debuffs) * 30.0
-			} else if !prof.isAOE && sk.Cooldown > 0 {
-				score -= 60.0
-			}
-		}
-
-		// 2c-3. 分摊与共感(5108)战术修正
-		if share.ignoredShare && (e.guardShareCandidateRateLocked(foe) > 0 || func() bool { _, r := e.superCatMaxShareCandidateLocked(foe); return r > 0 }()) {
-			score += 65.0 // 无视分摊直穿核心
-		}
-		if share.shareRate > 0 && share.protector != nil && !share.protector.IsDead && !blocked {
-			sharedDmg := estTotalDmg * share.shareRate
-			protEffHP := float64(share.protector.HP + share.protector.Shield)
-			if protEffHP < 1 {
-				protEffHP = 1
-			}
-			if sharedDmg >= protEffHP && !rtaTargetBlocksDamage(share.protector) && !rtaTargetHasImmortal(share.protector) {
-				score += 180.0 // 借分摊顺带击杀残血分摊坦
-			}
-		}
-		if share.empathyCount > 0 && !blocked && share.empathyLowHP != nil {
-			hpLoss := netDmg - float64(foe.Shield)
-			if hpLoss > 0 {
-				empDmg := hpLoss * 0.40
-				empEffHP := float64(share.empathyLowHP.HP + share.empathyLowHP.Shield)
-				if empEffHP < 1 {
-					empEffHP = 1
-				}
-				score += math.Min(empDmg/empEffHP, 1.0) * 105.0
-				if empDmg >= empEffHP && !rtaTargetHasImmortal(share.empathyLowHP) {
-					score += 210.0 // 共感 40% 反噬直接收掉敌方共感坦
-				}
-			}
-		}
-
-		// 2c-4. 反击风险规避 & 禁反击技能优先（t60 / 51300015 / 51300033 / 51300058 / t67）
-		cRisk := e.rtaAssessCounterRiskCachedLocked(actor, foe, sk, prof, willKill, prof.dispelsEnemy, cache)
-		if cRisk.noCounterSkill {
-			if cRisk.directCounterBps >= 2000 || cRisk.evasion51300033 > 0 || cRisk.ally51300015Bps >= 1200 {
-				bonus := 65.0 + float64(cRisk.directCounterBps)/10000.0*95.0
-				if cRisk.ally51300015Bps >= 1200 {
-					bonus += 35.0
-				}
-				if bonus > anyNoCounterBonus {
-					anyNoCounterBonus = bonus
-				}
-			}
-		} else if cRisk.expectedDmgRatio > 0.04 {
-			pen := cRisk.expectedDmgRatio * 240.0
-			if hpPercentOf(actor) < 55 {
-				pen *= 1.35
-			}
-			if cRisk.expectedDmgRatio >= 0.70 {
-				pen += 90.0 // 反击可能导致己方当场暴毙
-			}
-			if pen > 240.0 {
-				pen = 240.0
-			}
-			if prof.isAOE {
-				totalCounterPenalty += pen * 0.65
-			} else if !anchor.forced {
-				totalCounterPenalty += pen
-			}
-		}
-
-		// 2d. 目标威胁度（主C/复活奶/破防标靶/高进度条/前瞻将动/残血/属性克制）
-		var threat float64
-		if fc != nil {
-			threat = fc.threatWeight
-		} else {
-			threat = rtaEnemyThreatWeight(foe)
-		}
-		if r := basePlan.rankOf(foe.Side, foe.Position); r == 1 {
-			threat += 45.0
-		} else if r == 2 {
-			threat += 20.0
-		}
-		switch ElementBeatsFor(actor, foe, actor.Element, foe.Element) {
-		case 1:
-			threat += 30.0
-		case -1:
-			threat -= 25.0
-		}
-		if !blocked && !immortal {
-			dmgScore += threat * dmgWeight
-		} else if prof.dispelsEnemy && (rtaTargetHasDispellableBlock(foe) || rtaTargetHasDispellableInfluence(foe, BuffInfluenceImmortal)) {
-			dmgScore += threat * 0.6
-		}
-		if uniformAOE {
-			if len(affected) > 1 {
-				score += dmgScore * 0.90
-			} else {
-				score += dmgScore
-			}
-		} else if isMain {
-			score += dmgScore
-		} else {
-			score += dmgScore * 0.85
-		}
-
-		// 2e. 隐匿单位反制（AOE 无视隐匿不可选中）
-		foeHidden := false
-		if fc != nil {
-			foeHidden = fc.isHidden
-		} else {
-			foeHidden = t261IsHidden(foe)
-		}
-		if prof.isAOE && foeHidden {
-			score += 110.0
-			if hpPercentOf(foe) < 55 {
-				score += 85.0
-			}
-		}
-
-		// 2f. 有效控制 / 高价值减益 / DoT 施加 / 击退窗口（避开必闪、免疫与先天免控，并按偏斜与状态抵抗打折）
-		hasImmunity := false
-		if fc != nil {
-			hasImmunity = fc.hasImmunity
-		} else {
-			hasImmunity = rtaTargetHasImmunity(foe)
-		}
-		foeImmune := !preDispelled && hasImmunity && (!prof.dispelsEnemy || !rtaTargetHasDispellableInfluence(foe, BuffInfluenceImmunity))
-		if !foeImmune && !guaranteedDodge {
-			ignoresElem := false
-			if fc != nil {
-				ignoresElem = fc.ignoresElem
-			} else {
-				ignoresElem = t320IgnoresElementCounter(foe) || fighterIgnoresElementBeats(foe)
-			}
-			deflectProb := e.rtaEstimateDeflectProbLocked(actor, foe, sk, prof, ignoresElem)
-			effRate := (1.0 - deflectProb) * e.rtaStatusLandRateLocked(actor, foe, prof)
-			if effRate > 0.01 {
-				var foeHardCC, foeImmStun, foeImmDown, foeHasRev, foeHasHeal bool
-				if fc != nil {
-					foeHardCC, foeImmStun, foeImmDown, foeHasRev, foeHasHeal = fc.isHardCC, fc.immuneStun, fc.immuneDowntime, fc.hasRevive, fc.hasHeal
-				} else {
-					foeHardCC = rtaFighterIsHardCCd(foe)
-					foeImmStun = namedSkillImmunityBlocksForState(foe, BuffInfluenceStun, 0)
-					foeImmDown = namedSkillImmunityBlocksForState(foe, BuffInfluenceDowntime, 0)
-					foeHasRev, foeHasHeal = rtaFighterHasReviveOrHealSkill(foe)
-				}
-				if prof.appliesHardCC && !foeHardCC && !willKill && !foeImmStun && !foeImmDown {
-					ccVal := 85.0
-					foeRank := basePlan.rankOf(foe.Side, foe.Position)
-					if foeRank == 1 {
-						ccVal += 85.0 // 立刻阻止下一位出手的敌人
-					} else if foeRank == 2 || foe.Proceeding >= 0.65 {
-						ccVal += 55.0
-					}
-					if foeHasRev || foeHasHeal {
-						ccVal += 40.0
-					}
-					score += ccVal * effRate
-				}
-				if prof.appliesHighDebuff && !willKill {
-					debBonus := 55.0 + threat*0.25
-					if prof.grantsDefDown && allyCarryNext && !fighterHasStateInfluence(foe, autoPrioInfluenceDefDown) {
-						debBonus += 65.0 // 破防后紧接我方主 C 出手，形成完美连携
-					}
-					score += debBonus * effRate
-				}
-				if prof.appliesDOT && !willKill {
-					score += 45.0 * effRate
-				}
-				if prof.pullsEnemyGauge && !willKill && !fighterHasChainLock(foe) && foe.Proceeding >= 0.35 {
-					pullBonus := 40.0 + float64(foe.Proceeding)*75.0
-					if basePlan.rankOf(foe.Side, foe.Position) == 1 {
-						pullBonus += 45.0
-					}
-					score += pullBonus * effRate
-				}
-				if prof.extendsEnemyCD > 0 && !willKill {
-					readyBig := 0
-					for _, fs := range foe.Skills {
-						if fs != nil && !fs.IsPassive && fs.CurrentCD == 0 && fs.Cooldown >= 2 && skillAffordableForNormalCast(foe, fs) && CanCastSpecialGate(foe, fs) {
-							readyBig++
-						}
-					}
-					if readyBig > 0 {
-						ext := prof.extendsEnemyCD
-						if ext > 3 {
-							ext = 3
-						}
-						cdVal := float64(readyBig) * (65.0 + float64(ext)*22.0)
-						if r := basePlan.rankOf(foe.Side, foe.Position); r == 1 {
-							cdVal *= 1.40
-						} else if r == 2 || foe.Proceeding >= 0.65 {
-							cdVal *= 1.15
-						}
-						score += cdVal * effRate
-					}
-				}
-			}
-		}
-	}
-
-	// AOE 过杀省大检查：其余敌人均无敌/免伤、仅剩 1 名可伤目标且普攻可稳杀时，不浪费无高功能收益的 AOE 大招
-	if ply == 1 && prof.isAOE && sk.Cooldown >= 2 && len(enemiesAlive) > 1 &&
-		unblockedFoes == 1 && singleUnblockedBasicKill && !prof.dispelsEnemy &&
-		!prof.killResetsSelfCD && prof.selfExtraTurnMode == rtaSelfExtraNone &&
-		!prof.inflictsCoreBroken && !prof.dispelsAllEnemies && !prof.isAttackRevive &&
-		!prof.grantsTeamImmortal && !prof.cleansesAllies && !prof.pushesAllyGauge {
-		score -= 115.0
-	}
-
-	// 敌方池变身技能（如修罗 S3 15004603/07）：仅在基础形态（MorphOriginSkills==nil）给变身收益
-	if prof.isMorph && actor.MorphOriginSkills == nil {
-		score += 180.0
-	}
-
-	if totalCounterPenalty > 320.0 {
-		totalCounterPenalty = 320.0
-	}
-	score -= totalCounterPenalty
-	score += anyNoCounterBonus
-
-	// 2f-2. 击退行动条真实推演超车奖励（仅在推条技能且 ply==1 时运行一次轻量栈推演）
-	if ply == 1 && prof.pullsEnemyGauge && enemySide != "" {
-		pullPos := anchor.pos
-		if prof.isAOE {
-			pullPos = -1
-		}
-		afterPull := rtaSimulateTimelinePlan(tlSnap, rtaTimelineDelta{
-			killedEnemyMask: killedMask,
-			pullEnemySide:   enemySide,
-			pullEnemyPos:    pullPos,
-			pullEnemyDelta:  prof.enemyGaugePullPct,
-		}, rtaLookaheadHorizon)
-		if basePlan.count > 0 && afterPull.count > 0 &&
-			basePlan.steps[0].side != actor.Side && afterPull.steps[0].side == actor.Side {
-			score += 95.0 // 击退成功把下一顺位从敌方抢回给我方！
-		}
-	}
-
-	// 2g. 多目标斩杀 / 附带友方增益奖励（注意：自身追加回合已由 2-ply 精确评估，不再盲目叠加固定分）
-	if killCount >= 2 {
-		score += float64(killCount-1) * 140.0
-	}
-	if prof.pushesAllyGauge {
-		if ply == 1 {
-			score += e.rtaEvaluateGaugePushScoreLocked(actor, nil, true, prof.allyGaugePushPct, alliesAlive, enemiesAlive, tlSnap, basePlan)
-		} else {
-			score += 100.0
-		}
-	}
-	if prof.cleansesAllies {
-		for _, a := range alliesAlive {
-			if rtaFighterIsHardCCd(a) {
-				score += 140.0
-			}
-		}
-	}
-	if prof.grantsShield || prof.isHeal {
-		for _, a := range alliesAlive {
-			if hpPercentOf(a) < 50 {
-				score += 75.0
-				break
-			}
-		}
-	}
-
-	return score, killCount, killedMask
-}
-
-// scoreRTAAllyActionLocked 精确评估己方池技能（涵盖单点追加回合、减 CD、精准推条、无敌/加攻/护盾、复活与治疗）。
-func (e *CombatEngine) scoreRTAAllyActionLocked(
-	actor *CombatFighter,
-	sk *CombatSkill,
-	prof rtaSkillProfile,
-	anchor rtaTargetAnchor,
-	alliesMap map[int32]*CombatFighter,
-	alliesAlive []*CombatFighter,
-	enemiesAlive []*CombatFighter,
-	deadAllies []*CombatFighter,
-	tlSnap rtaTimelineSnapshot,
-	basePlan rtaTimelinePlan,
-	ply int,
-) float64 {
-	return e.scoreRTAAllyActionCachedLocked(actor, sk, prof, anchor, alliesMap, alliesAlive, enemiesAlive, deadAllies, tlSnap, basePlan, ply, nil)
-}
-
-func (e *CombatEngine) scoreRTAAllyActionCachedLocked(
-	actor *CombatFighter,
-	sk *CombatSkill,
-	prof rtaSkillProfile,
-	anchor rtaTargetAnchor,
-	alliesMap map[int32]*CombatFighter,
-	alliesAlive []*CombatFighter,
-	enemiesAlive []*CombatFighter,
-	deadAllies []*CombatFighter,
-	tlSnap rtaTimelineSnapshot,
-	basePlan rtaTimelinePlan,
-	ply int,
-	cache *rtaDecisionCache,
-) float64 {
-	score := 0.0
-
-	// 排除自身的单点友方技能若被迫点到自己（仅剩自己存活），严防空放
-	if prof.excludesSelfAlly && anchor.fighter == actor {
-		return -420.0
-	}
-
-	var didRevive, didCDCut, didCleanse bool
-
-	// 1a. 复活最高优先（严格检查 5007 复归禁止与 T114CoreBroken 核心破坏，0 可复活目标时严禁白交）
-	if prof.isRevive {
-		revivable := e.t42RevivableDeadAlliesLocked(actor)
-		if len(revivable) > 0 {
-			didRevive = true
-			score += 520.0
-			if anchor.fighter != nil && anchor.fighter.IsDead && !anchor.fighter.T114CoreBroken {
-				score += float64(anchor.fighter.Atk) / 80.0
-				hasRev, hasHeal := rtaFighterHasReviveOrHealSkill(anchor.fighter)
-				if hasRev || hasHeal {
-					score += 60.0
-				}
-			}
-		} else {
-			if !prof.isHeal && !prof.cleansesAllies && !prof.grantsInvincible {
-				score -= 360.0
-			} else if rtaTeamMinHPPct(alliesAlive) >= 70 && !rtaTeamHasDebuff(alliesAlive) {
-				// 0 阵亡 + 0 减益 + 满血：严防阿尔玛 S3（复活+免疫）在首回合只为了免疫白交大招
-				score -= 340.0
-			} else {
-				score -= 260.0
-			}
-		}
-	}
-
-	// 1b. 友方单点追加回合（爱丽丝 15006302/04 等，精准选收益最大主 C，严禁浪费给 5115/5116 封锁目标）
-	if prof.grantsAllyExtraTurn && anchor.fighter != nil {
-		ally := anchor.fighter
-		if e.FighterForbidsExtraTurnLocked(ally) {
-			// 5115 / 5116 封锁下追加回合完全作废
-			score -= 320.0
-		} else if rtaFighterIsHardCCd(ally) && !prof.cleansesAllies {
-			score -= 220.0
-		} else {
-			carryVal := rtaAllyCarryValue(ally, enemiesAlive)
-			score += 150.0 + carryVal*0.85
-			// 在 ply==1 时做 1 步预览：直接看该队友立刻行动能打出的真实最高战场分！
-			if ply == 1 {
-				allyImmediate := e.bestAllyImmediateActionScoreCachedLocked(
-					ally, alliesMap, alliesAlive, enemiesAlive, deadAllies, tlSnap, basePlan, cache,
-				)
-				score += 0.55 * allyImmediate
-			}
-			// 若目标本身已经稳居下一顺位（或行动条 >= 0.92），让渡给低条主 C 更赚
-			if basePlan.rankOf(ally.Side, ally.Position) == 1 || ally.Proceeding >= 0.92 {
-				score -= 95.0
-			} else {
-				// 行动条越低，白赚的行动条差值越大
-				score += float64(1.0-ally.Proceeding) * 70.0
-			}
-			// 爱丽丝 S2 还会推自己条
-			if sk.OverviewID == 15006302 || sk.OverviewID == 15006304 {
-				score += 40.0
-			}
-		}
-	}
-
-	// 1c. 友方单点减 CD（卡罗琳 15002303/04、程青烟 15021802/11..14、莫丽丝 15009802/04 等）
-	if prof.reducesAllyCD > 0 && anchor.fighter != nil {
-		ally := anchor.fighter
-		var shavedTurns, unlockedBig int32
-		for _, s := range ally.Skills {
-			if s == nil || s.IsPassive || s.CurrentCD <= 0 {
-				continue
-			}
-			red := s.CurrentCD
-			if red > prof.reducesAllyCD {
-				red = prof.reducesAllyCD
-			}
-			shavedTurns += red
-			if s.CurrentCD-red == 0 && s.Cooldown >= 2 {
-				unlockedBig++
-			}
-		}
-		if shavedTurns == 0 {
-			// 目标全部技能均未在冷却：对纯减 CD 技能大幅扣分，严防白交！
-			if !prof.isHeal && !prof.pushesAllyGauge && !prof.cleansesAllies && !prof.grantsInvincible {
-				score -= 240.0
-			}
-		} else {
-			didCDCut = true
-			carryVal := rtaAllyCarryValue(ally, enemiesAlive)
-			cdBonus := float64(shavedTurns)*75.0 + float64(unlockedBig)*145.0 + carryVal*0.65
-			hasRev, hasHeal := rtaFighterHasReviveOrHealSkill(ally)
-			if len(deadAllies) > 0 && hasRev {
-				cdBonus += 180.0 // 刷好复活大招救场
-			} else if hasHeal && rtaTeamMinHPPct(alliesAlive) < 55 {
-				cdBonus += 80.0
-			}
-			if r := basePlan.rankOf(ally.Side, ally.Position); r == 1 || r == 2 {
-				cdBonus += 45.0 // 即将行动，刚解封的大招立刻就能放出
-			}
-			score += cdBonus
-		}
-	}
-
-	// 1d. 净化弱化/解控
-	if prof.cleansesAllies {
-		targets := alliesAlive
-		if !prof.isAOE && anchor.fighter != nil {
-			targets = []*CombatFighter{anchor.fighter}
-		}
-		for _, a := range targets {
-			if rtaFighterIsHardCCd(a) {
-				didCleanse = true
-				score += 240.0
-				if !prof.isAOE {
-					score += rtaAllyCarryValue(a, enemiesAlive) * 0.35
-				}
-			}
-			if d := t239DebuffCount(a); d >= 2 {
-				didCleanse = true
-				score += 95.0 + float64(d)*25.0
-			} else if d == 1 {
-				didCleanse = true
-				score += 35.0
-			}
-		}
-	}
-
-	// 1e. 友方无敌（奈莎 15001903/04 等）
-	if prof.grantsInvincible {
-		targets := alliesAlive
-		if !prof.isAOE && anchor.fighter != nil {
-			targets = []*CombatFighter{anchor.fighter}
-		}
-		enemyNext := basePlan.count > 0 && basePlan.steps[0].side != actor.Side
-		for _, a := range targets {
-			if a == nil || a.IsDead {
-				continue
-			}
-			if !prof.cleansesAllies && rtaFighterHasBanIncrease(a) {
-				if !prof.isAOE {
-					score -= 160.0
-				}
-				continue
-			}
-			if fighterHasStateInfluence(a, BuffInfluenceInvincible) {
-				if !prof.isAOE {
-					score -= 90.0
-				}
-				continue
-			}
-			hpPct := hpPercentOf(a)
-			carryVal := rtaAllyCarryValue(a, enemiesAlive)
-			var invVal float64
-			switch {
-			case hpPct < 45:
-				invVal = 215.0 + float64(45-hpPct)*3.5 + carryVal*0.45
-				if enemyNext {
-					invVal += 55.0
-				}
-			case hpPct < 75:
-				invVal = 85.0 + carryVal*0.30
-				if enemyNext {
-					invVal += 35.0
-				}
-			default:
-				// 满血单位无敌仅作锦上添花，防止无追加回合时浪费整回合替代直接爆发
-				invVal = 35.0 + carryVal*0.18
-				if enemyNext && a != actor {
-					invVal += 25.0
-				}
-			}
-			score += invVal
-		}
-	}
-
-	// 1f. 延长友方增益（夏洛特觉醒 15007104 等）
-	if prof.extendsAllyBuffs && anchor.fighter != nil {
-		_, extScore := rtaCountExtendableBuffs(anchor.fighter)
-		score += extScore
-	}
-
-	// 1g. 治疗与护盾（严防满血浪费高 CD 纯奶大招）
-	if prof.isHeal || prof.grantsShield {
-		targets := alliesAlive
-		if !prof.isAOE && anchor.fighter != nil {
-			targets = []*CombatFighter{anchor.fighter}
-		}
-		var sumPct int32
-		minPct := int32(100)
-		healableCount := 0
-		for _, a := range targets {
-			if a == nil || a.IsDead {
-				continue
-			}
-			pct := hpPercentOf(a)
-			if prof.isHeal && !prof.grantsShield && !prof.cleansesAllies && fighterHasStateInfluence(a, BuffInfluenceBanHeal) {
-				continue
-			}
-			if !prof.isHeal && prof.grantsShield && !prof.cleansesAllies && rtaFighterHasBanIncrease(a) {
-				continue
-			}
-			healableCount++
-			sumPct += pct
-			if pct < minPct {
-				minPct = pct
-			}
-		}
-		if healableCount > 0 {
-			avgPct := sumPct / int32(healableCount)
-			hasActiveUtility := didRevive || didCleanse || didCDCut || prof.pushesAllyGauge ||
-				prof.grantsAllyExtraTurn || prof.grantsAtkSpdBuff || prof.grantsAtkUp ||
-				prof.grantsInvincible || (prof.grantsImmunity && !prof.isRevive)
-			switch {
-			case minPct < 40:
-				score += 320.0 + float64(40-minPct)*3.5
-			case avgPct < 55:
-				score += 240.0 + float64(55-avgPct)*2.5
-			case minPct < 70:
-				score += 110.0 + float64(70-minPct)*1.5
-			case minPct <= 85:
-				// 闭合 70-85% 血量盲区与“净化+治疗+减CD”零惩罚漏洞
-				if prof.isPureSupportSkill && sk.Cooldown > 0 {
-					score -= 75.0
-				} else if prof.isHeal && !hasActiveUtility && sk.Cooldown > 0 {
-					score -= 60.0
-				}
-			default: // minPct > 85
-				if prof.isPureSupportSkill && sk.Cooldown > 0 {
-					score -= 180.0
-				} else if prof.isHeal && !hasActiveUtility {
-					score -= 160.0
-				}
-			}
-			// 单体护盾给残血或脆皮高威胁主 C 加分
-			if prof.grantsShield && !prof.isAOE && anchor.fighter != nil {
-				if hpPercentOf(anchor.fighter) < 65 {
-					score += rtaAllyCarryValue(anchor.fighter, enemiesAlive) * 0.35
-				}
-			}
-		} else if (prof.isHeal || prof.grantsShield) && !prof.pushesAllyGauge && prof.reducesAllyCD == 0 && !prof.cleansesAllies {
-			score -= 200.0
-		}
-	}
-
-	// 1h. 团队/单体拉条（通过栈上行动条只读推演验证真实超车收益！）
-	if prof.pushesAllyGauge && !prof.grantsAllyExtraTurn {
-		pushPct := prof.allyGaugePushPct
-		if prof.charlotteMissingPush && anchor.fighter != nil {
-			missing := float32(100 - hpPercentOf(anchor.fighter))
-			pushPct = missing * 0.005
-			if pushPct > 0.75 {
-				pushPct = 0.75
-			}
-		}
-		if pushPct <= 0 {
-			pushPct = 0.25
-		}
-		score += e.rtaEvaluateGaugePushScoreLocked(actor, anchor.fighter, prof.isAOE, pushPct, alliesAlive, enemiesAlive, tlSnap, basePlan)
-	}
-
-	// 1i. 免疫与攻速/暴击强化（单点优先给未带加攻且即将出手的最高输出主 C；避开不可强化 BanIncrease）
-	if prof.grantsImmunity {
-		targets := alliesAlive
-		if !prof.isAOE && anchor.fighter != nil {
-			targets = []*CombatFighter{anchor.fighter}
-		}
-		missing := 0
-		blockedBanInc := 0
-		for _, a := range targets {
-			if a == nil || a.IsDead {
-				continue
-			}
-			if !prof.cleansesAllies && rtaFighterHasBanIncrease(a) {
-				blockedBanInc++
-				continue
-			}
-			if !fighterHasStateInfluence(a, BuffInfluenceImmunity) {
-				missing++
-			}
-		}
-		score += float64(missing) * 55.0
-		if !prof.isAOE && blockedBanInc > 0 && missing == 0 {
-			score -= 140.0
-		}
-	}
-	if prof.grantsAtkSpdBuff || prof.grantsAtkUp {
-		if prof.isAOE {
-			validCnt := 0
-			for _, a := range alliesAlive {
-				if a != nil && !a.IsDead && (prof.cleansesAllies || !rtaFighterHasBanIncrease(a)) {
-					validCnt++
-				}
-			}
-			if validCnt > 0 {
-				score += 125.0 + float64(validCnt)*25.0
-			} else {
-				score -= 160.0
-			}
-		} else if anchor.fighter != nil {
-			ally := anchor.fighter
-			if !prof.cleansesAllies && rtaFighterHasBanIncrease(ally) {
-				score -= 140.0
-			} else {
-				carryVal := rtaAllyCarryValue(ally, enemiesAlive)
-				buffVal := 45.0 + carryVal*0.32
-				if prof.grantsAtkUp && rtaFighterHasAtkUp(ally) {
-					buffVal *= 0.25 // 已有加攻，避免重复浪费
-				}
-				if ally != actor {
-					if r := basePlan.rankOf(ally.Side, ally.Position); r == 1 || r == 2 {
-						buffVal += 50.0 // 队友马上出手立刻吃满加攻爆发
-					}
-				}
-				score += buffVal
-			}
-		}
-	}
-	if prof.isMorph && actor.MorphOriginSkills == nil {
-		score += 180.0
-	}
-	return score
-}
-
-// rtaEvaluateGaugePushScoreLocked 在栈上行动条快照里模拟推条，按真实“超车敌人数 × 主 C 价值”计分。
-func (e *CombatEngine) rtaEvaluateGaugePushScoreLocked(
-	actor *CombatFighter,
-	target *CombatFighter,
-	isAOE bool,
-	pushPct float32,
-	alliesAlive []*CombatFighter,
-	enemiesAlive []*CombatFighter,
-	tlSnap rtaTimelineSnapshot,
-	basePlan rtaTimelinePlan,
-) float64 {
-	if !isAOE {
-		if target == nil || target.IsDead || fighterHasChainLock(target) {
-			return -40.0
-		}
-		carryVal := rtaAllyCarryValue(target, enemiesAlive)
-		if basePlan.rankOf(target.Side, target.Position) == 1 || target.Proceeding >= 0.94 {
-			// 目标本就即将出手，单体拉条收益极低
-			return 15.0 + carryVal*0.10
-		}
-		afterPlan := rtaSimulateTimelinePlan(tlSnap, rtaTimelineDelta{
-			pushAllySide:  target.Side,
-			pushAllyPos:   target.Position,
-			pushAllyDelta: pushPct,
-		}, rtaLookaheadHorizon)
-		beforeEnemies := basePlan.enemiesBefore(target.Side, target.Position)
-		afterEnemies := afterPlan.enemiesBefore(target.Side, target.Position)
-		overtaken := beforeEnemies - afterEnemies
-		val := 75.0 + carryVal*0.55 + float64(pushPct)*90.0
-		if overtaken > 0 {
-			val += 110.0 + float64(overtaken)*55.0 + carryVal*0.35
-		}
-		return val
-	}
-
-	// 全体拉条：统计全体队友总共超车敌方多少人次
-	afterPlan := rtaSimulateTimelinePlan(tlSnap, rtaTimelineDelta{
-		pushAllySide:  actor.Side,
-		pushAllyPos:   -1,
-		pushAllyDelta: pushPct,
-	}, rtaLookaheadHorizon)
-	totalOvertaken := 0
-	for _, a := range alliesAlive {
-		if a == nil || a.IsDead || a == actor || fighterHasChainLock(a) {
-			continue
-		}
-		diff := basePlan.enemiesBefore(a.Side, a.Position) - afterPlan.enemiesBefore(a.Side, a.Position)
-		if diff > 0 {
-			totalOvertaken += diff
-		}
-	}
-	urgent := e.Round <= 2 || (basePlan.count > 0 && basePlan.steps[0].side != actor.Side)
-	base := 150.0
-	if urgent {
-		base = 235.0
-	}
-	return base + float64(totalOvertaken)*55.0
-}
-
-func rtaTeamMinHPPct(allies []*CombatFighter) int32 {
-	minPct := int32(100)
-	for _, a := range allies {
-		if a == nil || a.IsDead {
-			continue
-		}
-		if p := hpPercentOf(a); p < minPct {
-			minPct = p
-		}
-	}
-	return minPct
-}
-
-func rtaEnemyThreatWeight(foe *CombatFighter) float64 {
-	if foe == nil || foe.IsDead {
-		return 0
-	}
-	w := 0.0
-	// 高攻低血脆皮主 C 优先点杀
-	atk := float64(foe.EffectiveAtk())
-	maxHP := float64(foe.MaxHP)
-	if maxHP < 1 {
-		maxHP = 1
-	}
-	w += math.Min(atk/90.0, 55.0)
-	if atk/maxHP >= 0.22 {
-		w += 35.0
-	}
-	// 复活/治疗核心优先集火
-	hasRev, hasHeal := rtaFighterHasReviveOrHealSkill(foe)
-	if hasRev {
-		w += 95.0
-	} else if hasHeal {
-		w += 55.0
-	}
-	// 即将行动的高条威胁
-	if foe.Proceeding >= 0.70 {
-		w += 50.0
-	}
-	// 破防 / 标靶增伤窗口
-	if fighterHasStateInfluence(foe, autoPrioInfluenceDefDown) {
-		w += 55.0
-	}
-	if fighterHasStateInfluence(foe, BuffInfluenceMark) {
-		w += 45.0
-	}
-	// 残血集火加成
-	hpPct := hpPercentOf(foe)
-	w += float64(100-hpPct) * 0.75
-	return w
 }

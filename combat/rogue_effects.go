@@ -1422,9 +1422,8 @@ func (e *CombatEngine) rogueApplyDirectDamageWithResLocked(tgt *CombatFighter, d
 	hpBefore := tgt.HP
 	lifeBefore := tgt.Life
 	if remain > 0 {
-		tgt.HP -= remain
-		if tgt.HP <= 0 {
-			tgt.HP = 0
+		tgt.HP = settleDamage(tgt.HP, remain).After
+		if tgt.HP == 0 {
 			wasAlive := !tgt.IsDead
 			tgt.IsDead = true
 			counted := e.registerKillLocked(tgt, wasAlive)
@@ -1434,14 +1433,7 @@ func (e *CombatEngine) rogueApplyDirectDamageWithResLocked(tgt *CombatFighter, d
 			}
 		}
 	}
-	wireHP := tgt.HP
-	wireShield := tgt.Shield
-	hpLoss := hpBefore - tgt.HP
-	if !tgt.IsDead && tgt.Life != lifeBefore {
-		wireHP = 0
-		wireShield = 0
-		hpLoss = hpBefore
-	}
+	wireHP, wireShield, hpLoss := postFatalHit(tgt, hpBefore, lifeBefore)
 	if hpLoss > 0 {
 		e.removeDowntimeOnDamageLocked(tgt)
 	}
@@ -1970,13 +1962,7 @@ func (e *CombatEngine) rogueOnPostCastWithResLocked(actor *CombatFighter, sk *Co
 						if chaseTarget == nil {
 							break
 						}
-						e.executeExtraSkillStageLocked(t35ExtraReq{
-							actor:      actor.ID,
-							actorRef:   actorRef,
-							slot:       1,
-							targetPos:  chaseTarget.Position,
-							stageparam: 4,
-						})
+						e.executeImmediateFollowUpLocked(actor, actorRef, 1, chaseTarget.Position)
 					}
 				}
 			}

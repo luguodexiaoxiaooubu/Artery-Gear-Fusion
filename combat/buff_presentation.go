@@ -22,7 +22,7 @@ func (e *CombatEngine) currentActionIdentityLocked() int32 {
 // 51000103 是 BuffeffectData 中 beInfluence=2、beFloatType=0、无 beFloatText 的真实行；
 // 它保留客户端 HP-loss 血条通道，但不会把「分摊」错当烧伤飘字。
 func automaticDOTEffectForState(stateID int32) int32 {
-	if isAutomaticDOTState(stateID) || stateID == rogueStateBurnUnchanging || stateID == rogueStateElectricInfectDot {
+	if isAutomaticDOTState(stateID) || isDOTBuffState(stateID) || stateID == buffStateCorrosion150980101 {
 		return automaticDOTEffectClean
 	}
 	return automaticDOTEffect
@@ -31,21 +31,21 @@ func automaticDOTEffectForState(stateID int32) int32 {
 // buffStateBagsWithAppliancesLocked 生成状态包，并返回其中 IsNew 事件的完整身份。
 // accumulator 非空时合并此前同包的 postbs 快照（追加击杀后重建快照用）。
 func (e *CombatEngine) buffStateBagsWithAppliancesLocked(includeNew bool, accumulator map[BuffApplicationKey]struct{}) ([]*pb.UnitBuffStateDataBag, map[BuffApplicationKey]struct{}) {
-	keys := make(map[BuffApplicationKey]struct{}, len(accumulator)+8)
+	var prepared map[BuffApplicationKey]struct{}
+	if p := e.pendingSupport; p != nil && p.prepare != nil {
+		prepared = p.prepare.appliances
+	}
+	// 只按已有事件预留。对小集合固定多留 8 项会让单个事件也分配大表。
+	// 仍复制到独立集合，不能回写父段或 PREPARE 的冻结快照。
+	keys := make(map[BuffApplicationKey]struct{}, len(accumulator)+len(prepared))
 	for k := range accumulator {
 		keys[k] = struct{}{}
 	}
-	// 21/31 的 PREPARE 在 cast-open 已冻结首播快照。其后 MAIN 或 23 造成的同一
-	// 6018 状态列表仍要携带完整状态，但入场施加事件不能再标 IsNew 首播一次。
-	bags := e.buffStateBagsLocked(includeNew)
-	if p := e.pendingSupport; p != nil && p.prepare != nil {
-		for k := range p.prepare.appliances {
-			keys[k] = struct{}{}
-		}
-		if includeNew {
-			bags = e.buffStateBagsForLocked(true, p.prepare.appliances)
-		}
+	for k := range prepared {
+		keys[k] = struct{}{}
 	}
+	// PREPARE 已首播的事件只抑制 IsNew。父段累计事件仍按原口径展示。
+	bags := e.buffStateBagsForLocked(includeNew, prepared)
 	if !includeNew {
 		return bags, keys
 	}

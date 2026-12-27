@@ -637,16 +637,14 @@ func (e *CombatEngine) f8sExpireHitGrantedDefUpLocked(holder *CombatFighter) {
 	if holder == nil || len(holder.Buffs) == 0 {
 		return
 	}
-	kept := holder.Buffs[:0]
 	removed := false
-	for _, b := range holder.Buffs {
+	e.discardBuffsLocked(holder, func(b *CombatBuff) bool {
 		if b != nil && strings.HasPrefix(b.Label, "f8s-hit:15200494") {
 			removed = true
-			continue
+			return true
 		}
-		kept = append(kept, b)
-	}
-	holder.Buffs = kept
+		return false
+	})
 	if removed {
 		e.syncShieldAfterBuffLossLocked(holder)
 	}
